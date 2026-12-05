@@ -9,6 +9,7 @@ extension AppModel {
     func checkedFaceAct(_ act: FaceAct) async throws -> FaceActReply {
         let reply = try await client.act(act)
         switch reply {
+        case .cancelled: throw CancellationError()
         case .failed(let failure), .refused(let failure): throw failure
         default: return reply
         }

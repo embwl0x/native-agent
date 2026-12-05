@@ -44,7 +44,6 @@ extension InlineInteractionCoordinator {
     public struct CollapsedCards {
         public var pairs: [(rowID: String, interaction: InlineInteraction)]
         public var counts: [String: Int]
-        /// Folded asks exclude superseded rows, which still have a quiet line.
         public var foldedCount: Int
 
         public var heading: String {
@@ -65,12 +64,10 @@ extension InlineInteractionCoordinator {
         )
     }
 
-    /// Ask identity follows need, purpose and axis, independently of wording or the blocked tool.
     private static func askKey(_ interaction: InlineInteraction) -> String {
         "\(interaction.kind.rawValue)|\(interaction.target)|\(interaction.mode?.rawValue ?? "")"
     }
 
-    /// A choice made in Providers is read from its checked routing snapshot.
     public func selectionForReturn(_ interaction: InlineInteraction) async throws -> String? {
         guard interaction.kind == .modelChoice else { return interaction.target }
         let router = SwiftNativeProviderRouting(dataRoot: dataRoot)
@@ -186,7 +183,7 @@ extension InlineInteractionCoordinator {
         }
     }
 
-    /// Effects run only from the person's local control; phone answers use the canonical Inbox row or non-destructive verification.
+    /// Effects run only from the user's local control; phone answers use the canonical Inbox row or non-destructive verification.
     func applyControlEffect(
         _ interaction: InlineInteraction, descriptor: InlineInteractionDescriptor, values: [String: String],
         controls: any InlineInteractionControlPort) async -> (error: String?, note: String?, watch: Bool) {
@@ -204,7 +201,6 @@ extension InlineInteractionCoordinator {
         }
     }
 
-    /// Back from a control left unfinished: the card settles if its owner verifies it, else goes back to pending so it can be answered again.
     public func settleOrReopen(_ id: String, sessionID: String, expectedRevision: Int, selection: String? = nil,
                                       scope: InlineInteraction.Scope? = nil) async {
         guard !(await completeIfVerified(id: id, sessionID: sessionID, expectedRevision: expectedRevision,
@@ -222,7 +218,6 @@ extension InlineInteractionCoordinator {
     public func grantPermissions(
         _ interaction: InlineInteraction,
         controls: any InlineInteractionControlPort) async throws -> Bool {
-        // Grant only the requested axis across the whole chain, matching the scope the card showed.
         let mode = interaction.mode
         var categories: [String] = []
         for capability in interaction.allTargets {
@@ -249,7 +244,6 @@ extension InlineInteractionCoordinator {
         if !categories.isEmpty {
             try await controls.grantMacControlCategories(categories, dataRoot: dataRoot, logTag: "interaction")
         }
-        // The card keeps running while macOS leaves anything unresolved, or while a grant waits on the restart only this card's tap performs.
         let allowed = try await macOSAllowed(interaction)
         shownPanes[interaction.id] = nil
         let unresolved = try await platform.askMacOSForCard(allowed, mode: mode, passed: [])
@@ -292,7 +286,6 @@ extension InlineInteractionCoordinator {
            !(try await platform.askMacOSForCard([flag.id], mode: nil, passed: [])).isEmpty {
             return true
         }
-        // Trust is re-read by the resolver; the tap is not the authority.
         return false
     }
 
@@ -308,7 +301,6 @@ extension InlineInteractionCoordinator {
             model: option.modelID)
     }
 
-    /// Every door begins on the card revision and settles from the Mac control's actual save outcome.
     public func answerModelChoice(
         _ card: InlineInteraction, sessionID: String, picked: String, scope: InlineInteraction.Scope?,
         attribution: String? = nil, door: String? = nil, controls: @MainActor () -> (any InlineInteractionControlPort)?) async throws -> InlineInteraction {
@@ -317,7 +309,6 @@ extension InlineInteractionCoordinator {
             expectedRevision: running.revision, attribution: attribution, door: door, controls: controls())
     }
 
-    /// The Mac card's control already began the card.
     public func completeModelChoice(
         _ interaction: InlineInteraction, picked: String, sessionID: String, door: String? = nil,
         controls: any InlineInteractionControlPort) async {
@@ -359,9 +350,9 @@ extension InlineInteractionCoordinator {
         }
     }
 
-    /// A running permission card carries itself. On every wake (the person back in the agent's window, System Settings quit) it re-reads
-    /// macOS. When the grant it waited on is on, or the person came back without it (that pane joins `shownPanes`), the one walk goes on
-    /// (`askMacOSForCard`) and the card records what it waits on after that ask. `asking` is the person's Continue: the walk starts over from
+    /// A running permission card carries itself. On every wake (the user back in the agent's window, System Settings quit) it re-reads
+    /// macOS. When the grant it waited on is on, or the user came back without it (that pane joins `shownPanes`), the one walk goes on
+    /// (`askMacOSForCard`) and the card records what it waits on after that ask. `asking` is the user's Continue: the walk starts over from
     /// the first grant still off, so a pane closed without granting opens again. Only a tap starts a walk, so a pending card is never driven;
     /// the first wake after the tap only records, because the tap's own walk just asked.
     public func walk(id: String, sessionID: String, handed: Bool, asking: Bool = false) async {
@@ -382,7 +373,6 @@ extension InlineInteractionCoordinator {
         if asking { shownPanes[id] = nil }
         var now = await SystemPermissionPreflight.waitingOn(current.allTargets, mode: current.mode, passed: shownPanes[id] ?? [])
         guard !Task.isCancelled else { return }
-        // Back from the pane it waited on, still off: that pane was shown; the walk goes on past it.
         if !asking, case .target(let shown)? = current.waitingOn, now == current.waitingOn, shownPanes[id]?.contains(shown) != true {
             shownPanes[id, default: []].insert(shown)
             now = await SystemPermissionPreflight.waitingOn(current.allTargets, mode: current.mode, passed: shownPanes[id] ?? [])
@@ -419,7 +409,6 @@ extension InlineInteractionCoordinator {
 }
 
 extension InlineInteractionCoordinator {
-    /// BackgroundLoops owns this observation's task and cancellation.
     public func observeGrants() async {
         guard generation == nil, !Task.isCancelled else { return }
         let identity = UUID()

@@ -6,11 +6,9 @@ import DeskCore
 
 // Blueprint: | `NativeCognitionRuntime+Notify.swift` | `NativeCognitionRuntime.innerStateReading`. |
 
-// Read substrate and organism together for one inner-state answer.
 
 extension NativeCognitionRuntime: InnerStateProviding {
 
-    /// Await only the existing bootstrap, then read warmth from the owner of the current felt nodes.
     public func moodWarmth() async -> Double {
         guard let bootstrapTask else { return 0 }
         await bootstrapTask.value
@@ -34,7 +32,6 @@ extension NativeCognitionRuntime: InnerStateProviding {
         }
         let at = now()
         let frozen = await organismKernel.frozenRead(at: at)
-        // Disabled body state is absent, never fabricated zeroes.
         let organism = CognitiveInnerStateOrganismReads(
             projection: frozen.snapshot.enabled ? frozen.projection : nil,
             fatigue: frozen.snapshot.enabled ? frozen.snapshot.chemicalState.fatigue : nil,
@@ -57,7 +54,6 @@ extension NativeCognitionRuntime: InnerStateProviding {
         )
     }
 
-    /// Read only person- or promise-bearing expectations without settling the ledger.
     private func pendingStakeBearingExpectations(
         at instant: Date
     ) async -> [CognitiveInnerStateReading.Expectation] {
@@ -71,10 +67,8 @@ extension NativeCognitionRuntime: InnerStateProviding {
                   prediction.dueAt >= instant
             else { continue }
             out.append(CognitiveInnerStateReading.Expectation(
-                // Use the substrate's human label rather than the enum case name.
                 label: kind.humanLabel,
                 due: prediction.dueAt,
-                // Use valence sign alone to distinguish anticipation from bracing, matching prospective-affect modulation.
                 valenceSign: prediction.confidence >= 0.5 ? 1 : -1
             ))
         }

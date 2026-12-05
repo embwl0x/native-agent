@@ -70,7 +70,7 @@ extension ChromeControlRuntime {
         try Task.checkCancellation()
         let failure = await connectionFailure( context: context)
         throw ToolFailureError(failure.message, effects: .occurred, owner: failure.owner,
-            nextCall: failure.nextCall, tap: failure.tap)
+            nextCall: failure.nextCall, tap: failure.tap, recovery: failure.recovery)
     }
 
     private func waitForSetup(since selectedAt: Date, context: MacOperationContext) async throws -> Bool {
@@ -95,7 +95,6 @@ extension ChromeControlRuntime {
         ])
     }
 
-    /// Inspect local owners; never launch Chrome, connect a host or change Trust.
     private func connectionDiagnostics(browsers: [pid_t]) -> [String: JSONValue] {
         let running = !browsers.isEmpty
         let refusal = relayRefusal()
@@ -165,7 +164,6 @@ extension ChromeControlRuntime {
     }
 
     @MainActor static func runningChromeProcesses() -> [pid_t] {
-        // Exact Chrome bundle identity from macOS, never inferred from a socket.
         NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == "com.google.Chrome" && !$0.isTerminated }.map(\.processIdentifier)
     }
 
@@ -265,11 +263,12 @@ extension ChromeControlRuntime {
         let refusal = currentRefusal(relayRefusal().record, browsers: browsers)
         readExtensionFiles( context: context)
         let disconnected = disconnection(chromeRunning: !browsers.isEmpty, refusal: refusal)
-        if readyChannel != nil || connectingChannel != nil {
-            return ToolFailureError(disconnected.reason
+        if runtimeStopped || readyChannel != nil || disconnected.side == "extension_attach" || disconnected.side == "chrome" {
+            let reason = runtimeStopped ? "Chrome control has stopped." : disconnected.reason
+            return ToolFailureError(reason
                 + " Read chrome.status, then do what you meant again once connected.",
                 effects: .none, owner: "Chrome native messaging / extension attach",
-                nextCall: ToolFailureError.call("app", ["action": .string("chrome.status")]))
+                nextCall: ToolFailureError.call("app", ["action": .string("chrome.status")]), recovery: .inspect)
         }
         return ToolFailureError(disconnected.reason
             + """

@@ -6,7 +6,6 @@ import PersistenceCore
 import DeskCore
 // Blueprint: | `SwiftNativeAPNSSender.swift` | One APNs sender actor owns bounded transport, credential state, JWT reuse/expiry, rejection holds and signing |
 public actor SwiftNativeAPNSSender {
-    /// A transport limit, never a race that cancels a write to stop observing it.
     let deliverySession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 5

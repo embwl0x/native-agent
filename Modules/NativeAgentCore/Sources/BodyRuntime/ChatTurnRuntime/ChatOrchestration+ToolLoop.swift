@@ -1,3 +1,4 @@
+import Dispatch
 import MacNerves
 import NativeAgentShared
 import Foundation
@@ -7,13 +8,10 @@ import MindCore
 import ProviderRouting
 import DeskCore
 import SenseCore
-// Blueprint: | `ChatOrchestration+ToolLoop.swift` | `TurnContext`; `withToolSchemas`; `finishReplyTurn`; `.completed` |
+// Blueprint: | `ChatOrchestration+ToolLoop.swift` | Prepare offered-call dispatch, queue stopped runs and settle replies and waits |
 
-// MARK: - Tool-dispatch loops
 
-// Context is prepared once; both protocols share one streaming loop so dispatch and completion behavior cannot drift.
 
-// MARK: - Lazy tool filtering
 
 extension TurnContext {
     func withToolSchemas(_ newSchemas: [LLMToolSchema]) -> TurnContext {
@@ -23,10 +21,8 @@ extension TurnContext {
     }
 }
 
-// MARK: - Loop
 
 extension SwiftNativeTurnEngine {
-    // MARK: - Turn-loop segments
 
     /// Empty replies leave no assistant message. Append the nudge through
     /// the shared prefix owner so it preserves Anthropic role adjacency.
@@ -34,7 +30,6 @@ extension SwiftNativeTurnEngine {
         ConversationPrefixSeeding.appendUserText(text, to: &conversation)
     }
 
-    /// Reply-end settlement records the loop exit separately from work completion; private after-turn work requires the part's request.
     func finishReplyTurn(
         reply: String,
         ctx: TurnContext,
@@ -91,16 +86,17 @@ extension SwiftNativeTurnEngine {
                   action.hasPrefix("authored.") || ["ability.resume", "skill.run", "skill.resume"].contains(action),
                   case .object(let outer) = dispatch.result else { continue }
             // A part's own action answers inside the door's receipt; a resume answers as itself.
-            let receipt: [String: JSONValue] = if case .object(let inner)? = outer["result"], outer["resume"] == nil { inner } else { outer }
+            let isResume = ["ability.resume", "skill.resume"].contains(action)
+            let receipt = if !isResume, outer["resume"] == nil, let inner = outer["result"]?.objectValue { inner } else { outer }
+            if isResume, let predecessor = receipt["consumed_run_id"]?.stringValue { stopped.removeValue(forKey: predecessor) }
             if case .object(let resume)? = receipt["resume"], case .string(let run)? = resume["run_id"],
                case .string(let skill)? = receipt["name"] {
+                if isResume, receipt["resume_note"]?.stringValue != nil, stopped[run] == nil { continue }
                 let held = if case .array(let items)? = resume["held"] {
                     items.compactMap { if case .string(let id) = $0 { id } else { nil } }
                 } else { [String]() }
                 let question = if case .string(let text)? = resume["question"] { text } else { "" }
                 stopped[run] = MyQueue.skillRunWords(skill: skill, run: run, question: question, held: held)
-            } else if dispatch.input["preview"] != .bool(true), case .object(let args)? = dispatch.input["args"], case .string(let run)? = args["run_id"] {
-                stopped.removeValue(forKey: run)
             }
         }
         for (run, words) in stopped.sorted(by: { $0.value < $1.value }) {
@@ -119,10 +115,9 @@ extension SwiftNativeTurnEngine {
             return .object(["card": .string(need.id), "on": .string(need.title)])
         }
         guard ChatToolOutcome.isWaitingApproval(result), case .object(let fields) = result else { return nil }
-        return .object(["card": fields["approvalId"] ?? fields["approval_id"] ?? .null, "on": .string("the person's approval of this call")])
+        return .object(["card": fields["approvalId"] ?? fields["approval_id"] ?? .null, "on": .string("the user's approval of this call")])
     }
 
-    /// Flush pending prose before dispatching calls; synthesize unique missing IDs and preserve result pairing.
     func runToolDispatchRound(
         providerCalls: [ParsedToolCall],
         iterationRawText: String,
@@ -160,6 +155,9 @@ extension SwiftNativeTurnEngine {
         conversation.append(try ToolCallCodec.assistantMessage(prose: assistantBlocks, calls: providerCalls,
             pairedIDs: pairedIds, markerCodec: markerCodec))
 
+        var active = turn
+        let carries = HeldSends.Carries(turn: &active)
+        defer { carries.finish() }
         let (toolResultBlocks, iterationRecords) = await dispatchIterationCalls(
             providerCalls: providerCalls,
             pairedIds: pairedIds,
@@ -174,7 +172,7 @@ extension SwiftNativeTurnEngine {
             tools: tools,
             progress: progress,
             cancelFlagPath: cancelFlagPath,
-            turn: turn, work: work)
+            turn: active, work: work)
         dispatches.append(contentsOf: iterationRecords)
         conversation.append(contentsOf: LocalToolImage.continuation(toolResultBlocks))
         for block in toolResultBlocks {

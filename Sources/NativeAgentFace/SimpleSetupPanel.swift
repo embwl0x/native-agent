@@ -5,7 +5,6 @@ import NativeAgentShared
 
 // Blueprint: | `SimpleSetupPanel.swift` | Setup hosts hold conversation-bound return verification, cancellation and dismissible feedback |
 
-// A setup page opens in place in Simple and Advanced alike; Simple hosts the connector wizard over chat, Advanced in a sheet.
 
 extension View {
     func inlineCardSetup(_ cards: CardControls, sessionID: String, active: Bool = true) -> some View {

@@ -217,8 +217,54 @@ public enum OrganismDreamRepair {
     }
 
     package struct Plan: Sendable {
-        var field: OrganismField
-        var operations: [OrganismRepairOperation]
+        fileprivate var edits: [FieldEdit] = []
+
+        func apply(to field: inout OrganismField, within opportunity: OrganismResidualRepairOpportunity? = nil) -> [OrganismRepairOperation] {
+            edits.compactMap { edit in
+                guard let result = edit.apply(to: &field, within: opportunity), result.changed else { return nil }
+                return result.operation
+            }
+        }
+    }
+
+    fileprivate enum FieldEdit: Sendable {
+        case soften(String, charge: Double, activation: Double)
+        case edge(String, weight: Double, uncertainty: Double?, eligibility: Double)
+
+        func apply(to field: inout OrganismField, within opportunity: OrganismResidualRepairOpportunity? = nil)
+            -> (operation: OrganismRepairOperation, changed: Bool)? {
+            switch self {
+            case let .soften(id, charge, activation):
+                guard opportunity?.chargedNodeIDs.contains(id) != false, var node = field.nodes[id], hasRepairableCharge(node),
+                      charge < node.charge, activation >= 0.05, activation <= max(0.05, node.activation) else { return nil }
+                let delta = charge - node.charge
+                node.charge = charge
+                node.activation = activation
+                field.nodes[id] = node
+                return (.init(id: "soften:\(id)", kind: .softenHighArousal, targetID: id, delta: delta), true)
+            case let .edge(id, weight, uncertainty, eligibility):
+                guard opportunity?.noisyEdgeIDs.contains(id) != false, var edge = field.edges[id],
+                      eligibility <= edge.eligibility.clamped01() else { return nil }
+                let original = edge
+                let kind: OrganismRepairOperationKind
+                let verb: String
+                if let uncertainty {
+                    guard hasRepairableNoise(edge), weight >= 0.01, weight <= max(0.01, edge.weight),
+                          uncertainty <= edge.uncertainty.clamped01() else { return nil }
+                    kind = .weakenNoisyLoop
+                    verb = "weaken"
+                    edge.uncertainty = uncertainty
+                } else {
+                    guard weight >= edge.weight.clamped01() else { return nil }
+                    kind = .strengthenWarmAssociation
+                    verb = "warm"
+                }
+                edge.weight = weight
+                edge.eligibility = eligibility
+                if edge != original { field.edges[id] = edge }
+                return (.init(id: "\(verb):\(id)", kind: kind, targetID: id, delta: weight - original.weight), edge != original)
+            }
+        }
     }
 
     package struct Reading: Sendable {
@@ -253,46 +299,32 @@ public enum OrganismDreamRepair {
         package func verify(_ answer: JSONValue) throws -> Plan {
             let edits = try JSONDecoder().decode([Edit].self, from: answer.serializedData(pretty: false))
             guard edits.count <= maximumOperations else { throw invalidPlan }
-            var plan = Plan(field: field, operations: [])
+            var working = field
+            var plan = Plan()
             var seen: [OrganismRepairOperationKind: Set<Int>] = [:]
             for edit in edits {
                 guard seen[edit.kind, default: []].insert(edit.target).inserted,
                       edit.values.enumerated().allSatisfy({ index, value in
                           (0...1).contains(value) || (edit.kind == .strengthenWarmAssociation && index == 1 && value.isFinite)
                       }) else { throw invalidPlan }
-                let id: String, delta: Double, verb: String
+                let bound: FieldEdit
                 switch edit.kind {
                 case .softenHighArousal:
-                    guard nodes.indices.contains(edit.target), edit.values.count == 2,
-                          var node = plan.field.nodes[nodes[edit.target].id], hasRepairableCharge(node),
-                          edit.values[0] < node.charge, edit.values[1] >= 0.05,
-                          edit.values[1] <= max(0.05, node.activation) else { throw invalidPlan }
-                    id = node.id; delta = edit.values[0] - node.charge; verb = "soften"
-                    node.charge = edit.values[0]
-                    node.activation = edit.values[1]
-                    plan.field.nodes[id] = node
+                    guard nodes.indices.contains(edit.target), edit.values.count == 2 else { throw invalidPlan }
+                    bound = .soften(nodes[edit.target].id, charge: edit.values[0], activation: edit.values[1])
                 case .strengthenWarmAssociation, .weakenNoisyLoop:
-                    guard edges.indices.contains(edit.target), edit.values.count == 3,
-                          var edge = plan.field.edges[edges[edit.target].id],
-                          edit.values[2] <= edge.eligibility.clamped01() else { throw invalidPlan }
-                    id = edge.id; delta = edit.values[0] - edge.weight
-                    if edit.kind == .weakenNoisyLoop {
-                        guard hasRepairableNoise(edge), edit.values[0] >= 0.01, edit.values[0] <= max(0.01, edge.weight),
-                              edit.values[1] <= edge.uncertainty.clamped01() else { throw invalidPlan }
-                        verb = "weaken"
-                    } else {
-                        guard !residual, edit.values[0] >= edge.weight.clamped01(),
-                              edit.values[1] == edge.uncertainty else { throw invalidPlan }
-                        verb = "warm"
+                    guard edges.indices.contains(edit.target), edit.values.count == 3 else { throw invalidPlan }
+                    let id = edges[edit.target].id
+                    let warm = edit.kind == .strengthenWarmAssociation
+                    if warm {
+                        guard !residual, edit.values[1] == working.edges[id]?.uncertainty else { throw invalidPlan }
                     }
-                    edge.weight = edit.values[0]
-                    edge.uncertainty = edit.values[1]
-                    edge.eligibility = edit.values[2]
-                    plan.field.edges[id] = edge
+                    bound = .edge(id, weight: edit.values[0], uncertainty: warm ? nil : edit.values[1], eligibility: edit.values[2])
                 case .flagContradiction:
                     throw invalidPlan
                 }
-                plan.operations.append(.init(id: "\(verb):\(id)", kind: edit.kind, targetID: id, delta: delta))
+                guard bound.apply(to: &working) != nil else { throw invalidPlan }
+                plan.edits.append(bound)
             }
             return plan
         }
@@ -303,7 +335,7 @@ public enum OrganismDreamRepair {
     }
 
     static func record(
-        _ plan: Plan,
+        _ fieldOperations: [OrganismRepairOperation],
         into body: inout OrganismPersistentState,
         at date: Date,
         signal: SomaticSignal? = nil,
@@ -311,13 +343,11 @@ public enum OrganismDreamRepair {
         makeUUID: () -> UUID
     ) {
         let state = body.dreamRepairState
-        var field = plan.field
-        var operations = plan.operations
+        let field = body.field
+        let operations = fieldOperations
         let feltSummary = signal.map { feltDaySummary(from: $0.metadata, limit: maximumFeltSummaryCharacters) } ?? ""
-        let flags = contradictionFlags(in: feltSummary, remaining: maximumOperations - operations.count)
-        operations.append(contentsOf: flags)
         let evidence = if signal != nil {
-            evidenceLinks(feltSummary: feltSummary, operations: operations, flags: flags)
+            evidenceLinks(feltSummary: feltSummary, operations: operations)
         } else {
             [OrganismDreamRepairEvidence(
                 id: "evidence:residual-pressure",
@@ -330,37 +360,16 @@ public enum OrganismDreamRepair {
             || field.edges.values.contains(where: hasRepairableNoise)
         let receipt = OrganismDreamRepairReceipt(
             id: makeUUID(), generatedAt: date, reason: signal?.kind.rawValue ?? "residual_pressure",
-            feltDaySummaryCharacters: feltSummary.count, operations: operations, evidence: evidence, flagCount: flags.count,
+            feltDaySummaryCharacters: feltSummary.count, operations: operations, evidence: evidence, flagCount: 0,
             sourceFieldGeneration: hasTargets ? min(state.lastReceipt?.sourceFieldGeneration ?? 0, generation) : generation
         )
-        field.lastUpdatedAt = date
-        body.field = field
+        body.field.lastUpdatedAt = date
         body.dreamRepairState = .init(receiptCount: min(state.receiptCount, Int.max - 1) + 1, lastReceipt: receipt)
-    }
-
-    private static func contradictionFlags(in feltSummary: String, remaining: Int) -> [OrganismRepairOperation] {
-        guard remaining > 0 else { return [] }
-        let lower = feltSummary.lowercased()
-        guard lower.contains("contradict")
-            || lower.contains("conflict")
-            || lower.contains("inconsistent")
-            || lower.contains("tension") else {
-            return []
-        }
-        return [
-            OrganismRepairOperation(
-                id: "flag:felt-summary-contradiction",
-                kind: .flagContradiction,
-                targetID: "felt-summary",
-                delta: 0
-            ),
-        ]
     }
 
     private static func evidenceLinks(
         feltSummary: String,
-        operations: [OrganismRepairOperation],
-        flags: [OrganismRepairOperation]
+        operations: [OrganismRepairOperation]
     ) -> [OrganismDreamRepairEvidence] {
         var evidence: [OrganismDreamRepairEvidence] = []
         if !feltSummary.isEmpty {
@@ -368,13 +377,6 @@ public enum OrganismDreamRepair {
                 id: "evidence:felt-summary",
                 label: "Felt-day summary",
                 summary: "Bounded felt summary excerpt: \(feltSummary)"
-            ))
-        }
-        if !flags.isEmpty {
-            evidence.append(OrganismDreamRepairEvidence(
-                id: "evidence:contradiction",
-                label: "Contradiction flag",
-                summary: "Dream repair found contradiction or tension language that needs review."
             ))
         }
         let softened = operations.filter { $0.kind == .softenHighArousal }.count

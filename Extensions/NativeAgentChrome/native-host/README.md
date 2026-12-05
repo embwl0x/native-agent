@@ -24,9 +24,7 @@ replace a registration explicitly owned by this app. The manifest's
 spelling or unreadable former bundle cannot authorize adoption or removal.
 Current and secondary bundle variants retain separate sockets. Connection
 history is stored only in the socket's `.connection-facts.json`; its observed
-`extensionSeenAt` supplies historical connection evidence. The redundant
-`.extension-connected` marker is no longer read or written. Missing facts mean
-no confirmed history; unreadable facts retain `diagnostic_storage_error`.
+`extensionSeenAt` supplies historical connection evidence. Missing facts mean no confirmed history. Unreadable facts retain `diagnostic_storage_error`.
 Neither is a verdict about whether Chrome has ever connected.
 
 The handshake uses the throwing socket-peer and running-browser signing checks.
@@ -37,13 +35,7 @@ authenticated launch-time browser evidence; it has no current browser PID for
 reload proof. The accepted handshake's checked PID is passed to the runtime,
 without a second lossy identity lookup.
 
-When a launching app's socket is missing or refuses the first connection, the
-relay observes its directory for at most twenty seconds and redials once,
-rereading the listener credential before dialing. A changed credential during
-greeting permits that same one redial. Every accepted connection still checks
-both peers; no other transport or credential is tried. The relay also bounds
-its listener-replacement observation after an app exits to twenty seconds.
-No publication or a second refusal remains an explicit connection failure.
+If a socket is missing or refuses a connection, the relay waits on socket file events while Chrome remains open. Each dial rereads the listener credential. A changed credential during greeting permits one authenticated redial. If the connected app exits and its listener is gone, the relay restarts the same connection path.
 
 The manual [installer](../../../script/install_chrome_native_host.sh) replaces
 the same user-wide Chrome registration shown above; `--uninstall` removes it.
@@ -61,19 +53,16 @@ Stop sends request-scoped cancellation; the extension checks it after suspension
 and wakes pending waits. Navigation, snapshots and pictures have no app request
 deadline. Their wait ends through the requested observation, cancellation,
 ownership loss or connection closure. Other actions retain their request
-deadline and cancellation event. A dispatched request retains its waiter for
-the extension's settlement reply, including partial typing evidence. Debugger
-detach and other resource release complete even after cancellation.
+deadline and cancellation event. Reads release their wait on Stop. A dispatched navigation releases it with an unknown outcome. Other dispatched effects still await the extension's settlement, including partial typing evidence.
 
 Back and Forward use Chrome's debugger to reach the exact neighboring history
 entry. Attach failure refuses that operation; Chrome's skipping tab-history APIs
 never run. Current navigation, custody and cancellation are checked after every
 suspension before the navigation effect. Owned PDFs need no page agent.
 
-Text editing and keypresses share one trusted debugger input session per action,
-with hidden-tab focus emulation. DOM reads never attach. Detachment runs once in
-settlement; `cleanupError` remains beside the effect or picture, and alongside
-an operation failure. Picture-result reconstruction in Swift preserves it.
+Text editing and keypresses borrow the tab's debugger session with focus emulation, attaching when needed.
+The last borrower releases the session when its rendering hold has expired or no hold was set.
+A renewed hold keeps the attachment. `cleanupError` preserves a detach failure beside the effect, picture or operation error.
 
 The installer's `--extension-id` option adds an exact origin to that shared
 manifest; the pinned development id is always included. A different extension

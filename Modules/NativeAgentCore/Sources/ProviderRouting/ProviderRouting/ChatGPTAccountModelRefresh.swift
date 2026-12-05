@@ -30,8 +30,6 @@ public actor ChatGPTAccountModelRefresh {
             .appendingPathComponent("models_cache.json")
     }
 
-    /// What an explicit refresh says when the selected sign-in was adopted from the Codex command-line tool: the app never writes that tool's files,
-    /// so its list is the tool's own and cannot be asked for here.
     public static let adoptedSignInCannotRefresh = """
         this sign-in comes from the Codex command-line tool, so its model list is the tool's own and the app cannot refresh it. Sign in with \
         ChatGPT in the app to get a list the app can refresh.
@@ -42,9 +40,6 @@ public actor ChatGPTAccountModelRefresh {
         let root = dataRoot.standardizedFileURL
         let authPath = ChatGPTTransport.preferredAuthPath(dataRoot: root)
         // This maintenance operation writes only the app-owned account cache; do not discover an inactive sign-in when runtime selected another one.
-        // The only other selected path is an adopted command-line one. An explicit refresh says it could not ask only when that path holds a
-        // ChatGPT session; with none (the tool signed in with an API key, or nothing usable) there is nothing to refresh and nothing to report,
-        // as before. Its unreadable bytes stay readiness's to report.
         guard authPath.standardizedFileURL == NativeOAuthFlow.openAIAppOwnedAuthPath(dataRoot: root).standardizedFileURL else {
             guard force, (try? ChatGPTTransport.storedAccessToken(at: authPath)) != nil else { return false }
             throw Self.failure(Self.adoptedSignInCannotRefresh)
@@ -94,7 +89,6 @@ public actor ChatGPTAccountModelRefresh {
                     return
                 }
                 let task = Task {
-                    // The request owns its session for as long as any caller is waiting.
                     let session = Self.makeSession()
                     defer { session.invalidateAndCancel() }
                     let result: Result<Bool, any Error>

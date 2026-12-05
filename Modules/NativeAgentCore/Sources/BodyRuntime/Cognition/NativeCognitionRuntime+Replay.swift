@@ -3,7 +3,7 @@ import MindCore
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `NativeCognitionRuntime+Replay.swift` | `NativeCognitionRuntime`. |
+// Blueprint: | `NativeCognitionRuntime+Replay.swift` | Integrate retained replay evidence into cognition |
 
 extension NativeCognitionRuntime {
     func handleEventDrivenReplayOutcome(
@@ -27,16 +27,22 @@ extension NativeCognitionRuntime {
         }
     }
 
-    /// Retained integration settles on its actual result; source commits request a fresh pass before reflection.
+    func retainReflectionMaterial(_ material: ReplayReflectionMaterial, replacingConflicts: Bool) {
+        if let held = replayReflectionMaterial {
+            guard material.epoch >= held.epoch else { return }
+            if material.epoch == held.epoch {
+                replayReflectionMaterial = (held.epoch, held.causes.merging(material.causes) { old, new in replacingConflicts ? new : old })
+                return
+            }
+        }
+        replayReflectionMaterial = material
+    }
+
     func runEventDrivenReplay(
         reason: String,
-        material: [String: CognitiveReflectionCause]? = [:]
+        material: ReplayReflectionMaterial? = nil
     ) async -> LoopTickOutcome {
-        if let material {
-            var pending = replayReflectionMaterial ?? [:]
-            pending.merge(material) { _, new in new }
-            replayReflectionMaterial = pending
-        }
+        if let material { retainReflectionMaterial(material, replacingConflicts: true) }
         if eventReplayTask != nil { eventReplayAgain = true }
         if eventReplayTask == nil {
             guard !isAdmissionClosed else { return .skipped(reason: "runtime stopping") }
@@ -106,8 +112,9 @@ extension NativeCognitionRuntime {
         }
         do {
             let persistenceEnabled = configuration.persistenceEnabled
+            let epoch = await substrate.forgettingEpochs().mind
             let input = await makeReplayIntegrationInput(reason: reason)
-            let result = try await substrate.integrateReplayChecked(input)
+            let result = try await substrate.integrateReplayChecked(input, epoch: epoch)
             if !result.episodeIds.isEmpty || !result.schemaProposalIds.isEmpty || !result.timelineEventIds.isEmpty {
                 scheduleDirtyMicrocycle(reason: "replay_integration")
                 publishRuntimeChange(reason: "replay:committed")
@@ -122,6 +129,8 @@ extension NativeCognitionRuntime {
             return .completed(result: persistenceEnabled
                 ? "replay artifacts and lineage committed atomically"
                 : "replay evidence integrated in memory-only mode")
+        } catch is CognitiveWriteDiscarded {
+            return .skipped(reason: "mind cleared during replay")
         } catch {
             publishRuntimeChange(reason: "replay:failed")
             return .failed(error: "cognitive replay failed: \(error.localizedDescription)")

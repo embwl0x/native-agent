@@ -59,7 +59,6 @@ struct WorkPaneMakeView: View {
                 self.selectedVersion = nil
             }
         }
-        // Leaving a ref lets go of what its last table save said.
         .onChange(of: reference) { left, _ in if let left { MakePieceWords.shared.said[left] = nil } }
         .onDisappear { if let reference { MakePieceWords.shared.said[reference] = nil } }
         .modifier(FaceObservation(demand: .key(.makeShelf)))
@@ -174,7 +173,6 @@ private struct MakeVersionPage: View {
     }
 }
 
-/// One Make version drawn on a page (a piece on the Desk), through the same granted preview the Make pane draws.
 struct PageMakePreview: View {
     let reference: String
     let version: String
@@ -192,7 +190,6 @@ struct PageMakePreview: View {
             } else { FaceReadStatus(state: preview?.state) }
         }
         .modifier(FaceObservation(demand: .key(key)))
-        // The piece stays drawn here across its versions; leaving it lets go of what its last table save said.
         .onDisappear { MakePieceWords.shared.said[reference] = nil }
     }
 }
@@ -206,7 +203,6 @@ private struct GrantedMakePreview: View {
     var body: some View {
         Group {
             if preview.resources.first.map({ BoardDocument.isBoard(type: ($0.name as NSString).pathExtension) }) == true {
-                // A board reads its own file and holds across versions, in a picture of the page too.
                 PageMakeBoard(reference: preview.reference, version: preview.version)
             } else if let capture {
                 let held = capture.held(preview)

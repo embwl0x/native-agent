@@ -1,3 +1,5 @@
+import Dispatch
+import Observation
 import SwiftUI
 import AppKit
 import Foundation
@@ -29,7 +31,7 @@ struct NativeAgentFaceApp: App {
                 }
             }
             .frame(minWidth: 820, minHeight: 560)
-            // The default size is only the first window's: every later one opens at the frame the person left.
+            // The default size is only the first window's: every later one opens at the frame the user left.
             .background { MainWindowFrame() }
             .onChange(of: session.model.facePreference(AppearanceController.preferenceKey, as: Bool.self), initial: true) { _, dark in
                 if let dark { appearance.setPreferDark(dark) }
@@ -65,6 +67,12 @@ struct FaceWindowCommands: Commands {
         CommandGroup(replacing: .appSettings) {
             Button("Settings…") { SettingsLink.open(.settings) }.keyboardShortcut(",", modifiers: .command)
         }
+        CommandGroup(replacing: .newItem) {
+            Button("New Chat") {
+                ApplicationLifetime.shared.request(.sidebar(.chat))
+                Task { await appModel.newChatSession() }
+            }.keyboardShortcut("n", modifiers: .command)
+        }
         CommandGroup(after: .appInfo) {
             Button("Check for Updates…") {
                 appModel.enqueueWindowAction(.updates)
@@ -95,9 +103,7 @@ struct FaceWindowCommands: Commands {
 }
 
 @MainActor final class FaceAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
-    /// This process is already ending with the body.
     private static var endingWithBody = false
-    /// The body's process exit, seen by the kernel.
     private var bodyExit: DispatchSourceProcess?
 
     /// The body is gone or will not answer: nothing is left to ask, so this process ends at once. Its termination answers now and waits on
@@ -123,8 +129,8 @@ struct FaceWindowCommands: Commands {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Opened without the body (a kept Dock icon, Finder): start the body, which opens its own window, and leave.
         guard ProcessInfo.processInfo.environment["NATIVEAGENT_FACE_DATA_ROOT"] != nil else {
-            let nova = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            NSWorkspace.shared.openApplication(at: nova, configuration: NSWorkspace.OpenConfiguration()) { _, _ in
+            let bodyAppURL = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            NSWorkspace.shared.openApplication(at: bodyAppURL, configuration: NSWorkspace.OpenConfiguration()) { _, _ in
                 Task { @MainActor in NSApp.terminate(nil) }
             }
             return
@@ -135,7 +141,6 @@ struct FaceWindowCommands: Commands {
         // The link starts with this process, never with a window: the body asks for the window over it.
         FaceSession.shared.start()
     }
-    /// Closing the window keeps NativeAgent in the Dock, as every Mac app does; Quit is what ends it.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

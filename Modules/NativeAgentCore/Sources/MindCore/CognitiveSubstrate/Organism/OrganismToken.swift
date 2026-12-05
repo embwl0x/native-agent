@@ -1,7 +1,6 @@
 import Foundation
 // Blueprint: | `OrganismToken.swift` | `OrganismToken` enum; `canonicalToken` |
 
-// Share identity normalization so field and prediction records refer to the same organ.
 enum OrganismToken {
     static func canonicalToken(_ raw: String) -> String {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

@@ -15,7 +15,6 @@ extension Turn {
         set { self[ReplyRouteReaderPart.self] = newValue }
     }
 
-    /// The row a surface is drawing this turn's reply in: the answer is saved under it.
     public var replyRow: TurnTraceContext.ReplyRow? {
         get { self[ReplyRowPart.self] }
         set { self[ReplyRowPart.self] = newValue }

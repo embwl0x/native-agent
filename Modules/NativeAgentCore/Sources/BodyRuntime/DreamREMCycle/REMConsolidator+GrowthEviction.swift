@@ -7,9 +7,7 @@ import ProviderRouting
 // Blueprint: | `REMConsolidator+GrowthEviction.swift` | `REMConsolidator`: `runGrowthEviction` |
 
 extension REMConsolidator {
-    // MARK: GROWTH.md eviction-to-KG
 
-    /// Evict only contiguous exact approved paragraphs; preserve other authored text.
     func runGrowthEviction(proposalRows: [REMProposalRow]? = nil) async throws -> Int {
         let proposalRows = try proposalRows ?? REMProposalStore(dataRoot: dataRoot).loadAllStrictly()
         let growth = personaRoot.appendingPathComponent("GROWTH.md")
@@ -33,7 +31,6 @@ extension REMConsolidator {
     private static func evictionRange(
         in body: String, proposalRows: [REMProposalRow]
     ) -> (range: Range<String.Index>, slice: String)? {
-        // Only exact approved paragraphs establish evictable boundaries.
         let approvedRows = proposalRows
             .filter { $0.status == "approved" && REMProposalStore.supportsProposalTarget($0.targetDoc) }
         let lessons = Set(approvedRows.map { $0.proposalText.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -56,7 +53,6 @@ extension REMConsolidator {
     private func evictGrowthUnderLock(
         growth: URL, proposalRows: [REMProposalRow], distilled: Result<(slice: String, node: KGNode), Error>?
     ) async throws -> Int {
-        // Unreadable GROWTH aborts while retained history stays pending.
         let body = try String(contentsOf: growth, encoding: .utf8)
         // Reconcile pending history before the size cap can skip the pass.
         try await REMGrowthEvictionHistory.reconcilePending(
@@ -66,7 +62,6 @@ extension REMConsolidator {
                 try await Self.growthDistillationNodeExists(id: id, dataRoot: dataRoot)
             }
         )
-        // Failed distillation preserves the GROWTH source.
         guard let planned = Self.evictionRange(in: body, proposalRows: proposalRows),
               let distilled = try distilled?.get(), planned.slice == distilled.slice else { return 0 }
         let evictedSlice = planned.slice
@@ -107,7 +102,6 @@ extension REMConsolidator {
         let createdAt: String
     }
 
-    /// Derive approval provenance from existing proposal rows without persisting a second authority.
     fileprivate static func proposalRefs(
         in slice: String,
         rows: [REMProposalRow]
@@ -132,7 +126,6 @@ extension REMConsolidator {
             model: nil, tools: nil, call: LLMCall(turn: nil, surface: "rem", purpose: "rem")
         )
         let summary = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        // An empty response fails eviction with source intact.
         guard !summary.isEmpty else {
             throw NSError(
                 domain: "REMConsolidator",
@@ -169,7 +162,6 @@ extension REMConsolidator {
         return try await indexer.growthDistillationExists(id: id)
     }
 
-    /// Graph merge must succeed before GROWTH removal so the passage cannot disappear from both stores.
     private func appendKGNode(_ node: KGNode) async throws {
         let kgDir = dataRoot.appendingPathComponent("memory", isDirectory: true)
         let indexer = try SwiftNativeKnowledgeGraphIndexer(

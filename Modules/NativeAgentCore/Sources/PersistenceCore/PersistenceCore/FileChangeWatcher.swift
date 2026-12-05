@@ -10,10 +10,14 @@ package final class ObservationNotifications: Sendable {
     private let center: NotificationCenter
     private let tokens: Mutex<[NSObjectProtocol]?>
 
-    package init(center: NotificationCenter = .default, names: [Notification.Name], invalidate: @escaping @Sendable () -> Void) {
+    package init(center: NotificationCenter = .default, names: [Notification.Name],
+                 accept: (@Sendable (Notification) -> Bool)? = nil,
+                 invalidate: @escaping @Sendable () -> Void) {
         self.center = center
         tokens = Mutex(names.map { name in
-            center.addObserver(forName: name, object: nil, queue: nil) { _ in invalidate() }
+            center.addObserver(forName: name, object: nil, queue: nil) { notification in
+                if accept?(notification) ?? true { invalidate() }
+            }
         })
     }
 
@@ -25,7 +29,6 @@ package final class ObservationNotifications: Sendable {
     deinit { cancel() }
 }
 
-/// Independent subscription to shared vnode observation of canonical paths.
 public final class FileChangeWatcher: Sendable {
     public typealias ChangedPathSink = @Sendable (URL) -> Void
     public typealias FileEventSink = @Sendable (URL, DispatchSource.FileSystemEvent) -> Void

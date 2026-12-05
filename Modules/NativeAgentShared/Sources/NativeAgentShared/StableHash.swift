@@ -24,7 +24,6 @@ public enum StableHash {
         ))
     }
 
-    /// Callers own normalization and output formatting.
     public static func fnv1a64(_ text: String, seed: UInt64 = fnv1a64OffsetBasis) -> UInt64 {
         var hash = seed
         for byte in text.utf8 {

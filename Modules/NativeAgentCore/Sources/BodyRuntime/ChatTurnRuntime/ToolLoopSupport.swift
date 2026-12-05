@@ -8,7 +8,6 @@ import Synchronization
 import MacNerves
 // Blueprint: | `ToolLoopSupport.swift` | `ToolLoopTraceObservation`: retained loop evidence |
 
-/// Retains loop evidence across a throw without changing the public error carriers.
 final class ToolLoopTraceObservation: Sendable {
     private let state = Mutex<(payload: [String: JSONValue], dispatches: [TurnEngineResult.ToolDispatchRecord], prose: String)>(([:], [], ""))
 

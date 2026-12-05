@@ -3,8 +3,6 @@ import Synchronization
 
 // Blueprint: | `OrganBody.swift` | `OrganBody`: the one body projection (each organ's line, deviation and last completed pass), the felt-memory rule, told faults a pass cleared, and the body read hook |
 
-/// The body as one projection: every organ's line (latest beat, why, next expected beat) and its deviation, derived from the organ records on every read and
-/// never stored. The agent's `mind.body` read, Doctor's Body view, the felt line in the agent's turns and the organism's signal are all drawn from it.
 public struct OrganBody: Sendable, Equatable {
     public struct Line: Sendable, Equatable {
         public let organ: String
@@ -18,7 +16,6 @@ public struct OrganBody: Sendable, Equatable {
         /// Whether that pass comes after the newest failed or held beat in beat order, which whole-second times cannot tell apart.
         public let passedAfterFault: Bool
 
-        /// The line both faces read, in plain words.
         public func words(now: Date) -> String {
             let name = OrganBody.name(organ)
             if let deviation { return name + " " + deviation.why }
@@ -49,15 +46,12 @@ public struct OrganBody: Sendable, Equatable {
         }.sorted { ($0.deviation == nil ? 1 : 0, $0.organ) < ($1.deviation == nil ? 1 : 0, $1.organ) }
     }
 
-    /// The organs whose beats the record did not predict.
     public var felt: [Line] { lines.filter { $0.deviation != nil } }
 
-    /// An organ id in words: `studio_canon` reads "studio canon".
     public static func name(_ organ: String) -> String {
         organ.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: ".", with: " ")
     }
 
-    // MARK: Felt memory
 
     /// The last felt deviation's identity and size; repeated reads of that same evidence do not repeat its signal.
     public struct Mark: Codable, Sendable, Equatable {
@@ -81,7 +75,6 @@ public struct OrganBody: Sendable, Equatable {
         }
     }
 
-    /// New deviations and changes in their kind, onset or size.
     public func unfelt(_ marks: [String: Mark]) -> [Line] {
         felt.filter { line in
             guard let deviation = line.deviation, let mark = marks[line.organ], mark.names(deviation) else { return true }
@@ -89,8 +82,6 @@ public struct OrganBody: Sendable, Equatable {
         }
     }
 
-    /// Marks once `lines` are felt: each felt line takes its current mark, other deviating organs keep theirs, and an organ that no longer deviates drops
-    /// its mark.
     public func marks(feeling lines: [Line], over marks: [String: Mark]) -> [String: Mark] {
         let feeling = Set(lines.map(\.organ))
         return felt.reduce(into: [:]) { next, line in
@@ -112,8 +103,6 @@ public struct OrganBody: Sendable, Equatable {
     /// Organs one felt line names, deviations first; the rest are counted and stay owed.
     public static let feltLineLimit = 3
 
-    /// The one short line a turn carries for `lines` and for told faults `recovered` (already within the limit), in the agent's own voice; nil when
-    /// there is nothing to feel.
     public static func feltLine(_ lines: [Line], recovered: [Line] = [], now: Date = Date()) -> String? {
         guard !lines.isEmpty || !recovered.isEmpty else { return nil }
         // One sentence per organ: an organ's own why may already hold a semicolon.
@@ -127,13 +116,11 @@ public struct OrganBody: Sendable, Equatable {
         return "In my body: " + (shown + back).joined(separator: ". ") + more + "."
     }
 
-    /// One line of an organ's own words: whitespace collapsed, trailing stops dropped, at most 160 characters.
     private static func bounded(_ text: String) -> String {
         let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ").trimmingCharacters(in: CharacterSet(charactersIn: ".;"))
         return line.count > 160 ? String(line.prefix(159)) + "…" : line
     }
 
-    // MARK: Read
 
     /// The app installs the body read where it installs pulse recording (BackgroundLoops owns the records; lower targets cannot import it).
     public static func install(_ read: @escaping @Sendable (Date) async throws -> OrganBody) {

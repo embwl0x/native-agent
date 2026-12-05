@@ -38,26 +38,8 @@ struct SimpleContactThread: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: 10) {
-                    let waiting = slot.select("waiting.ids", as: ContactThreadFace.self) { $0?.waiting.map(\.id) ?? [] }
-                    ForEach(waiting, id: \.self) { id in
-                        if let row = slot.select("waiting." + id, as: ContactThreadFace.self, { $0?.waiting.first { $0.id == id } }) {
-                            StaticFaceRow(row: row)
-                            SimpleThreadActions(command: slot.select("command." + id, as: ContactThreadFace.self) { $0?.commands[id] })
-                        }
-                    }
-                    let queued = slot.select("queued.ids", as: ContactThreadFace.self) { $0?.queued.map(\.id) ?? [] }
-                    ForEach(queued, id: \.self) { id in
-                        if let row = slot.select("queued." + id, as: ContactThreadFace.self, { $0?.queued.first { $0.id == id } }) {
-                            StaticFaceRow(row: row)
-                            SimpleThreadActions(command: slot.select("command." + id, as: ContactThreadFace.self) { $0?.commands[id] })
-                        }
-                    }
-                    if let receipt = slot.select("receipt", as: ContactThreadFace.self, { $0?.receipt }) {
-                        Text(receipt).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .simpleRoomColumn()
+                SimpleContactPendingStrip(slot: slot)
+                    .simpleRoomColumn()
                 if let restriction = slot.select("restriction", as: ContactThreadFace.self, { $0?.sendRestriction }) {
                     Text(restriction).foregroundStyle(.secondary).padding()
                 } else {
@@ -117,11 +99,56 @@ struct SimpleThreadLines: View {
     var body: some View {
         let ids = slot.select("line.ids", as: ContactThreadFace.self) { $0?.lines.map(\.id) ?? [] }
         ForEach(ids, id: \.self) { id in
-            if let line = slot.select("line." + id, as: ContactThreadFace.self, { $0?.lines.first { $0.id == id } }) {
-                SimpleTranscriptEntry(speaker: line.speaker, text: line.text, at: line.date).equatable()
-                if let receipt = line.receipt { Text(receipt).font(.caption).foregroundStyle(.secondary) }
-                if let failure = line.failure { Text(failure.localizedDescription).foregroundStyle(.orange).textSelection(.enabled) }
+            SimpleThreadLineRow(slot: slot, id: id)
+        }
+    }
+}
+
+private struct SimpleThreadLineRow: View {
+    let slot: FaceSlot
+    let id: String
+
+    var body: some View {
+        if let line = slot.select("line." + id, as: ContactThreadFace.self, { $0?.lines.first { $0.id == id } }) {
+            SimpleTranscriptEntry(speaker: line.speaker, text: line.text, at: line.date).equatable()
+            if let receipt = line.receipt { Text(receipt).font(.caption).foregroundStyle(.secondary) }
+            if let failure = line.failure { Text(failure.localizedDescription).foregroundStyle(.orange).textSelection(.enabled) }
+        }
+    }
+}
+
+private struct SimpleContactPendingStrip: View {
+    let slot: FaceSlot
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            let waiting = slot.select("waiting.ids", as: ContactThreadFace.self) { $0?.waiting.map(\.id) ?? [] }
+            ForEach(waiting, id: \.self) { id in
+                SimpleThreadPendingRow(slot: slot, kind: "waiting", id: id)
             }
+            let queued = slot.select("queued.ids", as: ContactThreadFace.self) { $0?.queued.map(\.id) ?? [] }
+            ForEach(queued, id: \.self) { id in
+                SimpleThreadPendingRow(slot: slot, kind: "queued", id: id)
+            }
+            if let receipt = slot.select("receipt", as: ContactThreadFace.self, { $0?.receipt }) {
+                Text(receipt).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+struct SimpleThreadPendingRow: View {
+    let slot: FaceSlot
+    let kind: String
+    let id: String
+
+    var body: some View {
+        let row = slot.select(kind + "." + id, as: ContactThreadFace.self) { face in
+            kind == "waiting" ? face?.waiting.first { $0.id == id } : face?.queued.first { $0.id == id }
+        }
+        if let row {
+            StaticFaceRow(row: row)
+            SimpleThreadActions(command: slot.select("command." + id, as: ContactThreadFace.self) { $0?.commands[id] })
         }
     }
 }
@@ -161,7 +188,7 @@ struct SimpleThreadActions: View {
 extension FaceActReply {
     func checkedContactAcceptance() throws {
         switch self {
-        case .accepted: return
+        case .committed: return
         case .failed(let failure), .refused(let failure): throw failure
         default: throw FaceActionFeedback.unexpected("contact send acceptance")
         }

@@ -1,0 +1,44 @@
+import NativeAgentCore
+import PersistenceCore
+// Blueprint: | `ShelfReadArgs.swift` | Declared arguments for `ShelfReadArgs` |
+
+struct ShelfReadArgs: StandingBotArgs {
+    static let idField = BotListArgs.idField
+    static let sinceField = DoorFieldDescriptor.string("since",
+        "Exclusive start as a local date word, YYYY-MM-DD or ISO 8601 time with time zone.", format: "date-time").nullable()
+    static let topicField = DoorFieldDescriptor("topic", ToolSchema.nullable(ToolSchema.strSchema("Text to find in replies.")), required: false)
+    static let limitField = DoorFieldDescriptor("limit", ToolSchema.nullable(ToolSchema.intSchema(minimum: 1, maximum: 100)), required: false)
+    static let includeReadField = DoorFieldDescriptor("include_read", ToolSchema.nullable(ToolSchema.boolSchema()), required: false)
+    static let markReadField = DoorFieldDescriptor("mark_read", ToolSchema.nullable(ToolSchema.boolSchema("Mark only returned entries read. Default false.")), required: false)
+    static let sortField = DoorFieldDescriptor("sort", ToolSchema.nullable(ToolSchema.enumStringSchema(["newest_first", "oldest_first", "oldest_unread"],
+        "Default newest_first; oldest_unread selects unread only.")), required: false)
+    static let offsetField = DoorFieldDescriptor("offset", ToolSchema.nullable(ToolSchema.intSchema("Zero-based offset in matching replies. Use without cursor.", minimum: 0)), required: false)
+    static let cursorField = DoorFieldDescriptor("cursor", ToolSchema.nullable(ToolSchema.strSchema("nextCursor from the previous page.")), required: false)
+    static let doorFields = [
+        idField, sinceField, topicField, limitField, includeReadField, markReadField,
+        sortField, offsetField, cursorField
+    ]
+
+    let id: String?
+    let since: String?
+    let topic: String?
+    let limit: Int?
+    let includeRead: Bool?
+    let markRead: Bool?
+    let sort: String?
+    let offset: Int?
+    let cursor: String?
+
+    init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
+        _ = door.omit { _, value in value == .string("") }
+        id = try door.string(Self.idField)
+        since = try door.string(Self.sinceField)
+        topic = try door.string(Self.topicField)
+        limit = try door.int(Self.limitField)
+        includeRead = try door.bool(Self.includeReadField)
+        markRead = try door.bool(Self.markReadField)
+        sort = try door.string(Self.sortField)
+        offset = try door.int(Self.offsetField)
+        cursor = try door.string(Self.cursorField)
+    }
+}

@@ -25,7 +25,6 @@ public struct ContextFlowCoordinatorHealth: Sendable, Equatable {
     public let registeredSourceCount: Int
     public let degradedSourceCount: Int
     public let arenaMetrics: ContextArenaMetrics
-    /// Bounded rebuildable feedback retained across a coordinator restart. This health gauge never grants authority.
     public let feedbackEventCount: Int
     public let lastReconciledAt: Date?
     public let lastError: String?
@@ -76,10 +75,8 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
     var lastReconciledAt: Date? { didSet { if lastReconciledAt != oldValue { arena.healthEvents.signal() } } }
     var lastError: String? { didSet { if lastError != oldValue { arena.healthEvents.signal() } } }
     var feedbackRestoreFailure: String? = "Context feedback has not been restored."
-    // Prune after successful commits, bounded by the maintenance interval.
     var lastPruneAt: Date?
     let pruneInterval: TimeInterval = 6 * 3_600
-    /// Vacuum reclaims freed pages at most daily, only after pruning deletes rows.
     var lastVacuumAt: Date?
     let vacuumInterval: TimeInterval = 24 * 3_600
     var activeStoredGeneration: ContextStoredGeneration?
@@ -111,14 +108,12 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
     enum SourceReadOwner: Hashable {
         case projection(String)
     }
-    /// Last committed source reads, including failures before any source row exists.
     var sourceReadFailures: [SourceReadOwner: [ContextSourceID: String]] = [:] {
         didSet { if sourceReadFailures != oldValue { arena.healthEvents.signal() } }
     }
     /// Cache only immutable generation derivations; keep feedback and live effects outside.
     var generationDerivedCache: [GenerationDerivedCacheKey: GenerationDerivedTurnState] = [:]
     var associationGraph: Result<ContextAssociationGraph, any Error>?
-    /// Error-level diagnostic sink for context health and vocabulary drift.
     let diagnostics: @Sendable (String) -> Void
 
     public init(

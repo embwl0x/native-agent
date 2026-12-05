@@ -1,0 +1,432 @@
+import Foundation
+import Synchronization
+import GRDB
+import NativeAgentShared
+import NativeAgentCore
+import PersistenceCore
+// Blueprint: | `MemoryStorage.swift` | Memory database pool, canonical row mutation and projection state |
+
+
+/// Owns memory.sqlite's schema (including kg_*). Local backup and export take SQLite snapshots, never journal sidecars; PrivacyMap: memory. The phone receives
+/// active-memory, proposal and graph projections, never these files.
+public actor MemoryStorage {
+    // Same-module storage extensions share this pool rather than reopening the database.
+    let dbPool: DatabasePool
+    nonisolated let dataRoot: URL
+    public let path: URL
+    public nonisolated let memoryLimit: Int
+    var startupBoundEvictions: [StoredMemory]
+    var replayedStartupUserProjection = false
+    var replayedStartupSpotlightProjection = false
+    var replayedStartupKnowledgeGraphProjection = false
+    var userMDGenerator: UserMDGenerator?
+    var spotlightHook: (@Sendable (StoredMemory, Bool) async -> Void)?
+    public private(set) var spotlightProjectionFailure: String?
+
+    func recordSpotlightProjectionFailure(_ message: String?) {
+        spotlightProjectionFailure = message
+        if let message { nativeLog("MemoryV2 Spotlight: %@", message) }
+    }
+    var knowledgeGraphHook: (@Sendable (String) async -> Void)?
+    /// Ordered projection lanes resolve canonical eligibility when they run. A hook queued after suspension carries identity, never stale intent.
+    var spotlightProjectionTail: Task<Void, Never>?
+    var knowledgeGraphProjectionTail: Task<Void, Never>?
+    var userMDProjectionTail: Task<Void, Never>?
+    var spotlightProjectionID: UUID?
+    var knowledgeGraphProjectionID: UUID?
+    var userMDProjectionID: UUID?
+    var projectionsClosed = false
+
+    let tombstoneRead = LatestRead()
+    var tombstoneIndex: TombstoneIndex?
+    var recallCache: RecallCache?
+    let recallRead = LatestRead()
+    let actionIndexRead = LatestRead()
+    var actionIndex: ActionEmbeddingIndex?
+    static let actionIndexCommits = Mutex<[String: UUID]>([:])
+
+    public init(dataRoot: URL, memoryLimit: Int = memoryStoredRowCap) throws {
+        let dir = dataRoot.appendingPathComponent("memory", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let path = dir.appendingPathComponent("memory.sqlite")
+        self.dataRoot = dataRoot
+        self.path = path
+        var config = Configuration()
+        config.foreignKeysEnabled = true
+        config.busyMode = .immediateError
+        // Bound retained WAL to 4 MB on every connection; sorts and statement journals (a graph rebuild's every upsert) stay in memory.
+        config.prepareDatabase { db in
+            try db.execute(sql: "PRAGMA journal_size_limit = 4194304; PRAGMA temp_store = MEMORY")
+            db.add(function: DatabaseFunction("memory_retention_rank", argumentCount: 3, pure: true) { args in
+                Self.retentionEvictionRank(lifecycle: String.fromDatabaseValue(args[0]),
+                                           pinned: String.fromDatabaseValue(args[1]) == "true",
+                                           kind: String.fromDatabaseValue(args[2]))
+            })
+            db.add(function: DatabaseFunction("memory_context_id", argumentCount: 1, pure: true) { args in
+                String.fromDatabaseValue(args[0]).map(Self.contextRecordID)
+            })
+            db.add(function: DatabaseFunction("canonical_hash", argumentCount: 1, pure: true) { args in
+                String.fromDatabaseValue(args[0]).map(Self.canonicalHash)
+            })
+            db.add(function: DatabaseFunction("memory_created_time", argumentCount: 1, pure: true) { args in
+                String.fromDatabaseValue(args[0]).flatMap(MemoryRecallScoring.parseTimestamp)?.timeIntervalSince1970
+            })
+            db.add(function: DatabaseFunction("memory_trimmed_created_time", argumentCount: 1, pure: true) { args in
+                NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(String.fromDatabaseValue(args[0]))?.timeIntervalSince1970
+            })
+            // Match Swift's cursor comparisons, including Unicode identifiers.
+            db.add(collation: DatabaseCollation("memory_curation_order") { lhs, rhs in
+                lhs == rhs ? .orderedSame : lhs < rhs ? .orderedAscending : .orderedDescending
+            })
+        }
+        let pool = try DatabasePool(path: path.path, configuration: config)
+        try MemoryStorage.migrator.migrate(pool)
+        try pool.read { db in
+            try Self.requireSemanticIntegrity(in: db)
+        }
+        let boundedLimit = max(1, memoryLimit)
+        let startupEvictions = try pool.write { db in
+            let evicted = try Self.pruneMemoriesToBound(in: db, limit: boundedLimit)
+            try Self.pruneTerminalProposals(in: db)
+            return evicted
+        }
+        self.dbPool = pool
+        self.memoryLimit = boundedLimit
+        self.startupBoundEvictions = startupEvictions
+        Self.publishStartupBoundEvictions(startupEvictions, memoryPath: path)
+    }
+
+
+
+    @discardableResult
+    public func insertMemory(
+        _ memory: StoredMemory,
+        superseding: [SupersedingAcceptance] = []
+    ) async throws -> StoredMemory {
+        _ = try MemoryRoot.roots(in: memory.metadata)
+        let tombstones = memory.embedding == nil ? tombstoneIndex : try await readTombstoneIndex()
+        let (saved, demoted, evicted) = try await dbPool.write { db -> (StoredMemory, [StoredMemory], [StoredMemory]) in
+            try Self.requireNotTombstoned(memory, in: db, cached: tombstones)
+            try Self.validateTemporalEvidence(memory)
+            try Self.requireWritableEpoch(
+                in: db,
+                vector: memory.embedding,
+                epoch: memory.embeddingEpoch
+            )
+            try Self.executeMemoryInsert(memory, in: db)
+            var replacement = memory
+            let demoted = try superseding.map { try Self.demoteSuperseded(dataRoot: self.dataRoot, $0, by: &replacement, in: db) }
+            let evicted = try Self.pruneMemoriesToBound(
+                in: db,
+                limit: memoryLimit,
+                preservingIDs: [memory.id]
+            )
+            guard let saved = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [memory.id]).map(Self.decodeMemory) else {
+                throw MemoryStorageError.databaseUnavailable("committed memory is missing")
+            }
+            return (saved, demoted, evicted)
+        }
+        await pokeProjectionHooks([saved] + demoted + evicted)
+        return saved
+    }
+
+    /// Stay inside the caller's write transaction.
+    static func executeMemoryInsert(_ memory: StoredMemory, in db: Database, recordCorrection: Bool = true) throws {
+        try db.execute(sql: """
+            INSERT INTO memories
+              (id, content, persona_id, source, confidence,
+               created_at, updated_at, embedding, status, metadata_json,
+               use_count, last_used_at, lifecycle, embedding_epoch,
+               valid_from, valid_to, observed_at, evidence_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, arguments: [
+            memory.id, memory.content, memory.personaId, memory.source, memory.confidence,
+            memory.createdAt, memory.updatedAt,
+            Self.encodeEmbedding(memory.embedding),
+            memory.status,
+            Self.encodeMetadata(memory.metadata),
+            memory.useCount, memory.lastUsedAt,
+            MemoryLifecycle.normalized(memory.lifecycle),
+            memory.embeddingEpoch,
+            memory.validFrom, memory.validTo, memory.observedAt,
+            Self.encodeMetadata(memory.evidence)
+        ])
+        if recordCorrection {
+            try Self.recordCorrectionOccurrence(metadata: memory.metadata, rowID: memory.id, createdAt: memory.createdAt,
+                                               on: memory.id, in: db)
+        }
+    }
+
+
+    public nonisolated static func contextRecordID(_ id: String) -> String {
+        id.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func memories(ids: [String], matchingContextIDs: Bool = false) async throws -> [StoredMemory] {
+        guard !ids.isEmpty else { return [] }
+        return try await dbPool.read { db in
+            let predicate = matchingContextIDs
+                ? "status = 'active' AND lifecycle NOT IN \(MemoryLifecycle.recallExcludedSQL) AND memory_context_id(id)"
+                : "id"
+            let keys = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
+            return try Row.fetchAll(db, sql: "SELECT * FROM memories WHERE \(predicate) IN (SELECT value FROM json_each(?))",
+                                    arguments: [keys]).map(Self.decodeMemory)
+        }
+    }
+
+    public func memory(id: String) async throws -> StoredMemory? {
+        try await dbPool.read { db in
+            guard let row = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [id]) else {
+                return nil
+            }
+            return try Self.decodeMemory(row)
+        }
+    }
+
+    /// A conditional edit skips a row whose approved original has changed. An edit that leaves the row as it is writes nothing and says so.
+    public func updateMemory(
+        id: String, patch: MemoryPatch, expectedContent: String? = nil,
+        onlyIf: (@Sendable (StoredMemory) -> Bool)? = nil,
+        context: MemoryWriteContext
+    ) async throws -> (memory: StoredMemory, changed: Bool)? {
+        let turnProvenance = try MemorySenseProvenance.stamping(nil, reads: context.senseReads)
+        let tombstones = patch.embedding == nil ? tombstoneIndex : try await readTombstoneIndex()
+        let (updated, changed, demoted, evicted) = try await dbPool.write { db -> (StoredMemory?, Bool, [StoredMemory], [StoredMemory]) in
+            guard var existing = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [id]).map(Self.decodeMemory) else {
+                return (nil, false, [], [])
+            }
+            if let expectedContent, existing.content != expectedContent { return (nil, false, [], []) }
+            if let onlyIf, !onlyIf(existing) { return (nil, false, [], []) }
+            let prior = existing
+            let priorMetadata = existing.metadata
+            let contentChanged = patch.content.map { $0 != existing.content } == true
+            if contentChanged, let content = patch.content, let reason = MemoryCandidateQuality.rejectionReason(text: content) {
+                throw MemoryV2Error.rejectedCandidate(reason)
+            }
+            let owesVector = contentChanged && patch.embedding == nil
+            if let c = patch.content { existing.content = c }
+            if let s = patch.source { existing.source = s }
+            if let conf = patch.confidence { existing.confidence = conf }
+            if let e = patch.embedding { existing.embedding = e }
+            if patch.embedding != nil { existing.embeddingEpoch = patch.embeddingEpoch }
+            if let st = patch.status { existing.status = st }
+            if let lifecycle = patch.lifecycle { existing.lifecycle = MemoryLifecycle.normalized(lifecycle) }
+            if let validFrom = patch.validFrom { existing.validFrom = validFrom }
+            // Reactivating a record reopens its truth interval. Correction lineage stays in metadata; a closed interval cannot stay current.
+            if patch.status == "active", MemoryLifecycle.isRecallEligible(existing.lifecycle) {
+                existing.validTo = nil
+            }
+            if let validTo = patch.validTo { existing.validTo = validTo }
+            if let observedAt = patch.observedAt { existing.observedAt = observedAt }
+            if let evidence = patch.evidence { existing.evidence = evidence }
+            if let m = patch.metadata { existing.metadata = m }
+            if let merge = patch.metadataMerge, !merge.isEmpty {
+                var metadata: [String: JSONValue] = [:]
+                if case .object(let current)? = existing.metadata { metadata = current }
+                if merge["pinned"] == .bool(true), metadata["pinned"] != .bool(true) {
+                    let kind: String? = if case .string(let value)? = metadata["kind"] { value } else { nil }
+                    if let refusal = UserMDGenerator.pinFailure(kind: kind) {
+                        throw refusal
+                    }
+                    let last = try Int64.fetchOne(db, sql: """
+                        SELECT MAX(CAST(json_extract(metadata_json, '$.pinned_order') AS INTEGER)) FROM memories
+                    """) ?? 0
+                    let (next, overflow) = last.addingReportingOverflow(1)
+                    guard !overflow else { throw MemoryStorageError.pinOrderExhausted }
+                    metadata["pinned_order"] = .int(next)
+                }
+                for (key, value) in merge { metadata[key] = value }
+                existing.metadata = .object(metadata)
+            }
+            // A content edit keeps the writer's named date; words cannot move it.
+            existing.metadata = try MemorySenseProvenance.preserving(existing: priorMetadata, incoming: existing.metadata)
+            let priorRoots = try MemoryRoot.roots(in: priorMetadata)
+            let roots = try Self.rewrittenRoots(dataRoot: self.dataRoot, prior: priorRoots, patch: patch, contentChanged: contentChanged, context: context)
+            existing.metadata = MemoryRoot.setting(roots, in: existing.metadata)
+            if patch.restating != nil, roots != priorRoots, let first = MemoryRoot.firstKnown(roots)?.at {
+                if !Self.metadataFlag(priorMetadata, Self.explicitValidityKey) { existing.validFrom = first }
+                existing.observedAt = first
+            }
+            let provenance = MemorySenseProvenance.merging(existing: existing.metadata, incoming: turnProvenance)
+            if !provenance.isEmpty {
+                var metadata: [String: JSONValue] = [:]
+                if case .object(let current)? = existing.metadata { metadata = current }
+                metadata.merge(provenance) { _, incoming in incoming }
+                existing.metadata = .object(metadata)
+            }
+            if owesVector {
+                // Changed words invalidate their old vector; retain this row's identity while owing new-vector admission.
+                existing.embedding = nil
+                existing.embeddingEpoch = nil
+                existing.metadata = Self.owingAdmission(existing.metadata, preservingID: true)
+            }
+            var demoted: [StoredMemory] = []
+            let admittingOwedVector = existing.status == "active" && existing.embedding != nil
+                && Self.metadataFlag(priorMetadata, Self.pendingAdmissionKey)
+            if Self.unchanged(prior, existing) { return (prior, false, [], []) }
+            if patch.content != nil || patch.embedding != nil || admittingOwedVector {
+                try Self.requireNotTombstoned(existing, in: db, cached: tombstones)
+            }
+            if admittingOwedVector {
+                // Available vectors must pass landing checks before an active pending row becomes visible.
+                demoted = try Self.demoteSuperseded(dataRoot: self.dataRoot, Self.owedSupersessions(priorMetadata), by: &existing, in: db)
+                if case .object(var metadata)? = existing.metadata {
+                    for key in [Self.pendingAdmissionKey, Self.preservesIDKey, Self.pendingSupersedesKey] { metadata[key] = nil }
+                    existing.metadata = .object(metadata)
+                }
+            }
+            existing.updatedAt = NativeTimestampFormat.fractionalZulu(Date())
+            try Self.validateTemporalEvidence(existing)
+            try Self.requireWritableEpoch(
+                in: db,
+                vector: patch.embedding,
+                epoch: patch.embeddingEpoch
+            )
+            try db.execute(sql: """
+                UPDATE memories SET
+                  content = ?, source = ?, confidence = ?,
+                  updated_at = ?, embedding = ?, embedding_epoch = ?, status = ?, lifecycle = ?,
+                  valid_from = ?, valid_to = ?, observed_at = ?, evidence_json = ?, metadata_json = ?
+                WHERE id = ?
+            """, arguments: [
+                existing.content, existing.source, existing.confidence,
+                existing.updatedAt,
+                Self.encodeEmbedding(existing.embedding),
+                existing.embeddingEpoch,
+                existing.status,
+                existing.lifecycle,
+                existing.validFrom,
+                existing.validTo,
+                existing.observedAt,
+                Self.encodeMetadata(existing.evidence),
+                Self.encodeMetadata(existing.metadata),
+                existing.id
+            ])
+            var evicted: [StoredMemory] = []
+            if prior.status != "active", existing.status == "active" {
+                evicted = try Self.pruneMemoriesToBound(in: db, limit: memoryLimit, preservingIDs: [existing.id])
+            }
+            return (try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [existing.id]).map(Self.decodeMemory),
+                    true, demoted, evicted)
+        }
+        guard let updated else { return nil }
+        guard changed else { return (updated, false) }
+        await pokeProjectionHooks([updated] + demoted + evicted)
+        return (updated, true)
+    }
+
+    /// Restatements retain every carried root; an untrusted turn retains every held root.
+    /// A telling matching a held root keeps its attribution and instant. Other tellings use this write's attested provenance.
+    /// Changed words add the writer's root; other edits retain their roots.
+    static func rewrittenRoots(dataRoot: URL, prior held: [MemoryRoot], patch: MemoryPatch, contentChanged: Bool,
+                               context: MemoryWriteContext) throws -> [MemoryRoot] {
+        var roots = held
+        if let restating = patch.restating {
+            let restated = restating.map { telling in
+                let proposed = context.rooting(telling, dataRoot: dataRoot)
+                if let teller = proposed.teller {
+                    return held.first { $0.how == proposed.how && $0.teller == teller && Set($0.through) == Set(proposed.through) } ?? proposed
+                }
+                return held.first { Self.restates(telling, $0) } ?? proposed
+            }
+            let turnSteered = !MemoryDataProvenance.steering(context.through, dataRoot: dataRoot).isEmpty
+            let kept = turnSteered ? held : held.filter { !$0.through.isEmpty }
+            roots = MemoryRoot.union([kept, restated])
+        }
+        guard contentChanged else { return roots }
+        return MemoryRoot.union([roots, [try context.root(dataRoot: dataRoot)]])
+    }
+
+    static func restates(_ telling: MemoryRoot.Telling, _ root: MemoryRoot) -> Bool {
+        guard telling.how == root.how, telling.by?.lowercased() == root.by?.lowercased() else { return false }
+        guard let since = telling.since else { return true }
+        return root.date.map { abs($0.timeIntervalSince(since)) < 0.001 } ?? false
+    }
+
+    static func unchanged(_ prior: StoredMemory, _ next: StoredMemory) -> Bool {
+        prior.content == next.content && prior.source == next.source && prior.confidence == next.confidence
+            && prior.status == next.status && prior.lifecycle == next.lifecycle && prior.validFrom == next.validFrom
+            && prior.validTo == next.validTo && prior.observedAt == next.observedAt && prior.evidence == next.evidence
+            && prior.metadata == next.metadata && prior.embeddingEpoch == next.embeddingEpoch
+            && (prior.embedding == nil) == (next.embedding == nil)
+    }
+
+    /// One principal under another name in every memory's roots: each root whose `through` holds `from` holds `to` in its place, re-encoded
+    /// by the root codec in one write, nothing else changed (no time, no vector, no root's how or date). A `teller` given (a valid root name)
+    /// becomes the `by` of each such told root whose `by` is `from` itself; any other `by` stays. It renames who steered, never removes a steer. Returns how
+    /// many memories changed.
+    public func renamePrincipal(_ from: String, to: String, teller: String? = nil) async throws -> Int {
+        guard !from.isEmpty, !to.isEmpty, from != to else { return 0 }
+        let teller = teller.flatMap(MemoryRoot.validName)
+        let changed = try await dbPool.write { db -> [String] in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT * FROM memories WHERE id IN (
+                    SELECT m.id FROM memories m, json_each(m.metadata_json, '$.\(MemoryRoot.key)') r, json_each(r.value, '$.through') t
+                    WHERE t.value = ?)
+                """, arguments: [from]).map(Self.decodeMemory)
+            for row in rows {
+                let roots = try MemoryRoot.roots(in: row.metadata).map { root in
+                    guard root.through.contains(from) else { return root }
+                    // Only the teller's own spelling is renamed: a told root by someone else (the user's words relayed) keeps its teller.
+                    let renamed = root.how == .told && root.by?.caseInsensitiveCompare(from) == .orderedSame ? teller : nil
+                    return MemoryRoot(how: root.how, by: renamed ?? root.by, at: root.at,
+                                      written: root.written, through: root.through.map { $0 == from ? to : $0 },
+                                      teller: root.teller == from ? to : root.teller)
+                }
+                try db.execute(sql: "UPDATE memories SET metadata_json = ? WHERE id = ?",
+                               arguments: [Self.encodeMetadata(MemoryRoot.setting(roots, in: row.metadata)), row.id])
+            }
+            return rows.map(\.id)
+        }
+        if !changed.isEmpty {
+            invalidateRecallCache()
+            await Self.publishMemoryChanges(changed, at: path)
+        }
+        return changed.count
+    }
+
+    @discardableResult
+    public func deleteMemory(id: String) async throws -> Bool {
+        // Read before deletion so projection hooks retain the actual persona and content.
+        let result: (deleted: Bool, rows: [StoredMemory]) = try await dbPool.write { db in
+            guard let row = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [id]).map(Self.decodeMemory) else {
+                return (false, [])
+            }
+            // Forgetting a text forgets it everywhere it is that text: a copy saved under another surface goes with it.
+            let rows = try Row.fetchAll(db, sql: "SELECT * FROM memories WHERE id = ? OR content = ?",
+                                        arguments: [id, row.content]).map(Self.decodeMemory)
+            for copy in rows { try db.execute(sql: "DELETE FROM memories WHERE id = ?", arguments: [copy.id]) }
+            // Preserve the deleted memory's embedding so the tombstone blocks paraphrases.
+            try Self.upsertTombstone(
+                db: db, content: row.content, reason: "deleted_memory",
+                embedding: row.embedding,
+                embeddingEpoch: row.embeddingEpoch
+            )
+            return (true, rows)
+        }
+        await pokeProjectionHooks(result.rows, deleted: true)
+        return result.deleted
+    }
+
+
+    /// Stamp last_used_at for returned recall hits: eviction keeps what was used most recently. Usage is access, not content: updated_at and
+    /// recall_generation stay unchanged.
+    public func recordRecallHits(ids: [String], at when: String = NativeTimestampFormat.fractionalZulu(Date())) async throws {
+        guard !ids.isEmpty else { return }
+        try await dbPool.write { db in
+            try Self.recordRecallHits(ids: ids, at: when, in: db)
+        }
+    }
+
+    static func recordRecallHits(ids: [String], at when: String, in db: Database) throws {
+        guard !ids.isEmpty else { return }
+        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ", ")
+        var args: [DatabaseValueConvertible] = [when]
+        args.append(contentsOf: ids)
+        try db.execute(
+            sql: "UPDATE memories SET last_used_at = ? WHERE id IN (\(placeholders))",
+            arguments: StatementArguments(args)
+        )
+    }
+
+}

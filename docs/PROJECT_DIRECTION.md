@@ -1,28 +1,28 @@
 # NativeAgent Project Direction
 
-This is the durable project compass. [NORTHSTAR.md](NORTHSTAR.md) holds User's
-intent; [the documentation guide](README.md) routes readers to current details.
+This is the durable project compass. [NORTHSTAR.md](NORTHSTAR.md) holds the
+design intent. [The documentation guide](README.md) routes readers to current details.
 
 ## North Star
 
-[NORTHSTAR.md](NORTHSTAR.md) defines the aim and standing test;
+[NORTHSTAR.md](NORTHSTAR.md) defines the aim, the standing test and each clause's Reach above what is built;
 [AGENT_IS_THE_APP.md](AGENT_IS_THE_APP.md) describes the direction and phases.
 
 ## Product Principles
 
-- Keep their mind clear. Make capabilities and deeper context reachable without
+- Keep the agent's mind clear. Make capabilities and deeper context reachable without
   putting every action, skill body or memory into each prompt.
 - Keep one authority model across surfaces. Authenticate who is asking, then
-  honor the authority the owner granted.
+  honor the authority the user granted.
 - Consolidate before adding. Reuse the existing owner of a fact, action or
   outcome; do not add parallel memory, approval or execution systems.
 - Verify outcomes at their source. A successful dispatch or provider response
   does not by itself prove a file was saved or a message delivered. Report
   uncertainty and partial progress plainly.
-- Make recovery understandable. Give the person or agent a useful result,
+- Make recovery understandable. Give the user or the agent a useful result,
   a clear decision or a concrete next step; keep technical detail available
   when needed.
-- Call each agent by their own configured name. Keep public defaults
+- Call each agent by its own configured name. Keep public defaults
   identity-neutral: resolve names from the active profile and persona rather
   than embedding a local identity in generic resources.
 
@@ -36,7 +36,7 @@ The Mac and remote conversation surfaces use the shared core:
   and the app's platform ports.
 - [ChatTurnRuntime](../Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/)
   owns turn orchestration.
-- [AppActionRegistry.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/AppActionRegistry.swift)
+- [AppActions.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/AppActions.swift)
   defines the actions exposed through `app`.
 - [TrustCenter](../Modules/NativeAgentCore/Sources/DeskCore/TrustCenter/) owns policy;
   SecurityCenter checks each dispatch. The app supplies platform effects.
@@ -60,17 +60,17 @@ shared description projection, without skill-handle-specific replacement prose.
 
 Under Full Mac, the agent acts autonomously on admitted surfaces without routine
 approval cards. Explicit blocks and security checks still apply; macOS grants
-remain separate. **Resetting macOS privacy permissions always asks the owner.**
+remain separate. **A shell command that starts with a macOS privacy permission reset asks the user.**
 
-Peer cards offer **Just this** for one call or **For this task** for the run ([Trust](ONE_DOOR.md#authority-and-receipts)). Owners:
-`SecurityCenter.swift` and `PeerTurnEffectPolicy.swift`, not in prompt guesses.
-Agents enabled in Trust → Connected agents carry the owner's authority on
+Peer cards offer **Just this** for one call or **For this task**, which can
+elevate the card's peers on the same live, unjoined Ask. [Trust](ONE_DOOR.md#authority-and-receipts) describes the gate.
+Agents enabled in Trust → Connected agents carry the user's authority on
 authenticated turns; ordinary Trust and domain checks still apply.
 
 ## Guardrails For Future Work
 
 - Add capability through the existing app action registry and owners.
-- A part (tool, skill, sense, their turn) never carries authority: every effect
+- A part (tool, skill, sense, the agent's turn) never carries authority: every effect
   it makes goes through Trust at effect time.
 - Preserve canonical state and truthful receipts; do not hide broken state
   with fallback loops or duplicate stores.

@@ -5,10 +5,9 @@ import NativeAgentShared
 import PersistenceCore
 import SenseCore
 import MacNerves
-// Blueprint: | `AttentionRouter+Policy.swift` | The person's doors from the person's rulings (phone always, the thread it came from, the Mac while the person is at it); quiet hours |
+// Blueprint: | `AttentionRouter+Policy.swift` | The user's door rules: paired phone, originating thread, Mac while the user is there; quiet hours |
 
 extension AttentionRouter {
-    /// The person's doors (`Door.person`), or the one door a pinned caller names.
     public static func doors(_ reach: Reach) -> [Door] {
         switch reach {
         case .inbox:
@@ -34,10 +33,8 @@ extension AttentionRouter {
         }
     }
 
-    /// The person is at the Mac when their own input says so; unknown is not here (the phone still gets it).
     public static func atMac() -> Bool { MacPersonInput.presence()?.here == true }
 
-    /// A known window supplies both the hold and its release time; unavailable preferences supply neither verdict.
     public static func quietHoursEnd(at date: Date, dataRoot: URL) throws -> Date? {
         guard let window = try TurnQuietHoursWindow.checkedRead(dataRoot: dataRoot),
               window.contains(hour: Calendar.current.component(.hour, from: date)) else { return nil }

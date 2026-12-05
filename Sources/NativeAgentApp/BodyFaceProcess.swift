@@ -33,7 +33,6 @@ actor BodyFaceProcess {
         self.connected = connected; self.disconnected = disconnected
     }
 
-    /// Opens the window, spawning its process after the previous one exits; her body calls it on open requests and after a lost window.
     func showWindow(destination: FaceDestination? = nil) async throws -> FaceReply {
         let endpoint = try await connection()
         if let pid = child?.processIdentifier { await Self.handActivation(to: pid) }
@@ -47,7 +46,7 @@ actor BodyFaceProcess {
         NSApp.yieldActivation(to: window)
     }
 
-    /// Background presentation work cannot reopen a window the person closed.
+    /// Background presentation work cannot reopen a window the user closed.
     func call(_ call: FaceCall, connection: UUID? = nil) async throws -> FaceReply {
         guard let endpoint else { throw FaceWireError.disconnected }
         return try await endpoint.call(call, connection: connection)

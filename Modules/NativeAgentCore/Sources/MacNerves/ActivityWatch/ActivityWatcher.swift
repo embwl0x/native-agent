@@ -6,9 +6,7 @@ import NativeAgentCore
 import NativeAgentShared
 // Blueprint: | `ActivityWatcher.swift` | Ordered capture queue and span-store pump; the drained pump releases restart ownership |
 
-// The capture queue owns AppKit observer tokens and the live capture sources.
 public final class ActivityWatcher: @unchecked Sendable {
-    // MARK: Capture boundaries
 
     /// Five minutes avoids treating ordinary pauses as app changes without overstating long inactive sessions.
     public static let defaultIdleThreshold: TimeInterval = 300
@@ -25,7 +23,6 @@ public final class ActivityWatcher: @unchecked Sendable {
         case degraded
     }
 
-    // MARK: Stored state
 
     let store: ActivitySpanStore
     let clock = SystemActivityClock()
@@ -33,7 +30,6 @@ public final class ActivityWatcher: @unchecked Sendable {
     let lifecycleChanged: (@Sendable (LifecycleState) -> Void)?
     let observationIssue: (@Sendable (String) -> Void)?
 
-    // Guard cross-thread scalars with lock.
     private let lock = Mutex(())
     let captureQueue = DispatchQueue(label: "com.nativeagent.activity-watch", qos: .utility)
     var _stopping = false
@@ -84,9 +80,7 @@ public final class ActivityWatcher: @unchecked Sendable {
         self.observationIssue = observationIssue
     }
 
-    // MARK: - Lifecycle
 
-    /// Capture requires explicit Trust Center opt-in; policy changes install or remove its sources.
     public var isCaptureEnabled: Bool {
         withLock { _captureEnabled && _policyAvailable }
     }
@@ -364,7 +358,6 @@ public final class ActivityWatcher: @unchecked Sendable {
         }
     }
 
-    /// Forward events through one state machine and pump so span writes and exclusion purges stay ordered.
     func feed(_ event: ActivityInputEvent) {
         emit(engine.process(event))
     }
@@ -379,7 +372,6 @@ public final class ActivityWatcher: @unchecked Sendable {
         }
     }
 
-    // MARK: - Monotonic-safe clock
 
     /// Monotonic elapsed time excludes sleep and wall-clock steps; the engine
     /// separately clamps out-of-order events.

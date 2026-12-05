@@ -3,6 +3,7 @@ import ActivityKit
 import Foundation
 import NativeAgentShared
 import SwiftUI
+// Blueprint: | `PhoneTurnActivity.swift` | Phone Live Activity lifecycle and Mac work readback |
 
 @MainActor
 @Observable

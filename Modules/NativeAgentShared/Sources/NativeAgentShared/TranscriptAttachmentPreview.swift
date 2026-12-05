@@ -1,0 +1,19 @@
+import Foundation
+import CoreFoundation
+import CoreGraphics
+import ImageIO
+// Blueprint: | `TranscriptAttachmentPreview.swift` | Embedded PNG preview for a transcript attachment |
+
+public struct TranscriptAttachmentPreview: Codable, Hashable, Sendable {
+    public let png: Data?
+    public init(png: Data?) { self.png = png }
+
+    public static func thumbnail(from source: CGImageSource, maxDimension: Int) -> CGImage? {
+        CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxDimension
+        ] as CFDictionary)
+    }
+}

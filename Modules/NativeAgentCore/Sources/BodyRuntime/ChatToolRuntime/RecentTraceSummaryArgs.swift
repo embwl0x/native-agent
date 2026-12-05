@@ -1,0 +1,115 @@
+import PersistenceCore
+import MindCore
+import ProviderRouting
+import NativeAgentShared
+import MacNerves
+import SenseCore
+// Blueprint: | `RecentTraceSummaryArgs.swift` | Declared arguments for `RecentTraceSummaryArgs` |
+
+struct RecentTraceSummaryArgs: DoorArgs {
+    static let limitField = DoorFieldDescriptor.int("limit", "Maximum events per page, default 10, capped at 50.")
+    static let offsetField = DoorFieldDescriptor.int("offset", "Continuation event offset; copy from next_call.")
+    static let beforeField = DoorFieldDescriptor.string("before", """
+        Continuation anchor timestamp; copy from next_call. Reading continues from the newest retained event at or before it.
+        """)
+    static let viewField = DoorFieldDescriptor.choice("view", ["receipts", "usage", "model_calls"], """
+        Use receipts for one line per finished dispatch across all conversations unless session_id is explicit. Non-read \
+        actions precede reads. usage sums recorded model calls across all conversations, defaults since to today, and reports \
+        missing measurements and retention coverage. Omit for all event kinds.
+        """)
+    static let byField = DoorFieldDescriptor.choice("by", ["model", "surface", "day"], "Usage grouping; default model. day uses local calendar dates.")
+    static let effectsOnlyField = DoorFieldDescriptor.bool("effects_only", """
+        Successful non-read receipts, excluding previews and explicit no-effect results. Use fields to read recorded evidence. \
+        Check the affected state to establish whether an effect persists.
+        """)
+    static let sinceField = DoorFieldDescriptor.string("since", """
+        A local date word or an ISO-8601 timestamp with Z or an offset. Reads the complete retained time window without \
+        tail scan limits; response pagination still applies.
+        """, format: "date-time")
+    static let completedTurnsField = DoorFieldDescriptor.int("completed_turns", """
+        Last N finished turns, capped at 50. Includes completed, failed and cancelled turns.
+        """)
+    static let kindField = DoorFieldDescriptor.string("kind", "Optional event kind substring, e.g. tool.dispatch or turn.terminal; action names belong in name.")
+    static let nameField = DoorFieldDescriptor.string("name", """
+        Optional exact action filter, e.g. mac.clipboard_read. For returned values add fields:[name,args,result,receipt].
+        """)
+    static let statusField = DoorFieldDescriptor.string("status", "Optional exact status filter.")
+    static let scopeField = DoorFieldDescriptor.choice("scope", ["conversation", "all"], """
+        Which life the read covers. Omitted or conversation: an event read stays in the calling conversation (receipts and usage \
+        already span all). all: every conversation and the agent's background life (the mind, attention, abilities; their rows \
+        have session_id null). Takes no session_id.
+        """)
+    static let sessionIDField = DoorFieldDescriptor.string("session_id", """
+        Optional exact conversation id filter. Includes sibling events from turns belonging to that conversation. For every \
+        conversation and the background life, use scope:all.
+        """)
+    static let turnIDField = DoorFieldDescriptor.string("turn_id", "Optional exact turn id filter.")
+    static let receiptIDField = DoorFieldDescriptor.string("receipt_id", """
+        Exact dispatch receipt id, including from an expired result handle or a life row; found in any conversation; reads \
+        retained evidence without repeating the operation.
+        """)
+    static let fieldsField = DoorFieldDescriptor.strings("fields", """
+        Optional payload keys, with or without a turn window. Up to 16 keys, 80 characters each; values share an 8 KiB cap.
+        """, minItems: 1, maxItems: 16, maxItemLength: 80)
+    static let doorFields = [
+        limitField, offsetField, beforeField, viewField, byField, effectsOnlyField, sinceField,
+        completedTurnsField, kindField, nameField, statusField, scopeField, sessionIDField, turnIDField,
+        receiptIDField, fieldsField,
+    ]
+    let limit: DoorNumberLiteral?
+    let offset: DoorNumberLiteral?
+    let before: String?
+    let view: String?
+    let by: String?
+    let effectsOnly: Bool?
+    let since: String?
+    let completedTurns: DoorNumberLiteral?
+    let kind: String?
+    let name: String?
+    let status: String?
+    let scope: String?
+    let sessionID: String?
+    let turnID: String?
+    let receiptID: String?
+    let fields: [String]?
+
+    init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
+        limit = try door.numberLiteral(Self.limitField)
+        offset = try door.numberLiteral(Self.offsetField)
+        before = try door.string(Self.beforeField)
+        view = try door.string(Self.viewField)
+        by = try door.string(Self.byField)
+        effectsOnly = try door.bool(Self.effectsOnlyField)
+        since = try door.string(Self.sinceField)
+        completedTurns = try door.numberLiteral(Self.completedTurnsField)
+        kind = try door.string(Self.kindField)
+        name = try door.string(Self.nameField)
+        status = try door.string(Self.statusField)
+        scope = try door.string(Self.scopeField)
+        sessionID = try door.string(Self.sessionIDField)
+        turnID = try door.string(Self.turnIDField)
+        receiptID = try door.string(Self.receiptIDField)
+        fields = try door.strings(Self.fieldsField)
+    }
+
+    var wire: [String: JSONValue] {
+        var fields: [String: JSONValue] = [:]
+        fields[Self.limitField.name] = limit?.wire
+        fields[Self.offsetField.name] = offset?.wire
+        fields[Self.beforeField.name] = before.map(JSONValue.string)
+        fields[Self.viewField.name] = view.map(JSONValue.string)
+        fields[Self.byField.name] = by.map(JSONValue.string)
+        fields[Self.effectsOnlyField.name] = effectsOnly.map(JSONValue.bool)
+        fields[Self.sinceField.name] = since.map(JSONValue.string)
+        fields[Self.completedTurnsField.name] = completedTurns?.wire
+        fields[Self.kindField.name] = kind.map(JSONValue.string)
+        fields[Self.nameField.name] = name.map(JSONValue.string)
+        fields[Self.statusField.name] = status.map(JSONValue.string)
+        fields[Self.scopeField.name] = scope.map(JSONValue.string)
+        fields[Self.sessionIDField.name] = sessionID.map(JSONValue.string)
+        fields[Self.turnIDField.name] = turnID.map(JSONValue.string)
+        fields[Self.receiptIDField.name] = receiptID.map(JSONValue.string)
+        fields[Self.fieldsField.name] = self.fields.map { .array($0.map(JSONValue.string)) }
+        return fields
+    }
+}

@@ -3,16 +3,13 @@ import CoreGraphics
 import Vision
 // Blueprint: | `VisionSaliencyLayer.swift` | `VisionSaliencyLayer`, `VisionKitSalienceProvider` |
 
-// MARK: - ELEMENT LAYER (c): saliency
 // Saliency may improve target confidence but knows no semantic role; saliency-only candidates therefore remain low-confidence AXUnknown.
 
 public enum VisionSaliencyLayer {
-    /// Overlap establishes corroboration for the target-rank boost.
     private static let matchIoU: Double = 0.25
     /// Exclude specks and whole-window saliency boxes from new candidates.
     private static let minAreaFraction: Double = 0.0004
     private static let maxAreaFraction: Double = 0.35
-    /// Bound vague saliency additions so they cannot swamp more precise candidates.
     private static let maxAdded: Int = 8
 
     /// Soft halos may contain precise colour cores despite low IoU; require aligned centres and bounded area ratio to avoid merging panels.
@@ -32,7 +29,6 @@ public enum VisionSaliencyLayer {
             && dy <= max(smaller.h, 1) * 0.5
     }
 
-    /// Preserve precise candidates while adding evidence only saliency sees.
     public static func fold(
         salient: [(rect: VisionRect, score: Double)],
         into candidates: [VisionCandidate],

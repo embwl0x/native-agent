@@ -35,7 +35,6 @@ public struct ToolProgress: Sendable {
     }
 }
 
-/// Await each receipt write; a failed row is reported without dropping later rows.
 struct ToolReceiptWriter: Sendable {
     let client: SwiftNativeChatOrchestrationClient
     let sessionId: String
@@ -62,7 +61,6 @@ extension SwiftNativeChatOrchestrationClient {
                 ranCall: receipt.ranCall,
                 result: receipt.output,
                 ok: receipt.ok,
-                // An app call of a folded action is that tool's outcome.
                 cognitiveResult: ChatToolOutcome.cognitiveResult(
                     tool: receipt.ranCall?.tool ?? ToolNameAliases.shown(receipt.toolName, input: receipt.input).name,
                     output: receipt.cognitiveOutput

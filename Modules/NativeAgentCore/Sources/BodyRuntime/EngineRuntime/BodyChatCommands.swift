@@ -36,10 +36,15 @@ public final class BodyChatCommands: MacChatTurnPresentationPort {
         case .selectConversation(let session, let userInitiated):
             let result: Result<String, Error> = await selection.read({
                 do {
-                    guard let row = try await engine.transcripts.readSessionIdentity(session), row.archived != true else {
+                    var found = try await engine.transcripts.readSessionIdentity(session)
+                    if found == nil, session.count >= 8 {
+                        let matches = try await engine.transcripts.readSessionIndex().filter { $0.id.lowercased().hasPrefix(session.lowercased()) }
+                        if matches.count == 1 { found = matches.first }
+                    }
+                    guard let row = found, row.archived != true else {
                         throw EngineFaceActs.failure("session_unavailable", "That conversation is not in the current index.")
                     }
-                    return .success(session)
+                    return .success(row.id)
                 } catch { return .failure(error) }
             }, publish: { read in
                 if case .success(let id) = read {
@@ -140,10 +145,10 @@ public final class BodyChatCommands: MacChatTurnPresentationPort {
             }
         case .revise(let session, let message, let from, let text):
             let target = try await messageRow(message, session: session)
-            // Her side is the text the editor started from, so a difference the editor made (folds, spacing) is never the user's choice.
+            // The agent's side is the text the editor started from, so a difference the editor made (folds, spacing) is never the user's choice.
             let hers = from.trimmingCharacters(in: .whitespacesAndNewlines)
             guard target.role == "assistant", !target.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !hers.isEmpty else {
-                throw EngineFaceActs.failure("revision_unavailable", "Only a message of hers with words can be revised.")
+                throw EngineFaceActs.failure("revision_unavailable", "Only the agent's messages with words can be revised.")
             }
             guard text.trimmingCharacters(in: .whitespacesAndNewlines) != hers else {
                 throw EngineFaceActs.failure("revision_unchanged", "The words are unchanged. Edit them, then send the revision.")

@@ -12,9 +12,7 @@ public struct MacAppMapEntry: Codable, Sendable, Equatable {
     public var asked: String
     public var label: String
     public var kind: String
-    /// Paths use the same walked root as act/ax_act so map hints resolve in the right coordinate tree.
     public var path: [Int]
-    /// Use UTC timestamps for LRU ordering.
     public var verified: String
     public var hits: Int
 }
@@ -30,7 +28,6 @@ public struct MacPressRouteEvidence: Codable, Sendable, Equatable {
 
 public struct MacAppMap: Codable, Sendable, Equatable {
     public var controls: [MacAppMapEntry] = []
-    private var learned: [String: String] = [:]
     public var pressRoutes: [String: MacPressRouteEvidence] = [:]
 
     public init() {}
@@ -38,7 +35,6 @@ public struct MacAppMap: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         controls = try container.decode([MacAppMapEntry].self, forKey: .controls)
-        learned = try container.decodeIfPresent([String: String].self, forKey: .learned) ?? [:]
         pressRoutes = try container.decodeIfPresent([String: MacPressRouteEvidence].self, forKey: .pressRoutes) ?? [:]
     }
 }
@@ -78,7 +74,6 @@ public enum MacAppMaps {
     }
 }
 
-/// One small JSON per app, cached in memory on the file's mtime; writes are batched — `flush()` runs once at the end of each `act` call.
 public actor MacAppMapStore {
     public static let shared = MacAppMapStore(
         directory: PersistenceCore.defaultDataRoot()
@@ -169,12 +164,10 @@ public actor MacAppMapStore {
         store(bundle, map)
     }
 
-    /// Existing entries already passed the chrome-only label privacy boundary.
     public func has(bundle: String, window: String, asked: String, label: String) throws -> Bool {
         try entries(bundle: bundle, window: window).contains { $0.asked == asked && $0.label == label }
     }
 
-    /// Refresh only verified controls and LRU-evict beyond the cap so map growth stays bounded.
     public func record(bundle: String, window: String, asked: String, label: String, kind: String, path: [Int], at date: Date = Date()) throws {
         guard !asked.isEmpty, !label.isEmpty, !path.isEmpty else { return }
         var map = try load(bundle)
@@ -197,13 +190,13 @@ public actor MacAppMapStore {
         store(bundle, map)
     }
 
-    /// Evict a contradicted live path; otherwise weaken its hit count until zero rather than treating missing evidence as removal.
-    public func penalize(bundle: String, window: String, path: [Int], evict: Bool) throws {
+    func evict(bundle: String, window: String, path: [Int], kind: String, label: String) throws {
         var map = try load(bundle)
-        guard let index = map.controls.firstIndex(where: { $0.window == window && $0.path == path }) else { return }
-        if map.controls[index].hits > 0 { map.controls[index].hits -= 1 }
-        if evict || map.controls[index].hits <= 0 { map.controls.remove(at: index) }
-        store(bundle, map)
+        let count = map.controls.count
+        map.controls.removeAll {
+            $0.window == window && $0.path == path && $0.kind == kind && MacFourVerbs.normalize($0.label) == MacFourVerbs.normalize(label)
+        }
+        if map.controls.count != count { store(bundle, map) }
     }
 
     /// One write per act call. A failed write stays dirty for the next one.

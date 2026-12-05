@@ -104,7 +104,6 @@ extension AgentPeerDiscovery {
         } catch { return stopped(error, at: "agent card") }
         let recorded = part.read
         let drift = recorded.map { AgentHostRow.A2A.Card.drift($0, read) } ?? []
-        // Card-authored values must remain labelled as peer data.
         if !drift.isEmpty { receipt["untrusted_remote_data"] = .bool(true) }
         // Text-only card changes do not invalidate a send; the next dry run records the digest.
         let relied = drift.filter { !$0.hasPrefix("digest:") }
@@ -133,7 +132,6 @@ extension AgentPeerDiscovery {
         let answered = proven ? "\(peer.name) answered with its card, its auth and a task listing; nothing was sent."
             : "\(peer.name) answered with its card; auth unchecked — 0.3 has no safe call. Nothing was sent."
         var checked = recipe
-        // Sends may record a first read; only dry runs may learn changes.
         if read != recorded, dryRun || recorded == nil {
             var host = recipe.host
             host.a2a?.read = read
@@ -204,7 +202,6 @@ extension AgentPeerDiscovery {
                 "status": .string(status), "detail": .string(detail), "probes": .array(probes),
                 "message_sent": .bool(false), "untrusted_remote_data": .bool(true),
                 "supported_transports": .array([.string("a2a"), .string("nativeAgent")])]
-            // An unsupported contract belongs to the peer; it does not imply a local fault or repair debt.
             if let card, let offer {
                 evidence["remedy"] = Repair.why(owner: "the agent card at " + card.absoluteString,
                                                 tap: "that agent's own setup, whose card must offer " + offer)

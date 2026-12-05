@@ -15,13 +15,12 @@ struct MemoriesFaceNavigation: ViewModifier {
 
     private var tab: String { ShellRailTabStore.shared.value(for: .memories, default: "memories") }
 
-    static let tabs = [ShellTab(key: "memories", title: "Memories"), ShellTab(key: "knowledge", title: "Knowledge graph")]
-
     func body(content: Content) -> some View {
         Group {
             if offscreen, drawnTab == "knowledge" { KnowledgeGraphView() } else { content }
         }
         .sheet(isPresented: $showing, onDismiss: {
+            if !offscreen { ApplicationLifetime.shared.detailDismissed(parent: "memories") }
             ShellRailTabStore.shared.set("memories", for: .memories)
             target = nil
             document = nil
@@ -59,8 +58,12 @@ struct MemoriesFaceNavigation: ViewModifier {
                 Button("Done") { showing = false }.keyboardShortcut(.cancelAction)
                 ScrollView { MemoryUpkeepPanel().padding() }
             }.padding(20).frame(width: 720, height: 620)
+                .onChange(of: ApplicationLifetime.shared.navigationReadID, initial: true) { _, id in
+                    ApplicationLifetime.shared.detailApplied(parent: "memories", page: "memories", item: "upkeep", readID: id)
+                }
+                .onDisappear { ApplicationLifetime.shared.detailRemoved(page: "memories", item: "upkeep") }
         default:
-            if let document { FaceDocumentReadout(request: document) }
+            if let document { FaceDocumentReadout(request: document, landingItem: target?.item).id(document.id) }
             else { Text("The selected memory destination is unavailable.").padding(20) }
         }
     }
@@ -81,12 +84,14 @@ struct MemoriesFaceNavigation: ViewModifier {
 
 struct FaceDocumentReadout: View {
     let request: DocumentRequest
+    var landingItem: String? = nil
     @Environment(AppModel.self) private var appModel
     @Environment(\.dismiss) private var dismiss
     @State private var failure: String?
     @State private var confirmingForget = false
     @State private var forgetting = false
     @State private var text: String?
+    @State private var readFailure: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -97,10 +102,17 @@ struct FaceDocumentReadout: View {
             }
             if let failure { Text(failure).foregroundStyle(.orange).textSelection(.enabled) }
             FaceDocumentReader(identity: request.id, presentation: { _ in
-                let answer = try await appModel.documentPresentation(request.subject)
-                try Task.checkCancellation()
-                text = answer.text
-                return answer
+                do {
+                    let answer = try await appModel.documentPresentation(request.subject)
+                    try Task.checkCancellation()
+                    text = answer.text
+                    readFailure = nil
+                    return answer
+                } catch {
+                    text = nil
+                    readFailure = error.localizedDescription
+                    throw error
+                }
             })
             if let text {
                 if case .memory(let id, rejected: false) = request.subject {
@@ -113,6 +125,15 @@ struct FaceDocumentReadout: View {
             }
         }
         .padding(20).frame(width: 560, height: 420)
+        .background {
+            if let landingItem, text != nil || readFailure != nil {
+                Color.clear.onChange(of: ApplicationLifetime.shared.navigationReadID, initial: true) { _, id in
+                    ApplicationLifetime.shared.detailApplied(parent: "memories", page: "memories", item: landingItem,
+                        readID: id, failure: readFailure)
+                }
+                .onDisappear { ApplicationLifetime.shared.detailRemoved(page: "memories", item: landingItem) }
+            }
+        }
         .confirmationDialog("Forget this memory?", isPresented: $confirmingForget) {
             Button("Forget", role: .destructive) { forget() }
             Button("Cancel", role: .cancel) {}

@@ -53,7 +53,6 @@ public enum StudioRelationKind: String, Sendable, CaseIterable, Equatable {
     case deepens, contradicts, revises, echoes
 }
 
-/// Only title is required; optional encounter facts must never be invented.
 public struct StudioWork: Sendable, Equatable {
     public var title: String
     public var creator: String?
@@ -155,7 +154,6 @@ public struct StudioOrigin: Sendable, Equatable {
     }
 }
 
-/// Abstention is a valid outcome with an optional reason, never a penalty.
 public struct StudioStanceValue: Sendable, Equatable {
     public var kind: StudioStance
     public var reason: String?
@@ -180,7 +178,6 @@ public struct StudioStanceValue: Sendable, Equatable {
     }
 }
 
-/// Keep linked judgments intact; the graph owns traversal while recall filters read stored provenance.
 public struct StudioRelation: Sendable, Equatable {
     public var kind: StudioRelationKind
     public var entryId: String
@@ -252,7 +249,6 @@ public struct StudioJournalEntry: Sendable, Equatable {
         self.correctionsUnreadable = correctionsUnreadable
     }
 
-    /// Show corrections in place with original words struck through, date and reason; appended corrections remain dated blocks.
     public var responseAsCorrected: String? {
         guard !amendments.isEmpty else { return response }
         var text = correctedResponse().text
@@ -263,7 +259,6 @@ public struct StudioJournalEntry: Sendable, Equatable {
         return text.isEmpty ? nil : text
     }
 
-    /// Resolve against original text, accepting the first nonoverlapping amendments that touch the selection, then render only inside its bounds.
     func correctedResponse(in selection: Range<String.Index>? = nil) -> (text: String, amendments: [StudioAmendment]) {
         let original = response ?? ""
         let bounds = selection ?? original.startIndex..<original.endIndex
@@ -302,7 +297,6 @@ public struct StudioJournalEntry: Sendable, Equatable {
         if let response, !response.isEmpty { obj["response"] = .string(response) }
         if !relations.isEmpty { obj["relations"] = .array(relations.map { $0.toJSON() }) }
         if !tags.isEmpty { obj["tags"] = .array(tags.map { .string($0) }) }
-        // Project corrections only on reads; the stored response remains byte-for-byte unchanged.
         if !amendments.isEmpty {
             obj["amendments"] = .array(amendments.map { $0.toJSON() })
             if let corrected = responseAsCorrected { obj["response_as_corrected"] = .string(corrected) }
@@ -339,7 +333,6 @@ public struct StudioJournalEntry: Sendable, Equatable {
     }
 }
 
-// MARK: - Amendment
 
 /// Amendments preserve append-only journal bytes. Nil supersedes appends a dated block; passage corrections retain struck-through originals.
 public struct StudioAmendment: Sendable, Equatable {
@@ -348,7 +341,6 @@ public struct StudioAmendment: Sendable, Equatable {
     public var amendedAt: String
     /// Require a reason so a correction cannot silently rewrite history.
     public var reason: String
-    /// Nil appends; a passage correction must name exact original response text.
     public var supersedes: String?
     public var correction: String
 
@@ -368,7 +360,6 @@ public struct StudioAmendment: Sendable, Equatable {
         self.correction = correction
     }
 
-    /// Day precision is sufficient for the displayed correction date.
     public var amendedOn: String { String(amendedAt.prefix(10)) }
 
     public func toJSON() -> JSONValue {

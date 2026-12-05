@@ -1,6 +1,8 @@
+import Foundation
 import SwiftUI
 import UIKit
 import NativeAgentShared
+// Blueprint: | `ChatStore+Sending.swift` | Queued chat requests, send, retry, steer and Stop |
 
 /// Capture the rendered queue control so a state change before the tap cannot turn Send into Steer or the reverse.
 enum QueuedSendStripAction: Equatable {
@@ -106,7 +108,6 @@ extension ChatStore {
         return true
     }
 
-    /// Queue a new user message while another turn owns the composer.
     private func enqueueBusySend(
         text: String, controls: ChatRuntimeControls, attachments: [MultimodalAttachment], pairing: String, emitHaptic: Bool
     ) -> Bool {
@@ -123,7 +124,6 @@ extension ChatStore {
         return true
     }
 
-    /// Keep a new send's payload before it is admitted to transport.
     private func retainSend(
         text: String, controls: ChatRuntimeControls, attachments: [MultimodalAttachment], pairing: String,
         suppressRemoteUserAppend: Bool, replacementAssistantMessageID: UUID?
@@ -142,7 +142,6 @@ extension ChatStore {
         appendedUserId: UUID?, placeholderId: UUID, targetSessionID: String?, correlationID: String, preparedMessage: BridgeMessage?
     )
 
-    /// Prepare the visible exchange and bind its transcript rows to the send's correlation.
     private func prepareSendTranscript(
         queuedSendID: UUID, text: String, attachments: [MultimodalAttachment], appendUser: Bool, emitHaptic: Bool,
         retainedUserMessageID: UUID?, reusePlaceholderId: UUID?, steer: Bool
@@ -188,7 +187,6 @@ extension ChatStore {
             loadingPlaceholderID = placeholderId
             isLoading = true
         }
-        // Waiting status reports only activity evidenced by the Mac.
         streamingHintsByMessageId[placeholderId] = ChatWaitStatusPresentation.unacknowledged
         if let index = queuedSends.firstIndex(where: { $0.id == queuedSendID }) {
             queuedSends[index].placeholderID = placeholderId
@@ -204,7 +202,6 @@ extension ChatStore {
         return (appendedUserId, placeholderId, targetSessionID, correlationID, preparedMessage)
     }
 
-    /// Retain the pending exchange and hand its exact payload to the Mac transport.
     private func startSendTransport(
         _ transcript: SendTranscript, queuedSendID: UUID, text: String, client: MacBridgeClient, controls: ChatRuntimeControls,
         attachments: [MultimodalAttachment], pairing: String, suppressRemoteUserAppend: Bool, replacementAssistantMessageID: UUID?,

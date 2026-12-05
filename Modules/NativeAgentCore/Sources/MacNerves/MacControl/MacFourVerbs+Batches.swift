@@ -7,7 +7,6 @@ import NativeAgentShared
 // Blueprint: | `MacFourVerbs+Batches.swift` | `MacFourVerbs`: Live ordered selections, complete step digests and stop settlement |
 
 extension MacFourVerbs {
-    // MARK: batched steps
 
     static let maximumActSteps = 12
     static let oneCallNudge = "A whole flow (menu, sheet, name, Save) fits in one act call with steps."
@@ -97,6 +96,7 @@ extension MacFourVerbs {
             }
             let parts = reply.text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
             if parts.count > 1 { screen = String(parts[1]) }
+            else if step.handle != nil, step.frameID != nil { screen = nil }
             if Self.bool(reply.detail["owner_front_changed"]) == true
                 || Self.string(reply.detail["error"]) == "owner_changed_apps" { frontChanged = true }
             let verified = Self.string(reply.detail["verification"]) == MotorVerificationState.satisfied.rawValue
@@ -147,7 +147,6 @@ extension MacFourVerbs {
         )
     }
 
-    /// One stopped batch per chat: the next act in it continues or ends it.
     static func actFlowScope(_ session: String) -> String { "mac.act/" + session }
 
     static func clockTime(_ stamp: String) -> String { String(stamp.dropFirst(11).prefix(8)) + "Z" }
@@ -157,7 +156,6 @@ extension MacFourVerbs {
         var digests: [String]
         var landed: [String] = []
         var at = ""
-        /// A stopped batch continues from matching landed steps; later steps may be corrected.
         func continues(_ landed: [String]) -> Bool {
             let did = Array(landed.reversed().drop { $0.hasPrefix("?") }.reversed())
             return !did.isEmpty && digests.starts(with: did.map { $0.hasPrefix("?") || $0.hasPrefix("~") ? String($0.dropFirst()) : $0 })

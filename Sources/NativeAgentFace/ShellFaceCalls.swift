@@ -40,7 +40,7 @@ import SwiftUI
                 default: throw PartCallError(code: "work_tab_invalid", message: "The Work pane has no tab named " + name + ".")
                 }
                 guard !WorkPaneState.shared.userClosed(turnID: turn) else {
-                    return .refused(.init(code: "work_pane_closed", message: "The person closed the Work pane for this turn.",
+                    return .refused(.init(code: "work_pane_closed", message: "The user closed the Work pane for this turn.",
                                           cause: nil, effects: .none))
                 }
                 WorkPaneState.shared.agentShow(tab)

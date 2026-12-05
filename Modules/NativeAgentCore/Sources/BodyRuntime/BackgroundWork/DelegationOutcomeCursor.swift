@@ -7,7 +7,6 @@ import PersistenceCore
 /// Exact handled identities; completion timestamps never prove receipt arrival.
 public struct DelegationOutcomeCursor: Sendable, Equatable {
     public struct StoreCursor: Sendable, Equatable {
-        /// Exact handled job ids, retained while receipts can reappear.
         public var cardedIDs: Set<String>
         public var deliveryReceiptVersions: [String: String] = [:]
         /// Recorded outcome enables escalation; without it the cursor cannot prove the card’s severity.
@@ -96,7 +95,6 @@ public struct DelegationOutcomeCursor: Sendable, Equatable {
             "stores": .object(stores),
         ])
     }
-    /// Atomic writes prevent torn cursors from skipping outcomes or repeating every card.
     public func write(to url: URL) throws {
         try SwiftNativePersistenceCore.writeDataAtomicDurable(toJSON().serializedData(pretty: false), to: url)
     }

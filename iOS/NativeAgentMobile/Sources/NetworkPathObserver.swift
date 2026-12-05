@@ -1,6 +1,8 @@
+import Dispatch
 import Foundation
 import Observation
 import Network
+// Blueprint: | `NetworkPathObserver.swift` | Phone network path reachability and change publication |
 
 /// NWPathMonitor proves only a usable device path; Mac/iCloud availability remains the bridge's responsibility.
 @MainActor

@@ -105,7 +105,6 @@ extension MacScreenWatch {
         return SenseFailure(code: failure.rawValue, message: "\(operation): \(message)", remedy: failure.remedy(app: app))
     }
 
-    /// Complete whole-window inspection must place every secret control under the exact window root; truncation leaves pixels uninspected.
     func inspect(window frame: MacAXFrame, buffer: CVPixelBuffer?, at: Double) {
         guard state.withLock({ $0.ended == nil && !$0.spent }), !Task.isCancelled else { return }
         let source = defaultMacAXElementSource(), deadline = Date().addingTimeInterval(Self.inspectionBudget)

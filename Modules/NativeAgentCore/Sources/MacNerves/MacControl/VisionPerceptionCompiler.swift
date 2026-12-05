@@ -4,7 +4,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `VisionPerceptionCompiler.swift` | `VisionPerceptionError`, `VisionRowDraft`, `VisionPerceptionCompiler` |
 
-// Pixel evidence compiles without owning capture or input, preserving the perception/effect boundary.
 
 public enum VisionPerceptionError: Error, LocalizedError {
     case undecodableImage
@@ -63,7 +62,6 @@ public struct VisionPerceptionCompiler: Sendable {
         let drafts = draftRows(candidates: candidates, texts: texts, imageSize: imageSize, grid: grid)
         let rows = compileRows(drafts, imageSize: imageSize, backgroundLuminance: colorResult.backgroundLuminance)
 
-        // Rank standalone unclaimed text by prominence as the pixel counterpart to AX readouts.
         let readoutsAll = self.readouts(
             texts: texts,
             claimed: drafts.flatMap { $0.containedText.map(\.box.rect) },
@@ -86,7 +84,6 @@ public struct VisionPerceptionCompiler: Sendable {
         )
     }
 
-    /// Recognize and redact text before selecting the visible evidence.
     private func recognizeVisibleText(
         image: CGImage,
         imageSize: VisionSize,
@@ -94,7 +91,6 @@ public struct VisionPerceptionCompiler: Sendable {
         isVisible: (VisionRect) -> Bool,
         notes: inout [String]
     ) throws -> (VisionTextLayerResult, [(VisionTextBox, VisionRedactedText)], [VisionTextBox], [VisionRedactedText]) {
-        // Redact before any OCR string can enter a label, readout, fingerprint or glance.
         let textResult = try VisionTextLayer.recognize(
             image: image, using: VisionKitTextRecognizer(),
             ignoredForRefinement: excludedRegions
@@ -119,7 +115,6 @@ public struct VisionPerceptionCompiler: Sendable {
         return (textResult, texts, visibleTextBoxes, redactedTexts)
     }
 
-    /// Fuse color, text bands and saliency into visible candidates within the affordance cap.
     private func fuseVisibleCandidates(
         image: CGImage,
         imageSize: VisionSize,
@@ -146,7 +141,6 @@ public struct VisionPerceptionCompiler: Sendable {
 
         var candidates = merge(colorCandidates + bandCandidates.filter { isVisible($0.rect) })
 
-        // Saliency adds only candidates absent from text and colour layers.
         try Task.checkCancellation()
         do {
             let regions = try VisionKitSalienceProvider().salientRegions(in: image).filter { isVisible($0.rect) }
@@ -171,7 +165,6 @@ public struct VisionPerceptionCompiler: Sendable {
         return (candidates, colorResult)
     }
 
-    /// Draft each candidate with the text and luminance that inform its role and label.
     private func draftRows(
         candidates: [VisionCandidate],
         texts: [(VisionTextBox, VisionRedactedText)],
@@ -202,7 +195,6 @@ public struct VisionPerceptionCompiler: Sendable {
                 )
             }
             let fill = candidate.fillLuminance ?? grid.meanLuminance(in: candidate.rect)
-            // One live caption provides contrast evidence even if other runs are muted.
             let captionContrast = contained.isEmpty
                 ? nil
                 : contained.compactMap { grid.luminanceSpread(in: $0.box.rect) }.max()
@@ -217,7 +209,6 @@ public struct VisionPerceptionCompiler: Sendable {
         }
     }
 
-    /// Compile affordance rows with separate state and target confidence.
     private func compileRows(
         _ drafts: [VisionRowDraft],
         imageSize: VisionSize,
@@ -227,7 +218,6 @@ public struct VisionPerceptionCompiler: Sendable {
             .compactMap(\.fill).sorted()
         let rowFillBaseline: Double? = rowFills.count >= 2 ? rowFills[rowFills.count / 2] : nil
 
-        // Retain each row’s abstention reason rather than dropping uncertainty.
         let abstainReasons = abstain(drafts.map { ($0.candidate.rect, $0.guess.role, $0.label?.display) })
 
         // Token collisions must lower confidence, including collisions between distinct hashes.
@@ -241,7 +231,6 @@ public struct VisionPerceptionCompiler: Sendable {
         }
         let tokenCounts = tokens.reduce(into: [String: Int]()) { $0[$1, default: 0] += 1 }
 
-        // Keep target and state confidence separate so one cannot imply certainty about another.
         var rows: [VisionAffordanceRow] = []
         for (index, draft) in drafts.enumerated() {
             let state = VisionRoleGuess.stateGuess(
@@ -284,7 +273,6 @@ public struct VisionPerceptionCompiler: Sendable {
     }
 
 
-    // MARK: - Fusion helpers
 
     /// Merge largest first to retain observed edges and union provenance for corroboration.
     func merge(_ candidates: [VisionCandidate]) -> [VisionCandidate] {
@@ -318,7 +306,6 @@ public struct VisionPerceptionCompiler: Sendable {
         var out: [Int: String] = [:]
         for index in items.indices {
             let item = items[index]
-            // Weak unlabeled regions need their own abstention before reaching an actuator.
             if item.role == VisionRoleGuess.unknown, item.label?.isEmpty != false {
                 out[index] = "unlabeled region with no role guess — not separately addressable"
             }
@@ -358,7 +345,6 @@ public struct VisionPerceptionCompiler: Sendable {
         return value
     }
 
-    /// Standalone values need prominence ranking and bounds even after source redaction.
     func readouts(
         texts: [(VisionTextBox, VisionRedactedText)],
         claimed: [VisionRect],

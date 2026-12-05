@@ -2,7 +2,17 @@
 {"id": "music", "kind": "ability", "version": 2, "reach": {"capabilities": ["app_write:com.apple.Music"]}, "face": {"page": "music"},
  "record": {"description": "Play, pause, stop or skip Music; bound play with seconds through the native player call, resolve an exact library track, and read playback through music-library.", "actions": ["music.now_playing"]},
  "answers": {
- "music.control": {"summary": "Play, pause, stop or skip; play takes seconds (1–30) and stops itself", "description": "Play, pause, stop or skip in Apple Music. Play a playlist or exact song by name; seconds bounds play and stops Music itself before returning. Returns playback afterward. Requires Music → Write permission.", "class": "write", "irreversible": false, "screen": true, "args": {"type": "object", "properties": {"action": {"type": "string", "enum": ["play", "pause", "stop", "toggle", "next", "previous"], "description": "play / pause / stop / toggle / next / previous. Stop ends playback; pause retains its position. Default play when playlist or track is given; with nothing given it only reports what's playing."}, "playlist": {"type": "string", "description": "Playlist name to play."}, "track": {"type": "string", "description": "Exact song name to play; several with that name play nothing and are listed."}, "artist": {"type": "string", "description": "Artist, to pick among songs with the same name."}, "seconds": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Play only: 1–30 whole seconds, then stop through Music's player before returning. Starts the selected song (or the first song of playlist) at the beginning. Stop/cancellation also settles the stop; a different track taken over by someone else is left alone."}}, "required": []}}
+ "music.control": {"summary": "Play, pause, stop or skip; play takes seconds (1–30) and stops itself",
+ "description": "Play a playlist or exact song by name. Requires Music → Write. Returns now_playing unless a hold is cancelled or its stop fails.",
+ "class": "write", "irreversible": false, "screen": true, "args": {"type": "object", "properties": {
+ "action": {"type": "string", "enum": ["play", "pause", "stop", "toggle", "next", "previous"],
+ "description": "Stop ends playback. Pause keeps its position. A playlist or track defaults to play. Empty input reads playback."},
+ "playlist": {"type": "string", "description": "Playlist name to play."},
+ "track": {"type": "string", "description": "Exact song name to play; several with that name play nothing and are listed."},
+ "artist": {"type": "string", "description": "Artist, to pick among songs with the same name."},
+ "seconds": {"type": "integer", "minimum": 1, "maximum": 30,
+ "description": "Play for 1–30 whole seconds from the start of the song or playlist’s first track. Stop or cancellation settles only the track started."}},
+ "required": []}}
  }}
 */
 const escape = value => value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r");
@@ -15,7 +25,7 @@ function script(source) {
 function errorResult(error) {
     if (error.name === "MusicReadError") return Object.assign(failed("malformed_music_selection"), {detail:error.message});
     // The native envelope retains effect evidence, consent cards and unknown outcomes.
-    if (error.name !== "AppError" || error.reason === "cancelled") throw error;
+    if (error.name !== "AppError" || error.stopped || error.reason === "cancelled" || !error.receipt) throw error;
     return error.receipt;
 }
 
@@ -92,20 +102,21 @@ function control(input) {
     const call = {bundle_id:"com.apple.Music", script:controlScript(command, seconds !== undefined), launch:true, read_only:false};
     // The stem holds the player for seconds, then settles; Stop ends the wait early and the settle still runs.
     if (seconds !== undefined) call.hold = {seconds, settle:settleScript(selectedID)};
-    const receipt = host.apps.call(call), now = nowPlaying();
-    // The act's receipt stays true even when its separate readback fails.
-    const result = {status:"completed", action_performed:action, effects:receipt.effects, control_receipt:receipt, now_playing:now};
+    const receipt = host.apps.call(call);
+    const result = {status:"completed", action_performed:action, effects:receipt.effects, control_receipt:receipt};
+    if (playlist) result.playlist = playlist;
+    if (track) result.track = track;
     if (seconds !== undefined) {
         result.seconds = seconds;
         if (receipt.hold && receipt.hold.state === "settle_failed") return Object.assign(result, {status:"failed", reason:"bounded_stop_failed",
             fix:"Music started, but its bounded stop could not be confirmed. Read Music before doing anything again."});
         // A play that sent no write event holds nothing: no hold receipt, nothing bounded.
         result.bounded_outcome = receipt.hold ? receipt.hold.outcome : "not_started";
-        if (receipt.hold && receipt.hold.cancelled) Object.assign(result, {status:"cancelled", reason:"cancelled"});
+        if (receipt.hold && receipt.hold.cancelled) return Object.assign(result, {status:"cancelled", reason:"cancelled"});
     }
-    if (playlist) result.playlist = playlist;
-    if (track) result.track = track;
-    if (now.status !== "completed") return result;
+    const now = nowPlaying();
+    result.now_playing = now;
+    if (!now || now.status !== "completed") return result;
     const notStarted = action === "play" && (seconds !== undefined ? receipt.value !== "ok|||" + selectedID : !(now.isPlaying && now.track));
     if (notStarted) Object.assign(result, {status:"failed", reason:"playback_not_started", fix:"Music has not started a track. Open Music and check that the selection is playable."});
     return result;
@@ -161,7 +172,7 @@ function nowPlaying() {
     // The read is the door's music.now_playing, answered by music-library.
     try { return app.call("music.now_playing", {}); }
     catch (error) {
-        if (error.name !== "AppError" || error.stopped || error.reason === "cancelled") throw error;
+        if (error.name !== "AppError" || error.stopped || error.reason === "cancelled" || !error.receipt) throw error;
         return Object.assign(failed(error.reason), {detail:error.message});
     }
 }

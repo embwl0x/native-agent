@@ -78,7 +78,6 @@ struct SlackInboundDeliveryRecord: Codable, Equatable, Sendable {
     var failedBeforeAnswer: Bool? = nil
     var lastRejection: Rejection? = nil
     var confirmedText: Bool? = nil
-    /// A partial prefix only; `confirmedText` owns complete text acceptance.
     var confirmedTextPartCount: Int? = nil
     var confirmedUploadCount: Int? = nil
     var previewMessageTs: String? = nil
@@ -153,7 +152,6 @@ public actor SlackInboundDeliveryJournal {
     private struct Handlers: Sendable {
         var active: Set<String> = []
     }
-    /// One handler owns each accepted event across loop replacements.
     private static let handlers = Mutex(Handlers())
 
     init(dataRoot: URL) {
@@ -335,7 +333,6 @@ public actor SlackInboundDeliveryJournal {
         }
     }
 
-    /// Read by the agent's turn in progress: settled with no post of its own.
     func markSteered(eventId: String, turnID: String, now: Date = Date()) throws -> SlackInboundDeliveryRecord {
         try mutate(eventId: eventId) { record in
             record.phase = .completedWithoutPost
@@ -353,7 +350,6 @@ public actor SlackInboundDeliveryJournal {
         }
     }
 
-    /// The agent's completed turn chose silence: the inbound is settled without a Slack post.
     func markSilent(eventId: String, turnID: String, now: Date = Date()) throws -> SlackInboundDeliveryRecord {
         try mutate(eventId: eventId) { record in
             record.phase = .completedWithoutPost
@@ -403,7 +399,6 @@ public actor SlackInboundDeliveryJournal {
         }
     }
 
-    /// Explicit retry pins the interrupted input and conversation to the command's own admission.
     func retryInterruptedGeneration(for inbound: SlackInboundMessage) throws -> SlackInboundDeliveryRecord? {
         try CredentialFileLock.withLock(path) {
             var file = try load()

@@ -1,3 +1,5 @@
+// Blueprint: | `page-agent.js` | Injected document lifecycle, reading, geometry and routed actions |
+
 (() => {
   const existing = globalThis.__nativeAgentPageAgent;
   if (existing?.isActive?.()) return;
@@ -5,6 +7,7 @@
   const snapshots = new Map();
   let snapshotLayout = null;
   const inputTargets = new Map();
+  const SNAPSHOT_ELEMENT_LIMIT = 20_000;
   let scrollObservation = null;
   const elementIdentities = new WeakMap();
   const elementFragments = new WeakMap();
@@ -12,7 +15,7 @@
   const allocatedFragments = new Set();
   let documentLinkTargets = new WeakMap();
   const activeRuns = new Set();
-  const frameReadWaits = new Set();
+  const embeddingPorts = new Map();
   let disposed = false;
   const cancelledActions = new Set();
   let domGeneration = 0;
@@ -29,7 +32,9 @@
   let contentPresent = false;
   let contentPresentAt = null;
   let routeContentRoots = null;
-  let routeEntryId = window.navigation.currentEntry?.id;
+  let occurrence = crypto.getRandomValues(new Uint32Array(4)).join("-");
+  let routeURL = location.href;
+  let anchorCandidate = null;
   const inputBindings = [];
 
   for (const [kind, input] of [["pointerdown", "pointer"], ["keydown", "keyboard"], ["wheel", "scroll"], ["touchstart", "touch"]]) {
@@ -46,7 +51,7 @@
         }
       }
       inputTargets.clear();
-      for (const wait of [...frameReadWaits]) wait.finish({ known: false, cancelled: true });
+      closeEmbeddingReads();
       stopChangeStream();
       snapshots.clear();
       scrollObservation = null;
@@ -62,10 +67,13 @@
   // A MutationObserver retains every root it observes strongly.
   const observedShadowRoots = new Set();
   const domObserver = new MutationObserver(records => pageMutated(records));
-  function pageMutated(records, arrived = true) {
-    if (arrived && routeContentRoots) for (const record of records) {
-      if (record.type === "characterData") routeContentRoots.add(record.target);
-      for (const node of record.addedNodes) routeContentRoots.add(node);
+  function pageMutated(records) {
+    if (routeContentRoots) for (const record of records) {
+      const nodes = record.type === "characterData" ? [record.target] : record.addedNodes;
+      for (const node of nodes) {
+        routeContentRoots.add(node);
+        anchorCandidate?.roots?.add(node);
+      }
     }
     contentCheckDue();
     queuePageChange();
@@ -130,7 +138,6 @@
     }
   }
 
-  // Rebuild observation from attached roots; the next snapshot reflects queued mutations.
   function pruneObservedShadowRoots() {
     let stale = false;
     for (const root of observedShadowRoots) {
@@ -154,17 +161,21 @@
   const messageListener = (message, _sender, sendResponse) => {
     if (!message?.type?.startsWith("nativeagent.page.")) return false;
     try {
-      // The same request identity governs synchronous and suspended handlers.
       if (!["nativeagent.page.input.readback", "nativeagent.page.input.release", "nativeagent.page.input.keyup"].includes(message.type) && cancelledActions.has(message.actionId)) throw pageError("action_cancelled", "The page action was cancelled before dispatch.");
       let result;
       switch (message.type) {
         case "nativeagent.page.observe":
           startChangeStream(message);
+          if (anchorCandidate && message.anchor?.from === anchorCandidate.from && message.anchor.url === location.href
+            && (anchorCandidate.confirmed || hasAnchorTarget(anchorCandidate.previousURL, location.href))) {
+            routeContentRoots = anchorCandidate.roots;
+            if (!anchorCandidate.confirmed) contentPresentAt = message.anchor.contentAt;
+            anchorCandidate.confirmed = true;
+          }
           announcePageContent();
           result = { observing: observedTab !== null, ...arrivalEvidence() };
           break;
         case "nativeagent.page.tab.invalidated":
-          for (const wait of [...frameReadWaits]) wait.finish({ known: false, cancelled: true });
           for (const target of inputTargets.values()) { target.expectedKeydown = null; target.invalidated = true; }
           if (observedTab?.tabId === message.tabId) stopChangeStream();
           if (scrollObservation?.tabId === message.tabId) scrollObservation = null;
@@ -174,14 +185,13 @@
           for (const [id, snapshot] of snapshots) {
             if (snapshot.tabId === message.tabId) snapshots.delete(id);
           }
-          // Only an ended ownership sends this. Her reader stops costing the page at once;
+          // Only an ended ownership sends this. The agent's reader stops costing the page at once;
           // it still answers an input's settlement, and a new ownership replaces it.
           retire();
           result = { invalidated: true };
           break;
         case "nativeagent.page.action.cancel":
           cancelledActions.add(message.requestId);
-          for (const wait of [...frameReadWaits]) if (wait.actionId === message.requestId) wait.finish({ known: false });
           const inputTarget = inputTargets.get(message.requestId);
           if (inputTarget) inputTarget.expectedKeydown = null;
           if (cancelledActions.size > 128) cancelledActions.delete(cancelledActions.values().next().value);
@@ -208,7 +218,7 @@
           break;
         case "nativeagent.page.input.atomic":
           checkInput({ ...message, requireFocus: false });
-          result = fillAtomic(inputTargets.get(message.actionId).host, message);
+          result = fillAtomic(inputTargets.get(message.actionId), message);
           break;
         case "nativeagent.page.input.readback":
           result = readInput(message);
@@ -261,11 +271,13 @@
     return false;
   };
   chrome.runtime.onMessage.addListener(messageListener);
+  chrome.runtime.onConnect.addListener(acceptEmbeddingPort);
   window.addEventListener("message", frameReadingListener);
   const runtime = chrome.runtime;
   const retire = () => {
     disposed = true;
-    for (const wait of [...frameReadWaits]) wait.finish({ known: false });
+    if (runtime.id) runtime.onConnect.removeListener(acceptEmbeddingPort);
+    closeEmbeddingReads();
     window.removeEventListener("message", frameReadingListener);
     document.removeEventListener("DOMContentLoaded", announceDocumentParsed);
     window.removeEventListener("load", announceDocumentParsed);
@@ -318,19 +330,35 @@
   }
 
   function arrivalEvidence() {
-    return { url: location.href, contentPresent, contentPresentAt };
+    return { url: location.href, occurrence, contentPresent, contentPresentAt, anchorFrom: anchorCandidate?.from,
+      previousURL: anchorCandidate?.previousURL, anchorConfirmed: anchorCandidate?.confirmed === true };
+  }
+
+  function hasAnchorTarget(previous, url) {
+    const [base, ...parts] = url.split("#");
+    if (previous === url || previous.split("#")[0] !== base) return false;
+    const raw = parts.join("#");
+    if (!raw) return true;
+    const target = name => document.getElementById(name) || [...document.getElementsByName(name)].some(node => node instanceof HTMLAnchorElement);
+    if (target(raw)) return true;
+    let decoded;
+    try { decoded = decodeURIComponent(raw); } catch { return false; }
+    return (decoded !== raw && target(decoded)) || decoded.toLowerCase() === "top";
   }
 
   // The installed reader and the content it can see are separate evidence.
   // Mutation delivery does not depend on visibility or animation frames.
   function announceDocumentParsed() { announcePageContent(true); }
-  function announcePageRoute() {
+  function announcePageRoute(event) {
+    if (!event.isTrusted || event.navigationType === null) return;
     const pending = domObserver.takeRecords();
-    routeEntryId = window.navigation.currentEntry?.id;
+    if (pending.length) pageMutated(pending);
+    anchorCandidate = hasAnchorTarget(routeURL, location.href) ? { from: occurrence, previousURL: routeURL, roots: routeContentRoots } : null;
+    occurrence = crypto.getRandomValues(new Uint32Array(4)).join("-");
+    routeURL = location.href;
     routeContentRoots = new WeakSet();
     contentPresent = false;
     contentPresentAt = null;
-    if (pending.length) pageMutated(pending, false);
     notifyHost({ type: "nativeagent.page.ready", ...arrivalEvidence() });
   }
   window.navigation.addEventListener("currententrychange", announcePageRoute);
@@ -367,7 +395,6 @@
     // A loaded document also admits one block or a visible control.
     const content = candidates.filter(element => !overlayFor(element) && !insideNavigation(element) && !inPageChrome(element)
       && isVisible(element));
-    // The page's own loading indicator in its content says it is still filling in.
     if (content.some(element => element.matches("progress, [role=progressbar]"))) {
       return { busy: true, busyReason: `The ${scope} shows its own loading indicator; the page is still filling in.` };
     }
@@ -377,7 +404,6 @@
     if (blocks < 3 && !(loaded && (blocks >= 1 || controls))) {
       return { busy: true, busyReason: `The ${scope} has ${blocks} readable block${blocks === 1 ? "" : "s"} so far; the page is still filling in.` };
     }
-    // The stamp tracks filtered prose; an explicit page.wait can observe its stability.
     return { busy: false, contentStamp: contentKey(prose.join("\n").slice(0, 32_000)) };
   }
 
@@ -428,7 +454,6 @@
     return false;
   }
 
-  // Readiness and capture select the same semantic regions, navigation and overlays.
   function readingScopeWalk(scope, { target = window, viewportRoot = null, position = null,
     overlayFor = readingOverlayOwner(), maximum = 5_000 } = {}) {
     if (!["page", "main_content"].includes(scope)) throw pageError("invalid_snapshot_scope", "Read the page or its semantic main content.");
@@ -451,7 +476,6 @@
     const bodies = articleRegions.filter(element => !articleRegions.some(other => other !== element && withinElement(element, other)));
     const mainContentAvailable = mainRegions.length > 0 || bodies.length > 0;
     const contentRegions = mainRegions.length ? mainRegions : bodies.length ? bodies : [document.body].filter(Boolean);
-    // Scope and viewport priority apply before either the walk or row budget.
     if (scope === "main_content" && !viewportRoot) {
       const roots = [...new Set([...contentRegions, ...modals, ...walk.elements.map(overlayFor).filter(Boolean)])];
       walk = readingElementWalk(roots, target, maximum, position, overlayFor);
@@ -467,6 +491,31 @@
     return { walk, candidates, modals, mainContentAvailable };
   }
 
+  function acceptEmbeddingPort(port) {
+    if (port.name !== "nativeagent.embedding") return;
+    if (disposed) { port.disconnect(); return; }
+    const read = {};
+    embeddingPorts.set(port, read);
+    port.onDisconnect.addListener(() => {
+      void chrome.runtime.lastError;
+      embeddingPorts.delete(port);
+      read.finish?.({ cancelled: true });
+    });
+    port.onMessage.addListener(binding => {
+      if (!embeddingPorts.has(port)) return;
+      Object.assign(read, binding);
+      port.postMessage({ ready: read.frameReadId });
+    });
+  }
+
+  function closeEmbeddingReads() {
+    for (const [port, read] of embeddingPorts) {
+      embeddingPorts.delete(port);
+      read.finish?.({ cancelled: true });
+      port.disconnect();
+    }
+  }
+
   // Resolve the actual embedding element by Window identity, including a
   // cross-origin frame. No URL/name guess is an embedding proof. Only layout
   // classification crosses this page message; it carries no action authority.
@@ -474,6 +523,18 @@
     const request = event.data;
     if (disposed || request?.type !== "nativeagent.frame.reading" || typeof request.nonce !== "string"
       || request.nonce.length > 64 || event.source === window) return;
+    const binding = [...embeddingPorts].find(([, read]) => read.childNonce === request.nonce);
+    if (!binding || binding[1].finish) return;
+    const [port, read] = binding;
+    try { await replyWithEmbedding(event, request, read); }
+    catch {
+      embeddingPorts.delete(port);
+      read.finish?.({ cancelled: true });
+      port.disconnect();
+    }
+  }
+
+  async function replyWithEmbedding(event, request, read) {
     const roots = [document, ...observedShadowRoots];
     const frame = roots.flatMap(root => [...root.querySelectorAll("iframe, frame")])
       .find(element => element.contentWindow === event.source);
@@ -482,20 +543,22 @@
         known: false, overlay: false, cause: "The parent could not find this frame's embedding element." }, "*");
       return;
     }
-    const ancestor = await embeddingOverlay(request.actionId);
-    if (disposed || ancestor.cancelled || !frame.isConnected) return;
+    const ancestor = await embeddingOverlay(read);
+    if (disposed || ancestor.cancelled) return;
+    if (!frame.isConnected) throw pageError("frame_unreadable", "The embedding element was removed during capture.");
     const overlay = Boolean(readingOverlayOwner()(frame)) || ancestor.overlay === true;
     event.source.postMessage({ type: "nativeagent.frame.reading.reply", nonce: request.nonce,
       known: overlay || ancestor.known, overlay, cause: ancestor.cause }, "*");
   }
 
-  function embeddingOverlay(actionId) {
+  function embeddingOverlay(read) {
     if (window === window.top) return Promise.resolve({ known: true, overlay: false });
+    if (!read?.parentNonce) return Promise.resolve({ cancelled: true });
     return new Promise(resolve => {
-      const nonce = crypto.randomUUID();
-      const wait = { actionId, finish };
+      const nonce = read.parentNonce;
       function finish(evidence) {
-        if (!frameReadWaits.delete(wait)) return;
+        if (read.finish !== finish) return;
+        delete read.finish;
         window.removeEventListener("message", received);
         resolve(evidence);
       }
@@ -505,17 +568,18 @@
           || typeof reply.known !== "boolean" || typeof reply.overlay !== "boolean") return;
         finish({ known: reply.known, overlay: reply.overlay, cause: reply.cause });
       }
-      frameReadWaits.add(wait);
+      read.finish = finish;
       window.addEventListener("message", received);
-      parent.postMessage({ type: "nativeagent.frame.reading", nonce, actionId }, "*");
+      parent.postMessage({ type: "nativeagent.frame.reading", nonce }, "*");
     });
   }
 
   async function readFrameSnapshot(message) {
-    const embedding = await embeddingOverlay(message.actionId);
+    const read = message.frameReadId && [...embeddingPorts.values()].find(value => value.frameReadId === message.frameReadId);
+    const embedding = await embeddingOverlay(read);
     if (disposed) throw pageError("tab_not_owned", "The page reader was replaced before capture.");
     if (cancelledActions.has(message.actionId)) throw pageError("action_cancelled", "The read was cancelled before capture.");
-    if (embedding.cancelled) throw pageError("tab_not_owned", "The tab was released before capture.");
+    if (embedding.cancelled) throw pageError("frame_unreadable", "The embedding read ended before capture.");
     snapshotLayout = new WeakMap();
     try {
       return createSnapshot({ ...message, embedding });
@@ -525,6 +589,8 @@
   }
 
   function createSnapshot(message) {
+    const restarted = message.expectedTopURL !== undefined && message.expectedTopURL !== location.href;
+    if (restarted) message = { ...message, identityOnly: false, readCursor: null, find: message.explicitFind };
     // Authored anchors and section labels are evidence of this capture only.
     documentLinkTargets = new WeakMap();
     // Background supplies the protocol owner's resolved limits.
@@ -542,7 +608,7 @@
     const truncationReasons = [];
     if (!message.embedding.known) truncationReasons.push("frame_overlay_unavailable");
     let pageMoved = Boolean(message.readCursor && (message.readCursor.frameURL ?? message.readCursor.url) !== location.href);
-    const viewportObservationId = message.readCursor?.viewportObservationId;
+    const viewportObservationId = !pageMoved && message.readCursor?.viewportObservationId;
     const observation = viewportObservationId && scrollObservation?.id === viewportObservationId
       && scrollObservation.tabId === message.tabId
       && (scrollObservation.target === window || scrollObservation.target.isConnected) ? scrollObservation : null;
@@ -563,7 +629,7 @@
       flow: [0, 0, -Number.MAX_SAFE_INTEGER, -Number.MAX_SAFE_INTEGER], ordinal: 0,
     } : null);
     let { walk, candidates, modals, mainContentAvailable } = readingScopeWalk(readingScope,
-      { target, viewportRoot, position: cursor?.anchor ? null : startPosition, overlayFor, maximum: 20_000 });
+      { target, viewportRoot, position: cursor?.anchor ? null : startPosition, overlayFor, maximum: SNAPSHOT_ELEMENT_LIMIT });
     const modalNames = new Map(modals.map(modal => [modal, modalName(modal)]));
     candidates = candidates.filter(element => Boolean(overlayFor(element)) === (readLayer === "overlay"));
     if (message.identityOnly) candidates = [];
@@ -590,8 +656,19 @@
     let found = false;
     if (find) {
       const needle = normalizedText(find).toLocaleLowerCase();
-      const index = candidates.findIndex(element => isVisible(element) && !isSecureReadField(element)
-        && normalizedText(snapshotText(element) || accessibleName(element, "")).toLocaleLowerCase().includes(needle));
+      const matches = element => isVisible(element) && !isSecureReadField(element)
+        && normalizedText(snapshotText(element) || accessibleName(element, "")).toLocaleLowerCase().includes(needle);
+      let index = candidates.findIndex(matches);
+      if (index < 0) {
+        if (readingScope === "main_content" && !viewportRoot) {
+          walk = readingScopeWalk("page",
+            { target, viewportRoot, position: cursor?.anchor ? null : startPosition, overlayFor, maximum: SNAPSHOT_ELEMENT_LIMIT }).walk;
+        }
+        const whole = cursor?.position
+          ? walk.elements.filter(element => compareReadingPosition(walk.positions.get(element), cursor.position) >= 0) : walk.elements;
+        const at = whole.findIndex(matches);
+        if (at >= 0) { candidates = whole; index = at; }
+      }
       found = index >= 0;
       candidates = found ? candidates.slice(index) : [];
     }
@@ -603,7 +680,6 @@
     const collapsedText = new Set();
     let nextRead = null;
     let aggregateNodeText = 0;
-    // Node text shares the summary budget; oversized controls fold their content.
     const nodeByteBudget = Math.max(12_000, maxTextChars);
     const utf8 = new TextEncoder();
     let aggregateNodeBytes = 0;
@@ -869,6 +945,7 @@
     if (summaryText.length < rawSummary.length) truncationReasons.push("text_limit");
     const documentInfo = documentEvidence(readingScope);
     const snapshot = {
+      ...(restarted ? { restarted: true } : {}),
       snapshotId,
       tabId: message.tabId,
       userSequence: message.userSequence,
@@ -979,17 +1056,33 @@
       element.getAttribute("aria-expanded"), element.getAttribute("aria-pressed"), element.getAttribute("aria-selected")]);
   }
 
-  function clickNode(message, action) {
-    const element = requireActionableSnapshotNode(message.snapshotId, message.nodeId, action);
-    if (!isVisible(element)) throw pageError("node_not_visible", "The snapshot node is no longer visible.");
-    const double = action === "double_click";
-    requireEnabledNode(element, double ? "double click" : "click");
-    const before = clickTargetState(element);
-    element.click();
-    if (double) {
+  function activateControl(element) {
+    if (element instanceof SVGElement) {
+      element.dispatchEvent(new MouseEvent("click", { bubbles: true, composed: true, cancelable: true, button: 0 }));
+    } else {
       element.click();
-      if (typeof MouseEvent === "function") {
+    }
+  }
+
+  function clickNode(message, action) {
+    const double = action === "double_click";
+    const element = requireActionableSnapshotNode(message.snapshotId, message.nodeId, action, double);
+    const before = clickTargetState(element);
+    const parent = composedParent(element);
+    activateControl(element);
+    if (double) {
+      const recheck = () => {
+        if (composedParent(element) !== parent || requireActionableSnapshotNode(message.snapshotId, message.nodeId, action, true) !== element) {
+          throw pageError("node_identity_changed", "The double-click target changed.");
+        }
+      };
+      try {
+        recheck();
+        activateControl(element);
+        recheck();
         element.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, composed: true, detail: 2, button: 0 }));
+      } catch {
+        throw pageError("action_outcome_unknown", "A click was dispatched but the full double click could not be confirmed. Observe before acting again.");
       }
     }
     const targetChanged = !element.isConnected || clickTargetState(element) !== before;
@@ -1020,7 +1113,7 @@
     const atomic = message.action === "fill" && !isSequentialEditable(host);
     if (atomic && host.type === "file" && message.value !== "") throw pageError("file_value_prohibited", "Chrome only permits clearing a file input through its value setter.");
     for (const [id, target] of inputTargets) if (performance.now() >= target.expiresAt) inputTargets.delete(id);
-    inputTargets.set(message.actionId, { host, before: readEditableValue(host), action: message.action,
+    inputTargets.set(message.actionId, { host, before: atomic && isSecureReadField(host) ? null : readEditableValue(host), action: message.action,
       identity: inputIdentity(host), parent: composedParent(host), atomic,
       expectedKeydown: null, expiresAt: performance.now() + 20_000 });
     return { prepared: true, mode: atomic ? "atomic" : "keyboard" };
@@ -1059,11 +1152,12 @@
     const target = inputTargets.get(message.actionId);
     if (!target || target.invalidated || performance.now() >= target.expiresAt) throw pageError("input_target_expired", "The admitted input target expired; no further input was sent.");
     const { host } = target;
-    if (!host.isConnected || editingHost(host) !== host
+    if (!host.isConnected || host.ownerDocument !== document || editingHost(host) !== host
       || inputIdentity(host) !== target.identity || composedParent(host) !== target.parent) throw pageError("node_identity_changed", "The admitted editing host changed; no further input was sent.");
     if (!isVisible(host)) throw pageError("node_not_visible", "The editing host is no longer visible.");
     requireEnabledNode(host, target.action);
     if (isPasswordField(host)) throw pageError("node_not_actionable", "The target became a password field.");
+    if (target.atomic) requireModalAdmission(host);
     if (message.requireFocus !== false && (activeElement() !== host || !document.hasFocus())) throw pageError("focus_changed", "The admitted editing host lost focus; no further input was sent.");
     if (target.action !== "keypress" && !(target.atomic ? isEditable(host) : isSequentialEditable(host))) throw pageError("node_not_editable", "The target is no longer editable.");
     target.expectedKeydown = message.expectedKeydown ?? null;
@@ -1074,6 +1168,7 @@
     const target = inputTargets.get(message.actionId);
     if (!target) throw pageError("input_readback_unavailable", "The exact input target is unavailable. Observe the page before doing anything further.");
     const { host, before, action } = target;
+    if (target.atomic) throw pageError("input_readback_unavailable", "Atomic fill requires the setter receipt.");
     if (isPasswordField(host)) throw pageError("input_readback_unavailable", "The target became a password field; its value is protected.");
     if (!host.isConnected) return { outcome: "outcome_unknown", verification: "outcome_unknown", landed: "unknown", reason: "target_detached" };
     const after = readEditableValue(host);
@@ -1093,19 +1188,37 @@
       ...["id", "name", "role", "aria-label", "aria-labelledby"].map(key => host.getAttribute(key))]);
   }
 
-  function fillAtomic(element, message) {
-    const before = readEditableValue(element);
-    if (element.type === "file" && message.value !== "") throw pageError("file_value_prohibited", "Chrome only permits clearing a file input through its value setter.");
+  function fillAtomic({ host: element, before: admittedValue }, message) {
+    const before = admittedValue === null || isSecureReadField(element) ? null : readEditableValue(element);
+    if (element.type === "file" && message.value !== "") {
+      throw pageError("file_value_prohibited", "Chrome only permits clearing a file input through its value setter.");
+    }
+    const check = { ...message, requireFocus: false };
+    let filled = false, vetoed = false, after;
     try {
-      setNativeValue(element, message.value);
-      dispatchEditableEvent(element, "input");
-      dispatchEditableEvent(element, "change");
-    } catch { throw pageError("action_outcome_unknown", "The atomic value setter or page handler failed; observe before acting again."); }
-    if (!element.isConnected) throw pageError("action_outcome_unknown", "The atomic control was replaced after dispatch; observe its state.");
-    const after = readEditableValue(element);
-    return { mode: "atomic", filled: true, outcome: after === before && after !== message.value ? "refused" : "succeeded",
-      verification: "page_acknowledged", landed: after === message.value ? "landed" : after !== before ? "changed_by_page" : "not_landed",
-      valueBefore: bounded(before, 2000), valueAfter: bounded(after, 2000), valueRewritten: after !== message.value };
+      vetoed = !element.dispatchEvent(new InputEvent("beforeinput", {
+        bubbles: true, composed: true, cancelable: true, inputType: element.type === "file" ? "deleteContent" : "insertReplacementText",
+      }));
+      checkInput(check);
+      if (!vetoed) {
+        setNativeValue(element, message.value);
+        filled = true;
+        dispatchEditableEvent(element, "input");
+        checkInput(check);
+        dispatchEditableEvent(element, "change");
+        checkInput(check);
+      }
+      if (before === null || isSecureReadField(element)) throw pageError("input_readback_unavailable", "The atomic control's value is protected.");
+      after = readEditableValue(element);
+    } catch (error) {
+      const code = typeof error?.code === "string" ? error.code : "action_outcome_unknown";
+      return { mode: "atomic", filled, vetoed, landed: "unknown", outcome: "outcome_unknown", verification: "outcome_unknown",
+        readbackError: { code, message: "The atomic edit could not be confirmed. Observe the control before acting again." } };
+    }
+    const landed = filled && after === message.value ? "landed" : after !== before ? "changed_by_page" : "not_landed";
+    return { mode: "atomic", filled, vetoed, outcome: vetoed || landed === "not_landed" ? "refused" : "succeeded",
+      verification: "page_acknowledged", landed, valueBefore: bounded(before, 2000), valueAfter: bounded(after, 2000),
+      valueRewritten: vetoed ? after !== before : after !== message.value, valueTruncated: before.length > 2000 || after.length > 2000 };
   }
 
   function selectNode(message) {
@@ -1161,13 +1274,18 @@
     if (!isVisible(element)) throw pageError("node_not_visible", "The snapshot node is no longer visible.");
     requireEnabledNode(element, "set_checked");
     const before = checkedState(element);
+    if (!isCheckable(element, element.getAttribute("role"))) throw pageError("node_not_actionable", "The checkable state is no longer available.");
     let after;
     try {
       if (before !== message.checked) {
-        element.click();
+        const identity = currentNodeIdentity(element);
+        activateControl(element);
+        if (!element.isConnected || element.ownerDocument !== document || currentNodeIdentity(element) !== identity) {
+          throw new Error("checked_readback_unavailable");
+        }
       }
       after = checkedState(element);
-      if (!element.isConnected || typeof after !== "boolean") throw new Error("checked_readback_unavailable");
+      if (typeof after !== "boolean") throw new Error("checked_readback_unavailable");
     } catch {
       throw pageError("action_outcome_unknown", "Checkable control was dispatched but its immediate state could not be confirmed. Observe before retrying; do not blindly repeat the action.");
     }
@@ -1285,8 +1403,6 @@
     if (message.operation === "seek" && (!Number.isFinite(message.seconds) || message.seconds < 0)) throw pageError("invalid_payload", "Seek requires nonnegative seconds.");
     const elements = composedElementWalk(document.body, Number.MAX_SAFE_INTEGER).elements;
     const modals = elements.filter((element) => isVisible(element) && isModal(element));
-    // The one admitted player. Other players, and buttons that merely look
-    // like its controls, belong to the page; the click path reaches those.
     const media = elements.find((element) => element.matches("audio,video") && !isEffectivelyDisabled(element)
       && (modals.length === 0 || (modals.length === 1 && withinElement(element, modals[0]))));
     if (!media) throw pageError("media_unavailable", "No audio/video element is available in this page. Read the page to locate its player.");
@@ -1349,7 +1465,6 @@
       throw pageError("modal_target_required", "A modal is open; use a fresh scrollable node inside it rather than scrolling the page behind it.");
     }
     if (message.targetNodeId) {
-      // Targeted scrolling requires an advertised action and captured identity.
       target = requireActionableSnapshotNode(message.snapshotId, message.targetNodeId, "scroll");
     }
     const position = () => ({
@@ -1455,7 +1570,6 @@
     return element.querySelector("code") && !element.closest("pre") ? raw : normalizedText(raw);
   }
 
-  // Inline runs keep DOM order and each link's structural address.
   function inlineText(element, linkTargets, includeText = () => true) {
     const parts = [];
     const preformatted = isPreformatted(element);
@@ -1545,7 +1659,6 @@
         || !["inline", "inline-block"].includes(computedStyle(child).display))) continue;
       const fragments = Array.from(element.childNodes).filter((node) => node.nodeType === 3)
         .map((node) => normalizedText(node.textContent ?? "")).filter(Boolean);
-      // Only single-character fragments count toward a glyph run.
       const glyphFragments = fragments.filter((text) => [...text].length === 1).length;
       const count = glyphFragments + children.reduce((sum, child) => sum + counts.get(child), 0);
       counts.set(element, count);
@@ -1567,7 +1680,7 @@
     return !normalizedText(raw) || isVisible(element) ? raw : "";
   }
 
-  function requireActionableSnapshotNode(snapshotId, nodeId, action) {
+  function requireActionableSnapshotNode(snapshotId, nodeId, action, recheckModals = false) {
     // A changing feed does not make an unchanged navigation landmark unusable.
     // This narrow exception permits click only, never edits or feed actions.
     const retained = snapshots.get(snapshotId);
@@ -1575,18 +1688,11 @@
     const allowNavigation = proof && navigationProofMatches(proof, retained);
     const snapshot = allowNavigation ? retained : requireSnapshot(snapshotId);
     const element = snapshot.elementByNodeId.get(nodeId);
-    if (!element?.isConnected) throw pageError("node_stale", "The snapshot node is no longer attached.");
+    if (!element?.isConnected || element.ownerDocument !== document) throw pageError("node_stale", "The snapshot node is no longer in the admitted document.");
     if (action !== "wait") {
+      if (isPasswordField(element)) throw pageError("node_not_actionable", "Password fields cannot receive this action.");
       if (!isVisible(element)) throw pageError("node_not_visible", "The snapshot node is no longer visible.");
-      const modals = snapshot.domGeneration === domGeneration ? snapshot.modals
-        : composedElementWalk(document.body).elements.filter(candidate => isVisible(candidate) && isModal(candidate));
-      const blocking = modals.filter(modal => isVisible(modal) && !withinElement(element, modal));
-      if (blocking.length) {
-        const names = blocking.map(modalName).filter(Boolean);
-        throw pageError("modal_target_required", names.length
-          ? `Blocked by the modal dialog ${names.map(name => `"${name}"`).join(", ")}. Nothing was sent.`
-          : "Blocked by a modal dialog. Nothing was sent.");
-      }
+      requireModalAdmission(element, recheckModals || snapshot.domGeneration !== domGeneration ? undefined : snapshot.modals);
       requireEnabledNode(element, action);
     }
     if (!snapshot.actionNodeIds.get(action)?.has(nodeId)) {
@@ -1865,7 +1971,6 @@
     return bounded(String(element.value ?? ""), 500);
   }
 
-  // One read verdict for the model's snapshot and the local copy shown in Screen.
   function isSecureReadField(element) {
     const autocomplete = (element.getAttribute("autocomplete") ?? "").toLowerCase();
     return isPasswordField(element) || autocomplete.includes("password") || autocomplete.includes("cc-");
@@ -1972,14 +2077,25 @@
       && element.getAttribute("aria-modal") === "true";
   }
 
+  function requireModalAdmission(element, modals) {
+    if (!modals) {
+      const walk = composedElementWalk(document, SNAPSHOT_ELEMENT_LIMIT);
+      if (walk.truncated) throw pageError("snapshot_stale", "The page could not be fully checked for a blocking dialog.");
+      modals = walk.elements.filter(isModal);
+    }
+    const visible = modals.filter(isVisible);
+    if (!visible.length || (visible.length === 1 && withinElement(element, visible[0]))) return;
+    const names = visible.filter(modal => !withinElement(element, modal)).map(modalName).filter(Boolean);
+    throw pageError("modal_target_required", names.length
+      ? `Blocked by the modal dialog ${names.map(name => `"${name}"`).join(", ")}. Nothing was sent.`
+      : "Blocked by a modal dialog. Nothing was sent.");
+  }
+
   function modalName(element) {
     const heading = [...element.querySelectorAll("h1, h2, h3, h4, h5, h6, [role=heading]")].find(isVisible);
     return bounded(normalizedText(accessibleName(element, snapshotText(heading ?? element))), 160);
   }
 
-  // One capture-local classification serves the walk, scope and row labels.
-  // Coverage is geometry, never a guess from cookie/banner words. Reading
-  // behind a cover grants no action through it: modal checks stay unchanged.
   function readingOverlayOwner(embeddedOverlay = false) {
     const owners = new WeakMap();
     function owner(element) {
@@ -2033,7 +2149,8 @@
     const tag = element.tagName.toLowerCase();
     return ["a", "button", "summary", "option"].includes(tag)
       || (tag === "input" && ["submit", "reset", "button", "image"].includes(element.type?.toLowerCase()))
-      || ["button", "link", "menuitem", "tab", "checkbox", "radio"].includes(role)
+      || ["button", "link", "menuitem", "tab", "checkbox", "radio", "combobox", "option", "switch",
+        "treeitem", "menuitemcheckbox", "menuitemradio"].includes(role)
       || typeof element.onclick === "function";
   }
 
@@ -2088,7 +2205,8 @@
   }
 
   function isCheckable(element, role) {
-    return isNativeCheckable(element) || ["checkbox", "radio", "switch"].includes(role);
+    return isNativeCheckable(element) || ["checkbox", "radio", "switch"].includes(role)
+      || (["menuitemcheckbox", "menuitemradio"].includes(role) && checkedState(element) !== null);
   }
 
   function isKeypressable(element, role) {
@@ -2353,7 +2471,6 @@
       for (let sibling = current.previousElementSibling; sibling; sibling = sibling.previousElementSibling) {
         if (sibling.localName === current.localName && sibling.namespaceURI === current.namespaceURI) ordinal++;
       }
-      // Most of the read's transport went on this URL repeated at every depth, three times a node: X's text stopped at 8 KB of a 1 MB read.
       const space = current.namespaceURI === "http://www.w3.org/1999/xhtml" ? "" : `${encodeURIComponent(current.namespaceURI ?? "")}:`;
       parts.unshift(`${space}${encodeURIComponent(current.localName)}[${ordinal}]`);
       if (current.parentElement) current = current.parentElement;

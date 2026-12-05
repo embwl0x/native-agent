@@ -19,7 +19,6 @@ import AppKit
 import CoreGraphics
 // Blueprint: | `MacChatTurnLifecycleStore.swift` | `MacChatTurnLifecycleStore`; Exact-turn durable lifecycle |
 
-/// Bounded actor-owned persistence; begin replaces a session, later writes require the exact turn.
 public actor MacChatTurnLifecycleStore {
     private struct Envelope: Codable, Sendable {
         let schemaVersion: Int
@@ -71,7 +70,6 @@ public actor MacChatTurnLifecycleStore {
         self.maximumRecords = max(1, maximumRecords)
     }
 
-    /// Recovery reads checkpoint bytes on this persistence actor, never on the presentation actor.
     public func hasCheckpoint(dataRoot: URL, identity: MacChatTurnIdentity) throws -> Bool {
         try TurnCheckpoint.read(dataRoot: dataRoot, sessionId: identity.sessionId, turnId: identity.turnId) != nil
     }

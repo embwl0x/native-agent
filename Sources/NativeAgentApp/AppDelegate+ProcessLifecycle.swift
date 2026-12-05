@@ -11,7 +11,6 @@ import os
 extension AppDelegate {
     @MainActor private static var faceProcess: BodyFaceProcess?
 
-    /// The body's one window process: it launches the window's app and answers it over the link.
     @MainActor
     static func installFaceProcess(dataRoot: URL, source: FaceFeedSource, handler: EngineFaceActs, services: BodySettingsActHandler) throws {
         try Task.checkCancellation()
@@ -73,7 +72,6 @@ extension AppDelegate {
         return false
     }
 
-    /// The body keeps running without a window; the person is told the window could not open, never shown the old one.
     @MainActor
     static func presentFaceUnavailable(_ error: Error) {
         let alert = NSAlert()
@@ -195,7 +193,6 @@ extension AppDelegate {
         return (try? await FaceNativePanel.confirm(alert, activate: true)) == .alertSecondButtonReturn
     }
 
-    // MARK: - Login item
 
     static func registerLoginItemInBackground() {
         if ProcessInfo.processInfo.environment["NATIVE_AGENT_SKIP_LOGIN_ITEM_REGISTER"] != "1" {

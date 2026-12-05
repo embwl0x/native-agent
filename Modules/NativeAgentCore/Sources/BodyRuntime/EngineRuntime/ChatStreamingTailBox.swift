@@ -1,10 +1,9 @@
 import Observation
-// Blueprint: | `ChatStreamingTailBox.swift` | `ChatStreamingTailBox` class |
+// Blueprint: | `ChatStreamingTailBox.swift` | Live streaming tail and its settled content |
 
 @MainActor
 @Observable
 public final class ChatStreamingTailBox {
     public init() {}
-    /// Nil uses settled row content after the turn’s final write.
     public var content: String?
 }

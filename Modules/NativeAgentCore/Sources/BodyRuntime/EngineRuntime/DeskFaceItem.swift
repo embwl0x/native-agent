@@ -48,7 +48,6 @@ extension NativeAgentEngine {
         } catch { return [:] }
     }
 
-    /// The selection the Desk face opens on: nothing, an execution, or a Desk item, each found in the current reading or named as missing.
     func deskSelectedFacts(_ snapshot: DeskPageSnapshot, selected: String?, pieces: DeskPieceShelf,
                            readingSources: inout [String: [String]]) -> JSONValue {
         guard let handle = selected else { return .null }
@@ -121,7 +120,6 @@ extension NativeAgentEngine {
         ])
     }
 
-    /// A pursuit lane item still open carries its pursuit's measures, or names them unavailable; any other item carries none.
     private func deskPursuitFacts(_ item: DeskItem, snapshot: DeskPageSnapshot) -> JSONValue {
         guard DeskBoardLayout.isPursuitLaneItem(item), !item.status.isTerminal else { return .null }
         guard let pursuit = item.pursuit else { return .object(["state": .string("unavailable")]) }
@@ -136,7 +134,6 @@ extension NativeAgentEngine {
     }
 }
 
-/// What Make holds for the pieces laid on the Desk, read once per packet from the Make shelf, the one index the Make pane draws.
 struct DeskPieceShelf: Sendable {
     let loaded: Bool
     let fault: String?
@@ -205,7 +202,6 @@ struct DeskPieceShelf: Sendable {
         let delimiter = SheetTable.delimiter(type: type)
         let board = BoardDocument.isBoard(type: type)
         if label == nil { fields["title"] = .string(EngineFaceWorkProjection.versionTitle(made, newest)) }
-        // An SVG is a picture to whoever looks at it, and the Mac draws it as one. A board is drawn as a board, its cards moved by hand.
         fields["what"] = .string(board ? "board" : delimiter != nil ? "sheet" : isText ? "document" : kind == "image" || type == "svg" ? "picture"
             : kind == "web" ? "page" : "file")
         fields["leaf"] = .string(board ? "board" : kind == "file" ? "preview" : kind)
@@ -218,7 +214,6 @@ struct DeskPieceShelf: Sendable {
             catch { fields["reason"] = .string("I couldn't read its table: " + error.localizedDescription) }
             return .object(fields)
         }
-        // A board's words are its document, read by the agent as a document's are.
         guard isText || board else { return .object(fields) }
         do {
             let read = try Self.words(file)
@@ -229,9 +224,7 @@ struct DeskPieceShelf: Sendable {
         return .object(fields)
     }
 
-    /// A table piece's size, its first rows as the file's own text and its file name, read whole up to the words Make takes in hand.
     static func table(_ file: URL, delimiter: Unicode.Scalar) throws -> JSONValue {
-        // The file's own size bounds the read before any byte of it is loaded.
         guard let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize else { throw CocoaError(.fileReadUnknown) }
         guard size <= MakePreviewFace.wordsLimit else {
             throw PartCallError(code: "table_too_large", message: "it is over 2 MB; make.read gives its file")
@@ -248,7 +241,6 @@ struct DeskPieceShelf: Sendable {
                         "file": .string(file.lastPathComponent)])
     }
 
-    /// A text piece's words, at most a page's inline block, cut on a character boundary.
     static func words(_ file: URL) throws -> (text: String, cut: Bool) {
         let data = try Data(contentsOf: file, options: .mappedIfSafe)
         let limit = PartFace.Block.inlineByteLimit

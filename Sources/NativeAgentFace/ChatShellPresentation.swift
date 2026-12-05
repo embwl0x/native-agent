@@ -3,9 +3,7 @@ import SwiftUI
 import NativeAgentShared
 // Blueprint: | `ChatShellPresentation.swift` | `ChatShellStatus`, `ChatShellCopy`; waiting/failure status and composer/greeting copy |
 
-// Shell presentation must not cause storage or network effects.
 
-/// Use one status line and reserve teal for waiting on the user.
 enum ChatShellStatus: Equatable, Sendable {
     enum ConversationRead: Equatable, Sendable {
         case missing
@@ -15,7 +13,6 @@ enum ChatShellStatus: Equatable, Sendable {
         case ready
     }
 
-    /// Keep the header quiet when nothing needs attention.
     case settled
     /// Only pending approval may spend teal here.
     case waitingOnYou
@@ -53,7 +50,6 @@ enum ChatShellStatus: Equatable, Sendable {
         case .waitingOnYou: "Waiting on you"
         case .approvalStatus(let status): status
         case .conversationStatus(let status, _): status
-        // Report the known failure without implying a retry.
         case .trouble: "That turn didn't finish"
         }
     }

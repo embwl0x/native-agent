@@ -17,14 +17,12 @@ public enum RepairOwed {
         }
         return true
     }
-    /// Fold repeated refusals into existing debt; a refusal after settlement creates a new obligation.
     public static func openDebt(_ store: ExperienceStore, operation: String, owner: String) async throws -> Experience? {
         try await store.open(claiming: ["operation: " + operation]).first { owed in
             isOwed(owed) && RepairDebt(owed).matches(operation: operation, owner: owner)
         }
     }
 
-    /// Use the owner's identity for non-tool repair too; repeat failures join open debt.
     @discardableResult
     public static func owe(_ dataRoot: URL, id: String, kind: Experience.Kind, steeredBy: [String] = ["unrecorded"], cause: [String] = [],
                            evidence: [Experience.Ref] = [], operation: String, owner: String, words: String,
@@ -60,7 +58,6 @@ public enum RepairOwed {
         }
     }
 
-    /// Wrap work in the same obligation boundary: throws owe repair and rethrow; success settles operation-linked debt.
     @discardableResult
     public static func attempt<T>(_ dataRoot: URL, operation: String, owner: String, lever: String? = nil,
                                   nextCall: String? = nil, tap: String? = nil,
@@ -97,7 +94,6 @@ public enum RepairOwed {
         }
     }
 
-    /// Settle operation or lever-linked debt only on that operation's successful evidence.
     public static func settle(_ store: ExperienceStore, operation: String, evidence: Experience.Ref) async throws {
         for owed in try await store.open(claiming: RepairDebt.settlingLines(operation)) where owed.owes["repair"]?.phase.isSettled == false
             && RepairDebt(owed).isSettled(by: operation) {
@@ -106,7 +102,7 @@ public enum RepairOwed {
     }
 
     /// Confirm durable settlement of this owner's repair before the source records completion.
-    static func settleChecked(_ dataRoot: URL, operation: String, owner: String, evidence: Experience.Ref) async throws {
+    package static func settleChecked(_ dataRoot: URL, operation: String, owner: String, evidence: Experience.Ref) async throws {
         try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, any Error>) in
             ExperienceStore.record(dataRoot, "repair:" + operation) { store in
                 do {
@@ -131,7 +127,6 @@ public enum RepairOwed {
         }
     }
 
-    /// Use the same successful-operation evidence for domains outside the tool loop.
     @discardableResult
     public static func settle(_ dataRoot: URL, operation: String, evidence: Experience.Ref) -> Task<Void, Never> {
         ExperienceStore.record(dataRoot, "repair:" + operation) { store in

@@ -3,7 +3,6 @@ import PersistenceCore
 import DeskCore
 // Blueprint: | `MacActReceiptRendering.swift` | `MacActReceiptRendering` enum; `actedReadout`, `actedElementJSON` |
 
-/// Keep rendering separate from execution and verification so receipts cannot invent a verdict.
 enum MacActReceiptRendering {
     /// Resolve changed/added readouts back to the post-act percept so glance text retains compile-time enclosing-caption redaction. Diff text alone lacks that
     /// context.
@@ -25,7 +24,6 @@ enum MacActReceiptRendering {
         return nil
     }
 
-    /// Redacted before/after snapshot; label/value JSON retains each compile's enclosing-caption context.
     static func actedElementJSON(
         _ target: MacAXActTarget,
         redactingValue: Bool,
@@ -53,7 +51,6 @@ enum MacActReceiptRendering {
         return .object(object)
     }
 
-    /// Summarize bulk changes with role counts and focus context alongside the capped row lists.
     static func denseEffectSummaryJSON(
         diff: MacActClosedLoop.EffectDiff,
         after: MacLookPercept,
@@ -125,7 +122,6 @@ enum MacActReceiptRendering {
             "change_reasons": .array(diff.changeReasons.map { .string($0) }),
             // Exclude censuses under mismatched walk bounds and report that exclusion so caps cannot masquerade as changes.
             "diff_comparable": .bool(diff.diffComparable),
-            // Include changed read-only values, even when affordances are unchanged.
             "readouts_changed": .array(diff.readoutsChanged.prefix(MacActClosedLoop.maxDiffRows).map { $0.toJSON() }),
             "readouts_changed_total": .int(Int64(diff.readoutsChangedTotal)),
             "readouts_added_total": .int(Int64(diff.readoutsAddedTotal)),

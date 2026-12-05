@@ -9,7 +9,6 @@ import SenseCore
 import Darwin
 import AppKit
 // Blueprint: | `AgentRoomCache.swift` | Session-scoped room bindings with bounded lasting item names and current-draw verbs |
-// Expire bindings with their session and retain only the latest 512 lasting item bindings per room.
 
 /// Stable item numbers retain their targets; verbs come only from the current draw. Scope contextual verbs and window positions to their conversation.
 final class AgentRoomCache<Value: Sendable>: Sendable {
@@ -61,7 +60,6 @@ final class AgentRoomCache<Value: Sendable>: Sendable {
         }
     }
 
-    /// Withdraw verbs omitted by a room's redraw.
     func withdrawn(_ root: URL, _ name: String) -> Bool {
         rooms.withLock { rooms in
             prune(&rooms, Date())

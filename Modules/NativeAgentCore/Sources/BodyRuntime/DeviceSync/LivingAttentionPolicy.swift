@@ -1,8 +1,7 @@
 import MindCore
 
-// Blueprint: | `LivingAttentionPolicy.swift` | `LivingAttentionPolicy.organismNeedsAttention`; Desk owns needs-person attention. |
+// Blueprint: | `LivingAttentionPolicy.swift` | `LivingAttentionPolicy.organismNeedsAttention`; Desk owns attention for work that needs the user. |
 
-/// Body trouble is shared by both surfaces; Desk's WorkOverviewRead owns needs-person attention.
 public enum LivingAttentionPolicy {
     public static func organismNeedsAttention(_ organism: OrganismSnapshot) -> Bool {
         guard organism.enabled else { return false }

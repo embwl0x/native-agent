@@ -1,0 +1,314 @@
+import CryptoKit
+import Foundation
+import Darwin
+import Synchronization
+import NativeAgentShared
+// Blueprint: | `SwiftNativePersistenceCore+JSONL.swift` | Append, decode and read checked JSONL and transcript tails |
+
+extension SwiftNativePersistenceCore {
+    @concurrent public static func appendJSONL(_ record: JSONValue, to path: URL) async throws {
+        try appendRecords([record], to: path, durable: false)
+    }
+
+    /// Append a batch as one payload and fully flush it under the caller's flock.
+    @concurrent public static func appendJSONLDurable(_ records: [JSONValue], to path: URL) async throws {
+        try appendRecords(records, to: path, durable: true)
+    }
+
+    package struct AppendRevision {
+        let before: SnapshotTailOpLog.FileStamp
+        package let after: SnapshotTailOpLog.FileStamp
+
+        package func extended(_ stamp: SnapshotTailOpLog.FileStamp) -> Bool {
+            if stamp == before { return true }
+            if stamp == .absent, case .present(_, _, 0, _, _, _, _) = before { return true }
+            return false
+        }
+    }
+
+    @discardableResult
+    package static func appendRecords(_ records: [JSONValue], to path: URL, durable: Bool,
+                                      trackingRevision: Bool = false) throws -> AppendRevision? {
+        guard !records.isEmpty else { return nil }
+        let dir = path.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return try Self.appendBytes(Self.serializeJSONL(records), to: path, durable: durable,
+                                    privateFile: true, trackingRevision: trackingRevision)
+    }
+
+    package static func serializeJSONL(_ records: [JSONValue]) throws -> Data {
+        var payload = Data()
+        for record in records {
+            payload.append(try record.serializedData(pretty: false))
+            payload.append(0x0A)
+        }
+        return payload
+    }
+
+    @concurrent public static func readJSONL(_ path: URL) async throws -> [JSONValue] {
+        try readJSONL(path, at: nil, parse: nil).rows
+    }
+
+    package static func readJSONL(_ path: URL, at stamp: SnapshotTailOpLog.FileStamp?,
+                                  parse: ((Data) throws -> JSONValue)? = nil) throws -> (rows: [JSONValue], stamp: SnapshotTailOpLog.FileStamp?) {
+        let read = try readJSONLReporting(path, at: stamp, parse: parse)
+        guard read.report.malformedLineCount == 0, !read.report.trailingPartialLine else {
+            throw PersistenceCoreError.ioFailure("""
+                JSONL evidence is incomplete at \(path.path): \(read.report.malformedLineCount) malformed row(s), \
+                trailingPartial=\(read.report.trailingPartialLine). Repair the feed or use the reporting reader to retain its integrity receipt.
+                """)
+        }
+        return (read.rows, read.stamp)
+    }
+
+    package typealias JSONLRead = (rows: [JSONValue], report: JSONLReadReport, endsWithNewline: Bool)
+    private static let jsonlCache = Mutex<[(path: URL, stamp: SnapshotTailOpLog.FileStamp, read: JSONLRead)]>([])
+
+    package static func cachedJSONL(_ path: URL, at stamp: SnapshotTailOpLog.FileStamp?) -> JSONLRead? {
+        guard let stamp else { return nil }
+        return jsonlCache.withLock { entries in
+            guard let index = entries.firstIndex(where: { $0.path == path && $0.stamp == stamp }) else { return nil }
+            let hit = entries.remove(at: index)
+            entries.append(hit)
+            return hit.read
+        }
+    }
+
+    package static func cacheJSONL(_ read: JSONLRead, for path: URL, at stamp: SnapshotTailOpLog.FileStamp?) {
+        guard read.report.isClean, let stamp, stamp == SnapshotTailOpLog.fileStamp(path) else { return }
+        jsonlCache.withLock { entries in
+            entries.removeAll { $0.path == path }
+            entries.append((path, stamp, read))
+            if entries.count > 4 { entries.removeFirst() }
+        }
+    }
+
+    @concurrent public static func readJSONLReporting(_ path: URL) async throws -> (rows: [JSONValue], report: JSONLReadReport) {
+        let stamp = SnapshotTailOpLog.fileStamp(path)
+        if let hit = cachedJSONL(path, at: stamp) { return (hit.rows, hit.report) }
+        let read = try readJSONLReporting(path, at: nil, parse: nil)
+        cacheJSONL((read.rows, read.report, read.endsWithNewline), for: path, at: stamp)
+        return (read.rows, read.report)
+    }
+
+    private static func readJSONLReporting(_ path: URL, at stamp: SnapshotTailOpLog.FileStamp?,
+                                           parse: ((Data) throws -> JSONValue)?) throws
+        -> (rows: [JSONValue], report: JSONLReadReport, stamp: SnapshotTailOpLog.FileStamp?, endsWithNewline: Bool) {
+        let data: Data
+        do { data = try Data(contentsOf: path) }
+        catch CocoaError.fileReadNoSuchFile { data = Data() }
+        let read = Self.decodeJSONL(data, parse: parse) { value, _ in value }
+        if let stamp, stamp != SnapshotTailOpLog.fileStamp(path) {
+            throw PersistenceCoreError.ioFailure("Transcript changed while reading \(path.path)")
+        }
+        guard read.report.trailingPartialLine, FileLockScope.heldLockPaths.contains(path.path + ".lock") else {
+            return (read.rows, read.report, stamp, data.last == 0x0A)
+        }
+        let complete = Data(data[..<(data.lastIndex(of: 0x0A).map { data.index(after: $0) } ?? data.startIndex)])
+        let repaired = try Self.writeDataAtomicDurable(complete, to: path, trackingRevision: stamp != nil)
+        var report = read.report
+        report.trailingPartialLine = false
+        report.physicalLineCount -= 1
+        return (read.rows, report, repaired, complete.last == 0x0A)
+    }
+
+    /// Invalid UTF-8 is malformed; only the final unterminated parse failure is tolerated in shared physical framing.
+    public static func decodeJSONL<Row>(
+        _ data: Data, row: (JSONValue, Int) -> Row?
+    ) -> (rows: [Row], report: JSONLReadReport) {
+        decodeJSONL(data, parse: nil, row: row)
+    }
+
+    private static func decodeJSONL<Row>(
+        _ data: Data, parse: ((Data) throws -> JSONValue)?, row: (JSONValue, Int) -> Row?
+    ) -> (rows: [Row], report: JSONLReadReport) {
+        var lines = data.split(separator: 0x0A, omittingEmptySubsequences: false)
+        if lines.last?.isEmpty == true { lines.removeLast() }
+        let endsWithNewline = data.last == 0x0A
+        var rows: [Row] = []
+        rows.reserveCapacity(lines.count)
+        var malformed = 0
+        var trailingPartial = false
+        for (index, line) in lines.enumerated() {
+            do {
+                _ = try UTF8Span(validating: line.span)
+            } catch {
+                malformed += 1
+                continue
+            }
+            do {
+                let parsed = if let parse { try parse(line) } else { try JSONValue.parseUTF8(line.bytes) }
+                if let decoded = row(parsed, line.count + 1) { rows.append(decoded) }
+                else { malformed += 1 }
+            } catch CocoaError.fileReadCorruptFile {
+                malformed += 1
+            } catch {
+                if index == lines.count - 1 && !endsWithNewline {
+                    trailingPartial = true
+                } else {
+                    malformed += 1
+                }
+            }
+        }
+        return (rows, JSONLReadReport(
+            malformedLineCount: malformed,
+            trailingPartialLine: trailingPartial,
+            physicalLineCount: lines.count
+        ))
+    }
+
+    /// Append a record with durability confirmed before returning; advisory appends do not flush.
+    @concurrent public static func appendJSONLDurable(_ record: JSONValue, to path: URL) async throws {
+        try appendRecords([record], to: path, durable: true)
+    }
+
+    /// Preserve integrity evidence so bounded readers can distinguish empty from malformed input.
+    public struct JSONLTailReadReceipt: Sendable {
+        public let rows: [JSONValue]
+        public let physicalRowsScanned: Int
+        public let malformedJSONRowCount: Int
+        public let bytesRead: Int
+        public let truncatedToByteWindow: Bool
+
+        public init(
+            rows: [JSONValue],
+            physicalRowsScanned: Int,
+            malformedJSONRowCount: Int,
+            bytesRead: Int,
+            truncatedToByteWindow: Bool
+        ) {
+            self.rows = rows
+            self.physicalRowsScanned = physicalRowsScanned
+            self.malformedJSONRowCount = malformedJSONRowCount
+            self.bytesRead = bytesRead
+            self.truncatedToByteWindow = truncatedToByteWindow
+        }
+    }
+
+    public static func tailJSONL(_ path: URL, limit: Int, maxBytes: Int?) async throws -> [JSONValue] {
+        let receipt = try await tailJSONLReadReceipt(path, limit: limit, maxBytes: maxBytes)
+        guard receipt.malformedJSONRowCount == 0 else {
+            throw PersistenceCoreError.ioFailure("""
+                JSONL tail evidence is incomplete at \(path.path): \(receipt.malformedJSONRowCount) malformed row(s). Repair the feed or use the \
+                receipt reader to disclose the source gap.
+                """)
+        }
+        return receipt.rows
+    }
+
+    /// Keep the bounded tail's valid rows while disclosing skipped malformed input to read-only consumers.
+    @concurrent public static func tailJSONLReadReceipt(
+        _ path: URL,
+        limit: Int,
+        maxBytes: Int?
+    ) async throws -> JSONLTailReadReceipt {
+        let read = try Self.tailPhysicalLines(path, limit: limit, maxBytes: maxBytes) ?? ([], 0, false, false)
+        let tail = read.lines.dropFirst(read.leadingFragment ? 1 : 0)
+        var rows: [JSONValue] = []
+        rows.reserveCapacity(tail.count)
+        var malformedJSONRowCount = 0
+        for line in tail {
+            if String(data: line, encoding: .utf8) != nil, let row = try? JSONValue.parse(line) {
+                rows.append(row)
+            } else {
+                malformedJSONRowCount += 1
+            }
+        }
+        return JSONLTailReadReceipt(
+            rows: rows,
+            physicalRowsScanned: tail.count,
+            malformedJSONRowCount: malformedJSONRowCount,
+            bytesRead: read.bytesRead,
+            truncatedToByteWindow: read.truncatedToByteWindow
+        )
+    }
+
+    public static func tailPhysicalLines(
+        _ path: URL,
+        limit: Int,
+        maxBytes: Int?
+    ) throws -> (lines: [Data], bytesRead: Int, truncatedToByteWindow: Bool, leadingFragment: Bool)? {
+        guard limit > 0, maxBytes.map({ $0 > 0 }) ?? true else {
+            return ([], 0, false, false)
+        }
+        let handle: FileHandle
+        do { handle = try FileHandle(forReadingFrom: path) }
+        catch let error as CocoaError where error.isFileAbsent { return nil }
+        defer { try? handle.close() }
+        // Size and bytes must belong to the same inode if a writer rotates it.
+        let size = Int(try handle.seekToEnd())
+        if size == 0 {
+            return ([], 0, false, false)
+        }
+
+        let toRead: Int
+        let seekFromEnd: Bool
+        if let maxBytes, size > maxBytes {
+            toRead = maxBytes
+            seekFromEnd = true
+        } else {
+            toRead = size
+            seekFromEnd = false
+        }
+
+        let lowerBound = size - toRead
+        var offset = size
+        var chunks: [Data] = []
+        var delimitersNeeded = limit
+        var foundStart = false
+        // Read backward until the requested physical lines are complete. A nil byte ceiling permits a long row, not a whole-file read for every tail.
+        while offset > lowerBound {
+            try Task.checkCancellation()
+            let count = min(64 * 1024, offset - lowerBound)
+            offset -= count
+            var chunk = Data(count: count)
+            try unsafe chunk.withUnsafeMutableBytes { raw in
+                var filled = 0
+                while filled < count {
+                    let n = unsafe pread(handle.fileDescriptor, raw.baseAddress!.advanced(by: filled),
+                                  count - filled, off_t(offset + filled))
+                    if n < 0 && errno == EINTR { continue }
+                    guard n > 0 else {
+                        throw PersistenceCoreError.ioFailure("Cannot read tail at \(path.path): \(n == 0 ? "file shortened" : unsafe String(cString: strerror(errno)))")
+                    }
+                    filled += n
+                }
+            }
+            let skipFinalLF = chunks.isEmpty && chunk.last == 10
+            let start = unsafe chunk.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int? in
+                var end = raw.count - (skipFinalLF ? 1 : 0)
+                while end >= 16 {
+                    let begin = end - 16
+                    let block = unsafe raw.loadUnaligned(fromByteOffset: begin, as: SIMD16<UInt8>.self)
+                    let matches = block .== SIMD16<UInt8>(repeating: 10)
+                    let count = Int(SIMD16<UInt8>(repeating: 0).replacing(with: 1, where: matches).wrappedSum())
+                    if count >= delimitersNeeded { break }
+                    delimitersNeeded -= count
+                    end = begin
+                }
+                while end > 0 {
+                    end -= 1
+                    if unsafe raw[end] == 10 {
+                        delimitersNeeded -= 1
+                        if delimitersNeeded == 0 { return end + 1 }
+                    }
+                }
+                return nil
+            }
+            if let start {
+                chunks.append(chunk[start...])
+                foundStart = true
+                break
+            }
+            chunks.append(chunk)
+        }
+        var data = Data()
+        for chunk in chunks.reversed() { data.append(chunk) }
+        var parts = data.split(separator: 0x0A, omittingEmptySubsequences: false)
+        if parts.last?.isEmpty == true { parts.removeLast() }
+        // Consumers decide whether to discard a fragment that survived the row limit.
+        return (parts.map { Data($0) }, size - offset, seekFromEnd,
+                offset > 0 && !foundStart && !parts.isEmpty)
+    }
+
+}

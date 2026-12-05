@@ -10,7 +10,6 @@ import NativeAgentShared
 import os
 // Blueprint: | `NativeAgentEnginePorts.swift` | Mac app ports supplied at engine construction |
 
-/// Supply platform hosts once; dispatch and chat policy remain in the engine.
 public struct NativeAgentEnginePorts: Sendable {
     public let backgroundWork: any EngineBackgroundWorkHost
     public let connectorStatus: AppConnectorStatusPlatform

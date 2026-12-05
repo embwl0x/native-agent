@@ -1,9 +1,9 @@
+import CoreGraphics
 import SwiftUI
 import UIKit
 import NativeAgentShared
-// Blueprint: | `NativeAgentMobileTheme.swift` | `NativeAgentMobileTheme` enum |
+// Blueprint: | `NativeAgentMobileTheme.swift` | Phone appearance tokens and card presentation shared with the Share extension |
 
-/// Keep content quiet; reserve Liquid Glass for floating controls and navigation.
 enum NativeAgentMobileTheme {
     private static let plateTint = Color(uiColor: UIColor { traits in
         traits.userInterfaceStyle == .dark

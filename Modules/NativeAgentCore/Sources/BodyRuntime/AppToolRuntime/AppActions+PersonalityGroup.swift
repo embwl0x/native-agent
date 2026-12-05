@@ -18,7 +18,7 @@ extension AppActions {
         .fold("persona_append_section", "personality"),
         .fold("studio_journal", "personality"),
         .fold("studio_journal_amend", "personality"),
-        .fold("studio_recall", "personality", "Recall studio journal entries and creative work; use memory.recall for saved facts and agreements", read: true),
+        .fold("studio_recall", "personality", "Read what's already in the Studio creative notebook and journal", read: true),
         .fold("studio_consult", "personality"),
         .fold("studio_consult_read", "personality", read: true),
         .fold("studio_shelf_read", "personality", read: true),

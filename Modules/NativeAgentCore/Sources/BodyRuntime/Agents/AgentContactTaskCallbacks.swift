@@ -169,7 +169,6 @@ extension AgentContactTasks {
             lever: "Repair the named callback or retained task, then read this task to resume its owed update.")
     }
 
-    /// Owed terminal callbacks survive eviction and share the same persisted recovery set.
     func retainedTasksAwaitingRecovery() throws -> [AgentContactTask] {
         let tasks = try retainedTasks(requireComplete: true)
         guard let life = tasks.isEmpty ? nil : try DataRootLife.current(in: dataRoot) else { return [] }
@@ -243,9 +242,7 @@ extension AgentContactTasks {
             backlog += said
         }
         launchRecovered = true
-        // Admit new contact turns only after every backlog is restored.
         await TurnAdmission.shared.restorationComplete()
-        // Reread placeholders after backlog admission opens.
         for (id, record) in records where record.worker == nil && record.task.detail == Self.recovering {
             records.removeValue(forKey: id); order.removeAll { $0 == id }
         }

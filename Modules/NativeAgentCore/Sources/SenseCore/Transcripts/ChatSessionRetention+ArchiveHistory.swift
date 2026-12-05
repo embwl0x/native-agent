@@ -74,8 +74,10 @@ extension ChatSessionRetention {
             let files = try FileManager.default.contentsOfDirectory(
                 at: messages, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]
             ).filter { $0.pathExtension == "jsonl" && $0.lastPathComponent.hasPrefix(prefix) }
-            // One stat per file, never one per comparison.
-            let dated: [(url: URL, at: Date)] = files.map { ($0, transcriptModifiedDate($0) ?? .distantPast) }
+            // The listing already read each file's modification date: no second stat per file, never one per comparison.
+            let dated: [(url: URL, at: Date)] = files.map {
+                ($0, (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? transcriptModifiedDate($0) ?? .distantPast)
+            }
             hot = dated.sorted { $0.at == $1.at ? $0.url.lastPathComponent < $1.url.lastPathComponent : $0.at > $1.at }.map(\.url)
         } catch CocoaError.fileReadNoSuchFile { hot = [] }
         let coldDated: [(id: String, files: [URL], at: Date)] = archived.filter { $0.key.hasPrefix(prefix) }

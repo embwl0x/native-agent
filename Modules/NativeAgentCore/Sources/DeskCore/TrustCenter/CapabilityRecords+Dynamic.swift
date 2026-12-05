@@ -4,7 +4,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `CapabilityRecords+Dynamic.swift` | Owner-derived capability rows preserve missing evidence. |
 
-// MARK: - Helpers (file-local)
 
 private func capabilityStatus(_ row: JSONRow) throws -> JSONValue {
     guard let status = try row.optionalString("status") else { return .null }
@@ -14,15 +13,12 @@ private func capabilityStatus(_ row: JSONRow) throws -> JSONValue {
     return .string(status)
 }
 
-// MARK: - Risky tool permissions
 public let riskyToolPermissions: Set<String> = [
     "network_localhost", "network_public", "network",
     "shell", "computer_files", "arbitrary_file_write",
 ]
 
-// MARK: - Prompt-safe capability text
 
-/// Normalize NUL/whitespace and neutralize prompt markers in metadata.
 public func promptSafeCapabilityText(_ raw: String?, limit: Int = 500) -> String {
     let source = (raw ?? "").replacingOccurrences(of: "\u{0000}", with: " ")
     let tokens = source.unicodeScalars.split(
@@ -55,7 +51,6 @@ public func promptSafeCapabilityText(_ raw: String?, limit: Int = 500) -> String
 }
 
 
-// MARK: - Authored abilities
 
 public func listTools(
     dataRoot: URL
@@ -78,7 +73,6 @@ private func capabilityTrustMetadata(_ source: [String: JSONValue]) -> [String: 
     source.filter { ["provenance", "signature"].contains($0.key) }
 }
 
-// MARK: - Capability aggregation
 
 public func capabilityRecordsFull(
     dataRoot: URL,
@@ -157,7 +151,6 @@ public func capabilityRecordsFull(
         rec["autoload"] = .bool(false)
         rec["useCount"] = .null
         rec["lastUsedAt"] = .null
-        // Static actions have no update timestamp.
         rec["updatedAt"] = .null
         records.append(rec)
     }

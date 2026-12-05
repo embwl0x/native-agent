@@ -23,11 +23,11 @@ final class AppModel {
     var tableFocus: (id: UUID, elements: [String]?, version: String)?
     var pendingMemoryFaceTarget: FaceDestination?
     var pendingPaletteDestination: PaletteSavedDestination?
+    var pendingPageItem: FaceDestination?
     var pendingActivitySectionRaw: String?
     var diagnosticsRunID: String?
     var chatRestoreIssue: String?
     private let editDrafts = FaceEditDrafts()
-    /// Each page's ask bar, beside its draft: the words in flight, the last accepted send, or why the last one was refused.
     var askBar: [String: AskBarRecord] = [:]
     let pageSessions = FacePageSessions()
     let inspectorStore = TurnInspectorStore()

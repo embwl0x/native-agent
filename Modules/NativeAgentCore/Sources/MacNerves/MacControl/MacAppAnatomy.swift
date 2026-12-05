@@ -8,8 +8,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-
-// Blueprint: | `MacAppAnatomy.swift` | Spotlight app selection and no-launch, bounded reads of bundle and extension metadata |
+// Blueprint: | `MacAppAnatomy.swift` | Select an installed app and inspect its checked bundle metadata without launching |
 
 public struct MacAppAnatomy: Sendable {
     public enum Section: String, CaseIterable, Sendable {
@@ -20,7 +19,7 @@ public struct MacAppAnatomy: Sendable {
     }
 
     private let scrub: (@Sendable (String) -> String)?
-    private static let fileLimit = 2 * 1024 * 1024
+    static let fileLimit = 2 * 1024 * 1024
 
     @concurrent public static func read(_ query: String, sections: Set<Section> = Set(Section.allCases),
                                         includeSdefXML: Bool = false, scrub: (@Sendable (String) -> String)? = nil) async throws -> JSONValue {
@@ -149,7 +148,7 @@ public struct MacAppAnatomy: Sendable {
         return .object(fields)
     }
 
-    private struct BundleRevision: Equatable {
+    struct BundleRevision: Equatable {
         let device: dev_t
         let generation: PhysiologySelfWriteRegistry.FileGeneration
 
@@ -167,7 +166,7 @@ public struct MacAppAnatomy: Sendable {
         }
     }
 
-    private func propertyList(_ handle: FileHandle) throws -> [String: Any]? {
+    func propertyList(_ handle: FileHandle) throws -> [String: Any]? {
         let limit = Self.fileLimit
         let data = try handle.read(upToCount: limit + 1) ?? Data()
         guard data.count <= limit else { return nil }
@@ -191,15 +190,15 @@ public struct MacAppAnatomy: Sendable {
                  "truncated": .bool(truncated || candidates.count > 16)])
     }
 
-    private func unavailable(_ reason: String) -> JSONValue {
+    func unavailable(_ reason: String) -> JSONValue {
         .object(["status": .string("unavailable"), "reason": .string(reason)])
     }
 
-    private func absent(_ reason: String) -> JSONValue {
+    func absent(_ reason: String) -> JSONValue {
         .object(["status": .string("absent"), "reason": .string(reason)])
     }
 
-    private func sanitized(_ raw: String, xml: Bool = false) -> String {
+    func sanitized(_ raw: String, xml: Bool = false) -> String {
         let screened = scrub?(raw) ?? raw
         let clean = String(String.UnicodeScalarView(screened.unicodeScalars.compactMap { scalar in
             let value = scalar.value
@@ -211,14 +210,14 @@ public struct MacAppAnatomy: Sendable {
         return NativeAppSecretRedactor.redactText(scrub?(clean) ?? clean)
     }
 
-    private func clipped(_ value: String, limit: Int) -> String {
+    func clipped(_ value: String, limit: Int) -> String {
         let bytes = value.utf8
         var end = bytes.prefix(limit).endIndex
         while end != bytes.endIndex && bytes[end] & 0xC0 == 0x80 { bytes.formIndex(before: &end) }
         return String(decoding: bytes[..<end], as: UTF8.self)
     }
 
-    private func text(_ raw: String, limit: Int = 128) -> JSONValue {
+    func text(_ raw: String, limit: Int = 128) -> JSONValue {
         .string(clipped(sanitized(raw), limit: limit))
     }
 
@@ -311,179 +310,6 @@ public struct MacAppAnatomy: Sendable {
         return .object(result)
     }
 
-    private func scripting(_ info: [String: Any], root: URL, includeXML: Bool) throws -> JSONValue {
-        let appleScript = (info["NSAppleScriptEnabled"] as? Bool) == true
-        guard let declared = info["OSAScriptingDefinition"] else {
-            return appleScript ? unavailable("dynamic_sdef_requires_launch") : absent("no_scripting_dictionary_declared")
-        }
-        guard let name = declared as? String, isResourceName(name) else {
-            return unavailable("invalid_OSAScriptingDefinition")
-        }
-        let fileName = name.lowercased().hasSuffix(".sdef") ? name : name + ".sdef"
-        let path = "Contents/Resources/" + fileName
-        guard let url = resource(path, under: root) else { return unavailable("invalid_dictionary_resource") }
-        let data: Data
-        do {
-            let handle = try FileSystemActions.openRegularReadHandle(url)
-            defer { try? handle.close() }
-            data = try handle.read(upToCount: Self.fileLimit + 1) ?? Data()
-        } catch let error as FileSystemActions.FileReadFailure where error.code == "file_not_found" {
-            return unavailable(appleScript ? "dynamic_sdef_requires_launch" : "declared_dictionary_missing")
-        } catch let error as FileSystemActions.FileReadFailure
-            where error.code == "path_not_allowed" || error.code == "unsupported_file_type" {
-            return unavailable("invalid_dictionary_resource")
-        } catch {
-            return unavailable("dictionary_unreadable")
-        }
-        guard data.count <= Self.fileLimit else { return unavailable("sdef_exceeds_limit") }
-        let reader = ScriptingSummary(anatomy: self)
-        let parser = XMLParser(data: data)
-        parser.delegate = reader
-        parser.shouldProcessNamespaces = true
-        parser.shouldResolveExternalEntities = false
-        parser.externalEntityResolvingPolicy = .never
-        let parsed = parser.parse()
-        try Task.checkCancellation()
-        guard parsed, reader.dictionary else { return unavailable("sdef_parse_failed") }
-        var result: [String: JSONValue] = [
-            "status": .string(reader.includesExternalSuites ? (reader.suites.isEmpty ? "unavailable" : "partial") : "available"),
-            "apple_script_enabled": .bool(appleScript),
-            "sdef_path": text(path, limit: 1024), "suites": .array(reader.suites),
-            "truncated": .bool(reader.truncated),
-        ]
-        if reader.includesExternalSuites { result["reason"] = .string("sdef_external_includes_not_read") }
-        if reader.truncated { result["truncation_reason"] = .string("sdef_summary_limit") }
-        if includeXML {
-            if let xml = String(data: data, encoding: .utf8) {
-                let clean = sanitized(xml, xml: true)
-                let maximum = 48 * 1024
-                let baseline = try JSONValue.object(result).serializedData(pretty: false).count
-                let room = maximum - baseline - 96
-                var lower = 0
-                var upper = min(clean.utf8.count, 32_768)
-                while lower < upper {
-                    let candidate = (lower + upper + 1) / 2
-                    let size = try JSONValue.string(clipped(clean, limit: candidate)).serializedData(pretty: false).count
-                    if size <= room { lower = candidate } else { upper = candidate - 1 }
-                }
-                let kept = clipped(clean, limit: lower)
-                let truncated = kept.utf8.count < clean.utf8.count
-                result["sdef_xml"] = .string(kept)
-                result["sdef_xml_truncated"] = .bool(truncated)
-                if truncated {
-                    result["truncated"] = .bool(true)
-                    if !reader.truncated { result["truncation_reason"] = .string("sdef_xml_limit") }
-                }
-            } else {
-                result["sdef_xml_reason"] = .string("sdef_xml_not_utf8")
-            }
-        }
-        return .object(result)
-    }
-
-    private final class ScriptingSummary: NSObject, XMLParserDelegate {
-        private struct Element {
-            let name: String
-            let key: String
-            let depth: Int
-            var fields: [String: JSONValue]
-        }
-
-        let anatomy: MacAppAnatomy
-        var dictionary = false
-        var includesExternalSuites = false
-        var suites: [JSONValue] = []
-        var truncated = false
-        private var depth = 0
-        private var elements: [Element] = []
-        private var counts: [String: Int] = [:]
-        private var remainingBytes = 44 * 1024
-
-        init(anatomy: MacAppAnatomy) { self.anatomy = anatomy }
-
-        func parser(_ parser: XMLParser, foundInternalEntityDeclarationWithName name: String, value: String?) {
-            parser.abortParsing()
-        }
-
-        func parser(_ parser: XMLParser, foundExternalEntityDeclarationWithName name: String, publicID: String?, systemID: String?) {
-            parser.abortParsing()
-        }
-
-        func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName: String?,
-                    attributes attributeDict: [String: String]) {
-            if Task.isCancelled { parser.abortParsing(); return }
-            depth += 1
-            let unqualified = namespaceURI?.isEmpty != false
-            if depth == 1 { dictionary = unqualified && elementName == "dictionary" }
-            if dictionary, elementName == "include",
-               namespaceURI == "http://www.w3.org/2001/XInclude" || namespaceURI == "http://www.w3.org/2003/XInclude" {
-                includesExternalSuites = true
-            }
-            guard dictionary, unqualified, depth == (elements.last?.depth ?? 1) + 1 else { return }
-
-            let parent = elements.last?.name ?? "dictionary"
-            let key: String
-            let limit: Int
-            let global: Bool
-            switch (parent, elementName) {
-            case ("dictionary", "suite"): (key, limit, global) = ("suites", 32, true)
-            case ("suite", "command"): (key, limit, global) = ("commands", 256, true)
-            case ("suite", "class"), ("suite", "class-extension"): (key, limit, global) = ("classes", 256, true)
-            case ("class", "property"), ("class-extension", "property"): (key, limit, global) = ("properties", 32, false)
-            case ("class", "element"), ("class-extension", "element"): (key, limit, global) = ("elements", 32, false)
-            case ("command", "parameter"): (key, limit, global) = ("parameters", 32, false)
-            case ("command", "direct-parameter"): (key, limit, global) = ("direct_parameter", 1, false)
-            case ("direct-parameter", "type"), ("parameter", "type"), ("property", "type"):
-                guard attributeDict["type"] != nil else { return }
-                (key, limit, global) = ("types", 16, false)
-            default: return
-            }
-            let peers = elements.last?.fields[key]
-            let count = global ? counts[key, default: 0] : (peers?.arrayValue?.count ?? (peers == nil ? 0 : 1))
-            guard count < limit, remainingBytes > 96 else { truncated = true; return }
-
-            var fields: [String: JSONValue] = [:]
-            for name in ["name", "code", "description", "plural", "extends", "type", "access"] {
-                guard let raw = attributeDict[name] else { continue }
-                let limit = name == "description" ? 160 : 128
-                let value = anatomy.sanitized(raw)
-                if value.utf8.count > limit { truncated = true }
-                fields[name] = .string(anatomy.clipped(value, limit: limit))
-            }
-            if elementName == "parameter" { fields["optional"] = .bool(attributeDict["optional"] == "yes") }
-            if key == "types", attributeDict["list"] == "yes" { fields["list"] = .bool(true) }
-            guard let bytes = (try? JSONValue.object(fields).serializedData(pretty: false))?.count,
-                  bytes + 96 <= remainingBytes else { truncated = true; return }
-            remainingBytes -= bytes + 96
-            if global { counts[key, default: 0] += 1 }
-            elements.append(Element(name: elementName, key: key, depth: depth, fields: fields))
-        }
-
-        func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName: String?) {
-            defer { depth -= 1 }
-            guard let element = elements.last, element.depth == depth else { return }
-            elements.removeLast()
-            guard let parent = elements.indices.last else {
-                suites.append(.object(element.fields))
-                return
-            }
-            var fields = element.fields
-            if let types = fields.removeValue(forKey: "types")?.arrayValue {
-                fields["type"] = types.count == 1 ? types.first : .array(types)
-            }
-            if element.key == "direct_parameter" {
-                elements[parent].fields[element.key] = fields["type"]
-                return
-            }
-            let scalarType = element.key == "elements" || (element.key == "types" && fields["list"] == nil)
-            let row = scalarType ? fields["type"] : .object(fields)
-            guard let row else { return }
-            var rows = elements[parent].fields[element.key]?.arrayValue ?? []
-            rows.append(row)
-            elements[parent].fields[element.key] = .array(rows)
-        }
-    }
-
     private func permissions(pids: [pid_t]) async throws -> JSONValue {
         try Task.checkCancellation()
         let code: OSStatus?
@@ -550,18 +376,18 @@ public struct MacAppAnatomy: Sendable {
         ])
     }
 
-    private func isResourceName(_ name: String) -> Bool {
+    func isResourceName(_ name: String) -> Bool {
         !name.isEmpty && name != "." && name != ".." && !name.utf8.contains(UInt8(ascii: "/")) && !name.utf8.contains(0)
     }
 
-    private func resource(_ path: String, under root: URL) -> URL? {
+    func resource(_ path: String, under root: URL) -> URL? {
         let url = root.appendingPathComponent(path).standardizedFileURL
         guard NativeAgentWorkspaceRoot.relativePath(url.path, under: root.path)?.isEmpty == false,
               MacControlSensitivePathFence.reason(forPath: url.path) == nil else { return nil }
         return url
     }
 
-    private func resourceNames(at url: URL, suffix: String) throws -> (names: [String], truncated: Bool) {
+    func resourceNames(at url: URL, suffix: String) throws -> (names: [String], truncated: Bool) {
         let descriptor = try VerifiedPath.open(url, flags: O_RDONLY | O_DIRECTORY)
         guard let directory = unsafe fdopendir(descriptor) else {
             let code = errno
@@ -588,310 +414,5 @@ public struct MacAppAnatomy: Sendable {
             names.append(name)
         }
         return (names.sorted(), true)
-    }
-
-    private struct IntentMetadata: Decodable {
-        struct ValueType: Decodable {
-            let name: String
-
-            private enum Key: String, CodingKey {
-                case entity, linkEnumeration, primitive, intents, searchCriteria, array
-                case wrapper, typeName, identifier, typeIdentifier, memberValueType
-            }
-
-            init(from decoder: any Decoder) throws {
-                let scalar = try decoder.singleValueContainer()
-                if let name = try? scalar.decode(String.self) {
-                    self.name = name
-                    return
-                }
-                let tags = try decoder.container(keyedBy: Key.self)
-                guard tags.allKeys.count == 1, let tag = tags.allKeys.first, decoder.codingPath.count < 32 else {
-                    throw DecodingError.dataCorruptedError(in: scalar, debugDescription: "Unrecognized intent value type.")
-                }
-                let body = try tags.nestedContainer(keyedBy: Key.self, forKey: tag)
-                    .nestedContainer(keyedBy: Key.self, forKey: .wrapper)
-                switch tag {
-                case .entity: name = try body.decode(String.self, forKey: .typeName)
-                case .linkEnumeration: name = try body.decode(String.self, forKey: .identifier)
-                case .primitive, .intents, .searchCriteria:
-                    name = "\(tag.rawValue):\(try body.decode(Int.self, forKey: .typeIdentifier))"
-                case .array:
-                    name = "[\(try body.decode(Self.self, forKey: .memberValueType).name)]"
-                default:
-                    throw DecodingError.dataCorruptedError(in: scalar, debugDescription: "Unrecognized intent value type.")
-                }
-            }
-        }
-
-        struct Title: Decodable {
-            let key: String
-            let table: String?
-        }
-        struct Action: Decodable {
-            struct Parameter: Decodable {
-                let name: String
-                let type: String?
-                let optional: Bool?
-                let unrecognizedType: Bool
-
-                private enum CodingKeys: String, CodingKey { case name, type, valueType, optional, isOptional }
-
-                init(from decoder: any Decoder) throws {
-                    let fields = try decoder.container(keyedBy: CodingKeys.self)
-                    name = try fields.decode(String.self, forKey: .name)
-                    optional = try fields.decodeIfPresent(Bool.self, forKey: .isOptional)
-                        ?? fields.decodeIfPresent(Bool.self, forKey: .optional)
-                    let value = Result {
-                        try fields.decodeIfPresent(ValueType.self, forKey: .valueType)
-                            ?? fields.decodeIfPresent(ValueType.self, forKey: .type)
-                    }
-                    type = (try? value.get())?.name
-                    if case .failure = value { unrecognizedType = true } else { unrecognizedType = false }
-                }
-            }
-            let identifier: String
-            let title: Title?
-            let isDiscoverable: Bool?
-            let parameters: [Parameter]?
-            let outputType: String?
-            let unrecognizedOutputType: Bool
-            let unrecognizedDetails: Bool
-
-            private enum CodingKeys: String, CodingKey { case identifier, title, isDiscoverable, parameters, outputType }
-
-            init(from decoder: any Decoder) throws {
-                let fields = try decoder.container(keyedBy: CodingKeys.self)
-                identifier = try fields.decode(String.self, forKey: .identifier)
-                title = try fields.decodeIfPresent(Title.self, forKey: .title)
-                isDiscoverable = try fields.decodeIfPresent(Bool.self, forKey: .isDiscoverable)
-                let parameters = Result { try fields.decodeIfPresent([Parameter].self, forKey: .parameters) }
-                let output = Result { try fields.decodeIfPresent(ValueType.self, forKey: .outputType) }
-                self.parameters = try? parameters.get()
-                outputType = (try? output.get())?.name
-                if case .failure = output { unrecognizedOutputType = true } else { unrecognizedOutputType = false }
-                switch (parameters, output) {
-                case (.success, .success): unrecognizedDetails = false
-                default: unrecognizedDetails = true
-                }
-            }
-        }
-        struct Shortcut: Decodable {
-            let actionIdentifier: String
-            let shortTitle: Title?
-        }
-        let actions: [Action]
-        let autoShortcuts: [Shortcut]?
-
-        private enum CodingKeys: String, CodingKey { case actions, autoShortcuts }
-
-        init(from decoder: any Decoder) throws {
-            let values = try decoder.container(keyedBy: CodingKeys.self)
-            let records = try values.superDecoder(forKey: .actions)
-            if (try? records.unkeyedContainer()) != nil {
-                actions = try values.decode([Action].self, forKey: .actions)
-            } else {
-                actions = try values.decode([String: Action].self, forKey: .actions)
-                    .sorted(by: { $0.key < $1.key }).map(\.value)
-            }
-            autoShortcuts = try values.decodeIfPresent([Shortcut].self, forKey: .autoShortcuts)
-        }
-    }
-
-    private func stringsTable(_ name: String, bundle: URL) throws -> [String: String] {
-        guard isResourceName(name), let compact = resource("Contents/Resources/" + name + ".loctable", under: bundle) else {
-            return [:]
-        }
-        do {
-            let handle = try FileSystemActions.openRegularReadHandle(compact)
-            defer { try? handle.close() }
-            guard let plist = try propertyList(handle) else { return [:] }
-            let localized = plist.compactMapValues { $0 as? [String: String] }
-            let preferred = Bundle.preferredLocalizations(from: localized.keys.sorted())
-            return preferred.reversed().reduce(into: [:]) { strings, locale in
-                strings.merge(localized[locale] ?? [:]) { _, preferred in preferred }
-            }
-        } catch let error as FileSystemActions.FileReadFailure where error.code == "file_not_found" {
-            guard let located = Bundle.url(forResource: name, withExtension: "strings", subdirectory: nil, in: bundle),
-                  let path = NativeAgentWorkspaceRoot.relativePath(located.standardizedFileURL.path, under: bundle.path),
-                  let url = resource(path, under: bundle) else { return [:] }
-            let handle = try FileSystemActions.openRegularReadHandle(url)
-            defer { try? handle.close() }
-            return try propertyList(handle) as? [String: String] ?? [:]
-        }
-    }
-
-    private func appIntents(root: URL) throws -> JSONValue {
-        let metadataPath = "Contents/Resources/Metadata.appintents/extract.actionsdata"
-        let limit = Self.fileLimit
-        var sources: [JSONValue] = []
-        var actionRows: [JSONValue] = []
-        var shortcutRows: [JSONValue] = []
-        var found = false
-        var firstFailure: String?
-        var truncated = false
-        var remainingBytes = 23 * 1024
-        var siblingCapacity = 16
-        var seenInodes: [dev_t: Set<UInt64>] = [:]
-        func fits(_ row: JSONValue) -> Bool {
-            guard let size = (try? row.serialize(pretty: false))?.utf8.count, size + 1 <= remainingBytes else {
-                truncated = true
-                return false
-            }
-            remainingBytes -= size + 1
-            return true
-        }
-        func recordFailure(_ reason: String, at path: String) {
-            if firstFailure == nil { firstFailure = reason }
-            let row: JSONValue = .object(["path": text(path, limit: 512), "status": .string("unavailable"), "reason": .string(reason)])
-            if fits(row) { sources.append(row) }
-        }
-        func probe(bundle: URL, path: String) throws {
-            try Task.checkCancellation()
-            guard let url = resource(path, under: root) else { return recordFailure("invalid_metadata_resource", at: path) }
-            let data: Data
-            do {
-                let handle = try FileSystemActions.openRegularReadHandle(url)
-                defer { try? handle.close() }
-                guard let revision = BundleRevision(handle.fileDescriptor) else {
-                    return recordFailure("metadata_unreadable", at: path)
-                }
-                guard seenInodes[revision.device, default: []].insert(revision.generation.inode).inserted else { return }
-                data = try handle.read(upToCount: limit + 1) ?? Data()
-            } catch let error as FileSystemActions.FileReadFailure where error.code == "file_not_found" {
-                return
-            } catch let error as FileSystemActions.FileReadFailure
-                where error.code == "path_not_allowed" || error.code == "unsupported_file_type" {
-                return recordFailure("invalid_metadata_resource", at: path)
-            } catch {
-                return recordFailure("metadata_unreadable", at: path)
-            }
-            guard data.count <= limit else { return recordFailure("metadata_exceeds_size_limit", at: path) }
-            let metadata: IntentMetadata
-            do {
-                metadata = try JSONDecoder().decode(IntentMetadata.self, from: data)
-            } catch DecodingError.dataCorrupted(_) {
-                return recordFailure("corrupt_json", at: path)
-            } catch {
-                return recordFailure("unrecognized_schema", at: path)
-            }
-            found = true
-            let source = text(path, limit: 512)
-            let row: JSONValue = .object(["path": source, "status": .string("available")])
-            guard fits(row) else { return }
-            sources.append(row)
-
-            let shortcuts = metadata.autoShortcuts ?? []
-            let shortcutCapacity = 32 - shortcutRows.count
-            let actionCapacity = 128 - actionRows.count
-            truncated = truncated || shortcuts.count > shortcutCapacity || metadata.actions.count > actionCapacity
-            let admittedShortcuts = shortcuts.prefix(shortcutCapacity)
-            let admittedActions = metadata.actions.prefix(actionCapacity)
-            let titles = admittedShortcuts.compactMap(\.shortTitle) + admittedActions.compactMap(\.title)
-            var tables: [String: [String: JSONValue]] = [:]
-            func writeTitle(_ title: IntentMetadata.Title?, field: String, into row: inout [String: JSONValue]) {
-                row[field] = .null
-                guard let title else { return }
-                if let table = title.table {
-                    if tables[table] == nil {
-                        let keys = Set(titles.lazy.filter { $0.table == table }.map(\.key))
-                        let strings = (try? stringsTable(table, bundle: bundle)) ?? [:]
-                        tables[table] = strings.filter { keys.contains($0.key) && !$0.value.isEmpty }.mapValues { text($0) }
-                    }
-                    if let value = tables[table]?[title.key] {
-                        row[field] = value
-                        return
-                    }
-                }
-                row[field + "_key"] = text(title.key)
-            }
-            for shortcut in admittedShortcuts {
-                try Task.checkCancellation()
-                var row = ["source": source, "action_identifier": text(shortcut.actionIdentifier)]
-                writeTitle(shortcut.shortTitle, field: "short_title", into: &row)
-                guard fits(.object(row)) else { break }
-                shortcutRows.append(.object(row))
-            }
-            for action in admittedActions {
-                try Task.checkCancellation()
-                var row = ["source": source, "identifier": text(action.identifier),
-                           "discoverable": action.isDiscoverable.map(JSONValue.bool) ?? .null]
-                writeTitle(action.title, field: "title", into: &row)
-                if let parameters = action.parameters {
-                    let clipped = parameters.count > 16
-                    truncated = truncated || clipped
-                    row["parameters_truncated"] = .bool(clipped)
-                    row["parameters"] = .array(parameters.prefix(16).map { parameter in
-                        var fields = ["name": text(parameter.name), "type": parameter.type.map { text($0) } ?? .null,
-                                      "optional": parameter.optional.map(JSONValue.bool) ?? .null]
-                        if parameter.unrecognizedType { fields["type_reason"] = .string("unrecognized_type") }
-                        return .object(fields)
-                    })
-                }
-                if let outputType = action.outputType { row["output_type"] = text(outputType) }
-                if action.unrecognizedOutputType { row["output_type_reason"] = .string("unrecognized_type") }
-                if action.unrecognizedDetails { row["details_reason"] = .string("unrecognized_action_details") }
-                guard fits(.object(row)) else { break }
-                actionRows.append(.object(row))
-            }
-        }
-        func listing(_ path: String, suffix: String, kind: String) throws -> [String] {
-            guard let url = resource(path, under: root) else {
-                recordFailure("invalid_\(kind)_directory", at: path)
-                return []
-            }
-            do {
-                let listing = try resourceNames(at: url, suffix: suffix)
-                if listing.truncated {
-                    truncated = true
-                    recordFailure("\(kind)_scan_limit", at: path)
-                }
-                return listing.names
-            } catch VerifiedPath.Failure.notFound {
-                return []
-            } catch VerifiedPath.Failure.symlinkComponent(_) {
-                recordFailure("invalid_\(kind)_directory", at: path)
-                return []
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                recordFailure("\(kind)_directory_unreadable", at: path)
-                return []
-            }
-        }
-        func probeBundle(_ bundle: URL, prefix: String) throws {
-            try probe(bundle: bundle, path: prefix + metadataPath)
-            let resources = prefix + "Contents/Resources"
-            let siblings = try listing(resources, suffix: ".appintents", kind: "metadata")
-                .filter { $0 != "Metadata.appintents" }
-            if siblings.count > siblingCapacity {
-                truncated = true
-                recordFailure("metadata_scan_limit", at: resources)
-            }
-            for name in siblings.prefix(siblingCapacity) {
-                siblingCapacity -= 1
-                try probe(bundle: bundle, path: resources + "/" + name + "/extract.actionsdata")
-            }
-        }
-        try probeBundle(root, prefix: "")
-        for path in ["Contents/PlugIns", "Contents/Extensions"] {
-            for name in try listing(path, suffix: ".appex", kind: "extension") {
-                let bundlePath = path + "/" + name
-                guard let bundle = resource(bundlePath, under: root) else {
-                    recordFailure("invalid_extension_directory", at: bundlePath)
-                    continue
-                }
-                try probeBundle(bundle, prefix: bundlePath + "/")
-            }
-        }
-        var result: [String: JSONValue] = [
-            "status": .string(found ? (firstFailure == nil ? "available" : "partial") : (firstFailure == nil ? "absent" : "unavailable")),
-            "informational_only": .bool(true), "sources": .array(sources),
-            "actions": .array(actionRows), "app_shortcuts": .array(shortcutRows), "truncated": .bool(truncated),
-            "execution_note": .string("App Intents metadata is informational only. host.app.intent is disabled."),
-        ]
-        if let firstFailure { result["reason"] = .string(firstFailure) }
-        else if !found { result["reason"] = .string("metadata_file_absent") }
-        return .object(result)
     }
 }

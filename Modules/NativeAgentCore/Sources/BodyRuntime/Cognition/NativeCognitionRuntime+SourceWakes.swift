@@ -7,7 +7,6 @@ import PersistenceCore
 import DeskCore
 // Blueprint: | `NativeCognitionRuntime+SourceWakes.swift` | Source observations and checked care-movement consumption |
 
-/// Use source invalidations and actual time boundaries on the existing residual deadline; quiet sources need no interval polling.
 struct CognitiveSourceWakes: Sendable {
     var canonObservation: Task<Void, Never>?
     var horizonObservation: Task<Void, Never>?
@@ -16,7 +15,6 @@ struct CognitiveSourceWakes: Sendable {
     /// Serializes opportunity admission across the presence source's suspensions.
     var hourReading: ScopedWaiter?
     var careObservation: Task<Void, Never>?
-    /// The care movements already read (their `once` keys), so each is posted once per reading.
     var careMoments: Set<String> = []
     var canonReady = false
     var canonInputs: [URL: SnapshotTailOpLog.FileStamp]?
@@ -63,6 +61,7 @@ extension NativeCognitionRuntime {
                 stamps[path] = stamp
             }
         } catch { _ = bodySourceFailure(error, source: "canon source arming", dataRoot: root); return nil }
+        bodySourceRead("canon source arming", dataRoot: root)
         return stamps
     }
 
@@ -108,7 +107,6 @@ extension NativeCognitionRuntime {
         let horizonEvents: @Sendable () -> AsyncStream<Void> = {
             EventDeadlinePhysiology.storeAndFileEvents(paths: memory + desk + [AgentJobStore(dataRoot: root).fileURL, approvals])
         }
-        // Mark readiness only after registration; rearm before reads so new children also receive watches.
         let clock = EventDeadlinePhysiology.storeAndFileEvents(paths: [preferences], notifications: [
             .NSCalendarDayChanged, .NSSystemTimeZoneDidChange, .NSSystemClockDidChange
         ])
@@ -136,7 +134,6 @@ extension NativeCognitionRuntime {
                 }
             }
         }
-        // The address book names who each care is held with.
         let people = EventDeadlinePhysiology.storeAndFileEvents(paths: [root.appendingPathComponent("agents/peers.json")])
         sourceWakes.peopleObservation = Task { [weak self] in
             await self?.substrate.refreshCarePeople()

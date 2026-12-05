@@ -39,7 +39,7 @@ extension LocalPIMConnectorActions {
         do { flags = try remindersQueryFlags(input: input) }
         catch { return error.result }
         let start = parseInputDate(input["due_start"])
-        let end = parseInputDate(input["due_end"])
+        let end = parseInputDate(input["due_end"], periodEnd: true)
         let split = parseInputDate(input["split_due_at"])
         let undatedOnly = flags.undatedOnly
         let sort = input["sort"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "due"
@@ -85,7 +85,7 @@ extension LocalPIMConnectorActions {
                 if let listName, !listName.isEmpty, !reminder.calendar.title.localizedCaseInsensitiveContains(listName) { return false }
                 if !query.isEmpty && !(reminder.title ?? "").localizedCaseInsensitiveContains(query)
                     && !(reminder.notes ?? "").localizedCaseInsensitiveContains(query) { return false }
-                let due = reminder.dueDateComponents?.date
+                let due = reminderDueDate(reminder)
                 if undatedOnly { return due == nil }
                 if start != nil || end != nil {
                     guard let due else { return false }
@@ -99,8 +99,8 @@ extension LocalPIMConnectorActions {
                     let right = $1.lastModifiedDate ?? $1.creationDate ?? .distantPast
                     return left == right ? $0.calendarItemIdentifier < $1.calendarItemIdentifier : left > right
                 }
-                let left = $0.dueDateComponents?.date ?? .distantFuture
-                let right = $1.dueDateComponents?.date ?? .distantFuture
+                let left = reminderDueDate($0) ?? .distantFuture
+                let right = reminderDueDate($1) ?? .distantFuture
                 return left == right ? $0.calendarItemIdentifier < $1.calendarItemIdentifier : left < right
             }
             let matching = includeCompleted ? matchingAny : matchingAny.filter { !$0.isCompleted }
@@ -128,11 +128,11 @@ extension LocalPIMConnectorActions {
             if let split {
                 // Slice both pages from this fetch so a concurrent change cannot shift their offsets.
                 result["before"] = .object(page(matching.filter {
-                    guard let due = $0.dueDateComponents?.date else { return false }
+                    guard let due = reminderDueDate($0) else { return false }
                     return due < split
                 }))
                 result["on_or_after"] = .object(page(matching.filter {
-                    guard let due = $0.dueDateComponents?.date else { return false }
+                    guard let due = reminderDueDate($0) else { return false }
                     return due >= split
                 }))
             }
@@ -193,7 +193,6 @@ extension LocalPIMConnectorActions {
             return permissionEnvelope(actionId: actionId, source: "reminders", status: reminderAuthorizationState(), handsBack: handsBack)
         }
         guard let reminder = store.reminder(withIdentifier: id) else {
-            // Distinguish a truncated identifier from a complete identifier that has no match.
             let hint = id.count < 30
                 ? " Ids are the full identifier a query, read or create returned (36 characters or more); a shortened one never matches." : ""
             return .object(["status": .string("failed"), "actionId": .string(actionId), "effects": .string("none"),
@@ -292,7 +291,7 @@ extension LocalPIMConnectorActions {
             "title": .string(NativeAppSecretRedactor.redactText(reminder.title ?? "(Untitled reminder)")),
             "list": .string(reminder.calendar.title), "listId": .string(reminder.calendar.calendarIdentifier),
             "completed": .bool(reminder.isCompleted),
-            "dueAt": reminder.dueDateComponents?.date.map { .string(iso($0)) } ?? .null,
+            "dueAt": reminderDueDate(reminder).map { .string(iso($0)) } ?? .null,
             "timeZone": .string(TimeZone.current.identifier),
             "completedAt": reminder.completionDate.map { .string(iso($0)) } ?? .null,
             "notes": .string(NativeAppSecretRedactor.redactText(reminder.notes ?? "")),
@@ -329,9 +328,9 @@ extension LocalPIMConnectorActions {
         }
         let list: EKCalendar
         if rename, let requested {
-            let matches = lists.filter { sameName($0.title, requested) }
+            let matches = lists.filter { $0.calendarIdentifier == requested || sameName($0.title, requested) }
             guard matches.count == 1, let match = matches.first else {
-                return failed(matches.isEmpty ? "No reminder list has that exact name. Lists: " + lists.map(\.title).joined(separator: ", ") + "."
+                return failed(matches.isEmpty ? "No reminder list has that exact name or id. Lists: " + lists.map(\.title).joined(separator: ", ") + "."
                     : "Multiple reminder lists have that name. Give the intended list a unique name before retrying.")
             }
             guard match.allowsContentModifications else { return failed("The reminder list is read-only.") }
@@ -424,11 +423,10 @@ extension LocalPIMConnectorActions {
             ])
         }
 
-        // The default list applies only when no list name is supplied.
         let pickedList: EKCalendar?
         if let listName, !listName.isEmpty {
             let lists = store.calendars(for: .reminder)
-            let matches = lists.filter { $0.title.lowercased() == listName.lowercased() }
+            let matches = lists.filter { $0.calendarIdentifier == listName || $0.title.lowercased() == listName.lowercased() }
             guard let matched = matches.first else {
                 return .object([
                     "status": .string("failed"),
@@ -488,10 +486,20 @@ extension LocalPIMConnectorActions {
             "list": .string(targetList.title),
             "timeZone": .string(TimeZone.current.identifier),
         ]
-        if let dueDate = reminder.dueDateComponents?.date {
+        if let dueDate = reminderDueDate(reminder) {
             payload["dueDate"] = .string(iso(dueDate))
         }
         return .object(payload)
+    }
+
+    nonisolated private static func reminderDueDate(_ reminder: EKReminder) -> Date? {
+        guard let parts = reminder.dueDateComponents else { return nil }
+        if parts.calendar != nil { return parts.date }
+        guard let year = parts.year, year > 0, parts.month != nil, parts.day != nil else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = parts.timeZone ?? .current
+        guard parts.isValidDate(in: calendar) else { return nil }
+        return calendar.date(from: parts)
     }
 
     private static func reminderDueComponents(from date: Date, input: JSONValue?) -> DateComponents {
@@ -516,7 +524,6 @@ extension LocalPIMConnectorActions {
 
         let id = input["id"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let title = input["title"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        // Every refusal here precedes the save: nothing changed.
         func failed(_ reason: String) -> JSONValue {
             .object(["status": .string("failed"), "actionId": .string("mac.reminders_complete"), "effects": .string("none"), "reason": .string(reason)])
         }
@@ -581,7 +588,6 @@ extension LocalPIMConnectorActions {
 
     public static func remindersDelete(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
         let actionId = "mac.reminders_delete"
-        // Refusals before `remove` changed nothing; a failed remove reports itself below.
         func failed(_ reason: String, effects: String = "none") -> JSONValue {
             .object(["status": .string("failed"), "actionId": .string(actionId), "effects": .string(effects), "reason": .string(reason)])
         }
@@ -606,7 +612,6 @@ extension LocalPIMConnectorActions {
         ])
     }
 
-    /// Open reminders' ids and titles, made Sendable on EventKit's queue.
     private static func openReminderTitles(store: LocalPIMStore) async throws -> [(id: String, title: String)] {
         let response = ReminderReadResult<[(id: String, title: String)]>()
         store.fetchReminders(in: nil, incompleteOnly: true) { reminders in
@@ -636,7 +641,7 @@ extension LocalPIMConnectorActions {
             "priority": .int(Int64(reminder.priority)),
             "timeZone": .string(TimeZone.current.identifier),
         ]
-        if let due = reminder.dueDateComponents?.date {
+        if let due = reminderDueDate(reminder) {
             obj["dueAt"] = .string(iso(due))
         }
         if let completedAt = reminder.completionDate {

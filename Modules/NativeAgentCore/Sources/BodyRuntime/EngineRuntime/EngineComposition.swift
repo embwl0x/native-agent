@@ -23,7 +23,6 @@ extension NativeAgentEngine {
         return NativeCognitionRuntime(dataRoot: engine.dataRoot, engine: { engine }, contextFlow: engine.contextFlow)
     }
 
-    /// The mind a dream, REM or night reading needs, or the reason there is none yet.
     static func requiredMind(for dataRoot: URL) throws -> NativeCognitionRuntime {
         guard let runtime = cognitionRuntime(for: dataRoot) else {
             throw PersistenceCoreError.ioFailure("The mind starts when setup finishes; there is no mind yet.")
@@ -46,7 +45,6 @@ extension NativeAgentEngine {
         }
         return makeResidentProviderLLMClient(dataRoot: dataRoot, lifecycleObserver: observer)
     }
-    /// The night owns dreams and REM; registered loops serve their own evidence.
     public static func assembleAllLoops(
         dataRoot: URL = PersistenceCore.defaultDataRoot()
     ) -> [LoopRegistration] {
@@ -56,13 +54,11 @@ extension NativeAgentEngine {
         let runners: [any LoopRunner] = [
             makeAutoDoctorLoop(dataRoot: dataRoot),
             makeOffDiskBackupLoop(dataRoot: dataRoot),
-            // Disk hygiene files an oversize notice; it never deletes.
             makeDataRootDiskHygieneLoop(dataRoot: dataRoot),
             CognitiveMaintenanceLoop(interval: NativeCognitionRuntime.substrateClockCadence, runtime: cognition),
             CognitiveReplayLoop(interval: NativeCognitionRuntime.substrateClockCadence, runtime: cognition),
             // Desk notifications must not touch cognition.
             makeDeskNotifyLoop(dataRoot: dataRoot),
-            // A durable cursor prevents duplicate delegation terminal cards.
             makeDelegationOutcomeLoop(dataRoot: dataRoot),
         ]
         var loops = runners.map(LoopRegistration.enabled)
@@ -153,7 +149,6 @@ extension EngineBackgroundWorkPort: DelegationBackgroundWorkPort {
     }
 }
 
-// MARK: - Desk notifications
 // Native owners gate and deliver selected Desk work, stamping `lastNotifiedAt` to prevent duplicates without touching cognition.
 
 extension NativeAgentEngine {

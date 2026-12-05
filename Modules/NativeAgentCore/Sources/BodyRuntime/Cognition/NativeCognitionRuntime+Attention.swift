@@ -1,104 +1,16 @@
+import Foundation
 import SenseCore
 import MindCore
-import Foundation
-import MacNerves
-import NativeAgentCore
 import NativeAgentShared
+import NativeAgentCore
 import PersistenceCore
 import DeskCore
-// Blueprint: | `NativeCognitionRuntime+Attention.swift` | Serial committed intake, checked weighing, retained claims and sleep |
-
-/// Where a thought opens: the agent's mind stream, installed at launch above cognition.
-public protocol AttentionStream: Sendable {
-    /// Open one thought attending these, returning when it settles. A thought that cannot open leaves what it carried owed.
-    func think(_ attended: Attended) async
-    /// Return owed happenings to the conversation they belong to.
-    func returnTo(_ session: String, _ happenings: [Experience]) async
-    func rest(_ attended: Attended) async
-}
-
-/// What one thought attends: the node whose drive ignited it, the happenings, and what the agent felt as it weighed them.
-public struct Attended: Sendable {
-    public let node: AttentionNode?
-    public let drive: Double?
-    public let happenings: [Experience]
-    /// Persisted drive whose full happening provenance is no longer in the retained record.
-    public let earlierDrive: Attention.EarlierDrive?
-    public let readings: JSONValue?
-    public let crossedByHappening: [String: JSONValue]
-    /// `awake`, `waking` for what waited through sleep, or `night` for the sleep thought's continuation.
-    public let mode: String
-    /// A reading that failed while the thought was gathered, said in the thought rather than hidden.
-    public let unread: String?
-    /// The night's reading of the agent's parts when the thought is the sleep thought's continuation.
-    public let night: JSONValue?
-    let hour: (happening: String, opportunity: HourOpportunity)?
-
-    public init(node: AttentionNode?, drive: Double?, happenings: [Experience], readings: JSONValue?, mode: String, unread: String? = nil,
-                night: JSONValue? = nil, earlierDrive: Attention.EarlierDrive? = nil, crossedByHappening: [String: JSONValue] = [:],
-                hour: (happening: String, opportunity: HourOpportunity)? = nil) {
-        self.node = node; self.drive = drive; self.happenings = happenings; self.readings = readings; self.mode = mode; self.unread = unread
-        self.night = night; self.earlierDrive = earlierDrive
-        self.crossedByHappening = crossedByHappening
-        self.hour = hour
-    }
-
-    /// The record retains earlier ids even when their happening bodies are no longer available.
-    public var happeningIDs: [String] {
-        var ids = happenings.map(\.id)
-        for id in earlierDrive?.happenings ?? [] where !ids.contains(id) { ids.append(id) }
-        return ids
-    }
-}
-
-struct AttentionState {
-    var stream: (any AttentionStream)?
-    /// Admission opened: owed happenings have been attended and what waited has been weighed once.
-    var opened = false
-    var opening = false
-    var openingHappenings: [String: Experience] = [:]
-    /// From the sleep moment until the night settles, or something owed or the person arrives. The world waits unweighed.
-    var asleep = false
-    /// The runtime owns admission across suspensions, not just the actor's synchronous slices.
-    var admitted = false
-    var released = ScopedWaiter()
-    /// An unfinished landing/record/claim stays this batch's work; a later admission finishes it before landing anything else.
-    var batch: AttentionBatch?
-    /// Unsettled returns keep their original payload; failed thoughts return zero drive.
-    var returns: [AttentionReturn] = []
-    var handoffs: [UUID: Task<Void, Never>] = [:]
-    var weighing: Task<TurnWeigh.Weighed, Never>?
-}
-
-struct AttentionBatch {
-    let at: Date
-    let mode: String
-    let stream: any AttentionStream
-    var crossings: [AttentionCrossing]
-}
-
-struct AttentionCrossing {
-    let node: AttentionNode
-    /// The final drive at the batch's clock reading, before any record await.
-    let drive: Double
-    let readings: JSONValue?
-    let hour: (happening: String, opportunity: HourOpportunity)?
-    let once = "attention.ignite:" + UUID().uuidString
-    var claimed: Attended?
-}
-
-struct AttentionReturn {
-    let attended: Attended
-    let drive: Double
-    let at: Date
-    let once = "attention.restore:" + UUID().uuidString
-    var restored = false
-}
+import MacNerves
+// Blueprint: | `NativeCognitionRuntime+Attention.swift` | Admit committed attention, serialize weighing, ignite thoughts and settle sleep |
 
 extension NativeCognitionRuntime: AttentionIntake {
     private static let hourAppetiteMaximumLift = 0.15
 
-    /// The mind stream opens admission: what is owed is attended, nodes already at one ignite, and what waited is weighed, once.
     public func installStream(_ stream: any AttentionStream) async {
         guard !isAdmissionClosed else { return }
         attention.stream = stream
@@ -162,8 +74,8 @@ extension NativeCognitionRuntime: AttentionIntake {
             return
         }
         if attention.asleep {
-            // The person's arrival wakes the agent; everything else nobody asked about waits unweighed.
-            if happening.signal == "person.here" { await woke("the person arrived") }
+            // The user's arrival wakes the agent; everything else nobody asked about waits unweighed.
+            if happening.signal == "person.here" { await woke("the user arrived") }
             return
         }
         await weigh([experience], mode: "awake")
@@ -199,7 +111,6 @@ extension NativeCognitionRuntime: AttentionIntake {
         }
     }
 
-    /// Owed happenings open their thought at once: returns in the conversation they belong to, the rest in the agent's mind stream.
     func open(_ owed: [Experience]) {
         guard !isAdmissionClosed, let stream = attention.stream else { return }
         var routes: [String: [Experience]] = [:]
@@ -215,7 +126,6 @@ extension NativeCognitionRuntime: AttentionIntake {
                 handoff { await stream.rest(attended) }
                 continue
             }
-            // Work returning to the agent's own stream is a thought there.
             if let route = experience.happening?.route, route != Attention.stream { routes[route, default: []].append(experience) }
             else { mine.append(experience) }
         }
@@ -237,13 +147,13 @@ extension NativeCognitionRuntime: AttentionIntake {
         } catch { attentionFailed("queue", subject: "owed", error: error) }
     }
 
-    // MARK: - Weighing
 
     /// Each happening nobody asked about is weighed by the agent's turn program with what it feels and its worth lands where it means. Once the batch
     /// has landed, each node at one ignites once: a backlog gathers before it is thought about. A program without `weigh`, or one whose `weigh` fails,
     /// leaves the rest waiting unweighed and tells the agent once.
     func weigh(_ experiences: [Experience], mode: String) async {
         guard !isAdmissionClosed else { return }
+        let epoch = await substrate.forgettingEpochs().mind
         guard await enterAttention() else { return }
         defer { leaveAttention() }
         guard !isAdmissionClosed, await finishAttention(), backgroundThinkingEnabled, !attention.asleep, let stream = attention.stream else { return }
@@ -336,7 +246,6 @@ extension NativeCognitionRuntime: AttentionIntake {
                 break weighing
             case .worth(let worth, let said):
                 attentionSucceeded("weigh", subject: experience.id)
-                // The program that weighed it says where it gathers: a line it weighed as crossing a stance lands on the belief it challenges.
                 if case .touches(_, _, _, _, let crossed?) = touch, !happening.watchNews,
                    said?.objectValue?["crossed"] == .bool(true) { care = crossed.care.id }
                 var firstWatchNews = happening.watchNews
@@ -362,9 +271,10 @@ extension NativeCognitionRuntime: AttentionIntake {
                     "door": .string(weight.happening.door), "felt": weight.felt]
                 if let said = weight.said { row["said"] = said }
                 return (weight.worth, weight.care, weight.happening.subject, weight.happening.words, weight.experience.id, row)
-            }) else { return }
+            }, epoch: epoch) else { return }
             landing = admitted
-        } catch { attentionFailed("landing", subject: "batch", error: error); return }
+        } catch is CognitiveWriteDiscarded { return }
+        catch { attentionFailed("landing", subject: "batch", error: error); return }
         let (at, landings) = (landing.at, landing.landed)
         guard landings.count == weighed.count else {
             attentionFailed("landing", subject: "batch", error: PersistenceCoreError.ioFailure("Attention landing count does not match its input"))
@@ -373,10 +283,14 @@ extension NativeCognitionRuntime: AttentionIntake {
         scheduleDirtyMicrocycle(reason: "attention.land")
         attentionSucceeded("landing", subject: "batch")
         var ready: [String: AttentionCrossing] = [:]
+        var hours: [String: (happening: String, opportunity: HourOpportunity)] = [:]
         for (weight, landed) in zip(weighed, landings) {
+            if let hour = weight.hour {
+                hours[landed.node.key] = (weight.experience.id, hour)
+            }
             if landed.drive >= 1 {
                 ready[landed.node.key] = AttentionCrossing(node: landed.node, drive: landed.drive, readings: weight.felt,
-                    hour: weight.hour.map { (happening: weight.experience.id, opportunity: $0) })
+                    hour: hours[landed.node.key])
             }
         }
         attention.batch = AttentionBatch(at: at, mode: mode, stream: stream,
@@ -384,7 +298,6 @@ extension NativeCognitionRuntime: AttentionIntake {
         _ = await finishAttention()
     }
 
-    /// What waited (through sleep, or until the agent's turn program could weigh) is weighed once.
     func weighWaiting(mode: String) async {
         do {
             let waiting = try await Attention.waiting(dataRoot: dataRoot)
@@ -394,13 +307,11 @@ extension NativeCognitionRuntime: AttentionIntake {
         catch { attentionFailed("waiting", subject: "record", error: error) }
     }
 
-    /// A thought settled: if the agent's turn program changed, what waited may now be weighed.
     public func thoughtSettled() async {
         guard !isAdmissionClosed, attention.opened, !attention.asleep else { return }
         await weighWaiting(mode: "awake")
     }
 
-    // MARK: - Ignition
 
     /// Admission release or caller cancellation ends this wait; the admitted batch retains its own work.
     private func enterAttention() async -> Bool {
@@ -431,7 +342,8 @@ extension NativeCognitionRuntime: AttentionIntake {
                 await substrate.settleAttentionLanding(landing.id)
                 attentionSucceeded("checkpoint", subject: "batch")
             }
-        } catch {
+        } catch is CognitiveWriteDiscarded { return false }
+        catch {
             attentionFailed("checkpoint", subject: "batch", error: error)
             return false
         }
@@ -439,11 +351,10 @@ extension NativeCognitionRuntime: AttentionIntake {
             do {
                 while var crossing = batch.crossings.first {
                     if crossing.claimed == nil {
-                        guard !isAdmissionClosed else {
+                        guard backgroundThinkingEnabled else {
                             batch.crossings.removeFirst()
                             continue
                         }
-                        guard backgroundThinkingEnabled else { attention.batch = batch; return false }
                         // Membership must be complete before drive leaves its node.
                         let landed: Attention.Landed
                         var crossedByHappening: [String: JSONValue] = [:]
@@ -451,11 +362,11 @@ extension NativeCognitionRuntime: AttentionIntake {
                             landed = try await Attention.landed(on: crossing.node.key, dataRoot: dataRoot)
                             for detail in landed.weighRows {
                                 let row = try JSONValue.parse(detail.row).objectValue
-                                // Only a crossing her weigh took (`said.crossed`) is shown to the thought as the stance it challenges.
+                                // Only a crossing the agent's weigh took (`said.crossed`) is shown to the thought as the stance it challenges.
                                 guard row?["said"]?.objectValue?["crossed"] == .bool(true) else { continue }
                                 crossedByHappening[detail.subject] = row?["felt"]?.objectValue?["touch"]?.objectValue?["crossed"]
                             }
-                            guard !isAdmissionClosed else {
+                            guard backgroundThinkingEnabled else {
                                 batch.crossings.removeFirst()
                                 continue
                             }
@@ -481,9 +392,9 @@ extension NativeCognitionRuntime: AttentionIntake {
                         "happenings": .array(attended.happeningIDs.map { .string($0) }), "mode": .string(batch.mode), "accounted": .bool(true)]
                     if let earlier = attended.earlierDrive { row["earlierDrive"] = try JSONValue.fromEncodable(earlier) }
                     try await ExperienceStore.at(dataRoot).note([try attentionDetail(Attention.igniteKind, subject: crossing.node.key,
-                        row: row, at: batch.at, once: crossing.once)])
+                        row: row, at: batch.at, once: crossing.once)], durable: true)
                     attentionSucceeded("claim.record", subject: "batch")
-                    if isAdmissionClosed {
+                    if !backgroundThinkingEnabled {
                         attention.returns.append(AttentionReturn(attended: attended, drive: crossing.drive, at: now()))
                     } else {
                         let stream = batch.stream
@@ -492,6 +403,7 @@ extension NativeCognitionRuntime: AttentionIntake {
                         } else {
                             handoff { await stream.think(attended) }
                         }
+                        await substrate.releaseAttentionClaim(crossing.node.key)
                     }
                     batch.crossings.removeFirst()
                 }
@@ -519,8 +431,9 @@ extension NativeCognitionRuntime: AttentionIntake {
                         attention.returns[0] = returned
                         scheduleDirtyMicrocycle(reason: "attention.restore")
                     } else {
-                        // A missing node owes repair; its payload must reach the record before admission lets it go.
-                        attentionFailed("return", subject: node.key, error: Attention.RecordError.missingNode(node.key))
+                        let error = PersistenceCoreError.ioFailure("Attention node \(node.key) is missing during drive return.")
+                        if drive > 0 { throw error }
+                        attentionFailed("return", subject: node.key, error: error)
                     }
                 } catch {
                     attentionFailed("return", subject: node.key, error: error)
@@ -550,7 +463,6 @@ extension NativeCognitionRuntime: AttentionIntake {
               row: Data(try JSONValue.object(row).serialize(pretty: false).utf8), once: once)
     }
 
-    /// Return the original payload and the specified drive, zero on failure, after the current batch finishes.
     public func restoreDrive(_ attended: Attended, returning drive: Double) async {
         guard attended.node != nil, attended.drive != nil else { return }
         attention.returns.append(AttentionReturn(attended: attended, drive: drive, at: now()))
@@ -570,20 +482,26 @@ extension NativeCognitionRuntime: AttentionIntake {
         _ = await finishAttention()
     }
 
-    // MARK: - Sleep
 
-    /// The night is a sleep thought: from the sleep moment until it settles, the world waits unweighed and owed happenings still open thoughts.
     public func fellAsleep() {
+        guard !attention.asleep else { return }
         attention.asleep = true
+        attention.stateChangedAt = Date()
     }
 
-    /// Waking (the night settled, something owed or the person arrived) records why and weighs what waited, once.
     public func woke(_ reason: String) async {
         guard attention.asleep else { return }
-        // The wake is claimed before the first suspension: a second caller during the note finds her awake, so one sleep has one wake.
+        let previousChangedAt = attention.stateChangedAt
+        // The wake is claimed before the first suspension: a second caller during the note finds the agent awake, so one sleep has one wake.
         attention.asleep = false
+        attention.stateChangedAt = Date()
         do { try await note(Attention.wakeKind, subject: "sleep", row: ["reason": .string(reason)]) }
-        catch { attention.asleep = true; attentionFailed("wake", subject: "sleep", error: error); return }
+        catch {
+            attention.asleep = true
+            attention.stateChangedAt = previousChangedAt
+            attentionFailed("wake", subject: "sleep", error: error)
+            return
+        }
         attentionSucceeded("wake", subject: "sleep")
         guard !isAdmissionClosed else { return }
         HeldSends.publish(dataRoot: dataRoot)
@@ -592,6 +510,7 @@ extension NativeCognitionRuntime: AttentionIntake {
     }
 
     public var isAsleep: Bool { attention.asleep }
+    public var attentionStateChangedAt: Date { attention.stateChangedAt }
 
     public func recordRequestedNight(at: Date) async throws {
         guard !isAdmissionClosed, !Task.isCancelled else { throw CancellationError() }
@@ -604,10 +523,10 @@ extension NativeCognitionRuntime: AttentionIntake {
     public func admitNight(_ attended: Attended, at: Date) async throws -> String? {
         try Task.checkCancellation()
         guard !isAdmissionClosed else { return "The mind is closing." }
-        guard let presence = PersonPresence.read(dataRoot: dataRoot, now: at).transition else { return "The person's presence is unknown." }
-        guard !presence.here else { return "The person is here." }
-        guard at.timeIntervalSince(presence.since) >= 1800 else { return "The person has been away for less than 30 minutes." }
-        if let lastTurn = try personTurnAt(), at.timeIntervalSince(lastTurn) < 900 { return "A verified person turn occurred within 15 minutes." }
+        guard let presence = PersonPresence.read(dataRoot: dataRoot, now: at).transition else { return "The user's presence is unknown." }
+        guard !presence.here else { return "The user is here." }
+        guard at.timeIntervalSince(presence.since) >= 1800 else { return "The user has been away for less than 30 minutes." }
+        if let lastTurn = try personTurnAt(), at.timeIntervalSince(lastTurn) < 900 { return "A verified user turn occurred within 15 minutes." }
         let rest = try await restReading(at: at)
         try Task.checkCancellation()
         guard !isAdmissionClosed else { return "The mind is closing." }
@@ -617,7 +536,6 @@ extension NativeCognitionRuntime: AttentionIntake {
         return nil
     }
 
-    // MARK: - What the agent feels as it weighs
 
     func feltReading(touch: CareTouchReading, node: String, door: String, mode: String, at: Date) async throws -> JSONValue {
         var felt: [String: JSONValue] = ["mode": .string(mode)]
@@ -656,9 +574,7 @@ extension NativeCognitionRuntime: AttentionIntake {
         return .object(felt)
     }
 
-    // MARK: - Telling the agent
 
-    /// The agent's turn program has no `weigh`: one body happening per program tells it of the organ and names the calls that grow it.
     func tellOrgan(_ program: String) async {
         let seed: String?
         do { seed = try await TurnWeigh.seedWeigh(dataRoot: dataRoot) } catch { seed = "The seed's weigh could not be read: " + error.localizedDescription }

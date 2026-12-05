@@ -25,7 +25,7 @@ public enum OAuthLoopbackCallbackError: LocalizedError {
 public enum OAuthLoopbackCallbackPolicy {
     /// Only the exact state issued for this attempt may consume its listener.
     public static func callbackMatchesState(_ url: URL, expectedState: String) -> Bool {
-        !expectedState.isEmpty && NativeOAuthFlow.parseCallback(url).state == expectedState
+        NativeOAuthFlow.callbackMatchesState(NativeOAuthFlow.parseCallback(url).state, expectedState: expectedState)
     }
 
     public static func validCallbackURL(

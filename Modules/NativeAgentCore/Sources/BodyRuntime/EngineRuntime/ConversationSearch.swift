@@ -67,7 +67,6 @@ extension TranscriptsFacade {
     }
 }
 
-/// Share visible search words across open chat and the palette; revision-driven indexes stay scoped to each engine root.
 public actor CommandPaletteMessageIndex {
 
     public struct Hit: Sendable {

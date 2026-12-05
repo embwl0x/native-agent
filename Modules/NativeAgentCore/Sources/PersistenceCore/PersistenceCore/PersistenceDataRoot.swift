@@ -1,23 +1,7 @@
 import Foundation
 import Darwin
-import NativeAgentCore
-// Blueprint: | `PersistenceDataRoot.swift` | `DataRootLife.life(of:)`, stable process root, and `DataRootPaths` for chat and memory beneath explicit roots |
+// Blueprint: | `PersistenceDataRoot.swift` | Resolve process data roots, checkout stamps and required conversation folders |
 
-// MARK: - Data root resolution
-
-package enum DataRootPaths {
-    package static func chatDirectory(in dataRoot: URL) -> URL {
-        dataRoot.appendingPathComponent("chat", isDirectory: true)
-    }
-
-    package static func chatSessionIndex(in dataRoot: URL) -> URL {
-        chatDirectory(in: dataRoot).appendingPathComponent("sessions.json")
-    }
-
-    package static func memoryDatabase(in dataRoot: URL) -> URL {
-        dataRoot.appendingPathComponent("memory", isDirectory: true).appendingPathComponent("memory.sqlite")
-    }
-}
 
 private let repoMarkerFiles: [String] = [
     "persona/SOUL.template.md",
@@ -29,7 +13,6 @@ private let repoMarkerFiles: [String] = [
 /// retries; launch reports a missing selected root.
 private let processDataRoot = resolveDefaultDataRoot()
 
-/// A new install starts the shape a lived-in one has, so nothing can behave differently for being first.
 public func makeConversationFolders(dataRoot: URL) throws {
     for folder in ["chat/messages", "chat/archive/messages", "chat/session_state"] {
         try FileManager.default.createDirectory(at: dataRoot.appendingPathComponent(folder, isDirectory: true), withIntermediateDirectories: true)
@@ -121,7 +104,6 @@ public func missingLaunchRoots(
     return missing
 }
 
-/// Share the bare Application Support root without creating it or adding a data suffix.
 public func applicationSupportDataRoot(
     appBundleIdentifier: String? = currentAppBundleIdentifier()
 ) -> URL {
@@ -138,7 +120,6 @@ public func currentAppBundleIdentifier(bundle: Bundle = .main) -> String? {
     return bundle.bundleIdentifier
 }
 
-/// Every noncanonical bundle id gets its own sibling data folder.
 func appSupportFolderName(for bundleIdentifier: String?) -> String {
     guard let identifier = bundleIdentifier?
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -197,7 +178,6 @@ public func resolveSandboxRepoRoot(
     fileManager: FileManager = .default
 ) -> URL? {
     let parent = dataRoot.deletingLastPathComponent()
-    // Defensive: a root-level or empty parent ("/" or "") is never a repo.
     if parent.path.isEmpty || parent.path == "/" { return nil }
     // Refuse the Application Support parent even if marker files are present; it can never be repository authority.
     if parent.lastPathComponent == "Application Support"
@@ -206,11 +186,4 @@ public func resolveSandboxRepoRoot(
     }
     guard isValidRepoRootDir(parent, fileManager: fileManager) else { return nil }
     return parent
-}
-
-extension DataRootLife {
-    public static func life(of stamp: JSONValue?) -> String {
-        if case .string(let id)? = stamp { return id }
-        return first
-    }
 }

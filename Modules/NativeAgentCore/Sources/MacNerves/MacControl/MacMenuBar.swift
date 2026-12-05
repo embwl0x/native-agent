@@ -7,21 +7,17 @@ import PersistenceCore
 public enum MacMenuBar {
     public static let maxPathDepth = 3
     public static let findPathDepth = 5
-    /// Hitting a presentation bound must mark the read truncated.
     public static let maxItems = 160
     /// Unnamed AX wrappers still consume the child budget.
     public static let maxChildrenPerMenu = 60
-    /// Bound anomalously long titles such as document names in the Window menu.
     public static let maxTitleChars = 80
     /// Allow whole titles plus separators so budgeting cannot truncate an address.
     public static func pathChars(_ depth: Int) -> Int { maxTitleChars * depth + 3 * (depth - 1) }
 
-    /// Accept common separators so typography cannot prevent menu addressing.
     public static let separators: [String] = ["›", "»", "->", "→", ">", "/", "|"]
 
     public struct Item: Sendable, Equatable {
         public let titlePath: [String]
-        /// Child-index addresses stay private; the model names paths rather than AX bookkeeping.
         public let path: [Int]
         public let enabled: Bool?
         /// Nil when an unrelated sibling's children were not read; submenu openers remain actionable.
@@ -50,10 +46,8 @@ public enum MacMenuBar {
 
     public struct Reading: Sendable, Equatable {
         public let items: [Item]
-        /// Truncation distinguishes an absent command from an incomplete search.
         public let truncated: Bool
         public let unavailable: String?
-        /// Unseen names still count toward the bounded walk.
         public let attributeGaps: [String]
 
         public init(items: [Item], truncated: Bool, unavailable: String? = nil, attributeGaps: [String] = []) {
@@ -64,7 +58,6 @@ public enum MacMenuBar {
         }
     }
 
-    // MARK: - The walk
 
     /// AXMenu wrappers consume tree depth but not named depth; bound the levels a person can address. Exact-path descent retains siblings so duplicate checks
     /// remain complete.
@@ -169,10 +162,8 @@ public enum MacMenuBar {
                 case "AXMenuBarItem", "AXMenuItem":
                     guard !observed.labelUnreadable else { continue }
                     let title = cleanTitle(observed.title ?? observed.value)
-                    // Untitled separators are furniture rather than hidden addresses.
                     guard let title, !title.isEmpty else { continue }
                     if titles.isEmpty {
-                        // Each top-level menu gets its own budget; explicit paths restrict it to the named branch.
                         if wantedPath == nil, let wantedTop, !normalized(title).contains(wantedTop) { continue }
                         inMenu = 0
                     }
@@ -199,12 +190,10 @@ public enum MacMenuBar {
                     inMenu += 1
                     guard followsPath else { continue }
                     if wantedPath?.count == names.count {
-                        // Target and same-level siblings establish identity; descendants cannot change it.
                         continue
                     } else if let submenu, names.count < namedDepth {
                         pending.append((submenu.element, names, indexPath + [submenu.offset]))
                     } else if submenu != nil {
-                        // Report depth truncation so incomplete walks cannot claim a command is absent.
                         truncated = true
                     }
                 default:
@@ -221,13 +210,11 @@ public enum MacMenuBar {
         return String(trimmed.prefix(maxTitleChars))
     }
 
-    // MARK: - Naming one path
 
     public enum Resolution: Sendable, Equatable {
         case matched(Item)
         case notFound
         case ambiguous(candidates: [String])
-        /// Disabled commands differ from absent ones; report them to prevent futile retries.
         case disabled(Item)
         case unavailable(Item)
     }
@@ -284,7 +271,6 @@ public enum MacMenuBar {
             let available = enabled.isEmpty ? group : enabled
             let preferred = available.filter(prefer)
             let choices = preferred.isEmpty ? available : preferred
-            // Rank enabled and chord-matching commands before collapsing duplicates; unpublished copies stay distinct.
             if choices.count == 1 || choices.first?.commandKey.map({ key in choices.allSatisfy { $0.commandKey == key } }) == true {
                 return Array(choices.prefix(1))
             }
@@ -331,7 +317,6 @@ public enum MacMenuBar {
         items.filter { $0.titlePath.count == 1 }.map(\.display)
     }
 
-    /// Offer the deepest matched submenu's children in observed order, naming any leaf that blocked descent.
     static func missingPathContext(for wanted: [String], among items: [Item], limit: Int = 10) -> (paths: [String], leaf: String?) {
         let levels = wanted.map(normalized)
         var parent: [String] = []
@@ -352,7 +337,6 @@ public enum MacMenuBar {
         return (paths, leaf.flatMap { $0.titlePath.count > parent.count ? $0.display : nil })
     }
 
-    // MARK: - Words and JSON
 
     public static func words(for resolution: Resolution, requested raw: String, among items: [Item]) -> String? {
         func safe(_ title: String) -> String {

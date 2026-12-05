@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 import NativeAgentShared
 // Blueprint: | `ChatView+ShellColumn.swift` | `ChatView`: identity-only conversation sections, archive and row commands |
@@ -24,7 +25,24 @@ private struct SidebarSessionSections: Equatable {
     }
 }
 
-extension ChatView {
+struct ChatConversationsColumn: View {
+    let layout: SurfaceLayoutAvailability
+    @Binding var sessionSearch: String
+    @Binding var sessionSearchID: UUID
+    let onPin: (String) -> Void
+    let onUnpin: (String) -> Void
+    let onRename: (String, String) -> Void
+
+    @Environment(AppModel.self) private var appModel
+    @Environment(\.layoutProfile) private var layoutProfile
+    @Environment(\.quietOffscreenRead) private var quietOffscreenRead
+
+    @State private var renamingSessionId: String? = nil
+
+    private var chatSessionIDs: Set<String> {
+        appModel.face.slot(.sessions).select("membership", as: SessionListFace.self) { Set($0?.allIDs ?? []) }
+    }
+
     private var sessionSearchQuery: String {
         sessionSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
@@ -40,7 +58,7 @@ extension ChatView {
         return SidebarSessionSections(answer.sections)
     }
 
-    var shellConversationSections: (rows: [String], working: [String], briefs: [String]) {
+    private var shellConversationSections: (rows: [String], working: [String], briefs: [String]) {
         guard let sections = sidebarSessionSections else { return ([], [], []) }
         let empty = Set(sections.empty), pinned = Set(sections.navigation)
         let visible: (String) -> Bool = { id in
@@ -53,13 +71,12 @@ extension ChatView {
     }
 
     /// Unsent text and attachments must keep their conversation reachable.
-    func shellSessionHasUnsentWork(_ sessionId: String) -> Bool {
+    private func shellSessionHasUnsentWork(_ sessionId: String) -> Bool {
         !appModel.chatDraft(for: sessionId).isEmpty
             || !(appModel.chatPendingAttachments[sessionId] ?? []).isEmpty
     }
 
-    @ViewBuilder
-    func shellConversationsColumn(_ layout: SurfaceLayoutAvailability) -> some View {
+    var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let failure = layout.failure {
                 Text(failure.localizedDescription).font(.caption).textSelection(.enabled)
@@ -102,7 +119,6 @@ extension ChatView {
                 .padding(.bottom, 8)
                 .modifier(FaceObservation(demand: .sessionSearch(view: sessionSearchID, query: sessionSearchQuery)))
 
-            // Mark retained rows stale when their list refresh fails.
             PanelStaleNoticeView(item: .chat)
             SessionNavigationNotice()
 
@@ -126,7 +142,6 @@ extension ChatView {
                         }
                     }.selectionDisabled()
                 }
-                // Read block order and fold state from the layout owner so the column reflects saved choices.
                 ForEach(layout.contentNames("chat", profile: layoutProfile), id: \.self) { block in
                     switch block {
                     case "rows":
@@ -167,11 +182,14 @@ extension ChatView {
         .frame(width: NativeAgentShellLayout.conversationsWidth)
         .padding(.top, NativeAgentShellLayout.columnHeaderTopInset)
         .padding(.bottom, 16)
-        // Keep the list transparent so it shares the room's sheet.
+        .onChange(of: chatSessionIDs) {
+            if let id = renamingSessionId, !chatSessionIDs.contains(id) {
+                renamingSessionId = nil
+            }
+        }
     }
 
-    /// Persist fold changes as the person's own layout choices.
-    func shellFold(_ block: String, layout: SurfaceLayoutAvailability, openWhile forced: Bool = false) -> Binding<Bool> {
+    private func shellFold(_ block: String, layout: SurfaceLayoutAvailability, openWhile forced: Bool = false) -> Binding<Bool> {
         // Without a layout there is no fold state to edit; keep its rows exposed.
         guard case .available(let document) = layout else { return .constant(true) }
         return Binding(get: { forced || document.expanded("chat", block) },
@@ -182,63 +200,20 @@ extension ChatView {
                 } })
     }
 
-    func shellSessionRow(_ sessionID: String) -> some View {
+    private func shellSessionRow(_ sessionID: String) -> some View {
         ShellSessionFaceRow(sessionID: sessionID, selected: sessionID == appModel.activeChatSessionId,
             renaming: renamingSessionId == sessionID,
             quietSelection: quietOffscreenRead && sessionID == appModel.activeChatSessionId,
-            onPin: { pinSession(sessionID, selectAfterPin: false) }, onUnpin: { unpinSession(sessionID) },
+            onPin: { onPin(sessionID) }, onUnpin: { onUnpin(sessionID) },
             onRenameBegin: { renamingSessionId = sessionID },
             onRenameEnd: { title in
                 renamingSessionId = nil
-                if let title { renameSession(sessionID, title) }
+                if let title { onRename(sessionID, title) }
             })
             .equatable()
     }
-
-    // MARK: - The room's felt state
-
-    /// Reserve teal for approvals waiting on the user's decision.
-    var shellPendingApprovalCount: Int? {
-        appModel.face.slot(.counts).select("approvals.waitingCount", as: CountsFace.self) { $0?.approvals.waitingCount }
-    }
-
-    var shellConversationRead: ChatShellStatus.ConversationRead {
-        let session = appModel.activeChatSessionId
-        guard !session.isEmpty else {
-            return appModel.chatRestoreIssue != nil ? .unavailable : .missing
-        }
-        return appModel.face.slot(.conversation(session: session)).select("shellStatus", as: ConversationFace.self) { face in
-            guard let face else { return .missing }
-            switch face.state {
-            case .waiting(let on): return .waiting(on)
-            case .unavailable: return .unavailable
-            case .ready:
-                return face.attachments.contains { $0.kind == "trouble" } ? .trouble : .ready
-            }
-        }
-    }
-
-    var shellStatus: ChatShellStatus {
-        .make(
-            pendingApprovals: shellPendingApprovalCount,
-            approvalError: appModel.face.slot(.counts).select("approvals.error", as: CountsFace.self) { $0?.approvals.error },
-            conversation: shellConversationRead
-        )
-    }
-
-    /// Keep one placeholder; failure cards must not promise queued work.
-    var shellComposerPlaceholder: String {
-        // Observe the agent's name so the placeholder follows identity changes.
-        ChatShellCopy.composerPlaceholder(agentName: appModel.agentAddressName)
-    }
-
-    var chatContactName: String? {
-        appModel.face.slot(.conversation(session: appModel.activeChatSessionId))
-            .select("contactName", as: ConversationFace.self) { $0?.contactName }
-    }
 }
 
-// MARK: - Transcript viewport motion
 // Keep these expressions outside the viewport body because its generic chain is at the type-checker's limit.
 extension ChatView {
     var latestPillAnimation: Animation? {
@@ -252,17 +227,19 @@ extension ChatView {
     /// Animate the Latest pill because arriving content itself is offscreen.
     var latestPillOverlay: some View {
         ChatLatestPillGate(handle: transcriptHandle, animation: latestPillAnimation) {
-            Button {
-                transcriptLatestRequest &+= 1
-            } label: {
-                latestPillLabel
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .houseSurface(in: Capsule(), interactive: true, opaqueFill: NativeAgentShell.room)
+            HouseGlassContainer(spacing: 0) {
+                Button {
+                    transcriptLatestRequest &+= 1
+                } label: {
+                    latestPillLabel
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .houseSurface(in: Capsule(), interactive: true, opaqueFill: NativeAgentShell.room)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("chat.latest")
+                .accessibilityLabel("Jump to latest message")
             }
-            .buttonStyle(.borderless)
-            .accessibilityIdentifier("chat.latest")
-            .accessibilityLabel("Jump to latest message")
             .padding(.horizontal, 18)
             .padding(.top, 18)
             // Observe clearance in the modifier so only this pill re-lays out when the card grows.

@@ -3,10 +3,8 @@ import Foundation
 import PersistenceCore
 import NativeAgentShared
 import ProviderRouting
-import DeskCore
-// Blueprint: | `QuietSettingsHost.swift` | Settings owner ports, mounted platform control declarations and asynchronous phone-owned control resolution |
+// Blueprint: | `QuietSettingsHost.swift` | Mounted Settings interface for checked reads and writes |
 
-/// Settings values and mutations share the page's observed state and UI actions.
 @MainActor
 public protocol QuietSettingsHost: AnyObject {
     var dataRootOverride: URL? { get }
@@ -21,7 +19,6 @@ public protocol QuietSettingsHost: AnyObject {
     var chatProvider: String { get }
     /// The saved search address read from its file now, so a write's receipt reads what the write did, never a drawing that has not caught up.
     var searchServiceURL: String { get async throws }
-    /// Controls owned by the mounted app (for example its shortcut manager). Declared beside those owners, then used by every settings reader/writer.
     var platformSettings: [QuietSetting] { get }
     /// A phone owns its local controls. Resolve them through its signed request channel; no Mac defaults or cached phone state stand in for its answer.
     func phoneSetting(id: String) async throws -> QuietSetting?
@@ -62,56 +59,5 @@ public protocol QuietSettingsHost: AnyObject {
     func savePersonalityName(_ name: String) async -> String?
     func saveSearchServiceURL(_ url: String) async throws
     func findSearchService(context: QuietSettingWrite) async throws -> String
-    /// Platform-owned lower-only rows retain Core's lowerOnly/narrowOnly direction rules.
     func lowerOnlyRows(forPage page: String?) throws -> [QuietSetting]
-}
-
-/// Each inner-life lane uses its own runtime setter, shared by Settings and Cognition.
-public enum QuietCognitionLane: Sendable {
-    case capsule, background, reflection, organism
-}
-
-/// Providers and composer share each account's offered models and declared thinking levels.
-public struct QuietProviderModel: Sendable {
-    public let id: String
-    public let defaultEffort: String
-    public let efforts: [String]
-    public let supportsFast: Bool
-    public let reasoningCapabilitiesKnown: Bool
-    /// False for a build row standing where the provider's list is missing: its controls read here, but it is not a choice.
-    public let offered: Bool
-    /// What a choice of it is refused with: the account's own sentence.
-    public let refusal: String?
-
-    public init(id: String, defaultEffort: String, efforts: [String], supportsFast: Bool, reasoningCapabilitiesKnown: Bool = true,
-                offered: Bool = true, refusal: String? = nil) {
-        self.id = id
-        self.defaultEffort = defaultEffort
-        self.efforts = efforts
-        self.supportsFast = supportsFast
-        self.reasoningCapabilitiesKnown = reasoningCapabilitiesKnown
-        self.offered = offered
-        self.refusal = refusal
-    }
-}
-
-public struct QuietProviderAccount: Sendable {
-    public let id: String
-    public let authState: String
-    /// ProviderRouting's published eligibility; `authState` is never read for it.
-    public let eligible: Bool
-    public let models: [QuietProviderModel]
-
-    public init(id: String, authState: String, eligible: Bool, models: [QuietProviderModel]) {
-        self.id = id
-        self.authState = authState
-        self.eligible = eligible
-        self.models = models
-    }
-}
-
-public enum QuietTrustPresetOutcome: Sendable {
-    case confirmationRequired
-    case applied
-    case failed(String)
 }

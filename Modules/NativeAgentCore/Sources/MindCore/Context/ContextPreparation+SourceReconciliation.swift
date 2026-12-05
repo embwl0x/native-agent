@@ -190,7 +190,6 @@ extension ContextPreparation {
     }
 
     private func reconcilePending(requestID: UInt64) async -> Bool {
-        // The newest request compiles all accumulated pending demand.
         while compileInProgress, !reconciliationClosed, !Task.isCancelled {
             let done = compileDone
             await done.park()
@@ -292,7 +291,6 @@ extension ContextPreparation {
                 for (id, reason) in result.sourceFailures {
                     let safeReason = String(ContextSecretContentPolicy.redactedFragment(reason).prefix(2_048))
                     failures[id] = safeReason
-                    // Failure evidence exists even before the first stored row.
                     compileFailures[id] = safeReason
                 }
                 projectionReadResults[provider.projectionIdentifier] = failures
@@ -363,7 +361,15 @@ extension ContextPreparation {
             if checkedTopology, !sourcesChanged, let retained = activeStoredGeneration, retained.generation.id == candidate.baselineGenerationID {
                 checkedGraph = try await readAssociationGraph(in: retained)
             }
-            let topologyChanged = checkedGraph != nil && (try? checkedGraph?.get().edges) != (try? associationGraph?.get().edges)
+            let topologyChanged: Bool
+            switch (checkedGraph, associationGraph) {
+            case (.success(let checked)?, .success(let previous)?):
+                topologyChanged = checked.edges != previous.edges
+            case (.success(_)?, _):
+                topologyChanged = true
+            default:
+                topologyChanged = false
+            }
             var publication: ContextGenerationRecord?
             if sourcesChanged || topologyChanged {
                 publication = try await store.publish(ContextGenerationDraft(
@@ -469,13 +475,11 @@ extension ContextPreparation {
         }
     }
 
-    /// Prune after successful commits; failures stay in health until the next due retry.
     private func pruneStoreIfDue(now: Date = Date()) async {
         if let lastPruneAt, now.timeIntervalSince(lastPruneAt) < pruneInterval { return }
         do {
             let result = try await store.prune()
             lastPruneAt = now
-            // Vacuum only after rows are deleted; maintenance never blocks a commit.
             let vacuumDue = lastVacuumAt.map { now.timeIntervalSince($0) >= vacuumInterval } ?? true
             if vacuumDue && result.totalDeleted > 0 {
                 do {

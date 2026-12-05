@@ -52,6 +52,7 @@ public struct FaceActOutcome: Codable, Sendable, Equatable {
     public func wireValue() throws -> PartFace.Value { try JSONDecoder().decode(PartFace.Value.self, from: JSONEncoder().encode(self)) }
     public static func reply(_ reply: FaceActReply) throws -> Self {
         switch reply {
+        case .pageOutcome(let outcome): return outcome
         case .result(let value): return try JSONDecoder().decode(Self.self, from: JSONEncoder().encode(value))
         case .failed(let failure), .refused(let failure): return .interrupted(failure)
         default:
@@ -67,14 +68,12 @@ public struct FaceCommittedField: Codable, Sendable, Equatable {
     public init(id: String, value: PartFace.Value? = nil) { self.id = id; self.value = value }
 }
 
-/// Optional page-specific metadata in an action owner's `pageSettlement` result member.
 public struct FaceActSettlement: Codable, Sendable {
     public let committed: [FaceCommittedField]?
     public let undo: PartFace.Call?
     public init(committed: [FaceCommittedField]? = nil, undo: PartFace.Call? = nil) { self.committed = committed; self.undo = undo }
 }
 
-/// The presentation asks its owner to act or navigate; drawing owns neither effect.
 @MainActor public protocol FaceDoor: Sendable {
     var cancellationLabel: String { get }
     var waitingOn: String { get }

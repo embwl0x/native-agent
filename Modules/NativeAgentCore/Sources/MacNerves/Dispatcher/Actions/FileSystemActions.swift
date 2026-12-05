@@ -5,10 +5,8 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import Darwin
-// Blueprint: | `FileSystemActions.swift` | `FileSystemActions`; `SwiftNativeSecurityCenter.fencedAttachment`; `FileReadSourceMaterial` |
-// File access follows allowed roots and the sensitive-path fence; verified descriptors keep reads and mutations bound to the checked paths.
+// Blueprint: | `FileSystemActions.swift` | Resolve connector paths, scope allowed roots, fence sensitive stores and shape shared results |
 package enum FileSystemActions {
-    /// Connector reads retain their repository base and final-entry semantics.
     static func resolvePath(_ raw: String, repoRoot: URL?, workspaceRoot: URL? = nil, followFinalLink: Bool = true) -> URL {
         return NativeAgentWorkspaceRoot.canonicalFileURL(
             NativeAgentWorkspaceRoot.fileCandidate(raw, relativeTo: repoRoot ?? URL(fileURLWithPath: "."), workspaceRoot: workspaceRoot),
@@ -48,11 +46,9 @@ package enum FileSystemActions {
             NativeAgentWorkspaceRoot.relativePath(target, under: NativeAgentWorkspaceRoot.canonicalFileURL($0).path) != nil
         }
     }
-    /// Sensitive subtrees stay fenced under explicit and default data roots.
     static func isSensitiveDataPath(_ path: URL, _ ctx: ConnectorActionContext) -> Bool {
         let dataRoot = (ctx.dataRoot ?? PersistenceCore.defaultDataRoot()).standardizedFileURL.resolvingSymlinksInPath()
         let resolved = path.standardizedFileURL.resolvingSymlinksInPath()
-        // Fold both sides, including paths that do not exist yet.
         let drPath = dataRoot.path.lowercased()
         let pPath = resolved.path.lowercased()
         guard var relStr = NativeAgentWorkspaceRoot.relativePath(pPath, under: drPath) else { return false }
@@ -62,22 +58,22 @@ package enum FileSystemActions {
            connectorPartPrivateDataSubpaths.contains(where: { NativeAgentWorkspaceRoot.relativePath(relStr, under: $0) != nil }) { return true }
         if connectorSensitiveDataSubpaths.contains(where: { NativeAgentWorkspaceRoot.relativePath(relStr, under: $0) != nil }) { return true }
         // Stored MCP launch commands may contain credentials.
-        if relStr == "mcp/servers.json" { return true }
+        if relStr == MacControlSensitivePathFence.mcpServerConfig { return true }
         let parts = relStr.split(separator: "/").map(String.init)
         // Fence credentials by their writer-owned location; ordinary config elsewhere remains readable.
         if parts.count >= 2, parts[0] == "connectors",
            ["auth.json", "credential.json", "credentials.json"].contains(parts[parts.count - 1]) {
             return true
         }
-        if parts.count == 2, parts[0] == "jev", parts[1] == "credential.json" { return true }
+        if parts == MacControlSensitivePathFence.jevCredential { return true }
         if parts.count >= 2 {
-            if parts[0] == "agents", ["peers.json", "peer-claims"].contains(parts[1]) { return true }
-            if parts[0] == "workflows", parts[1] == "approvals" { return true }
+            if parts.starts(with: MacControlSensitivePathFence.peerAccounts) || parts.starts(with: MacControlSensitivePathFence.peerClaims) { return true }
+            if parts.starts(with: MacControlSensitivePathFence.approvals) { return true }
             if parts[0] == "tools", parts[1].hasPrefix(".manifest_signing_key") { return true }
             if parts[0] == "catalog", parts[1].hasPrefix(".pack_signing_key") { return true }
-            if parts[0] == "memory", parts[1] == "vault" { return true }
+            if parts.starts(with: MacControlSensitivePathFence.memoryVault) { return true }
         }
-        if parts.count >= 2 && parts[0] == "nextgen" && parts[1] == "remote" { return true }
+        if parts.starts(with: MacControlSensitivePathFence.remoteIdentities) { return true }
         // Root-level .bin files hold pairing secrets.
         if parts.count == 1 && resolved.pathExtension.lowercased() == "bin" { return true }
         return false
@@ -92,11 +88,6 @@ package enum FileSystemActions {
         let remaining = text.count - maxChars
         let head = String(text.prefix(maxChars))
         return head + "\n...(truncated, \(remaining) more bytes)"
-    }
-    static func shouldUseCompactReadDefault(path: URL, actualBytes: Int) -> Bool {
-        guard actualBytes > connectorResultMaxChars else { return false }
-        guard path.pathExtension.lowercased() == "md" else { return false }
-        return path.deletingPathExtension().lastPathComponent.lowercased().contains("handoff")
     }
     /// Only absent or empty values use the default; malformed values remain bad_input.
     static func safeInt(_ value: JSONValue?, default def: Int) -> Int? {

@@ -132,7 +132,6 @@ extension iCloudBridge {
         case published, ineligible, failed
     }
 
-    /// Eligibility is distinct from failure of an eligible publication attempt.
     func publishMacPresence() async -> MacPresencePublication {
         guard let deviceTransport, speaksToPhone else { return .ineligible }
         let generation = setupGeneration

@@ -36,7 +36,7 @@ final class BodyFaceServices {
         case .addDeskNote(let handle, let text):
             let action = DeskQuickAction.note(handle: handle, text: text)
             let result = try await DeskToolDispatchRouter(dataRoot: engine.dataRoot).run(tool: action.tool, input: action.input)
-            try Self.requireSuccess(result, action: "desk_note")
+            if ToolResult(result).effects != .occurred { try Self.requireSuccess(result, action: "desk_note") }
             _ = await engine.desk.refreshPage()
             return Self.committed(PartFace.Value(result), identities: [handle])
         case .deskCommand(let request):
@@ -53,11 +53,9 @@ final class BodyFaceServices {
             }
             let turn = TurnRequest(message: request.text, sessionID: session, surface: "native_actions",
                 envelope: .personOnMac("mac_ui:contact.send")).turn(dataRoot: engine.dataRoot)
-            if let cause = await engine.sendContactMessage(agent: request.contact, text: request.text, session: session,
-                root: engine.dataRoot, turn: turn) {
-                throw Self.failure("contact_send_unconfirmed", cause, effects: .unknown)
-            }
-            return .accepted(session: session, turn: nil, operation: nil)
+            let send = await engine.sendContactMessage(agent: request.contact, text: request.text, session: session,
+                root: engine.dataRoot, turn: turn)
+            return try Self.contactSendResult(send, code: "contact_send_unconfirmed", identities: [request.contact, session])
         case .stopContactMessage(let contact, let record):
             guard let flight = engine.contactThreads.flight(for: contact), flight.recordID == record else {
                 throw Self.failure("contact_flight_changed", "That send is no longer the current contact operation. Read the thread before stopping it.")
@@ -103,16 +101,28 @@ final class BodyFaceServices {
         }
         let turn = TurnRequest(message: queued.text, sessionID: session, surface: "native_actions",
             envelope: .personOnMac("mac_ui:contact.send")).turn(dataRoot: engine.dataRoot)
-        if let cause = await engine.sendContactMessage(agent: contact, text: queued.text, session: session, root: engine.dataRoot,
-            conversation: contact.hasPrefix("bot:") ? nil : flight.recordID, turn: turn) {
-            throw Self.failure("contact_resend_unconfirmed", cause, effects: .unknown)
-        }
+        let send = await engine.sendContactMessage(agent: contact, text: queued.text, session: session, root: engine.dataRoot,
+            conversation: contact.hasPrefix("bot:") ? nil : flight.recordID, turn: turn)
+        let result = try Self.contactSendResult(send, code: "contact_resend_unconfirmed", identities: [contact, item])
         do { try await engine.withdrawContactMessage(item, record: flight.recordID, root: engine.dataRoot) }
         catch {
             throw WireFailure(code: "contact_replacement_withdrawal_failed", message: "The replacement was accepted; the held copy could not be withdrawn.",
-                cause: error.localizedDescription, effects: .known)
+                cause: error.localizedDescription, effects: .known, committed: Self.contactMessageFacts(send.receipt))
         }
-        return Self.committed(.string("Replacement accepted; held copy withdrawn."), identities: [contact, item])
+        return result
+    }
+
+    private static func contactSendResult(_ send: (receipt: JSONValue?, failure: String?), code: String,
+                                          identities: [String]) throws -> FaceActReply {
+        if let cause = send.failure {
+            throw WireFailure(code: code, message: cause, cause: nil, effects: .unknown, committed: contactMessageFacts(send.receipt))
+        }
+        guard let receipt = send.receipt else { throw Self.failure(code, "The send receipt is unavailable.", effects: .unknown) }
+        return Self.committed(PartFace.Value(receipt), identities: identities)
+    }
+
+    private static func contactMessageFacts(_ receipt: JSONValue?) -> [FaceCommittedField]? {
+        receipt?.objectValue?["message_facts"].map { [FaceCommittedField(id: "message_facts", value: PartFace.Value($0))] }
     }
 
     private func desk(_ request: DeskCommandRequest) async throws -> PartFace.Value {
@@ -130,7 +140,6 @@ final class BodyFaceServices {
             _ = try await deskItem(asked)
             return .string("The Desk item is present.")
         case "make_again":
-            // Its subject is a Make reference, not a Desk item.
             guard case .string(let version)? = request.arguments["version"], request.arguments.count == 1 else {
                 throw Self.failure("make_version_required", "Choose the image version to make again.")
             }
@@ -140,8 +149,6 @@ final class BodyFaceServices {
             try Self.requireSuccess(value, action: "make_again")
             return .string("Image made.")
         case "save_piece":
-            // Its subject is a Make reference: the person changed a piece drawn from one version (a table's cells, a board's cards), and
-            // their own tap lays the whole piece as that version's successor (`make.add`, recorded as the person's edit of it).
             guard case .string(let from)? = request.arguments["version"], let edited = Int(from),
                   case .string(let name)? = request.arguments["name"], case .string(let content)? = request.arguments["content"],
                   request.arguments.count == 3 else {
@@ -151,7 +158,7 @@ final class BodyFaceServices {
             let call = PartFace.Call("make.add", ["ref": .string(asked), "name": .string(name), "content": .string(content)])
             let outcome = try await engine.tools.personTap(call, PartFaces.Tap(page: "make", row: asked, action: "make.add", door: "mac",
                 device: nil, chat: nil, decided: true), personEditOf: edited)
-            // Make lays a person's edit of a version only while that version is the newest, so one version at most is its edit. Make's
+            // Make lays a user's edit of a version only while that version is the newest, so one version at most is its edit. Make's
             // own record says what happened: the edit laid, or a newer version and nothing written, which the window makes again on it.
             let after = try await Self.editRecord(asked, of: edited, root: engine.dataRoot)
             if let failure = outcome.failure {
@@ -167,13 +174,12 @@ final class BodyFaceServices {
             return .object(["words": .string("Saved as version \(laid)."), "version": .string(String(laid))])
         case "close", "defer", "note": return try await paletteCommand(request, handle: try await deskItem(asked))
         case "select":
-            // "board" is the page's own name for no item: the open item is let go, as its Back to the board does.
-            engine.desk.faceItem = asked == "board" ? nil : try await deskItem(asked)
+            let handle = asked == "board" ? nil : try await deskItem(asked)
+            engine.desk.faceItem = handle
             _ = await engine.desk.refreshPage()
-            return .string("Desk item selected.")
+            await engine.pages.flush()
+            return handle.map(PartFace.Value.string) ?? .null
         case "open":
-            // The page's own command identifiers (new-task, find-item, research, board, note:, reply:, copy:, execution:) open what they name;
-            // anything else names a Desk item.
             if let opening = try await engine.deskOpening(item: asked) {
                 switch opening {
                 case .show(let item): engine.desk.faceItem = item
@@ -204,7 +210,6 @@ final class BodyFaceServices {
         }
     }
 
-    /// A Desk item's handle from its name, read as every Desk call reads one (`DeskState.matching`): its handle, desk.4, 4, #4 or its exact title.
     private func deskItem(_ asked: String) async throws -> String {
         let state = try await engine.desk.store.liveState()
         let found: DeskItem?
@@ -233,7 +238,7 @@ final class BodyFaceServices {
             let result = try await DeskToolDispatchRouter(dataRoot: engine.dataRoot).run(tool: action.tool, input: action.input)
             try Self.requireSuccess(result, action: "desk_close")
             _ = await engine.desk.refreshPage()
-            return .string("Desk item closed.")
+            return PartFace.Value(result)
         case .beginDefer, .beginNote:
             guard request.arguments.isEmpty else { throw Self.failure("desk_command_invalid", "This editor command takes only its Desk item.") }
             engine.desk.faceItem = handle
@@ -270,10 +275,6 @@ final class BodyFaceServices {
         }
     }
 
-    /// The window says what the person changed; the body decides what that may lay. The version they changed is a table (CSV or TSV) of an
-    /// existing ref, the new words are a file of that same type, and they fit make.add's own limit. Anything else writes nothing.
-    /// A piece is changed from the window only when it is a table or a board, saved as the type it was, within the words Make takes in
-    /// hand; a board's words must read as a board.
     @concurrent private static func checkPieceSave(_ reference: String, edited: Int, name: String, content: String, root: URL) async throws {
         let studio = MakeStudio(dataRoot: root)
         guard MakeStudio.isRef(reference), let meta = try studio.readMeta(reference) else {
@@ -301,7 +302,6 @@ final class BodyFaceServices {
         }
     }
 
-    /// The version Make laid as the person's edit of `edited`, if any, and the ref's newest version.
     @concurrent private static func editRecord(_ reference: String, of edited: Int, root: URL) async throws -> (laid: Int?, newest: Int?) {
         let versions = try MakeStudio(dataRoot: root).readMeta(reference)?.versions ?? []
         return (versions.first { $0.personEditOf == edited }?.n, versions.last?.n)

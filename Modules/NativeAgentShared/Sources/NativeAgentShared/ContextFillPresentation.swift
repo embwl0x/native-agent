@@ -13,7 +13,6 @@ public enum ContextFillPresentation {
         }
     }
 
-    /// Use the owner's measured or estimated share rather than inventing usage locally.
     public static func usage(_ status: SessionContextStatus) -> Usage {
         let percent = status.budget > 0 ? status.percent : 0
         return Usage(

@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 // Blueprint: | `NativeTimestampFormat.swift` | Per-thread wire timestamp formats and Foundation parsers; explicit precision, UTC suffixes and calendar-day zones |
 
 /// Existing wire formats stay distinct: changing precision or the UTC suffix can change stored bytes even when the represented instant is the same.
@@ -8,6 +9,7 @@ public enum NativeTimestampFormat {
     /// inside one synchronous call, so nothing is shared and nothing waits.
     private final class Formats {
         lazy var plainISO = ISO8601DateFormatter()
+        lazy var zonedISO = ISO8601DateFormatter()
         lazy var fractionalISO: ISO8601DateFormatter = {
             let formatter = ISO8601DateFormatter()
             formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -21,7 +23,6 @@ public enum NativeTimestampFormat {
             formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
             return formatter
         }()
-        // Calendar days use the current time zone unless an item sets one.
         lazy var calendarDay: DateFormatter = {
             let formatter = DateFormatter()
             formatter.calendar = Calendar(identifier: .gregorian)
@@ -47,8 +48,9 @@ public enum NativeTimestampFormat {
     }
 
     private static let formatsKey = "NativeTimestampFormat.formats"
+    private static let fractionalFirstDates = Mutex<[String: Date?]>([:])
+    private static let calendarDays = Mutex<[String: Date?]>([:])
 
-    /// The calling thread's own formatters, made on its first use.
     private static var formats: Formats {
         let storage = Thread.current.threadDictionary
         if let held = storage[formatsKey] as? Formats { return held }
@@ -57,7 +59,6 @@ public enum NativeTimestampFormat {
         return made
     }
 
-    /// UTC offset wire format with floored microseconds, omitted at whole seconds.
     public static func flooredOptionalMicrosecondUTCOffset(_ date: Date) -> String {
         microsecondUTCOffset(date, rounding: .down)
     }
@@ -102,13 +103,35 @@ public enum NativeTimestampFormat {
         return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
     }
 
-    public static func parseCalendarDay(_ text: String) -> Date? {
-        let formatter = formats.calendarDay
-        formatter.timeZone = .autoupdatingCurrent
-        return formatter.date(from: text)
+    public static func dateWordWindow(_ raw: String, now: Date = Date(), calendar: Calendar = .current) -> DateInterval? {
+        let word = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch word {
+        case "today": return calendar.dateInterval(of: .day, for: now)
+        case "tomorrow", "yesterday":
+            return calendar.date(byAdding: .day, value: word == "tomorrow" ? 1 : -1, to: now)
+                .flatMap { calendar.dateInterval(of: .day, for: $0) }
+        case "this week": return calendar.dateInterval(of: .weekOfYear, for: now)
+        case "next week":
+            return calendar.date(byAdding: .weekOfYear, value: 1, to: now)
+                .flatMap { calendar.dateInterval(of: .weekOfYear, for: $0) }
+        default: return nil
+        }
     }
 
-    /// Plain timestamps take priority for these stored-state readers.
+    public static func parseCalendarDay(_ text: String, timeZone: TimeZone = .autoupdatingCurrent) -> Date? {
+        // A day's start depends on its zone: the zone is part of what was parsed.
+        let key = timeZone.identifier + "|" + text
+        if let known = calendarDays.withLock({ $0[key] }) { return known }
+        let formatter = formats.calendarDay
+        formatter.timeZone = timeZone
+        let date = formatter.date(from: text)
+        calendarDays.withLock { days in
+            if days.count >= 4_096 { days.removeAll(keepingCapacity: true) }
+            days.updateValue(date, forKey: key)
+        }
+        return date
+    }
+
     public static func parseISO8601(_ text: String) -> Date? {
         zulu(text, fractional: false) ?? zulu(text, fractional: true)
             ?? formats.plainISO.date(from: text) ?? formats.fractionalISO.date(from: text)
@@ -116,6 +139,22 @@ public enum NativeTimestampFormat {
 
     public static func parsePlainISO8601(_ text: String) -> Date? {
         zulu(text, fractional: false) ?? formats.plainISO.date(from: text)
+    }
+
+    public static func localInstant(_ text: String, in timeZone: TimeZone) -> String {
+        guard text.hasSuffix("Z") || text.hasSuffix("+00:00") else { return text }
+        return renderInstant(text, in: timeZone)
+    }
+
+    private static func renderInstant(_ text: String, in timeZone: TimeZone) -> String {
+        guard let parts = text.wholeMatch(of: #/([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})/#),
+              let second = parsePlainISO8601("\(parts.1)\(parts.3)") else { return text }
+        let formatter = formats.zonedISO
+        if formatter.timeZone != timeZone { formatter.timeZone = timeZone }
+        let rendered = formatter.string(from: second)
+        guard let fraction = parts.2 else { return rendered }
+        let offset = rendered.index(rendered.endIndex, offsetBy: rendered.hasSuffix("Z") ? -1 : -6)
+        return "\(rendered[..<offset])\(fraction)\(rendered[offset...])"
     }
 
     /// The two shapes this app itself writes, read without Foundation's date parser: exactly `YYYY-MM-DDTHH:MM:SSZ`, or with `.fff` before
@@ -134,7 +173,6 @@ public enum NativeTimestampFormat {
                 }
                 return value
             }
-            // '-' 45, 'T' 84, ':' 58, '.' 46, 'Z' 90.
             guard bytes.count == (fractional ? 24 : 20), bytes[4] == 45, bytes[7] == 45, bytes[10] == 84, bytes[13] == 58, bytes[16] == 58,
                   bytes[bytes.count - 1] == 90,
                   let year = number(0, 4), let month = number(5, 2), let day = number(8, 2),
@@ -163,7 +201,6 @@ public enum NativeTimestampFormat {
         formats.plainISO.string(from: date)
     }
 
-    /// Compact UTC timestamp for filenames.
     public static func compactUTC(_ date: Date) -> String {
         formats.compactUTC.string(from: date)
     }
@@ -179,18 +216,22 @@ public enum NativeTimestampFormat {
         formats.fractionalISO.string(from: date)
     }
 
-    /// Fractional timestamps take priority for these stored-state readers.
     public static func parseISO8601FractionalFirst(_ text: String) -> Date? {
-        zulu(text, fractional: true) ?? zulu(text, fractional: false)
+        // Stored rows repeat the same stamps on every read: each distinct string is parsed once. The lock covers only the lookup and the store.
+        if let known = fractionalFirstDates.withLock({ $0[text] }) { return known }
+        let date = zulu(text, fractional: true) ?? zulu(text, fractional: false)
             ?? formats.fractionalISO.date(from: text) ?? formats.plainISO.date(from: text)
+        fractionalFirstDates.withLock { dates in
+            if dates.count >= 4_096 { dates.removeAll(keepingCapacity: true) }
+            dates.updateValue(date, forKey: text)
+        }
+        return date
     }
 
-    /// The fractional-first reader for a stamp that may be absent: absent or empty reads nil.
     public static func parseOptionalISO8601FractionalFirst(_ text: String?) -> Date? {
         text.flatMap { parseISO8601FractionalFirst($0) }
     }
 
-    /// The fractional-first reader after trimming whitespace and newlines: absent or blank reads nil.
     public static func parseTrimmedISO8601FractionalFirst(_ text: String?) -> Date? {
         text.flatMap { parseISO8601FractionalFirst($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
     }

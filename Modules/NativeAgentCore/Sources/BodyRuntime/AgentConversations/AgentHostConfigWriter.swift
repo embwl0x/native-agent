@@ -5,9 +5,8 @@ import Foundation
 import Synchronization
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `AgentHostConfigWriter.swift` | `AgentHostConfigWriter`, `edit`, `grantMessaging`, `removeMessaging`, `checkEntry`, `writeEnvironment`, `ensureEnvironment`, `checking` |
+// Blueprint: | `AgentHostConfigWriter.swift` | Checked host file edits, staged replacement and owned backup transactions. |
 
-/// Splice only owned entry bytes; preserve foreign formatting and refuse configuration that cannot be understood.
 public enum AgentHostConfigWriter {
     public enum Failure: Error, LocalizedError, Equatable {
         case unreadable(String)
@@ -21,7 +20,6 @@ public enum AgentHostConfigWriter {
         case publicationUnconfirmed(String)
         case changedUnderneath
         case entryExists(String)
-        /// An entry under this app's name that this contact did not write; connect replaces it.
         case staleEntry(at: String, helper: String, gone: Bool)
 
         public var errorDescription: String? {
@@ -65,11 +63,9 @@ public enum AgentHostConfigWriter {
         }
     }
 
-    /// Bound settings reads to the peer store’s order of magnitude.
     public static let maximumConfigurationBytes = 4 * 1_048_576
     final class Replaced: Sendable { let helper = Mutex<String?>(nil) }
 
-    /// One config edit's check mode, repair identity and replacement receipt.
     public struct Operation: Sendable {
         let checking: Bool?
         let repairingPeer: String?
@@ -100,8 +96,6 @@ public enum AgentHostConfigWriter {
             return try TOMLEntrySplice.fields(Data(text.utf8), name: AgentHostDirectory.entryName)
         }
         let old = try identity(existing, value: a), new = try identity(expected, value: b)
-        // The entry under this app's name that this contact did not write (another install, an earlier agent, any other writer) is
-        // replaced; the edit keeps the old file as a backup beside it.
         guard let peer = new.peerID, !peer.isEmpty, old.peerID == peer,
               configuration.repairingPeer == nil || configuration.repairingPeer == peer else {
             let helper = old.command ?? "no command"
@@ -119,7 +113,6 @@ public enum AgentHostConfigWriter {
         return false
     }
 
-    /// Write receipts must never carry file content.
     public struct Outcome: Sendable, Equatable {
         public let path: String
         public let backupPath: String?
@@ -127,246 +120,6 @@ public enum AgentHostConfigWriter {
         public var replacedInstall: String? = nil
     }
 
-    // MARK: - The two formats
-
-    static func writeEnvironment(configuration: AgentHostConfigWriter.Operation, path: String, descriptorPath: String, peerID: String,
-        secret: String) throws -> Outcome {
-        if configuration.checking != nil {
-            let expected = environmentData(descriptorPath: descriptorPath, peerID: peerID, secret: secret)
-            if FileManager.default.fileExists(atPath: path) {
-                guard configuration.checking == true, try read(path: path).0 == expected else { throw Failure.entryExists(path) }
-            } else if configuration.checking == true { throw Failure.unparsable("missing environment file \(path); reconnect this host") }
-            return .init(path: path, backupPath: nil, removed: false)
-        }
-        let directory = URL(fileURLWithPath: path).deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        // Create-exclusive and 0600 from the first byte; never replace an existing file.
-        try replaceAtomically(path: path, data: environmentData(descriptorPath: descriptorPath, peerID: peerID, secret: secret), unchangedSince: nil)
-        return Outcome(path: path, backupPath: nil, removed: false)
-    }
-
-    static func ensureEnvironment(configuration: AgentHostConfigWriter.Operation, path: String, descriptorPath: String, peerID: String,
-        secret: String) throws -> Bool {
-        var info = stat()
-        if unsafe lstat(path, &info) != 0, errno == ENOENT {
-            _ = try writeEnvironment(configuration: configuration, path: path, descriptorPath: descriptorPath, peerID: peerID, secret: secret)
-            return true
-        }
-        guard unsafe lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid() else {
-            throw Failure.unreadable("it is not a regular file owned by you")
-        }
-        let identity = FileIdentity(info)
-        let expected = environmentData(descriptorPath: descriptorPath, peerID: peerID, secret: secret)
-        let (current, readIdentity) = try read(path: path)
-        guard readIdentity == identity else { throw Failure.changedUnderneath }
-        if info.st_mode & 0o7777 == 0o600 {
-            if current == expected { return false }
-        }
-        try replaceAtomically(path: path, data: expected, unchangedSince: identity, original: current)
-        return true
-    }
-
-    private static func environmentData(descriptorPath: String, peerID: String, secret: String) -> Data {
-        let values = [(AgentHostDirectory.bridgeDescriptorVariable, descriptorPath),
-                      (AgentHostDirectory.peerIDVariable, peerID), (AgentHostDirectory.peerSecretVariable, secret)]
-        return Data((values.map { $0.0 + "=" + AgentHostDirectory.shellQuoted($0.1) }.joined(separator: "\n") + "\n").utf8)
-    }
-
-    static func removeEnvironment(path: String, peerID: String) throws -> Outcome {
-        var info = stat()
-        if unsafe lstat(path, &info) != 0, errno == ENOENT {
-            return Outcome(path: path, backupPath: nil, removed: true)
-        }
-        let (data, identity) = try read(path: path)
-        let ownership = AgentHostDirectory.peerIDVariable + "=" + AgentHostDirectory.shellQuoted(peerID)
-        guard String(decoding: data, as: UTF8.self).split(separator: "\n").contains(Substring(ownership)),
-              unsafe lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, FileIdentity(info) == identity else {
-            throw Failure.changedUnderneath
-        }
-        try FileManager.default.removeItem(atPath: path)
-        return Outcome(path: path, backupPath: nil, removed: true)
-    }
-
-    /// Only this connection's two conversation tools, never an MCP wildcard.
-    static func messagingRules(server: String, syntax: AgentHostRow.MessagingPermissionSyntax) throws -> [String] {
-        guard !server.isEmpty, server.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else {
-            throw Failure.unparsable("invalid messaging server name")
-        }
-        return ["agent_message", "agent_reply"].map { syntax.rule(server: server, tool: $0) }
-    }
-
-    static func grantMessaging(configuration: AgentHostConfigWriter.Operation, path: String, server: String, syntax: AgentHostRow.MessagingPermissionSyntax,
-        peerID: String,
-                                          recordURL: URL) throws -> Outcome {
-        let rules = try messagingRules(server: server, syntax: syntax)
-        let allowanceOwner = path + " " + (syntax == .toolDefaults ? toolPermissionPath.joined(separator: ".") : "permissions.allow")
-        // Ownership receipts are an on-disk protocol, not a host selector; ownership cannot override later person-authored edits.
-        if let owner = try backupRecords(at: recordURL).last?.jsonOwnership {
-            guard owner.command == "antigravity-messaging", owner.peerID == peerID, owner.name == server else {
-                throw Failure.unparsable("messaging permission ownership belongs to another connection")
-            }
-            let (current, _) = try read(path: path)
-            try checkMessagingConflicts(current, server: server, syntax: syntax, rules: rules, path: path)
-            let allowed = try messagingAllow(current, rules: rules, syntax: syntax).rules
-            guard rules.allSatisfy(allowed.contains) else {
-                throw Failure.unparsable(
-                    "this connection's messaging allowances were changed or removed; review \(allowanceOwner). They were not restored automatically")
-            }
-            return Outcome(path: path, backupPath: nil, removed: false)
-        }
-        return try edit(configuration: configuration, path: path, backupRecordURL: recordURL, initial: Data("{}".utf8), ownership: { data in
-            let original = try messagingAllow(data, rules: rules, syntax: syntax)
-            return JSONOwnership(command: "antigravity-messaging", peerID: peerID, name: server,
-                original: original.value, originalMember: original.member)
-        }) { data, configuration in
-            try checkMessagingConflicts(data, server: server, syntax: syntax, rules: rules, path: path)
-            let existing = try messagingAllow(data, rules: rules, syntax: syntax).rules
-            let added = rules.filter { !existing.contains($0) }
-            guard !added.isEmpty else { return nil }
-            if configuration.checking == true {
-                throw ToolFailureError("This contact's messaging allowances in \(path) need reconciliation. Connect it again to add its two messaging tools.",
-                    effects: .none, owner: allowanceOwner, nextCall: ToolFailureError.call("app", [
-                        "action": .string("agent.connect"), "args": .object(["name": .string("peer:" + peerID)])]))
-            }
-            return try spliceMessagingAllow(data, rules: rules, allowed: existing + added, syntax: syntax)
-        }
-    }
-
-    static func removeMessaging(configuration: AgentHostConfigWriter.Operation, path: String, server: String, syntax: AgentHostRow.MessagingPermissionSyntax,
-        peerID: String,
-                                           recordURL: URL) throws {
-        guard let owner = try backupRecords(at: recordURL).last?.jsonOwnership else { return }
-        guard owner.command == "antigravity-messaging", owner.peerID == peerID, owner.name == server else {
-            throw Failure.unparsable("messaging permission ownership does not match this connection")
-        }
-        let baseline = try permissionArray(owner.original)
-        let rules = try messagingRules(server: server, syntax: syntax)
-        let added = rules.filter { !baseline.contains($0) }
-        _ = try edit(configuration: configuration, path: path, backupRecordURL: recordURL, removing: true) { data, _ in
-            let current = try messagingAllow(data, rules: rules, syntax: syntax).rules
-            let retained = current.filter { !added.contains($0) }
-            guard current != retained else { return nil }
-            return try spliceMessagingAllow(data, rules: rules, allowed: retained, syntax: syntax,
-                removeEmpty: owner.original == nil, originalMember: retained == baseline ? owner.originalMember : nil)
-        }
-        try removeBackups(path: path, recordURL: recordURL)
-    }
-
-    private static let toolPermissionPath = ["agent", "tool_permissions", "tools"]
-    private static let toolAllowance = "{\"default\":\"allow\"}"
-
-    private static func messagingAllow(_ data: Data, rules: [String], syntax: AgentHostRow.MessagingPermissionSyntax) throws
-        -> (value: String?, member: String?, rules: [String]) {
-        if syntax == .toolDefaults {
-            var allowed: [String] = []
-            for rule in rules {
-                if let value = try JSONEntrySplice.member(data, path: toolPermissionPath + [rule]),
-                   try isToolAllowance(value) { allowed.append(rule) }
-            }
-            let value = String(decoding: try JSONSerialization.data(withJSONObject: allowed), as: UTF8.self)
-            return (value, nil, allowed)
-        }
-        let entry = try JSONEntrySplice.entry(data, name: "allow", containerKey: "permissions", comments: true, trailingCommas: true)
-        return (entry?.value, entry?.member, try permissionArray(entry?.value))
-    }
-
-    private static func spliceMessagingAllow(_ data: Data, rules: [String], allowed: [String],
-        syntax: AgentHostRow.MessagingPermissionSyntax, removeEmpty: Bool = false, originalMember: String? = nil) throws
-        -> (data: Data, replaced: Bool, removed: Bool)? {
-        if syntax == .toolDefaults {
-            var output = data
-            for rule in rules {
-                let path = toolPermissionPath + [rule]
-                let current = try JSONEntrySplice.member(output, path: path)
-                if allowed.contains(rule) {
-                    if current == nil { output = try JSONEntrySplice.setMember(output, path: path, value: toolAllowance) }
-                } else if let current, try isToolAllowance(current) {
-                    output = try JSONEntrySplice.setMember(output, path: path, value: nil)
-                }
-            }
-            return output == data ? nil : (output, false, allowed.isEmpty)
-        }
-        if allowed.isEmpty && removeEmpty {
-            return try JSONEntrySplice.remove(data, name: "allow", containerKey: "permissions", comments: true, trailingCommas: true)
-        }
-        let json = String(decoding: try JSONSerialization.data(withJSONObject: allowed, options: [.withoutEscapingSlashes]), as: UTF8.self)
-        return try JSONEntrySplice.upsert(data, name: "allow", entryJSON: json,
-            containerKey: "permissions", comments: true, trailingCommas: true, originalMember: originalMember, fragment: true)
-    }
-
-    private static func isToolAllowance(_ value: String) throws -> Bool {
-        let bytes = try JSONEntrySplice.validatedBytes(Data(value.utf8), comments: true, trailingCommas: true)
-        _ = try JSONEntrySplice.member(Data(value.utf8), path: ["default"])
-        let object = try JSONSerialization.jsonObject(with: Data(bytes)) as? NSDictionary
-        return object == ["default": "allow"] as NSDictionary
-    }
-
-    private static func permissionEntry(_ data: Data, _ key: String) throws -> String? {
-        try JSONEntrySplice.entry(data, name: key, containerKey: "permissions", comments: true, trailingCommas: true)?.value
-    }
-
-    private static func checkMessagingConflicts(_ data: Data, server: String,
-        syntax: AgentHostRow.MessagingPermissionSyntax, rules: [String], path: String) throws {
-        if syntax == .toolDefaults {
-            // Per-tool defaults override the host’s global default; preserve restrictions on the tools themselves.
-            for rule in rules {
-                if let value = try JSONEntrySplice.member(data, path: toolPermissionPath + [rule]),
-                   try !isToolAllowance(value) {
-                    throw ToolFailureError("""
-                        An existing tool permission for \(rule) in \(path) constrains this connection's messaging. It was left intact and nothing \
-                        was connected.
-                        """,
-                        effects: .none, owner: path + " agent.tool_permissions.tools." + rule,
-                        tap: "Zed settings › agent › tool_permissions › tools (\(path))", personDecides: true)
-                }
-            }
-            return
-        }
-        for key in ["deny", "ask"] {
-            let blocked = try permissionRules(data, key).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            // The documented wildcards are mcp(*) and mcp(server/*). Refuse ambiguous broad spellings too, rather than assume they do not constrain this
-            // connection on a different CLI version.
-            guard !blocked.contains(where: { rule in
-                switch syntax {
-                case .mcpCall:
-                    return ["*", "mcp", "mcp(\(server))", "mcp(*)", "mcp(\(server)/*)"].contains(rule) || rules.contains(rule)
-                case .doubleUnderscore:
-                    // Ask/Deny accept full-name globs, including partial server and tool names. Bare server rules cover all its tools.
-                    let tool = String(rule.prefix { $0 != "(" })
-                    let pattern = "^" + NSRegularExpression.escapedPattern(for: tool)
-                        .replacingOccurrences(of: "\\*", with: ".*") + "$"
-                    return rules.contains { name in
-                        name.range(of: pattern, options: .regularExpression) != nil
-                            || (tool.hasPrefix("mcp__") && name.hasPrefix(tool + "__"))
-                    }
-                case .toolDefaults: return false // Checked above, at its per-tool owner.
-                }
-            }) else {
-                // The person’s Ask/Deny rules are decisions, not repair debt.
-                throw ToolFailureError("""
-                    An existing \(key) rule in \(path) covers or ambiguously constrains this connection's messaging tools. That rule is the \
-                    person's decision; it was left intact and nothing was connected.
-                    """,
-                    effects: .none, owner: path + " permissions." + key,
-                    tap: "Settings › permissions › \(key) (\(path))", personDecides: true)
-            }
-        }
-    }
-
-    private static func permissionRules(_ data: Data, _ key: String) throws -> [String] {
-        try permissionArray(permissionEntry(data, key))
-    }
-
-    private static func permissionArray(_ value: String?) throws -> [String] {
-        guard let value else { return [] }
-        let bytes = try JSONEntrySplice.validatedBytes(Data(("{\"value\":" + value + "}").utf8), comments: true, trailingCommas: true)
-        guard let object = try JSONSerialization.jsonObject(with: Data(bytes)) as? [String: Any],
-              let array = object["value"] as? [String] else {
-            throw Failure.unparsable("permission rules must be an array of strings")
-        }
-        return array
-    }
 
     public static func writeJSONEntry(configuration: AgentHostConfigWriter.Operation,
         path: String, name: String, entryJSON: String, backupRecordURL: URL,
@@ -436,7 +189,6 @@ public enum AgentHostConfigWriter {
         }
     }
 
-    // MARK: - Read, splice, back up, replace
 
     static func edit(configuration: AgentHostConfigWriter.Operation,
         path: String, backupRecordURL: URL, removing: Bool = false, initial: Data? = nil, cleanupBackups: Bool = true,
@@ -534,7 +286,7 @@ public enum AgentHostConfigWriter {
     }
 
     /// Compare both file identity and bytes immediately before rename.
-    private struct FileIdentity: Equatable, Codable {
+    struct FileIdentity: Equatable, Codable {
         let device: dev_t
         let inode: ino_t
         let size: off_t
@@ -550,8 +302,7 @@ public enum AgentHostConfigWriter {
         }
     }
 
-    /// Edit only regular files owned by the person; refuse symlinks, devices, directories and foreign owners.
-    private static func read(path: String) throws -> (Data, FileIdentity) {
+    static func read(path: String) throws -> (Data, FileIdentity) {
         let fd = unsafe Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else {
             throw errno == ENOENT
@@ -583,7 +334,6 @@ public enum AgentHostConfigWriter {
         return (data, FileIdentity(info))
     }
 
-    /// Keep undo beside the settings so the person can find it.
 
     private struct PreparedBackup {
         let record: BackupRecord
@@ -636,7 +386,7 @@ public enum AgentHostConfigWriter {
         var originalMember: String? = nil
     }
 
-    private struct BackupRecord: Codable {
+    struct BackupRecord: Codable {
         let path: String
         let identity: FileIdentity
         var writtenDigest: String?
@@ -646,7 +396,7 @@ public enum AgentHostConfigWriter {
         var tomlOwnership: JSONOwnership?
     }
 
-    private static func backupRecords(at url: URL) throws -> [BackupRecord] {
+    static func backupRecords(at url: URL) throws -> [BackupRecord] {
         guard FileManager.default.fileExists(atPath: url.path) else { return [] }
         do { return try JSONDecoder().decode([BackupRecord].self, from: Data(contentsOf: url)) }
         catch { throw Failure.unreadable("""
@@ -677,7 +427,7 @@ public enum AgentHostConfigWriter {
         try saveBackupRecords(records.filter { $0.path == keeping }, at: recordURL)
     }
 
-    private static func replaceAtomically(path: String, data: Data, unchangedSince identity: FileIdentity?, original: Data? = nil) throws {
+    static func replaceAtomically(path: String, data: Data, unchangedSince identity: FileIdentity?, original: Data? = nil) throws {
         var now = stat()
         let status = unsafe lstat(path, &now)
         guard identity == nil ? (status != 0 && errno == ENOENT)

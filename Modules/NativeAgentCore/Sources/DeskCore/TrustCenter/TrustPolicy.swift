@@ -17,7 +17,6 @@ extension TrustPolicy {
 
 }
 
-// Effect-time policy serialization stays with TrustCenter.
 extension MacControlPolicyWireSnapshot {
     var wireValue: [String: Any] {
         [

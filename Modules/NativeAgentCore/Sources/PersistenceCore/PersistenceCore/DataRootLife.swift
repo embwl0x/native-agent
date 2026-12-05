@@ -12,8 +12,11 @@ public enum DataRootLife {
 
     public static func life(of stamp: String?) -> String { stamp ?? first }
 
+    private static let cachedLife = Mutex<[URL: (stamp: SnapshotTailOpLog.FileStamp, id: String)]>([:])
+
     public static func current(in root: URL) throws -> String {
         let path = root.appendingPathComponent("life-id")
+        let key = path.standardizedFileURL
         var info = stat()
         if unsafe lstat(path.path, &info) != 0 {
             guard errno == ENOENT else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
@@ -23,11 +26,18 @@ public enum DataRootLife {
             try SwiftNativePersistenceCore.writeDataAtomicDurable(Data(first.utf8), to: pending)
             if link(pending.path, path.path) == 0 { try SwiftNativePersistenceCore.syncDirectory(root) }
             else if errno != EEXIST { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            guard unsafe lstat(path.path, &info) == 0 else { throw CocoaError(.fileReadCorruptFile) }
         }
-        guard unsafe lstat(path.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_size == 36 else { throw CocoaError(.fileReadCorruptFile) }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_size == 36 else { throw CocoaError(.fileReadCorruptFile) }
+        let stamp = SnapshotTailOpLog.FileStamp(info)
+        if let hit = cachedLife.withLock({ $0[key] }), hit.stamp == stamp { return hit.id }
         let id = try String(contentsOf: path, encoding: .utf8)
         guard UUID(uuidString: id)?.uuidString.lowercased() == id else { throw CocoaError(.fileReadCorruptFile) }
+        var after = stat()
+        if unsafe lstat(path.path, &after) == 0, after.st_mode & S_IFMT == S_IFREG, after.st_size == 36,
+           SnapshotTailOpLog.FileStamp(after) == stamp {
+            cachedLife.withLock { $0[key] = (stamp, id) }
+        }
         return id
     }
 
@@ -113,7 +123,6 @@ public struct CodexCompletionReadout: Decodable, Sendable {
     delivery?.delivery == "route_journal" && ["completed", "sent_unconfirmed"].contains(delivery?.status ?? "")
   }
 
-  /// Desk's owed-reply count and explicit release share the delivery owner's vocabulary.
   public static func replyIsOwed(_ status: String?) -> Bool {
     status == "owed" || status == "sent_unconfirmed"
   }
@@ -156,7 +165,7 @@ public struct CodexCompletionReadout: Decodable, Sendable {
       }
   }
 
-  /// Work handed to another agent. The person's own replies and their Telegram mirror share the lifecycle but are not delegations.
+  /// Work handed to another agent. The user's own replies and their Telegram mirror share the lifecycle but are not delegations.
   public static func delegationDirectories(configRoot: URL, dataRoot: URL) -> [URL] {
     [configRoot.appendingPathComponent("claude-bridge/codex-completion-lifecycle"),
      dataRoot.appendingPathComponent("agent-conversations/codex-completion-lifecycle")]
@@ -166,16 +175,52 @@ public struct CodexCompletionReadout: Decodable, Sendable {
     Set(try rows(configRoot: configRoot, dataRoot: dataRoot).compactMap(\.unsettledRunId))
   }
 
+  private enum RowOrCorrupt: Decodable {
+    case corrupt
+    case row(CodexCompletionReadout)
+    private enum SchemaKey: String, CodingKey { case schema }
+    init(from decoder: Decoder) throws {
+      let container = try decoder.container(keyedBy: SchemaKey.self)
+      if try container.decodeIfPresent(String.self, forKey: .schema) == "codex-completion-lifecycle.corrupt.v1" {
+        self = .corrupt
+        return
+      }
+      self = .row(try CodexCompletionReadout(from: decoder))
+    }
+  }
+
+  private static let fileCache = Mutex<[URL: (stamp: SnapshotTailOpLog.FileStamp, row: CodexCompletionReadout?)]>([:])
+
   private static func rows(configRoot: URL, dataRoot: URL) throws -> [Self] {
     var rows: [Self] = []
-    for directory in directories(configRoot: configRoot, dataRoot: dataRoot)
-      where FileManager.default.fileExists(atPath: directory.path) {
+    let scannedDirs = directories(configRoot: configRoot, dataRoot: dataRoot).map(\.standardizedFileURL)
+    let scannedPaths = Set(scannedDirs.map(\.path))
+    var seen: Set<URL> = []
+    let decoder = JSONDecoder()
+    for directory in scannedDirs where FileManager.default.fileExists(atPath: directory.path) {
       for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil,
                                                             options: [.skipsHiddenFiles]) where url.pathExtension == "json" {
-        let data = try Data(contentsOf: url)
-        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        if object?["schema"] as? String == "codex-completion-lifecycle.corrupt.v1" { continue }
-        rows.append(try JSONDecoder().decode(Self.self, from: data))
+        let key = url.standardizedFileURL
+        seen.insert(key)
+        let before = SnapshotTailOpLog.fileStamp(key)
+        if let before, case .present = before, let cached = fileCache.withLock({ $0[key] }), cached.stamp == before {
+          if let row = cached.row { rows.append(row) }
+          continue
+        }
+        let data = try Data(contentsOf: key)
+        let decoded: CodexCompletionReadout? = switch try decoder.decode(RowOrCorrupt.self, from: data) {
+        case .corrupt: nil
+        case .row(let row): row
+        }
+        if let before, case .present = before, SnapshotTailOpLog.fileStamp(key) == before {
+          fileCache.withLock { $0[key] = (before, decoded) }
+        }
+        if let decoded { rows.append(decoded) }
+      }
+    }
+    fileCache.withLock { cache in
+      cache = cache.filter { url, _ in
+        !scannedPaths.contains(url.deletingLastPathComponent().path) || seen.contains(url)
       }
     }
     guard let life = rows.isEmpty ? nil : try DataRootLife.current(in: dataRoot) else { return [] }

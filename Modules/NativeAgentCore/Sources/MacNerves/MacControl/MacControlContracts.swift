@@ -17,9 +17,7 @@ public struct MacControlResult: Sendable, Equatable {
     public private(set) var output: JSONValue
     public let error: String?
     public let durationMs: Int
-    /// Status code hint for refusal/unsupported results. Successful native in-process results leave this nil.
     public let httpStatus: Int?
-    /// Durable payload-free operation identity. Present when a canonical MacControlOperationStore owns this dispatch.
     public let operationId: String?
     public let operationState: MacControlOperationState?
     public let verification: MotorVerificationState?
@@ -56,7 +54,6 @@ public struct MacControlResult: Sendable, Equatable {
         return result
     }
 
-    /// `text` is the four-verb answer a receipt may carry beside its fields: what happened in words, then the screen after it.
     public func toJSON(readContent: OwnedProgramRunner.ReadContent?, text: String? = nil, screenAfter: JSONValue? = nil) -> JSONValue {
         let outputFields = output.objectValue ?? [:]
         var fields: [String: JSONValue] = [
@@ -74,7 +71,6 @@ public struct MacControlResult: Sendable, Equatable {
         fields["error"] = error.map(JSONValue.string)
         fields["text"] = text.map(JSONValue.string)
         fields["screen_after"] = screenAfter
-        // Owners supply receipt facts through the same projection for every action.
         for key in ["delivery", "effects", "recorded", "delivered", "posted", "deferredUntil", "message", "notificationId"] {
             fields[key] = outputFields[key]
         }
@@ -99,7 +95,6 @@ public struct MacControlCancellationResult: Sendable, Equatable {
     }
 }
 
-// MARK: - Errors
 
 public enum MacControlError: Error, Sendable, Equatable, LocalizedError {
     case unknownAction(String)
@@ -140,7 +135,6 @@ public enum MacControlError: Error, Sendable, Equatable, LocalizedError {
     }
 }
 
-// MARK: - Protocol
 
 public protocol MacControlClient: MotorActionReadModelProviding, Sendable {
     /// Native and iOS callers share one body contract so remote dispatch cannot reinterpret actions.
@@ -192,7 +186,6 @@ public final class MacMotorCount: MacControlClient {
             if result.operationState != .refused, result.operationState != .blocked { count.withLock { $0 += 1 } }
             return result
         } catch let error as ToolFailureError where error.effects == .none {
-            // The owner refused admission, including unavailable launch recovery. Preserve that evidence instead of counting an effect that never ran.
             throw error
         } catch {
             count.withLock { $0 += 1 }
@@ -201,7 +194,6 @@ public final class MacMotorCount: MacControlClient {
     }
 }
 
-// MARK: - Sub-action classification
 
 public let macControlDispatchableActions: Set<String> = Set([
     "notify",
@@ -236,26 +228,18 @@ public var macControlLiveReadActions: Set<String> {
 public let macControlAccessibilityReadActions: Set<String> = [
     // Fused AX/pixel perception is read tier; Screen Recording is a separate system grant.
     "view",
-    // Semantic perception is read tier and requires no Screen Recording grant.
     "look",
-    // Bound observation lifetime and retain only coarse input/scene changes, never key contents; start returns a fresh redacted view.
     "attention",
-    // Menu discovery reads AXMenuBar without opening or pressing any item.
     "menu",
 ]
 
-/// Include basic click/keystroke alongside extended AX mutations in injection classification.
 public let macControlAccessibilityActActions: Set<String> = [
     "ax_act",
-    // Closed-loop acts mutate through the same actuator; returning perception does not make an act read tier.
     "act",
-    // Internal physical owner for the four-verb surface. `act` resolves a fresh name/ordinal first; `hand` executes the resulting bounded plan.
     "hand",
-    // Pressing a menu item invokes its handler and stays separate from menu discovery's read authority.
     "menu_press",
 ]
 
-/// App navigation changes presentation without synthesizing input; Full Mac app-control policy and canonical operation ownership still apply.
 public let macControlAppNavigationActions: Set<String> = [
     "open_target",
 ]
@@ -265,11 +249,10 @@ public let macControlAppNavigationActions: Set<String> = [
 public let macControlAccessibilityInjectionActions: Set<String> =
     macControlAccessibilityActActions.union(["keystroke", "click"])
 
-/// Yield every cursor, keyboard, focus or screen effect to the person. Scripts belong here because they can drive GUI state.
+/// Yield every cursor, keyboard, focus or screen effect to the user. Scripts belong here because they can drive GUI state.
 public let macControlTakeoverActions: Set<String> = macControlAccessibilityInjectionActions
     .union(["focus_app", "quit_app", "open_target", "applescript"])
 
-/// Clipboard reads emit no input, redact their contents and share the Accessibility category without claiming an AX walk.
 public let macControlClipboardReadActions: Set<String> = [
     "clipboard_read",
 ]
@@ -289,7 +272,6 @@ public let macControlDocumentReadActions: Set<String> = [
     "read",
 ]
 
-/// Share category ownership across action families so policy classification cannot drift per caller.
 public func macControlGateCategory(forAction action: String) -> String? {
     if macControlAccessibilityReadActions.contains(action)
         || macControlAccessibilityInjectionActions.contains(action)
@@ -309,7 +291,6 @@ public func macControlGateCategory(forAction action: String) -> String? {
     }
 }
 
-/// Return no path keys for nonfile actions so unrelated body fields cannot enter file-policy checks.
 public func macControlFilePolicyPathKeys(forAction action: String) -> [String] {
     switch action {
     case "file/read", "file/write", "file/list", "file/trash": return ["path"]
@@ -320,11 +301,8 @@ public func macControlFilePolicyPathKeys(forAction action: String) -> [String] {
     }
 }
 
-// MARK: - Live policy
 
-/// Production dispatch reads TrustCenter policy before native execution; direct library callers may omit the provider.
 public protocol MacControlPolicyProvider: Sendable {
-    /// Return checked current policy; preserve authority failures as errors.
     func currentPolicy(turn: Turn) async throws -> MacControlPolicy
     /// Use one raw-dispatch authorization decision for level, reason and remedy. Nil means no further decision is owed or the supplying door already consumed
     /// it.

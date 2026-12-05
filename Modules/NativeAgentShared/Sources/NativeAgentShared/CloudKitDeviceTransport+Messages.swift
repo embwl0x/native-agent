@@ -6,7 +6,6 @@ import Synchronization
 // Blueprint: | `CloudKitDeviceTransport+Messages.swift` | Signed sends and serialized two-family drains |
 
 extension CloudKitDeviceTransport {
-    // MARK: send
 
     public func send(_ message: BridgeMessage) async throws {
         try await send(message, beforeDispatch: {})
@@ -56,10 +55,7 @@ extension CloudKitDeviceTransport {
                 ck["notificationEventId"] = eventID as CKRecordValue
             }
 
-            let op = CKModifyRecordsOperation(recordsToSave: [ck], recordIDsToDelete: nil)
-            op.savePolicy = .ifServerRecordUnchanged
-            op.qualityOfService = .userInitiated
-            do { try await self.performModifyRecords(op) }
+            do { try await self.saveRecord(ck, policy: .ifServerRecordUnchanged) }
             catch let error as DeviceSyncError {
                 switch error {
                 case .transient, .underlying, .conflict:
@@ -102,7 +98,6 @@ extension CloudKitDeviceTransport {
             : NADeviceSyncRecordType.chatMessage
     }
 
-    // MARK: observeIncoming
 
     @discardableResult
     public func observeIncoming(_ onMessage: @escaping @Sendable (BridgeMessage) async -> Bool) async -> Bool {
@@ -213,7 +208,6 @@ extension CloudKitDeviceTransport {
         let (handler, since) = loadHandlerAndCursor()
         guard handler != nil else { return .skipped(0) }
         let assetSecret = await loadAssetSecretProvider()?()
-        let queryStartedAt = Date()
 
         let inbound = role.inboundDirection.rawValue
         let fetched: DeviceCKPullResult
@@ -229,8 +223,7 @@ extension CloudKitDeviceTransport {
             if role == .ios {
                 // Show words as soon as chat is fetched. The notification read may be slow or fail; it must not hold already-fetched words. Keep the
                 // shared cursor pinned until both families were read.
-                earlyDelivery = await deliverIncoming(records.records, since: since, queryStartedAt: queryStartedAt,
-                                                        advanceCursor: false, recovery: recovery)
+                earlyDelivery = await deliverIncoming(records.records, since: since, advanceCursor: false, recovery: recovery)
                 let notifications = try await pull(
                     recordType: NADeviceSyncRecordType.notification,
                     since: since,
@@ -248,7 +241,7 @@ extension CloudKitDeviceTransport {
         }
 
         let earlyAccepted: Bool = if case .success = earlyDelivery { true } else { false }
-        let remainingDelivery = await deliverIncoming(fetched.records, since: since, queryStartedAt: queryStartedAt,
+        let remainingDelivery = await deliverIncoming(fetched.records, since: since,
             advanceCursor: fetched.payloadError == nil && earlyAccepted, recovery: recovery)
         let dispatched = earlyDelivery.dispatchedCount + remainingDelivery.dispatchedCount
         if case .failure(let error, _) = earlyDelivery { return .failure(error, dispatched: dispatched) }
@@ -259,7 +252,6 @@ extension CloudKitDeviceTransport {
         return .success(dispatched)
     }
 
-    // MARK: bell
 
     /// A by-ID read is consistent at once, while CloudKit's query index lags new records by seconds to minutes. Each side keeps one signed status
     /// record naming what it just sent, so the peer fetches those records by name. An older peer never reads it; the query stays the backstop.
@@ -290,7 +282,6 @@ extension CloudKitDeviceTransport {
         return String(decoding: try encoder.encode(message), as: UTF8.self)
     }
 
-    /// The peer's bell, or nil when it has none that verifies under this pairing.
     private func readBell(secret: Data) async throws -> [DeviceBellEntry]? {
         let peerRole: NADeviceRole = role == .mac ? .ios : .mac
         let recordName = Self.statusRecordName(role: peerRole, key: Self.bellKey, pairingSecret: secret)
@@ -329,8 +320,6 @@ extension CloudKitDeviceTransport {
             guard let entries = try await readBell(secret: secret) else {
                 return fallingBackToQuery ? await drainIncomingBody(recovery: recovery) : .skipped(0)
             }
-            // Every listed record not yet delivered, whatever the cursor says: an idle query can slide the cursor past a record CloudKit had
-            // not indexed yet, and the bell is what still names it. Delivered records are already claimed, so a quiet bell fetches nothing.
             let names = unclaimedRecordNames(entries.map(\.name))
             guard !names.isEmpty else { return .success(0) }
             fetched = try await fetchListed(names, assetSecret: secret)
@@ -338,7 +327,7 @@ extension CloudKitDeviceTransport {
             nativeLog("[ck-device] drainBell read failed: \(error)")
             return .failure(Self.mapError(error), dispatched: 0)
         }
-        let delivery = await deliverIncoming(fetched.records, since: since, queryStartedAt: Date(), advanceCursor: false, recovery: recovery)
+        let delivery = await deliverIncoming(fetched.records, since: since, advanceCursor: false, recovery: recovery)
         if case .failure = delivery { return delivery }
         if let error = fetched.payloadError { return .failure(error, dispatched: delivery.dispatchedCount) }
         return delivery
@@ -364,7 +353,7 @@ extension CloudKitDeviceTransport {
         }
     }
 
-    func deliverIncoming(_ fetched: [(fields: NAChatMessageFields, modDate: Date?)], since: Date?, queryStartedAt: Date,
+    func deliverIncoming(_ fetched: [(fields: NAChatMessageFields, modDate: Date?)], since: Date?,
                          advanceCursor: Bool = true, recovery: DeviceSyncRecovery) async -> DeviceSyncDrainResult {
         guard let handler = loadHandlerAndCursor().0 else { return .skipped(0) }
         let inbound = role.inboundDirection.rawValue
@@ -416,14 +405,7 @@ extension CloudKitDeviceTransport {
             }
         }
         if isControlDrainInFlight() { halted = true }
-        // Keep a sliding 30s overlap (matches the memory framework). An idle successful query must still move an established cursor forward;
-        // otherwise a quiet bridge re-queries from the date of its last record forever. A halted delivery never advances past the rejected row.
-        if advanceCursor, let nextCursor = Self.nextPullCursor(
-            previousCursor: since,
-            queryStartedAt: queryStartedAt,
-            safeRecordDate: cursorAdvance,
-            halted: halted
-        ) {
+        if advanceCursor, let nextCursor = Self.nextPullCursor(previousCursor: since, safeRecordDate: cursorAdvance) {
             setLastPullDate(
                 nextCursor,
                 persistImmediately: cursorAdvance != nil || halted
@@ -548,28 +530,9 @@ extension CloudKitDeviceTransport {
     /// Clock-skew overlap kept behind every cursor.
     public static let pullOverlap: TimeInterval = 30
 
-    static func nextPullCursor(
-        previousCursor: Date?,
-        queryStartedAt: Date,
-        safeRecordDate: Date?,
-        halted: Bool
-    ) -> Date? {
-        let overlap = pullOverlap
-
-        if halted {
-            guard let safeRecordDate else { return previousCursor }
-            let candidate = safeRecordDate.addingTimeInterval(-overlap)
-            guard let previousCursor else { return candidate }
-            return max(previousCursor, candidate)
-        }
-
-        // On a first-ever empty pull, retain nil so the next attempt still performs a complete bootstrap read. Once a durable cursor exists (or this
-        // pull saw a record), successful emptiness is an observed high watermark and can slide the overlap window forward safely.
-        guard previousCursor != nil || safeRecordDate != nil else { return nil }
-        // The cursor moves only by record dates the server stamped, never by this device's clock: a fast clock on an empty pull would
-        // otherwise jump past messages the server has not yet shown.
+    static func nextPullCursor(previousCursor: Date?, safeRecordDate: Date?) -> Date? {
         guard let safeRecordDate else { return previousCursor }
-        let candidate = safeRecordDate.addingTimeInterval(-overlap)
+        let candidate = safeRecordDate.addingTimeInterval(-pullOverlap)
         guard let previousCursor else { return candidate }
         return max(previousCursor, candidate)
     }

@@ -167,7 +167,6 @@ public struct SlackSocketModeLoop: LoopRunner {
             }
             guard case .object(let obj) = json else { continue }
             let type = obj["type"]?.stringValue ?? ""
-            // Any received frame proves the socket is alive.
             await writeState([
                 "lastWebSocketMessageAt": .string(NativeTimestampFormat.fractionalZulu(Date())),
                 "lastWebSocketMessageType": .string(type.isEmpty ? "unknown" : type),
@@ -208,7 +207,6 @@ public struct SlackSocketModeLoop: LoopRunner {
                     }
                 }
                 if claim == .alreadyDelivered { continue }
-                // Track concurrent handlers while the receive loop keeps acknowledging envelopes.
                 await spawnInboundHandling(inbound)
             }
         }

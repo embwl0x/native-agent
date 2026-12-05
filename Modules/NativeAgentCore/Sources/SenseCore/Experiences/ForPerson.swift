@@ -1,126 +1,15 @@
+import NativeAgentShared
 import Synchronization
 import Foundation
 import NativeAgentCore
-// Blueprint: | `ForPerson.swift` | Person matters, deliveries and inbox wire preserve supplied birth steering |
+import NativeAgentShared
+import PersistenceCore
+// Blueprint: | `ForPerson.swift` | Delivery queue, acceptance and destination-bound settlement |
 
-/// Something for the person (step 4 §2.4): one experience addressed to `person`. Its row is its face on every door; an ask owes the person's `decide`; each
-/// of the person's doors owes `deliver:<door>`.
-public struct Matter: Sendable, Equatable {
-    /// Two facts replace importance: does it need the person's answer, and did something go wrong
-    /// (which breaks quiet hours). The router separately verifies the person's current request for a pinned door.
-    public enum Form: Sendable, Equatable {
-        case words, ask, done, wentWrong
-
-        var tone: PartFace.Tone {
-            switch self {
-            case .words: .plain
-            case .ask: .attention
-            case .done: .done
-            case .wentWrong: .failed
-            }
-        }
-    }
-
-    /// The happening; telling it again refreshes its face and never reaches the person a second time.
-    public let id: String
-    public let form: Form
-    /// The part that tells the person: the wire's `source`.
-    public let from: String
-    public let title: String
-    /// An alert's line between title and summary, as the telling call gave it; the Mac and phone alerts draw it.
-    public let subtitle: String?
-    public let summary: String
-    /// What the text doors say (Telegram, the agent's conversation): the long words.
-    public let words: String
-    public let symbol: String?
-    public let badge: String?
-    /// Where the row leads, in the face vocabulary (`chat:<session>`, `approval:<id>`, `page:<page>`).
-    public let open: String?
-    /// An ask's answers.
-    public let choices: [PartFace.Action]
-    public let evidence: [Experience.Ref]
-    public let artifacts: [Experience.Ref]
-
-    public init(id: String, form: Form, from: String, title: String, subtitle: String? = nil, summary: String, words: String? = nil,
-                symbol: String? = nil, badge: String? = nil, open: String? = nil, choices: [PartFace.Action] = [], evidence: [Experience.Ref] = [],
-                artifacts: [Experience.Ref] = []) {
-        (self.id, self.form, self.from, self.title, self.subtitle, self.summary) = (id, form, from, title, subtitle, summary)
-        (self.words, self.symbol, self.badge, self.open) = (words ?? summary, symbol, badge, open)
-        (self.choices, self.evidence, self.artifacts) = (choices, evidence, artifacts)
-    }
-
-    /// The stores a matter's evidence names, so the wire reads them in one place.
-    public static let approvals = "workflows/approvals/requests.json"
-    public static let delegations = "delegations"
-    public static let files = "file"
-    public static let conversations = "chat/messages/"
-    public static func messages(_ session: String) -> String { conversations + session }
-
-    /// Its birth, the one shape every owner writes (an owner that births inside its own record chain uses this, never its own shape).
-    public func born(doors: [Door], steeredBy: [String] = ["unrecorded"]) -> Experience {
-        var owes = Dictionary(uniqueKeysWithValues: doors.map { ($0.key, Experience.Obligation(to: $0.address)) })
-        if form == .ask { owes["decide"] = .init(to: ForPerson.person) }
-        return Experience(id: id, kind: form == .ask ? .decision : .message, evidence: evidence,
-                          face: face(at: NativeTimestampFormat.fractionalZulu(Date())), addressedTo: [ForPerson.person], owes: owes, steeredBy: steeredBy)
-    }
-
-    func face(at: String) -> Experience.Face {
-        Experience.Face(words: words, artifacts: artifacts, row: PartFace.Row(id: id, title: title, detail: summary, value: badge, at: at,
-                        symbol: symbol, tone: form.tone, open: open, actions: choices.isEmpty ? nil : choices), from: from, subtitle: subtitle)
-    }
-}
-
-/// One of the person's doors. Its obligation key is `deliver:<surface>`; its address is the obligation's `to`.
-public enum Door: Hashable, Sendable {
-    case phone, mac
-    case telegram(chat: String, thread: String?)
-    case slack(channel: String, thread: String?)
-    case conversation(String)
-
-    /// The person's doors: the phone always, the thread it came from, and the Mac, which is let go at send time
-    /// when the person is not at it. The phone is let go at send time when none is paired with this Mac.
-    public static func person(thread: Door?) -> [Door] { [.phone] + [thread].compactMap { $0 } + [.mac] }
-
-    public var key: String { "deliver:" + surface }
-
-    public var surface: String {
-        switch self {
-        case .phone: "phone"
-        case .mac: "mac"
-        case .telegram: "telegram"
-        case .slack: "slack"
-        case .conversation: "conversation"
-        }
-    }
-
-    public var address: String {
-        switch self {
-        case .phone, .mac: surface
-        case .telegram(let place, let thread), .slack(let place, let thread): ([surface, place] + [thread].compactMap { $0 }).joined(separator: ":")
-        case .conversation(let session): "conversation:" + session
-        }
-    }
-
-    /// The one reading of an obligation's `to`.
-    public init?(address: String) {
-        let parts = address.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
-        var values = parts.makeIterator()
-        switch (values.next(), values.next(), values.next()) {
-        case ("phone", nil, nil): self = .phone
-        case ("mac", nil, nil): self = .mac
-        case ("telegram", .some(let place), let thread): self = .telegram(chat: place, thread: thread)
-        case ("slack", .some(let place), let thread): self = .slack(channel: place, thread: thread)
-        case ("conversation", .some, _): self = .conversation(String(address.dropFirst("conversation:".count)))
-        default: return nil
-        }
-    }
-}
-
-/// What is for the person, held in memory: every experience addressed to `person` that is open or settled in the last 30 days (newest 500).
+/// What is for the user, held in memory: every experience addressed to `person` that is open or settled in the last 30 days (newest 500).
 /// Loaded once from the record; its own writes feed it before they return, and other owners' writes reach it through the store's write stream.
 public actor ForPerson {
     public enum Reading: String, Sendable { case unread, read, archived, dismissed }
-    /// Put away by the person (archived, dismissed) or by its owner (resolved).
     public enum PutAway: String, Sendable { case archived, dismissed, resolved }
     public enum Filed: Sendable, Equatable { case born, refreshed, unchanged, settled }
 
@@ -131,7 +20,6 @@ public actor ForPerson {
     }
 
     public static let person = "person"
-    /// Posted after the reading takes a matter, so a reader of the inbox rereads what it now holds.
     public struct DidChange: NotificationCenter.AsyncMessage {
         public typealias Subject = ForPerson
         public init() {}
@@ -159,9 +47,7 @@ public actor ForPerson {
 
     private init(root: URL) { self.root = root }
 
-    // MARK: - The reading
 
-    /// Newest first. An unreadable record fails the read; it never reads as nothing for the person.
     public func matters() async throws -> [Experience] {
         try await load()
         return reading.values.sorted { ($0.at, $0.id) > ($1.at, $1.id) }
@@ -183,8 +69,8 @@ public actor ForPerson {
     }
 
     /// The inbox wire, the same for the Mac and the phone's `inbox.json`. The inbox is a reading, never a copy of a conversation: a matter is a row
-    /// when it asks the person, when something went wrong, or when it has no thread; words or a done whose thread is a conversation live there (its doors
-    /// still reach the person's phone).
+    /// when it asks the user, when something went wrong, or when it has no thread; words or a done whose thread is a conversation live there (its doors
+    /// still reach the user's phone).
     public func inbox() async throws -> [InboxItemRecord] {
         try await matters().filter { Self.isRow($0) }.compactMap(Self.card)
     }
@@ -193,7 +79,6 @@ public actor ForPerson {
         matter.owes["decide"] != nil || matter.face?.row?.tone == .failed || thread(matter) == nil
     }
 
-    /// The thread it came from: a conversation, Telegram or Slack door, or the chat its row leads to.
     public static func thread(_ matter: Experience) -> Door? {
         let doors = matter.owes.values.compactMap { Door(address: $0.to) }.filter { $0 != .phone && $0 != .mac }
         if let door = doors.sorted(by: { $0.address < $1.address }).first { return door }
@@ -230,9 +115,8 @@ public actor ForPerson {
         return matter.progress == Reading.read.rawValue ? .read : .unread
     }
 
-    // MARK: - Telling the person
 
-    /// Births the matter with its doors (fixed at birth), or refreshes the face of the one already told. A matter the person or its owner settled is not
+    /// Births the matter with its doors (fixed at birth), or refreshes the face of the one already told. A matter the user or its owner settled is not
     /// told again: a new happening mints a new id.
     @discardableResult
     public func tell(_ matter: Matter, doors: [Door], steeredBy: [String] = ["unrecorded"]) async throws -> Filed {
@@ -258,7 +142,6 @@ public actor ForPerson {
         return filed.withLock { $0 }
     }
 
-    // MARK: - The person's reading
 
     /// An owner's later outcome revises the existing face, including history, without reopening consent or owing a second delivery.
     @discardableResult
@@ -284,8 +167,6 @@ public actor ForPerson {
         }
     }
 
-    /// Putting it away lets go everything still owed: every delivery, and an ask nothing else answers (an approval or an interaction is
-    /// declined through its resolve before its card is put away, so its `decide` is already settled here).
     public func putAway(_ id: String, _ how: PutAway) async throws {
         try await write(id) { store in
             guard let current = try await store.experience(id), current.outcome == nil else { return }
@@ -308,7 +189,6 @@ public actor ForPerson {
         }
     }
 
-    // MARK: - The person's doors
 
     /// Durable before the transport runs: a door owed or refused is reserved under a new attempt, unless the matter is already answered or put away.
     public func reserve(_ id: String, _ door: Door) async throws -> Attempt? {
@@ -339,7 +219,6 @@ public actor ForPerson {
         }
     }
 
-    /// The door's own receipt is the truth whenever it lands.
     public func accepted(_ id: String, _ door: Door, evidence: Experience.Ref) async throws {
         try await write(id) { store in
             guard let owed = try await store.experience(id)?.owes[door.key], !owed.phase.isSettled else { return }
@@ -347,7 +226,6 @@ public actor ForPerson {
         }
     }
 
-    /// The person's preference closed this door, or its owner gave up on it.
     public func letGo(_ id: String, _ door: Door, _ reason: ObligationPhase.LetGo) async throws {
         try await write(id) { store in
             guard try await store.experience(id)?.owes[door.key] != nil else { return }
@@ -355,7 +233,6 @@ public actor ForPerson {
         }
     }
 
-    // MARK: - Fed at write
 
     /// One record read on first use; the write stream, opened before that read so no write falls between them, keeps it after that.
     private func load() async throws {
@@ -378,7 +255,7 @@ public actor ForPerson {
         }
     }
 
-    /// An answer anywhere closes it everywhere: once the person's `decide` settles, the doors still owed let it go.
+    /// An answer anywhere closes it everywhere: once the user's `decide` settles, the doors still owed let it go.
     private func feed(_ matter: Experience) {
         // Newer is the later committed event, not the later wall clock: a clock moved backward never hides a committed change.
         if let held = reading[matter.id] {
@@ -429,9 +306,8 @@ public actor ForPerson {
         matter.owes.filter { $0.key.hasPrefix("deliver:") && !$0.value.phase.isSettled }.map(\.key).sorted()
     }
 
-    // MARK: - The wire
 
-    /// A matter with a row is a card; the wire keeps the shape the person's phones already read.
+    /// A matter with a row is a card; the wire keeps the shape the user's phones already read.
     static func card(_ matter: Experience) -> InboxItemRecord? {
         guard let face = matter.face, let row = face.row, let from = face.from else { return nil }
         let reading = reading(matter)
@@ -445,7 +321,7 @@ public actor ForPerson {
             id: matter.id, created_at: matter.at, source: from,
             severity: ask ? InboxItemRecord.waitingSeverity : row.tone == .failed ? "critical" : "info",
             title: row.title, summary: row.detail ?? "", detail: face.words == row.detail ? nil : face.words,
-            relatedWorkshopExecutionId: nil,
+            relatedExecutionId: nil,
             related_approval_id: matter.evidence.first { $0.source == Matter.approvals }?.id,
             related_paths: Optional(face.artifacts.filter { $0.source == Matter.files }.map(\.id)).flatMap { $0.isEmpty ? nil : $0 },
             related_groups: nil,

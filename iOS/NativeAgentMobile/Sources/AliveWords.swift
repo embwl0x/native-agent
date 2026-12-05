@@ -4,7 +4,6 @@ import SwiftUI
 import UIKit
 // Blueprint: | `AliveWords.swift` | Count and identifier wording for phone screens |
 
-// MARK: - Words
 
 enum AliveWords {
     private static let ones = ["zero", "one", "two", "three", "four", "five", "six",

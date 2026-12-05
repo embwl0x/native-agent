@@ -1,69 +1,9 @@
 import Foundation
 import NativeAgentCore
-import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `ChatCompletionsMessageEncoding.swift` | `chatCompletionsMessages` |
+// Blueprint: | `ChatCompletionsMessageEncoding.swift` | Encode Chat Completions message roles, blocks and tool calls |
 
-public extension LLMToolSchema {
-    func checkedParameters() throws -> JSONValue {
-        let value = try JSONDecoder().decode(JSONValue.self, from: parametersJSON)
-        guard case .object = value else {
-            throw LLMError.providerError(message: "Tool schema \(name) must be a JSON object. Repair its catalog declaration before using it.")
-        }
-        return value
-    }
-}
-
-/// Retained calls and catalog schemas must carry the object that was recorded. The provider codecs share this boundary rather than inventing empty objects.
-func checkedProviderJSONObject(_ data: Data, owner: String) throws -> [String: Any] {
-    guard String(data: data, encoding: .utf8) != nil,
-          let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-        throw LLMError.providerError(message: "\(owner) is not a UTF-8 JSON object. Repair the recorded call or tool catalog before sending it.")
-    }
-    return object
-}
-
-func checkedProviderJSONText(_ data: Data, owner: String) throws -> String {
-    _ = try checkedProviderJSONObject(data, owner: owner)
-    // The checked object read above establishes UTF-8; keep the original bytes.
-    guard let text = String(data: data, encoding: .utf8) else {
-        throw LLMError.providerError(message: "\(owner) is not UTF-8")
-    }
-    return text
-}
-
-package func providerToolResultContent(_ content: String, isError: Bool) -> String {
-    guard isError else { return content }
-    return jsonToolResultContent(content, isError: true)
-}
-
-package func markerToolResultContent(_ content: String, isError: Bool) -> String {
-    jsonToolResultContent(content, isError: isError)
-        .replacingOccurrences(of: "<", with: #"\u003c"#)
-}
-
-private func jsonToolResultContent(_ content: String, isError: Bool) -> String {
-    let flag = "tool_result_is_error"
-    let prefix = "{\"\(flag)\":true"
-    if case .object(let fields)? = try? JSONValue.parse(Data(content.utf8)) {
-        let object = content.hasPrefix("\u{feff}") ? String(content.dropFirst()) : content
-        guard isError else { return object }
-        if fields[flag] != nil {
-            return prefix + ",\"result\":" + object + "}"
-        }
-        let fieldsAndClose = object.drop(while: \.isWhitespace).dropFirst()
-        return prefix + (fields.isEmpty ? "" : ",") + String(fieldsAndClose)
-    }
-    var encoded = isError ? prefix + ",\"error\":" : ""
-    JSONValue.encodeString(content, into: &encoded)
-    return isError ? encoded + "}" : encoded
-}
-
-/// Tool results follow their calls before any accompanying image message. Moonshot replays its retained reasoning with assistant calls.
-func chatCompletionsMessages(
-    from message: LLMMessage,
-    reasoning: String? = nil
-) throws -> [[String: Any]] {
+func chatCompletionsMessages(from message: LLMMessage) throws -> [[String: Any]] {
     let role = message.role.rawValue
     var textParts: [String] = []
     var contentParts: [[String: Any]] = []
@@ -95,14 +35,11 @@ func chatCompletionsMessages(
     }
     var output: [[String: Any]] = []
     if !toolCalls.isEmpty {
-        var assistant: [String: Any] = [
+        let assistant: [String: Any] = [
             "role": "assistant",
             "content": textParts.isEmpty ? NSNull() : textParts.joined(separator: "\n"),
             "tool_calls": toolCalls,
         ]
-        if let reasoning {
-            assistant["reasoning_content"] = reasoning
-        }
         output.append(assistant)
     }
     output.append(contentsOf: toolResults)

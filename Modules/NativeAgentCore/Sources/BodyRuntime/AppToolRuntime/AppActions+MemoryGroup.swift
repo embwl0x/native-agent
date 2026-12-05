@@ -10,16 +10,56 @@ import MindCore
 // Blueprint: | `AppActions+MemoryGroup.swift` | Memory action declarations |
 
 extension AppActions {
+    private static let memoryRootsResultSchema = resultArray(resultObject([
+        "line": ToolSchema.strSchema(), "how": ToolSchema.nullable(ToolSchema.strSchema()),
+        "by": ToolSchema.nullable(ToolSchema.strSchema()), "at": ToolSchema.nullable(ToolSchema.strSchema()), "steered": ToolSchema.boolSchema(),
+    ]))
+
+    static let memoryListResultSchema: JSONValue = {
+        let string = ToolSchema.strSchema(), count = ToolSchema.intSchema()
+        return nestedResultReceipt(resultObject([
+            "status": string, "sort": ToolSchema.enumStringSchema(["newest_first", "oldest_first"]),
+            "memories": resultArray(resultObject(["id": string, "text": string, "created_at": string, "kind": string,
+                "status": string, "pinned": ToolSchema.boolSchema(), "roots": memoryRootsResultSchema,
+                "replaced_by": string, "superseded_by": string, "archived_because": string, "archived_at": string])),
+            "count": count, "total": count, "remaining": count, "has_more": ToolSchema.boolSchema(), "next_offset": count,
+            "next_after_id": ToolSchema.strSchema("Present on a nonempty page. Pass as after_id with the same sort when has_more is true."),
+        ]))
+    }()
+
+    private static let memoryCommitResultSchema: JSONValue = {
+        let string = ToolSchema.strSchema()
+        return resultReceipt([
+            "action": string, "status": string, "effects": string, "id": string, "kind": string, "layer": string,
+            "since": ToolSchema.nullable(string), "since_note": string,
+            "provenance": ToolSchema.strSchema("The provenance as stored."), "roots": memoryRootsResultSchema,
+            "correction": resultObject(["corrected_id": string, "applied": ToolSchema.nullable(ToolSchema.boolSchema()),
+                "pending_admission": ToolSchema.boolSchema(), "read_error": string, "note": string]),
+            "superseded": resultArray(string), "supersedes_once_admitted": resultArray(string),
+        ])
+    }()
+
+    private static let graphSearchResultSchema = nestedResultReceipt(resultObject([
+        "status": ToolSchema.strSchema(),
+        "entity_kinds": resultArray(resultObject(["type": ToolSchema.strSchema(), "count": ToolSchema.intSchema()])),
+        "results": resultArray(resultObject(["id": ToolSchema.strSchema(), "name": ToolSchema.strSchema(),
+            "type": ToolSchema.strSchema(), "mention_count": ToolSchema.intSchema()])),
+        "entity": resultObject(["id": ToolSchema.strSchema(), "name": ToolSchema.strSchema(), "type": ToolSchema.strSchema()]),
+        "edges": resultArray(resultObject(["from": ToolSchema.strSchema(), "to": ToolSchema.strSchema(), "kind": ToolSchema.strSchema()])),
+        "neighbors": resultArray(resultObject(["id": ToolSchema.strSchema(), "name": ToolSchema.strSchema(), "type": ToolSchema.strSchema()])),
+        "total_edges": ToolSchema.intSchema(),
+    ]))
+
     static func memoryGroup() throws -> [AppAction] {
         try [
         .fold("recall_memory", "memories", "Recall saved facts, decisions and preferences; use studio.recall for journal entries",
               subject: ["memory_id"], read: true, advisory: true),
         // Version-exempt: it appends a new memory; supersedes demotes the ids it names, which a repeat leaves demoted.
-        .fold("commit_memory", "memories", versionExempt: true),
+        .fold("commit_memory", "memories", versionExempt: true, resultSchema: memoryCommitResultSchema),
         .fold("memory_proposals_pending", "memories", read: true),
         .fold("memory_proposal_review", "memories"),
         .fold("forget_memory", "memories", irreversible: true),
-        .fold("search_kg", "memories", read: true),
+        .fold("search_kg", "memories", read: true, resultSchema: graphSearchResultSchema),
         .fold("scratchpad_read", "chat", read: true),
         ]
     }

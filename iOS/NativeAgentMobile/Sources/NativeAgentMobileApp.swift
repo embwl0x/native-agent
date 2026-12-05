@@ -6,152 +6,7 @@ import UIKit
 import ActivityKit
 import NativeAgentShared
 import CloudKit
-// Blueprint: | `NativeAgentMobileApp.swift` | `NativeAgentMobileApp` struct |
-
-/// Retain launch text in-process to close the observer-registration race; consume once, without persistence or public URL routing.
-@MainActor
-enum NativeAgentDeepLinkSendHook {
-    struct Staged: NotificationCenter.MainActorMessage {
-        typealias Subject = NSObject
-    }
-    private static var pendingText: String?
-    private static var acceptedLaunchArgument = false
-
-    static func stageLaunchArguments(
-        _ arguments: [String],
-        notificationCenter: NotificationCenter = .default
-    ) {
-        guard !acceptedLaunchArgument,
-              let index = arguments.firstIndex(of: "-sendTestMessage"),
-              index + 1 < arguments.count
-        else { return }
-        let text = arguments[index + 1]
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        acceptedLaunchArgument = true
-        stage(text, notificationCenter: notificationCenter)
-    }
-
-    static func stage(
-        _ text: String,
-        notificationCenter: NotificationCenter = .default
-    ) {
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        pendingText = text
-        notificationCenter.post(Staged())
-    }
-
-    static func deliverPending(
-        to store: ChatStore,
-        client: MacBridgeClient,
-        controls: ChatRuntimeControls,
-        emitHaptic: Bool = true
-    ) {
-        guard let text = pendingText else { return }
-        pendingText = nil
-        store.send(
-            text: text,
-            client: client,
-            controls: controls,
-            emitHaptic: emitHaptic
-        )
-    }
-}
-
-/// Only process arguments may supply launch hooks; lifecycle code owns one-shot execution.
-enum NativeAgentLaunchArgumentPresentation {
-    struct TestNotification: Equatable {
-        let title: String
-        let body: String
-    }
-
-    static func pairingSecret(from arguments: [String]) -> Data? {
-        guard let encoded = value(after: "-pairingSecretBase64", in: arguments),
-              let secret = Data(base64Encoded: encoded),
-              secret.count == 32
-        else { return nil }
-        return secret
-    }
-
-    static func testNotification(from arguments: [String]) -> TestNotification? {
-        guard arguments.contains("-sendTestNotification") else { return nil }
-        return TestNotification(
-            title: value(after: "-notificationTitle", in: arguments) ?? "NativeAgent test notification",
-            body: value(after: "-notificationBody", in: arguments) ?? "Local notifications are working on this iPhone."
-        )
-    }
-
-    static func value(after flag: String, in arguments: [String]) -> String? {
-        guard let index = arguments.firstIndex(of: flag), index + 1 < arguments.count else { return nil }
-        let value = arguments[index + 1].trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? nil : value
-    }
-}
-
-struct NativeAgentNotificationLaunchIntent: Codable, Identifiable, Hashable {
-    struct Staged: NotificationCenter.MainActorMessage {
-        typealias Subject = NSObject
-    }
-    var id = UUID()
-    let screen: String
-    let sessionID: String?
-    let taskID: String?
-    private static let key = "NativeAgentMobile.pendingNotificationDestination"
-    private static let allowedScreens: Set<String> = [
-        "activity", "approvals", "inbox", "chat", "memories", "desk", "skills", "more",
-        "mac_integration", "macintegration", "mac-integration",
-    ]
-
-    static var isPending: Bool { UserDefaults.standard.data(forKey: key) != nil }
-
-    static func stage(screen: String?, sessionID: String? = nil, taskID: String? = nil) {
-        let raw = screen?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) ?? "activity"
-        let screen = allowedScreens.contains(raw) ? raw : "activity"
-        let session = sessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let intent = Self(screen: screen, sessionID: screen == "chat" ? session.flatMap { $0.isEmpty ? nil : $0 } : nil,
-                          taskID: screen == "desk" ? taskID.flatMap { $0.isEmpty ? nil : $0 } : nil)
-        UserDefaults.standard.set(try? JSONEncoder().encode(intent), forKey: key)
-    }
-
-    static func consume() -> Self? {
-        defer { UserDefaults.standard.removeObject(forKey: key) }
-        guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
-        return try? JSONDecoder().decode(Self.self, from: data)
-    }
-}
-
-/// Extract Sendable reply keys before actor hops; the notification dictionary never crosses isolation.
-struct ChatReplyNotificationKeys: Sendable {
-    let source: String?
-    let correlationID: String?
-    let sessionID: String?
-
-    init(userInfo: [AnyHashable: Any]) {
-        source = NativeAgentRemoteNotificationPayload.string(
-            directKey: "source", cloudKitRecordKey: "notificationSource", in: userInfo)
-        correlationID = NativeAgentRemoteNotificationPayload.string(
-            directKey: "correlationId", cloudKitRecordKey: "notificationCorrelationId", in: userInfo)
-        sessionID = NativeAgentRemoteNotificationPayload.string(
-            directKey: "sessionId", cloudKitRecordKey: "notificationSessionId", in: userInfo)
-    }
-}
-
-@MainActor
-enum ChatReplyNotificationPresentation {
-    static func ownsVisibleConversation(keys: ChatReplyNotificationKeys) -> Bool {
-        guard keys.source == "icloud_chat_reply",
-              let store = ChatStore.visibleStore
-        else { return false }
-        guard let notifiedSessionID = ChatStore.cleanSessionID(keys.sessionID) else { return false }
-        if notifiedSessionID == ChatStore.cleanSessionID(store.selectedSessionID) { return true }
-        // The first reply may assign a Mac-created session while the visible exchange is still sessionless.
-        guard ChatStore.cleanSessionID(store.selectedSessionID) == nil else { return false }
-        guard let correlationID = keys.correlationID else { return false }
-        return store.pendingExchanges[correlationID].map {
-            $0.sessionID == ChatStore.cleanSessionID(store.selectedSessionID)
-        } ?? false
-    }
-}
-
+// Blueprint: | `NativeAgentMobileApp.swift` | App scene, service bootstrap and process launch hooks |
 
 @main
 struct NativeAgentMobileApp: App {
@@ -164,7 +19,6 @@ struct NativeAgentMobileApp: App {
     private let notificationDelegate = NativeAgentNotificationDelegate()
     @State private var didApplyPairingSecretLaunchArgument = false
     @State private var didScheduleTestNotificationLaunchArgument = false
-    /// Skipping pairing persists across launches and leaves the pairing path available.
     @AppStorage("NativeAgentMobile.pairingSkipped") private var pairingSkipped = false
     @AppStorage(NativeAgentAppearance.storageKey) private var appearanceRawValue = NativeAgentAppearance.system.rawValue
 
@@ -194,7 +48,6 @@ struct NativeAgentMobileApp: App {
         PhonePlaces.shared.resume()
     }
 
-    /// Pairing, an explicit skip or pending repair admits the main app; More retains the pairing action.
     private var shouldShowMainApp: Bool {
         pairingStore.isPaired || pairingSkipped || pairingStore.connectionRepairPending
     }
@@ -407,8 +260,6 @@ struct NativeAgentMobileApp: App {
         #endif
     }
 
-    /// Process-local fixture: a copy of the Mac's published snapshot files in Documents/fixture is read as if just delivered, so a real
-    /// conversation opens in the simulator without a paired account. Sends stay off: nothing here is paired.
     private func checkLaunchArgsForSnapshotFixture() {
         #if DEBUG
         guard ProcessInfo.processInfo.arguments.contains("-snapshotFixture") else { return }
@@ -422,7 +273,6 @@ struct NativeAgentMobileApp: App {
             ChatStore.shared.setSelectedSessionID(main)
             NSLog("[NativeAgentMobile] -snapshotFixture: read %d conversations, opened one of %d rows", sync.chatTranscripts.count,
                   main.flatMap { sync.chatTranscripts[$0]?.messages.count } ?? 0)
-            // A launch's replay of retained live records: one finished turn whose saved reply is here, one older than the window.
             guard ProcessInfo.processInfo.arguments.contains("-replayOldLive"), let main,
                   let saved = sync.chatTranscripts[main]?.records.first(where: { $0.role == "assistant" && $0.runId != nil && !$0.content.isEmpty }),
                   let savedRun = saved.runId

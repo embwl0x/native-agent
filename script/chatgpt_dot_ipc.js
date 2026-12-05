@@ -11,7 +11,7 @@ const { execFileSync } = require("node:child_process");
 const updatedDetail = "ChatGPT app updated; Dot messaging needs a check";
 const cloudHosted = "ChatGPT now hosts Dot's conversation on its cloud: no window on this Mac owns it, so ChatGPT's local connection cannot deliver a message to him (ChatGPT 26.1013 and later). Dot can still be reached in ChatGPT's own window.";
 
-// Each reason keeps its own words: Agent and User see which one it is.
+// Each reason keeps its own words: the agent and the user see which one it is.
 function fail(reason, detail = `${updatedDetail} (${reason})`) {
   const error = new Error(detail);
   error.reason = reason;
@@ -260,7 +260,7 @@ class Follower {
   }
 
   // Who owns Dot's thread on ChatGPT's local bus. Since ChatGPT 26.1013 a
-  // cloud-hosted ("durable") Dot has no local owner: windows only follow him,
+  // cloud-hosted ("durable") Dot has no local owner: windows only follow the thread,
   // and no client takes follower requests, so a message cannot be delivered
   // over this connection at all. ChatGPT's own answer says which it is.
   async ownerless() {
@@ -318,7 +318,7 @@ function roomMessages(follower) {
       || !string(post.message_id) || !string(post.created_at) || !Number.isFinite(Date.parse(post.created_at))) fail("reply_shape_changed");
     if (seen.has(post.message_id)) continue;
     seen.add(post.message_id);
-    // done: his turn has finished, so this is not a progress note mid-research.
+    // done: the turn has finished, so this is not a progress note mid-research.
     messages.push({ id: post.message_id, kind: "dot", text: args.text, at: post.created_at, done: turn.status !== "inProgress" });
   }
   return messages.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));

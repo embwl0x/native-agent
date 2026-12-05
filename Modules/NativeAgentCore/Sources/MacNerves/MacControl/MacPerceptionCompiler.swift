@@ -8,40 +8,31 @@ import AppKit
 import os
 // Blueprint: | `MacPerceptionCompiler.swift` | `MacPerceptionCompiler`: One AX snapshot supplies graded, redacted perception and stable target handles; its compile runs in stages over one `PerceptCompilation` |
 public enum MacPerceptionCompiler {
-    /// 220 characters fit roughly one terminal row and cost about 55 tokens.
     public static let glanceMaxChars = 220
-    /// Cap the complete delivered payload, including the tool envelope.
     public static let lookByteBudget = 6144
-    /// Prose uses approved clear text only; without a compiler verdict, the standalone shape check decides.
     static func displayText(_ raw: String?, json: JSONValue?) -> String? {
         guard let raw else { return nil }
         guard let json else { return safeDisplay(raw) }
         if case .string(let clear) = json { return clear }
         return nil
     }
-    /// Same ceiling as the fused view's legend, for the same reason.
     public static let maxAffordances = MacScreenViewBuilder.hardMaxMarks
-    /// A landmark list longer than this is a tree, not a map.
     public static let maxLandmarks = 12
     public static let maxLandmarkDepth = 6
     /// An affordance's VALUE is a hint, not a document.
     public static let affordanceValueChars = 40
-    /// Bound readouts so values cannot become a full window transcript.
     public static let maxReadouts = 12
     /// Publish ranking on the wire so callers do not mistake it for document order.
     public static let affordanceRankingName = "controls_first"
-    /// Read-only text fields remain readouts; interactive ones are already affordances.
     public static let readoutRoles: Set<String> = [
         "AXStaticText", "AXHeading", "AXValueIndicator", "AXLevelIndicator",
         "AXProgressIndicator", "AXTextField", "AXTextArea",
     ]
-    /// Controls rank ahead of editable row content under the count and byte caps.
     public static let controlRoles: Set<String> = [
         "AXButton", "AXMenuButton", "AXPopUpButton", "AXCheckBox",
         "AXRadioButton", "AXTab", "AXLink", "AXMenuItem", "AXComboBox",
         "AXSlider", "AXDisclosureTriangle", "AXIncrementor",
     ]
-    /// Toolbar and sheet descendants rank as controls because they contain the immediate actions.
     public static let controlContainerRoles: Set<String> = [
         "AXToolbar", "AXSheet", "AXMenuBar", "AXMenu",
     ]
@@ -79,7 +70,6 @@ public enum MacPerceptionCompiler {
         "AXTextField", "AXTextArea", "AXLink", "AXCheckBox", "AXPopUpButton",
         "AXComboBox", "AXSlider", "AXRadioButton", "AXMenuButton", "AXTab",
         "AXMenuItem",
-        // Secure text fields remain addressable without AXPress; their values stay count+digest.
         "AXSecureTextField",
     ]
     public static func isInteractive(_ attributes: MacAXAttributes) -> Bool {
@@ -99,7 +89,6 @@ public enum MacPerceptionCompiler {
     public static let modalSubroles: Set<String> = [
         "AXDialog", "AXSystemDialog", "AXSheet",
     ]
-    /// Glances omit secret text because prose cannot safely carry a structured count/digest verdict.
     static func safeDisplay(_ text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -113,7 +102,6 @@ public enum MacPerceptionCompiler {
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
     }
-    /// One snapshot deterministically produces one percept, including handles.
     public static func compile(
         snapshot: MacAXTreeSnapshot,
         secretContext: MacScreenViewTextRedaction.NodeSecretContext,
@@ -133,7 +121,6 @@ public enum MacPerceptionCompiler {
         perception.readFocus()
         return perception.readoutsAndPercept()
     }
-    /// One compile's working state. Its stages run in order over the one snapshot; it lives for one call.
     private final class PerceptCompilation {
         let snapshot: MacAXTreeSnapshot
         let secretContext: MacScreenViewTextRedaction.NodeSecretContext
@@ -145,12 +132,10 @@ public enum MacPerceptionCompiler {
         var byPath: [[Int]: MacAXNode] = [:]
         var ordered: [MacAXNode] = []
         var childrenByParent: [[Int]: [MacAXNode]] = [:]
-        // Ancestor titles or content names distinguish descendants; absent labels are absent keys.
         var ancestorLabelByPath: [[Int]: String] = [:]
         var contentNameByPath: [[Int]: String] = [:]
         var handleByPath: [[Int]: String] = [:]
         var ambiguityByPath: [[Int]: String] = [:]
-        // Repeated tokens stay actionable with explicit positional ambiguity.
         var affordances: [MacLookAffordance] = []
         var landmarks: [MacLookLandmark] = []
         var unlabeled: [String: Int] = [:]
@@ -172,7 +157,6 @@ public enum MacPerceptionCompiler {
             self.uncapped = uncapped
             self.cap = cap
         }
-        // Every hint uses the whole snapshot's caption context before any cap.
         func redacted(_ text: String, of node: MacAXNode, under caption: String?, isValue: Bool = false) -> JSONValue {
             if isValue, MacScreenViewBuilder.isSecretField(
                 role: node.attributes.role,
@@ -198,7 +182,6 @@ public enum MacPerceptionCompiler {
         func contentName(of node: MacAXNode) -> String? {
             let attributes = node.attributes
             guard MacLookHandle.contentIdentityRoles.contains(attributes.role) else { return nil }
-            // Named controls keep identity across value changes such as a popup switching from Medium to Large.
             guard attributes.title.trimmedNonEmpty == nil else { return nil }
             guard !(isInteractive(attributes) && attributes.value.trimmedNonEmpty != nil) else { return nil }
             var texts: [String] = []
@@ -248,7 +231,6 @@ public enum MacPerceptionCompiler {
                     fingerprint: MacLookHandle.fingerprint(
                         role: node.attributes.role,
                         subrole: node.attributes.subrole,
-                        // Changing a field’s value must not change its handle.
                         title: node.attributes.title.trimmedNonEmpty,
                         ancestors: ancestors(of: node.path),
                         contentName: contentNameByPath[node.path]
@@ -260,7 +242,6 @@ public enum MacPerceptionCompiler {
                 ambiguityByPath[node.path] = minted.ambiguity
             }
         }
-        /// One document-order pass: landmarks, the first modal, readout candidates and every interactive affordance with its label source.
         func collect() {
             for node in ordered {
                 let attributes = node.attributes
@@ -295,7 +276,6 @@ public enum MacPerceptionCompiler {
                         enabled: attributes.enabled
                     ))
                 }
-                // The root window is not its own modal.
                 if modal == nil, !node.path.isEmpty {
                     let isSheet = attributes.role == "AXSheet" || attributes.subrole == "AXSheet"
                     let isDialog = attributes.subrole == "AXDialog" || attributes.subrole == "AXSystemDialog"
@@ -312,11 +292,9 @@ public enum MacPerceptionCompiler {
                         )
                     }
                 }
-                // Defer readout deduplication, ranking and capping until affordances are final.
                 if !isInteractive(attributes) {
                     let value = attributes.value.trimmedNonEmpty
                     let isReadoutRole = readoutRoles.contains(attributes.role)
-                    // A container's own value is a readout even when its role is also a landmark.
                     let containerValue = (landmarkKinds[attributes.role] != nil || attributes.role == "AXGroup")
                         ? value
                         : nil
@@ -344,13 +322,11 @@ public enum MacPerceptionCompiler {
                     label = value
                     labelSource = "value"
                 } else {
-                    // Unlabeled controls keep stable handles and role ordinals; absence of a name cannot justify dropping or inventing one.
                     label = ""
                     labelSource = "unlabeled"
                     unlabeled[attributes.role, default: 0] += 1
                 }
                 if labelSource != "unlabeled", labelSource != "unreadable" { labeledCount += 1 }
-                // Rank before capping so useful controls survive instead of merely the first document-order rows.
                 let shownValue = labelSource == "value" ? nil : value
                 affordances.append(MacLookAffordance(
                     handle: handleByPath[node.path] ?? "",
@@ -370,7 +346,6 @@ public enum MacPerceptionCompiler {
                     path: node.path,
                     // A value-derived label requires value redaction, not title redaction.
                     labelJSON: redacted(label, of: node, under: nil, isValue: labelSource == "value"),
-                    // A control’s title captions its value, protecting fields such as CVV and API key.
                     valueJSON: shownValue.map { redacted($0, of: node, under: title, isValue: true) },
                     handleAmbiguity: ambiguityByPath[node.path],
                     placeholder: attributes.placeholder.trimmedNonEmpty,
@@ -379,9 +354,7 @@ public enum MacPerceptionCompiler {
                 ))
             }
         }
-        /// Controls before row content; past the cap, protected controls first, then fair regional shares.
         func rankAndCap() {
-            // Controls outrank row content, preserving document order within tiers and the handles already minted.
             func rankTier(_ affordance: MacLookAffordance) -> Int {
                 if controlRoles.contains(affordance.role) { return 0 }
                 for depth in 0..<affordance.path.count {
@@ -422,7 +395,6 @@ public enum MacPerceptionCompiler {
                 affordances = affordances.indices.filter { kept.contains($0) }.map { affordances[$0] }
             }
         }
-        /// The focused element, when the snapshot holds it.
         func readFocus() {
             if let focusPath, let node = byPath[focusPath] {
                 let title = node.attributes.title.trimmedNonEmpty
@@ -439,7 +411,6 @@ public enum MacPerceptionCompiler {
                 )
             }
         }
-        /// Rank and dedupe readouts, then assemble the percept.
         func readoutsAndPercept() -> MacLookPercept {
             let rootNode = byPath[[]]
             let title = windowTitle.trimmedNonEmpty
@@ -486,7 +457,6 @@ public enum MacPerceptionCompiler {
                     path: candidate.node.path,
                     nearFocus: tier == 1,
                     inModal: tier == 0,
-                    // Readouts are values and need the same full-context redaction as affordances to avoid leaking displayed secrets.
                     textJSON: redacted(
                         candidate.text,
                         of: candidate.node,

@@ -4,7 +4,6 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `TurnInspectorFeed.swift` | Actor-owned checked evidence, grouping, selection-keyed faces and phone summaries through LatestRead |
 
-/// Mac cards and phone summaries share the persisted evidence and its sequence cursor.
 public actor TurnInspectorFeed {
     private var groups: [TurnTraceGroup] = []
     private var lastSeq: Int64?
@@ -76,7 +75,6 @@ public actor TurnInspectorFeed {
         readers.removeValue(forKey: id)
     }
 
-    /// A capture reads persisted evidence without holding a live view subscription.
     public func readLive(after cutoff: Date?) async throws -> InspectorFace {
         _ = try await readGroups().get()
         return liveFace(after: cutoff, requiresObservation: false)

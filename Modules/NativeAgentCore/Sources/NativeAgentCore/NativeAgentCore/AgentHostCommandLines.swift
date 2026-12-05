@@ -32,9 +32,7 @@ public struct AgentHostCommandLine: Sendable, Equatable, Codable {
     public let resultFields: [String: String]?
     /// Some headless hosts cannot ask for permission to call an MCP tool. Their command conversation is independent of that optional return path.
     public let automaticMCPProbe: Bool
-    /// The CLI prints one JSON event per line while it answers; the adapter reads those as live progress. nil: its output is read at exit.
     public let stream: Stream?
-    /// Which documented permission flags carry NativeAgent's launch decision (`DrivenAgentLaunchPermission`). nil: this CLI is not given one.
     public let permissionFlags: PermissionFlags?
     public let timeoutSeconds: Int
     public let documentation: String
@@ -123,9 +121,7 @@ public struct AgentHostCommandLine: Sendable, Equatable, Codable {
         case claude
     }
 
-    /// One line of live output, for display only; the reply is still read at exit.
     public enum StreamEvent: Sendable, Equatable {
-        /// `whole`: the complete message so far, replacing what was shown.
         case text(String, whole: Bool)
         case note(String)
         case activity
@@ -253,7 +249,6 @@ public enum AgentHostCommandLines {
                           home: FileManager.default.homeDirectoryForCurrentUser.path)
     }
 
-    /// Resolve links before comparing executable identities; a missing executable has no identity.
     public static func resolveCommand(_ command: String) -> String? {
         guard command.hasPrefix("/") else { return resolveExecutable(command) }
         let path = URL(fileURLWithPath: command).resolvingSymlinksInPath().path
@@ -261,7 +256,6 @@ public enum AgentHostCommandLines {
         return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && access(path, X_OK) == 0 ? path : nil
     }
 
-    /// What an executable file is: its code directory hash when signed, else the SHA-256 of its bytes. A program that changes has another identity.
     public static func identity(ofExecutable path: String) -> String? {
         var code: SecStaticCode?
         var info: CFDictionary?

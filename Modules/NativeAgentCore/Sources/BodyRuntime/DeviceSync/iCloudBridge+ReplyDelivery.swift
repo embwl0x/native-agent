@@ -7,7 +7,7 @@ import NativeAgentCore
 import ProviderRouting
 import OSLog
 import Network
-// Blueprint: | `iCloudBridge+ReplyDelivery.swift` | Observed acceptance, retained signed recovery and stable control/reply identities. |
+// Blueprint: | `iCloudBridge+ReplyDelivery.swift` | Observed acceptance, retained signed recovery and stable control and reply identities. |
 
 extension iCloudBridge {
     /// Receive/repair events re-signal one owed outcome; without an event, disk retains it without timers or new identity.
@@ -15,7 +15,6 @@ extension iCloudBridge {
         do {
             let pending = try await sync.storage.owedOutcomes(dataRoot: sync.dataRoot)
             if !pending.1.isEmpty { syncStatus = "Retained phone publications are unreadable: " + pending.1.joined(separator: "; ") }
-            // Persisted rows own their bytes; memory holds only not-yet-filed outcomes.
             let candidates = (pending.0 + Array(pendingOutcomePublications.values)).sorted { $0.id < $1.id }
             guard let message = candidates.first(where: { $0.id > outcomePublicationCursor }) ?? candidates.first else { return }
             outcomePublicationCursor = message.id
@@ -43,6 +42,15 @@ extension iCloudBridge {
 
     nonisolated static func terminalPublicationID(_ requestID: String) -> String {
         "phone-ending-" + MacSyncSnapshotIntegrity.digest(Data(requestID.utf8))
+    }
+
+    nonisolated static func isTurnMovement(_ metadata: [String: String]?) -> Bool {
+        guard let kind = metadata?["kind"], !isOutcomePublication(metadata) else { return false }
+        switch kind {
+        case "progress": return metadata?["stage"] != "received"
+        case "writing", "text_delta", "notice", "tool_use", "tool_result": return true
+        default: return false
+        }
     }
 
     nonisolated static func noPostPublicationID(_ requestID: String) -> String {
@@ -107,7 +115,6 @@ extension iCloudBridge {
         kind == nil || ["reply", "final", "codex_completion"].contains(kind ?? "")
             || canonicalRun != nil && ["rejection", "error", "cancelled", "incomplete"].contains(kind ?? "")
     }
-    // MARK: - Send chat message through CloudKit
 
     nonisolated public static func failedReplyClaims(dataRoot: URL, changedPath: URL? = nil) throws -> [(path: URL, at: String)] {
         let directory = dataRoot.appendingPathComponent("icloud/chat_transactions", isDirectory: true)
@@ -339,8 +346,9 @@ extension iCloudBridge {
         let root = sync.dataRoot
         let finalReply = correlationID != nil && Self.isRetainedChatReply(
             kind: metadata?["kind"], canonicalRun: metadata?["canonicalAnswerRunId"])
+        let movement = Self.isTurnMovement(metadata)
         func requireDeliveryAdmission() async throws {
-            guard finalReply || metadata?["kind"] == "text_delta" else { return }
+            guard finalReply || movement else { return }
             try await sync.storage.perform {
                 guard try CodexCompletionReadout.permitsDelivery(
                     sessionId: metadata?["canonicalAnswerSessionId"] ?? sessionID,
@@ -410,12 +418,7 @@ extension iCloudBridge {
             if outcomePublication { pendingOutcomePublications[messageID] = nil }
         }
         else { msg = signed }
-        let operation: String
-        if let correlationID {
-            operation = "chat turn \(correlationID)" + (metadata?["kind"] == "text_delta" ? " delta" : "")
-        } else {
-            operation = "message \(msg.id)"
-        }
+        let operation = movement ? nil : (correlationID.map { "chat turn " + $0 } ?? "message " + msg.id)
 
         // Preserve signed payloadJSON verbatim for phone verification; reject oversized records before CloudKit's opaque server failure.
         guard let ck = deviceTransport else { throw BridgeError.containerUnavailable }
@@ -427,9 +430,6 @@ extension iCloudBridge {
                         guard await Self.appendChatDeliveryReceipt(msg, direction: "mac_to_ios", transport: "cloudkit",
                             status: .dispatchReserved, secret: secret, dataRoot: root) else { throw CocoaError(.fileWriteUnknown) }
                     }
-                }
-                if metadata?["kind"] != "text_delta", let correlationID {
-                    doctorSendFailures["chat turn \(correlationID) delta"] = nil
                 }
                 await recordSendResult(operation: operation)
             } catch {
@@ -471,7 +471,7 @@ extension iCloudBridge {
         }
     }
 
-    func cloudKitActionResponseMessage(_ response: [String: String], correlationID: String) throws -> BridgeMessage {
+    func cloudKitActionResponseMessage(_ response: [String: String], correlationID: String, secret: Data) throws -> BridgeMessage {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let bytes = try encoder.encode(response)
@@ -482,11 +482,9 @@ extension iCloudBridge {
             correlationID: correlationID,
             metadata: ["kind": "icloud_action_response"]
         )
-        let secret = try PairingSecret.loadOrGenerateSecret()
         return try unsigned.signed(with: secret)
     }
 
-    /// MacSyncEngine keeps action and receipt ownership; BridgeMessage adds only signed transport semantics.
     func sendCloudKitActionResponse(
         _ response: [String: String],
         correlationID: String
@@ -495,8 +493,8 @@ extension iCloudBridge {
             throw BridgeError.containerUnavailable
         }
         do {
-            let secret = try PairingSecret.loadOrGenerateSecret()
-            let signed = try await Self.retainPublication(cloudKitActionResponseMessage(response, correlationID: correlationID),
+            let secret = try sync.engine.pairingSecret()
+            let signed = try await Self.retainPublication(cloudKitActionResponseMessage(response, correlationID: correlationID, secret: secret),
                 secret: secret, dataRoot: sync.dataRoot)
             try await deviceTransport.send(signed)
             await recordSendResult(operation: "action response \(correlationID)")
@@ -538,51 +536,4 @@ extension iCloudBridge {
         }
     }
 
-}
-
-extension DeviceSyncStorage {
-    func owedOutcomes(dataRoot: URL) throws -> ([BridgeMessage], [String]) {
-        let directory = dataRoot.appendingPathComponent("icloud/chat_transactions", isDirectory: true)
-        let files: [URL]
-        do { files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
-        catch CocoaError.fileReadNoSuchFile { files = [] }
-        var retained: [URL: SnapshotTailOpLog.FileStamp] = [:]
-        var messages: [BridgeMessage] = []
-        var gaps: [String] = []
-        let decoder = JSONDecoder()
-        for file in files.filter({ $0.pathExtension == "json" }).sorted(by: { $0.path < $1.path }) {
-            var revision = SnapshotTailOpLog.fileStamp(file)
-            if let cached = nonOutcomeRevisions[file], cached == revision {
-                retained[file] = cached
-                continue
-            }
-            do {
-                for attempt in 0..<2 {
-                    let read = Result { try decoder.decode(iCloudBridge.ChatRecord.self, from: Data(contentsOf: file)) }
-                    let current = SnapshotTailOpLog.fileStamp(file)
-                    guard let checked = revision, case .present = checked, checked == current else {
-                        if attempt == 1 { throw PersistenceCoreError.ioFailure("Phone transaction changed while reading \(file.path)") }
-                        revision = current
-                        continue
-                    }
-                    let row = try read.get()
-                    guard !row.msgId.isEmpty, !row.state.isEmpty, iCloudBridge.chatURL(row.msgId, dataRoot: dataRoot) == file,
-                          row.action == "chat", ["ios_to_mac", "mac_to_ios"].contains(row.direction),
-                          row.state != "publication_owed" || (row.outboundMessage != nil && row.direction == "mac_to_ios"),
-                          row.outboundMessage.map({ $0.id == row.msgId }) ?? true else {
-                        throw CocoaError(.fileReadCorruptFile)
-                    }
-                    if row.direction == "mac_to_ios", row.state != "completed", let saved = row.outboundMessage,
-                       iCloudBridge.isOutcomePublication(saved.metadata) {
-                        messages.append(saved)
-                    } else {
-                        retained[file] = checked
-                    }
-                    break
-                }
-            } catch { gaps.append("\(file.lastPathComponent): \(error.localizedDescription)") }
-        }
-        nonOutcomeRevisions = retained
-        return (messages, gaps)
-    }
 }

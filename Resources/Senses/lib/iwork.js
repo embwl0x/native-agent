@@ -41,6 +41,12 @@ var SenseIWork = (() => {
     function number(fields, n, fallback = 0) { return integer(first(fields, n, fallback)); }
     function child(fields, n) { const data = first(fields, n); if (!(data instanceof Uint8Array)) K.fail("Missing protobuf message field: " + n); return protobuf(data); }
     function string(fields, n, fallback = "") { const data = first(fields, n); return data === undefined ? fallback : K.utf8(data); }
+    function storageText(fields) {
+        return values(fields, 3).map(chunk => {
+            const text = K.utf8(chunk);
+            return chunk[0] === 0xef && chunk[1] === 0xbb && chunk[2] === 0xbf ? "\ufeff" + text : text;
+        }).join("");
+    }
     function reference(data) { return number(protobuf(data), 1); }
     function refs(fields, n) { return values(fields, n).map(reference); }
     function packedIntegers(fields, n) {
@@ -171,7 +177,7 @@ var SenseIWork = (() => {
                 if (rich) {
                     const targets = refs(entry, 9).concat(refs(entry, 4));
                     if (!targets.length) K.fail("Missing IWA rich-text reference");
-                    const text = book.textUnder(targets).map(n => string(n.fields, 3)).join("\n");
+                    const text = book.textUnder(targets).map(n => storageText(n.fields)).join("\n");
                     out.set(key, text);
                 } else out.set(key, string(entry, 3));
             }
@@ -273,7 +279,7 @@ var SenseIWork = (() => {
     function addText(book, ids, at, rows, roles) {
         let ordinal = 0;
         for (const text of book.textUnder(ids, roles)) {
-            const value = string(text.fields, 3);
+            const value = storageText(text.fields);
             if (value.replace(/\uFFFC/g, "").trim()) paragraphs(value, text.role || "Text " + (++ordinal), K.address(at, "text", text.id), rows);
         }
     }
@@ -306,8 +312,11 @@ var SenseIWork = (() => {
             const result = { name: string(info, 1, inherited.name || ""), outline: first(properties, 27, inherited.outline) };
             styles.set(id, result); return result;
         }
-        function addParagraphs(storage, at) {
-            const value = values(storage.fields, 3).map(K.utf8).join("");
+        const published = new Set();
+        function addParagraphs(storage, at, bodyText) {
+            if (published.has(storage.id)) return;
+            published.add(storage.id);
+            const value = bodyText ?? storageText(storage.fields);
             // StorageArchive.table_para_style is an ObjectAttributeTable of
             // UTF-16 character offsets. An entry without an object clears it.
             const runs = storage.fields.has(5) ? values(child(storage.fields, 5), 1).map(data => {
@@ -336,12 +345,53 @@ var SenseIWork = (() => {
                 offset += match[0].length;
             }
         }
-        for (const id of bodies) {
-            const body = book.get(id, 2001);
-            addParagraphs(body, K.address(base, "body", id));
+        function inlineRef(fields, n) {
+            const parts = values(fields, n);
+            if (!parts.length) return;
+            let id;
+            for (const part of parts) {
+                const ids = values(protobuf(part), 1);
+                if (ids.length) id = ids[ids.length - 1];
+            }
+            return integer(id);
         }
-        for (const text of book.textUnder(refs(doc.fields, 3))) addParagraphs(text, K.address(base, "text", text.id));
-        const tables = book.tablesUnder(refs(doc.fields, 3).concat(bodies.flatMap(id => book.get(id, 2001).refs)));
+        const bodyStorages = [...new Set(bodies)].map(id => book.get(id, 2001)), attachments = [];
+        for (const body of bodyStorages) {
+            const text = storageText(body.fields);
+            addParagraphs(body, K.address(base, "body", body.id), text);
+            const entries = values(body.fields, 9).flatMap(part => values(protobuf(part), 1)).map(data => {
+                const entry = protobuf(data), offsets = values(entry, 1);
+                return { offset: integer(offsets[offsets.length - 1]), entry };
+            }).sort((a, b) => a.offset - b.offset);
+            for (const { offset, entry } of entries) {
+                if (text[offset] === "\uFFFC") attachments.push(inlineRef(entry, 2));
+            }
+        }
+        const floating = refs(doc.fields, 3);
+        for (const text of book.textUnder(floating)) addParagraphs(text, K.address(base, "text", text.id));
+        const inlineVisits = new Set();
+        function inlineText(id, role, depth) {
+            if (id === undefined) return;
+            const visit = role + ":" + id;
+            if (inlineVisits.has(visit)) return;
+            if (depth > 64 || inlineVisits.size >= 10000) K.fail("IWA drawable graph exceeds reader limits");
+            inlineVisits.add(visit);
+            if (role === "storage") {
+                addParagraphs(book.get(id, 2001), K.address(base, "text", id));
+                return;
+            }
+            const object = book.get(id);
+            if (role === "attachment") {
+                if (object.type !== 2003) return;
+                inlineText(inlineRef(object.fields, 1), "drawable", depth + 1);
+            } else if (object.type === 3008) {
+                for (const childID of refs(object.fields, 2)) inlineText(childID, "drawable", depth + 1);
+            } else if (object.type === 2011) {
+                inlineText(inlineRef(object.fields, 2), "storage", depth + 1);
+            }
+        }
+        for (const id of attachments) inlineText(id, "attachment", 0);
+        const tables = book.tablesUnder(floating.concat(bodyStorages.flatMap(body => body.refs)));
         for (const info of tables) {
             const modelID = refs(info.fields, 2)[0], model = book.get(modelID, 6001);
             table(book, modelID, K.address(base, "table", string(model.fields, 1, String(modelID))), rows);

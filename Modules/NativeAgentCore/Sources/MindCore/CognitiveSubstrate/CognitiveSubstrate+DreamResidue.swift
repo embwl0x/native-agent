@@ -32,36 +32,37 @@ extension CognitiveSubstrate {
         return "No dream tone is recorded here. " + status
     }
 
-    /// Persist explicit dream tone through night claims, disposition decay and residue, without classifying prose.
     @discardableResult
     public func integrateDreamDisposition(
         tone: Double,
         at now: Date,
-        dreamId: String? = nil
-    ) async -> Bool {
+        dreamId: String? = nil,
+        epoch: UInt64
+    ) async throws -> Bool {
+        try requireMindEpoch(epoch)
         guard configuration.enabled, configuration.persistenceEnabled else { return false }
         let night = dreamResidueKey(for: dreamId, at: now)
-        if let integration = dreamIntegrations[night] { return await integration.value }
+        if let integration = dreamIntegrations[night] { return try await integration.value }
         // Publish before suspending so duplicate deliveries join both writes and share their durable outcome.
         let integration = Task {
-            await integrateDreamDispositionOnce(tone: tone, at: now, dreamId: dreamId)
+            try await integrateDreamDispositionOnce(tone: tone, at: now, dreamId: dreamId, epoch: epoch)
         }
         dreamIntegrations[night] = integration
         defer { dreamIntegrations[night] = nil }
-        return await integration.value
+        return try await integration.value
     }
 
-    private func integrateDreamDispositionOnce(tone: Double, at now: Date, dreamId: String?) async -> Bool {
+    private func integrateDreamDispositionOnce(tone: Double, at now: Date, dreamId: String?, epoch: UInt64) async throws -> Bool {
         await waitForMaintenanceTransition()
+        try requireMindEpoch(epoch)
         guard configuration.enabled, configuration.persistenceEnabled, persistenceRestored, !restoreInFlight else { return false }
         // Each dream-integration write holds its own durable night claim so retries apply each half once.
         let night = dreamResidueKey(for: dreamId, at: now)
         let dispositionPersisted = dreamDispositionNights.contains(night)
             ? true
-            : await integrateDisposition(
-                tone: tone, at: now, dreamNight: night, source: "dream \(night)")
-        // Mint residue at the committed dream's integration point.
-        let residuePersisted = await mintDreamResidue(tone: tone, at: now, dreamId: dreamId)
+            : try await integrateDisposition(
+                tone: tone, at: now, dreamNight: night, epoch: epoch, source: "dream \(night)")
+        let residuePersisted = try await mintDreamResidue(tone: tone, at: now, dreamId: dreamId, epoch: epoch)
         return dispositionPersisted && residuePersisted
     }
 
@@ -80,18 +81,17 @@ extension CognitiveSubstrate {
         )
     }
 
-    /// Spend residue across accepted exchanges rather than individual events.
     static let dreamResidueTurns = 2
     /// A small saturating affect delta colors the waking room without overriding it.
     static let dreamResidueLean = 0.07
-    /// Residue expires after this interval regardless of remaining turns.
     static let dreamResidueLifetime: TimeInterval = 8 * 60 * 60
 
     /// The claim, felt event and affect share the normal field checkpoint. A failed save leaves the night owed.
     @discardableResult
-    func mintDreamResidue(tone: Double, at now: Date, dreamId: String? = nil) async -> Bool {
+    func mintDreamResidue(tone: Double, at now: Date, dreamId: String?, epoch: UInt64) async throws -> Bool {
+        try requireMindEpoch(epoch)
         guard configuration.enabled, configuration.persistenceEnabled else { return false }
-        // A neutral dream is still the latest dream: its zero residue moves no mood, but it is what she remembers the night felt like.
+        // A neutral dream is still the latest dream: its zero residue moves no mood, but it is what the agent remembers the night felt like.
         let key = dreamResidueKey(for: dreamId, at: now)
         let valence = (tone.clampedSigned() * 0.35).clampedSigned()
         if !dreamResidueClaims.contains(key) || unconfirmedDreamClaims.contains(key) {
@@ -101,23 +101,25 @@ extension CognitiveSubstrate {
                 unconfirmedDreamClaims.remove(key)
             } else {
                 // Stamp admission before ingest can suspend or another snapshot can capture half the night.
-                let result = await ingest(event, defersPersistenceToMicrocycle: true) {
+                let result = try await ingest(event, epoch: epoch, defersPersistenceToMicrocycle: true) {
                     if dreamResidueClaims.insert(key).inserted {
                         dreamResidue = CognitiveDreamResidue(valence: valence, mintedAt: now, turnsRemaining: Self.dreamResidueTurns)
                     }
                     unconfirmedDreamClaims.remove(key)
                 }
+                try requireMindEpoch(epoch)
                 guard result.accepted else { return false }
             }
         }
         guard configuration.enabled, configuration.persistenceEnabled, dreamResidueClaims.contains(key) else { return false }
         do {
             try await checkingPersistence("snapshot") { try await persistAffectAndNodes() }
+            try requireMindEpoch(epoch)
             return true
-        } catch { return false }
+        } catch let discarded as CognitiveWriteDiscarded { throw discarded }
+        catch { return false }
     }
 
-    /// One story-free felt node per night; the field's seen-event check makes replay inert.
     private func dreamResidueEvent(key: String, valence: Double, at now: Date) -> CognitiveEvent {
         CognitiveEvent(
             id: "dream_residue:\(key)",
@@ -125,7 +127,6 @@ extension CognitiveSubstrate {
             subject: CognitiveSubjectReference(type: "night", id: "the night", label: "the night"),
             sourceClass: .selfReported,
             occurredAt: now,
-            // Residue carries feeling without story text.
             summary: "",
             importance: min(1, 0.35 + abs(valence)),
             // Live state keeps the night in mood; `.appWake` otherwise defaults to system traffic.
@@ -138,14 +139,12 @@ extension CognitiveSubstrate {
         )
     }
 
-    /// A stale residue reads as zero without mutation; the next write boundary clears it.
     func dreamResidueLean(at now: Date) -> Double {
         guard let residue = dreamResidue, residue.turnsRemaining > 0 else { return 0 }
         guard now.timeIntervalSince(residue.mintedAt) <= Self.dreamResidueLifetime else { return 0 }
         return residue.valence * Self.dreamResidueLean
     }
 
-    /// Affect apply spends each accepted live turn here, dropping spent or stale residue at this write boundary.
     func consumeDreamResidueTurn(at now: Date) {
         guard var residue = dreamResidue else { return }
         residue.turnsRemaining -= 1
@@ -195,12 +194,9 @@ extension CognitiveSubstrate {
     }
 }
 
-/// The night's leftover mood carries a feeling, timestamp and turn budget, never story text.
 public struct CognitiveDreamResidue: Sendable, Equatable {
-    /// −1…1, the agent's explicit dream affect scaled down. It colors; it never leads.
     public var valence: Double
     public var mintedAt: Date
-    /// Accepted turns still owed the lean; zero removes the residue rather than decaying it.
     public var turnsRemaining: Int
 
     public init(valence: Double, mintedAt: Date, turnsRemaining: Int) {

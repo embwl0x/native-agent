@@ -1,40 +1,39 @@
 # Security Policy
 
-## Reporting security issues
+Report a vulnerability privately and find the owner of each security boundary.
+Use the project's [private advisory form](https://github.com/embwl0x/native-agent/security/advisories/new).
+The project handles reports on a best-effort basis.
 
-Please report security vulnerabilities through the project's
-[private security advisory form](https://github.com/embwl0x/native-agent/security/advisories/new).
+## Authority and isolation
 
-Do not open a public GitHub issue for security vulnerabilities.
+`NativeAgentEngine` holds the Mac runtime. `SwiftNativeSecurityCenter`
+checks action authority and `MacIntegrationPermissionStore` supplies the
+saved Mac integration switches. See the [authority contract](docs/ONE_DOOR.md#authority-and-receipts)
+for cards, Trust, and action receipts.
 
-## Trust model
+| Boundary | Owner and contract |
+| --- | --- |
+| Local agent bridge | `ClaudeBridgeRuntime` publishes the operator discovery material separately from peer discovery. The listener uses loopback and protected routes check credentials. |
+| Phone | `CloudKitDeviceTransport` carries signed device messages. `MacSyncActionRouter` uses `PairedPhoneStore` for device approval authority. |
+| Mac apps and files | `SwiftNativeSecurityCenter` and the domain owners check admission. `FileSystemActions` fences sensitive data paths. macOS grants remain a separate decision. |
 
-NativeAgent is a **single-operator, Swift-app-owned** system. `NativeAgent.app` owns the live runtime in-process; there is no live external interpreter runtime, launchd runtime, or LAN HTTP fallback.
+See the [threat model](docs/threat-model.md#trust-boundaries) for browser and
+peer boundaries, [pairing](docs/ios-device-pairing.md#approval-authority) for
+phone signatures, and the [shell process boundary](docs/threat-model.md#shell-process-boundary)
+for confinement. Loopback separates network reachability. Other processes
+running as the same user can access whatever that account permits.
 
-- **Local app UI:** trusted user surface, still subject to NativeAgent policy gates for risky actions.
-- **Local loopback bridges:** listener-bound to the loopback interface, with bearer-token authorization for protected routes, intended for same-user local agent CLIs. Accept-time peer checks remain enabled as defense in depth; loopback checks do not authenticate an operating-system user or process identity. See the live [loopback boundaries](docs/threat-model.md#trust-boundaries).
-- **Paired iOS app:** remote paired trust over the CloudKit private database, the one device-sync transport the app accepts. Action and chat envelopes are HMAC-SHA256 signed with pairing material; iOS does not use local network HTTP.
-- **Browser, web, Telegram, Slack, and connector inputs:** untrusted or externally authenticated surfaces that must pass connector proof, policy gates, and receipts before side effects.
-- **All other callers:** rejected by default or fail closed.
+**Pause everything** is checked by `SwiftNativeSecurityCenter` during
+non-chat Full Mac admission, including driven-agent launch.
+`SwiftNativeTrustCenter` rechecks it for each Chrome effect, including the
+enabled-switch path. `MemoryApprovalTransactions` checks it before
+classification and again under the Trust lock before staging or
+automatically applying memory kind backfill.
 
-Pause everything is checked before non-chat Full Mac admission, driven-agent
-launch and each Chrome effect, including Chrome's enabled-switch path. Memory
-kind backfill rechecks that same refusal before staging or applying its result.
+## Credentials
 
-## Shell access
-
-Shell commands use the shared process runner with policy-dependent Seatbelt
-confinement, including modes that omit the wrapper. The
-[threat model](docs/threat-model.md#shell-process-boundary) owns that boundary.
-Broad shell access is not isolation from the operator's files; do not rely on
-it to contain a compromised or malicious model.
-
-## Sensitive data storage
-
-Ability secrets use the keyring (`Keyring.swift`) in the macOS Keychain; Slack's door tokens use `SlackCredentials.swift`. Retired services' credential files and Keychain items stay untouched and unread. Other file-backed OAuth tokens, pairing secrets, and sensitive config files are stored at filesystem mode `0600`. Tokens are never written to logs.
-
-## Scope
-
-NativeAgent does not have a bug bounty program. Responsible disclosure is appreciated. Response time is best-effort.
-
-See [docs/threat-model.md](docs/threat-model.md) for the full threat model including what is and isn't defended.
+`ProviderAPIKeyStore` uses Keychain references for provider API keys.
+`DeviceSecretKeychain` holds device pairing material. Credential owners
+with file-backed storage have their own boundaries. Treat diagnostics,
+exports, and backups as sensitive when sharing them.
+[Secret storage](docs/threat-model.md#credential-ownership) · [Privacy](PRIVACY.md)

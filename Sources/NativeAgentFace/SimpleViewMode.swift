@@ -69,6 +69,5 @@ extension View {
 }
 
 extension EnvironmentValues {
-    /// Share the layout profile so Simple chat omits Advanced-only columns and the Work pane.
     @Entry var layoutProfile = SimpleViewMode.advanced
 }

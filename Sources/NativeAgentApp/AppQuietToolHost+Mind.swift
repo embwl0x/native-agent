@@ -7,7 +7,6 @@ import SenseCore
 // Blueprint: | `AppQuietToolHost+Mind.swift` | `AppQuietToolHost`: Separate real and inert dream calls; part management |
 
 extension AppQuietToolHost {
-    // MARK: - mind_run
 
     func runMind(verb: String, input: [String: JSONValue], turn: Turn) async -> QuietMindOutcome {
         if verb == "rem", input["repair"] == .bool(true) {
@@ -78,7 +77,6 @@ extension AppQuietToolHost {
             })
     }
 
-    // MARK: - ability_manage
 
     func managePart(verb: String, input: [String: JSONValue], steer: [String], turn: Turn,
                     invocation: Parts.Invocation) async -> QuietMindOutcome {

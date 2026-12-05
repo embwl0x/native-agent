@@ -4,7 +4,6 @@ import PersistenceCore
 // Blueprint: | `MacFourVerbs+Navigation.swift` | `MacFourVerbs`: Launch Services recipient landing; event-judged sight when arrival is unconfirmed |
 
 extension MacFourVerbs {
-    // MARK: 3 — LEGS
 
     /// Await launch completion before reading the landing surface; cold starts can outlast read deadlines. Each landing read gets its own bounded AX budget.
     @concurrent public func go(_ name: String, front: Bool = false, turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply {
@@ -60,12 +59,10 @@ extension MacFourVerbs {
         }
     }
 
-    /// Open a web or file destination, or ask app control to focus or launch its resolved app.
     private func openGoDestination(
         _ trimmed: String, front: Bool, placement: [String: JSONValue], turn: Turn, context: MacOperationContext
     ) async -> GoOpening {
         func opening(_ url: URL) -> [String: JSONValue] { placement.merging(["url": .string(url.absoluteString)]) { _, new in new } }
-        // Read the recipient even while foreground activation is settling.
         var landingApp: String?
         var landedOnSelf = false
 
@@ -94,7 +91,6 @@ extension MacFourVerbs {
             settlesAsynchronously = true
         } else {
             do {
-                // The app-control owner verifies requested foreground identity; background opens must not activate or raise.
                 let appResult = try await host.dispatch(
                     action: "focus_app", body: placement.merging(["app": .string(trimmed)]) { _, new in new }, turn: turn, context: context)
                 if let refusal = coveredGoRequest(appResult) { return .finished(refusal) }
@@ -127,7 +123,6 @@ extension MacFourVerbs {
             verificationDestination: verificationDestination, settlesAsynchronously: settlesAsynchronously))
     }
 
-    /// Report covered or locked displays using the navigation receipt.
     private func coveredGoRequest(_ result: MacControlResult) -> MacFourVerbsReply? {
         guard let code = result.error, ["display_obstructed", "mac_locked"].contains(code) else { return nil }
         let why = Self.string(Self.object(result.output)["message"]) ?? MacScreenLock.reply
@@ -135,7 +130,6 @@ extension MacFourVerbs {
                                  detail: ["error": .string(code), "message": .string(why)])
     }
 
-    /// Read the recipient from the open receipt and finish requests that need no landing sight.
     private func prepareGoLanding(_ destination: GoDestination, trimmed: String, front: Bool) -> MacFourVerbsReply? {
         let result = destination.result
         var landingApp = destination.landingApp
@@ -166,7 +160,6 @@ extension MacFourVerbs {
         destination.landingApp = landingApp
         destination.moved = moved
         destination.opened = opened
-        // Arrival is navigation's receipt; person-only UI is never read through Accessibility.
         if destination.landedOnSelf {
             var detail = Self.operationDetail(result)
             detail["status"] = .string(front ? "focused" : "running")
@@ -183,7 +176,6 @@ extension MacFourVerbs {
         return nil
     }
 
-    /// Read the landing surface and let app or window events settle an unconfirmed arrival.
     private func observeGoLanding(
         _ destination: GoDestination, signals landingSignals: MacWaitSignals, turn: Turn, context: MacOperationContext
     ) async -> Sighted {
@@ -208,7 +200,6 @@ extension MacFourVerbs {
         return landing
     }
 
-    /// Preserve the open receipt and report what fresh sight established about the destination.
     private func goLandingReply(_ landing: Sighted, destination: GoDestination, trimmed: String, front: Bool) -> MacFourVerbsReply {
         let result = destination.result
         let moved = destination.moved
@@ -240,7 +231,6 @@ extension MacFourVerbs {
             let landed = Self.destination(verificationDestination, matches: hit)
             var detail = Self.operationDetail(result).merging(hit.detail) { current, _ in current }
             detail["observed_destination"] = landed.map(JSONValue.bool) ?? .null
-            // An already-front destination still satisfies arrival when the fresh screen confirms it.
             if landed == true {
                 detail["verification"] = .string(MotorVerificationState.satisfied.rawValue)
                 detail["verification_evidence"] = .string("fresh_screen_destination_match")
@@ -268,7 +258,6 @@ extension MacFourVerbs {
         }
     }
 
-    /// Mark an accepted open as delivered by Launch Services.
     private func openedGoDetail(_ base: [String: JSONValue], front: Bool) -> [String: JSONValue] {
         var detail = base
         detail["status"] = .string("opened")
@@ -276,7 +265,6 @@ extension MacFourVerbs {
         return detail
     }
 
-    // MARK: - Where "there" is
     // Parse web URLs, paths/home folders, then app names in that order so an app-name guess cannot capture an explicit destination.
 
     static func webURL(_ text: String) -> URL? {

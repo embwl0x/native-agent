@@ -5,12 +5,10 @@ import DeskCore
 import SenseCore
 // Blueprint: | `ParallelToolDispatch.swift` | `ParallelToolDispatch`; `isParallelSafe` |
 
-// MARK: - Parallel dispatch of independent tool calls
 // Group consecutive certified-safe reads under the concurrency cap; run unsafe calls alone and retain original slot order.
 // Slot failures never cancel siblings; turn cancellation cancels every child. Effect-time gates still apply.
 // Keep one user result message per iteration because clearing counts messages, not individual result blocks.
 public enum ParallelToolDispatch {
-    /// Cap the live window and refill on completion so larger batches cannot create unbounded child work.
     static let maxConcurrentPerIteration = 4
 
     private static let certifiedBundledAppReads: [String: String] = [
@@ -65,10 +63,7 @@ public enum ParallelToolDispatch {
         }
     }
 
-    // MARK: Iteration planning
 
-    /// Only groups of at least two safe calls run concurrently; single safe slots keep serial event order.
-    /// Run groups in order and reassemble every result by original index.
     enum ExecutionGroup: Equatable {
         case concurrent([Int])
         case sequential(Int)

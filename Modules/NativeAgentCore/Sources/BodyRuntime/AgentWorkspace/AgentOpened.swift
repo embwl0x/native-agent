@@ -10,11 +10,10 @@ import DeskCore
 import Darwin
 // Blueprint: | `AgentOpened.swift` | Application-launch attribution; observers close at work end or shutdown; apps still running are a body happening |
 
-/// Attribute launches only with known person-input timing; work ending prunes stopped apps and tells the agent's body, never quits apps.
 package final class AgentOpened: Sendable {
     package static let shared = AgentOpened()
     struct Changed: BodySignal {}
-    /// Exclude launches near person input or after input during active work, including the click that woke it.
+    /// Exclude launches near user input or after input during active work, including the click that woke it.
     static let personLead: TimeInterval = 10
     private struct State {
         var doing: [String: TimeInterval] = [:]
@@ -51,7 +50,7 @@ package final class AgentOpened: Sendable {
         let now = ProcessInfo.processInfo.systemUptime
         state.withLock { state in
             guard !state.stopped, state.observationID == observation else { return }
-            // Any input of the person's since the agent's work began makes it theirs, however slow the app.
+            // Any input of the user's since the agent's work began makes it theirs, however slow the app.
             guard let began = state.doing.values.min(), let latest = state.doing.max(by: { $0.value < $1.value }),
                   quiet > max(now - began, Self.personLead) else { return }
             state.opened[pid] = name
@@ -88,7 +87,7 @@ package final class AgentOpened: Sendable {
         // Each launch is told once (its pid leaves `untold` above), so every telling is a new occurrence with a key of its own.
         Attention.post(Happening(.body, subject: "mac:opened", door: "mac:opened", who: "self",
             words: "Still running, opened by you: " + still.joined(separator: ", ")
-                + ". When the job is done, quit what you opened; leave what the person had open.",
+                + ". When the job is done, quit what you opened; leave what the user had open.",
             once: "mac-opened:" + UUID().uuidString.lowercased()), dataRoot: dataRoot)
     }
 }

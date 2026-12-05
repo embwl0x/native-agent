@@ -16,7 +16,6 @@ extension ContextFillPresentation {
     }
 }
 
-/// Draw the engine-owned context usage as a ring.
 struct ComposerContextRing: View {
     let sessionId: String
     @Environment(AppModel.self) private var appModel

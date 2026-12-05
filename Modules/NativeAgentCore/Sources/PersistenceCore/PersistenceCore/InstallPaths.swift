@@ -97,7 +97,6 @@ public struct InstallPaths: Sendable {
         case failed(String)
     }
 
-    /// Mark the public release in place, preserving all existing user data.
     @discardableResult
     public static func preparePublicReleaseDataRootIfNeeded() -> PublicReleaseDataRootPreparationResult {
         let fm = FileManager.default

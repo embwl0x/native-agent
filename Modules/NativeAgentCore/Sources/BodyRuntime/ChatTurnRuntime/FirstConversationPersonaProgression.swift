@@ -7,25 +7,21 @@ import SenseCore
 
 // Blueprint: | `FirstConversationPersonaProgression.swift` | `FirstConversationPersonaProgression`; One-shot session/title progression |
 
-// Exact-session, exact-title one-shot tokens order persona progression; Trust still authorizes every write.
 public enum FirstConversationPersonaProgression {
 
     /// Use the prefix only to detect an existing role section; admission must match the token's exact title.
     public static let roleSectionPrefix = "Who I am to "
 
-    /// Keep the durable completion marker so the opener cannot repeat.
     public static let metMarkerFilename = ".first_conversation"
 
     public static let writeTokenFilename = ".first_conversation.write"
 
-    /// Retain spent tokens as evidence that the step completed.
     public static let spentTokenFilename = ".first_conversation.write.spent"
 
     public static let writeTool = "persona_append_section"
 
     public static let soulDocument = "SOUL.md"
 
-    // Arm voice only after the matching soul write spends its token.
     public static let voiceSectionPrefix = "How I talk with "
     public static let voiceDocument = "VOICE.md"
     public static let voiceTokenFilename = ".first_conversation.voice"
@@ -38,7 +34,6 @@ public enum FirstConversationPersonaProgression {
         return "\(roleSectionPrefix)\(trimmed)"
     }
 
-    // MARK: - The token
 
     static let voiceQuestion = """
     Ask how they would like you to sound with them, close to: "And how would you like me \
@@ -79,7 +74,6 @@ public enum FirstConversationPersonaProgression {
     public struct WriteToken: Sendable, Equatable {
         public let sessionID: String
         public let title: String
-        /// Expire unanswered steps after one hour.
         public let armedAt: Date
     }
 
@@ -168,7 +162,6 @@ public enum FirstConversationPersonaProgression {
         catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile { return false }
     }
 
-    // MARK: - The decision
 
     /// Called only after a successful authorized persona append. This bookkeeping
     /// cannot authorize a write, and failed/preview/admission-only calls never enter it.

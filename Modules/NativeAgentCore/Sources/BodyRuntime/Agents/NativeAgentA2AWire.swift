@@ -12,7 +12,6 @@ public enum PeerFacingIdentity {
     }
 }
 
-/// Every A2A binding uses shared contact task workers and the canonical chat runtime.
 public enum NativeAgentA2AWire {
     // rpcID is restricted by parse to immutable String/NSNumber values.
     // The JSON-RPC request ID retains its original Any value.
@@ -28,9 +27,7 @@ public enum NativeAgentA2AWire {
         var continuedTask: String?
         var acceptedOutputModes = ["*/*"]
         var pushConfig: JSONValue?
-        /// Set when the message's skill is the job.
         var job: AgentContactJob?
-        /// The held send this message names as the one it answers (`HeldSends.claim`).
         var replyTo: String?
         var taskID: String { "na3.\(context).\(request)" }
 
@@ -40,7 +37,6 @@ public enum NativeAgentA2AWire {
             self.clientMessageID = clientMessageID; self.parts = parts
         }
     }
-    // JSON-RPC actions retain Any IDs and untyped Foundation parameters.
     enum Action: @unchecked Sendable {
         case send(Send)
         case get(id: Any, task: String)
@@ -158,7 +154,6 @@ public enum NativeAgentA2AWire {
                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || decodedParts.contains(where: { $0.isAttachment }) else {
                 return .response(error(id, -32602, "Provide text or an attachment; text is limited to 64000 bytes"))
             }
-            // The skill rides in the message's metadata: {"skill": "conversation" | "job", "done": "<what will be true when it is done>"}.
             let metadata = message["metadata"] as? [String: Any] ?? [:]
             let skill: String
             if let raw = metadata["skill"] {
@@ -237,7 +232,7 @@ public enum NativeAgentA2AWire {
         var card: [String: Any] = ["protocolVersion": "0.3.0", "name": agent, "version": "1.0.0",
          "description": """
              Talk, hand over jobs for files back, share files and receive replies as they are written. Reconnect to ongoing work or cancel it. \
-             Permission cards stay with the person. Files use embedded bytes; links are not fetched. Access is local and requires a key. Tasks \
+             Permission cards stay with the user. Files use embedded bytes; links are not fetched. Access is local and requires a key. Tasks \
              are retained for this app run, up to 128 tasks. Push notifications are not available.
              """,
          "url": "http://127.0.0.1:\(port)/a2a", "preferredTransport": "JSONRPC",
@@ -269,13 +264,12 @@ public enum NativeAgentA2AWire {
         }
         return card
     }
-    /// Every message is a conversation unless its metadata names the job skill.
     private static func skills(agent: String, extended: Bool) -> [[String: Any]] {
         let conversation: [String: Any] = extended
             ? ["id": "conversation", "name": "Talk with \(agent)",
                 "description": """
                     Persistent peer conversations with persona, memory retrieval and ordinary tool permissions. Permission cards stay with the \
-                    person. Embedded files only; file links are not fetched. Task listing covers this app run's bounded 128-task index; history is \
+                    user. Embedded files only; file links are not fetched. Task listing covers this app run's bounded 128-task index; history is \
                     not exported.
                     """, "tags": ["conversation", "files", "tasks"]]
             : ["id": "conversation", "name": "Talk with \(agent)",
@@ -286,7 +280,7 @@ public enum NativeAgentA2AWire {
                 Hand over work and get files back. Send the brief as the message text, optional input files as embedded file parts, and set the message \
                 metadata to {"skill": "job", "done": "what will be true when it is done"}; done is optional. The task completes with artifacts: one \
                 per file made for the job, plus a report artifact holding the written reply. A job runs under the same permissions as a conversation, \
-                and permission cards stay with the person.
+                and permission cards stay with the user.
                 """, "tags": ["job", "files", "artifacts"],
             "inputModes": AgentContactPart.inputModes, "outputModes": ["text/plain", "application/json", "application/octet-stream"]]
         return [conversation, job]

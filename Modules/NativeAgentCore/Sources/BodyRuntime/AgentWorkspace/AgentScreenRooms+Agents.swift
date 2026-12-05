@@ -5,7 +5,6 @@ import DeskCore
 // Blueprint: | `AgentScreenRooms+Agents.swift` | `AgentScreen`, `agentsTarget`, `delegationsRoom`: exact owner liveness; crews are the agent's lines |
 // Saved job numbers use exact uncapped owner lookup; page counts and unavailable sources remain visible.
 
-/// Crews, delegations and helper controls open by stable name; local reads happen only on open.
 extension AgentScreen {
 
     static func agentsTarget(workspace: WorkspaceOperation, _ name: String, dataRoot: URL) async -> Target? {
@@ -29,7 +28,6 @@ extension AgentScreen {
         } catch { return .page(nameFailure(error)) }
     }
 
-    // MARK: Delegations
 
     private static func jobs(dataRoot: URL, jobID: String? = nil) -> DelegationStatusReadSnapshot {
         DelegationStatusProjector(configRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot), dataRoot: dataRoot)

@@ -3,12 +3,10 @@ import Foundation
 import NativeAgentCore
 import ProviderRouting
 import os
-// Blueprint: | `ContextBudgetPolicy.swift` | ContextBudgetPolicy owner. |
+// Blueprint: | `ContextBudgetPolicy.swift` | Resolve model-window budgets for replay, recall and context packets |
 
-/// Scale derived prompt budgets with the effective window without undercutting floors.
 public enum ContextBudgetPolicy {
 
-    // MARK: - Tuning constants (every number in this file, nowhere else)
 
     /// Use a low characters-per-token estimate to request fewer characters than the window can hold.
     package static let charactersPerToken = 3.2
@@ -55,19 +53,14 @@ public enum ContextBudgetPolicy {
     package static let wideRecallRowLimit = 12
     static let wideRecallWindowTokens = 120_000
 
-    // MARK: - Packet atom rendering (NORTHSTAR clause 6: reach, not weight)
 
-    /// Long atoms become leads with expansion pointers; this threshold is window-independent.
     package static let packetAtomExpandThresholdChars = 400
 
-    // MARK: - Floors (today's literals, verbatim)
 
-    /// Return the floor table unchanged below the scaling threshold.
     public struct Floors: Sendable {
         public let relevantChars: Int
     }
 
-    /// Every door assembles the same model input; delivery owns reply limits.
     static let floors = Floors(
         relevantChars: 2_400
     )
@@ -80,9 +73,7 @@ public enum ContextBudgetPolicy {
     static let floorPacketExpandedChars = 24_000
     static let floorPacketPostMandatoryReserve = 4_000
 
-    // MARK: - Resolved budget
 
-    /// Share budget fields directly with the history renderer so policy cannot drift.
     public struct Resolved: Sendable {
         public let relevantChars: Int
 
@@ -100,12 +91,10 @@ public enum ContextBudgetPolicy {
         public let isDerived: Bool
     }
 
-    /// Scaling input for derived budgets, never a cap on their sum.
     public static func derivedCharacterAllowance(windowTokens: Int) -> Int {
         Int(Double(windowTokens) * charactersPerToken * combinedUtilizationFraction)
     }
 
-    /// Use the effective window; unresolved model or route windows remain unavailable.
     public static func windowTokens(
         forModel modelID: String?,
         providerID: String? = nil,
@@ -116,7 +105,6 @@ public enum ContextBudgetPolicy {
         return ProviderRouting.verifiedContextLength(forModel: raw, providerID: providerID, dataRoot: dataRoot)
     }
 
-    // MARK: - Resolution
 
     /// Preparation uses the route held by its turn, never a picker reread or a context projection.
     public static func resolve(turn: Turn, dataRoot: URL?) throws -> Resolved {
@@ -131,7 +119,6 @@ public enum ContextBudgetPolicy {
     /// Cache only the pure projection by effective window; resolve model and catalog authority on every model-based call.
     private static let resolvedGeneration = Mutex<Resolved?>(nil)
 
-    /// Require the admitted model's actual room.
     public static func resolve(windowTokens: Int?) throws -> Resolved {
         guard let windowTokens, windowTokens > 0 else {
             throw ProviderRoutingError.configurationFailed(
@@ -150,14 +137,12 @@ public enum ContextBudgetPolicy {
 
     private static func deriveBudget(windowTokens: Int) -> Resolved {
         let allowance = derivedCharacterAllowance(windowTokens: windowTokens)
-        // Never scale below the shared floor total.
         let scale = max(1.0, Double(allowance) / Double(referenceFloorTotalCharacters))
         let rowScale = min(scale, maximumRowScale)
 
         let recallRowLimit = windowTokens >= wideRecallWindowTokens
             ? wideRecallRowLimit
             : baseRecallRowLimit
-        // Bound row size by both gentle growth and its share of the memory block after row-count growth.
         let memoryRowChars = min(
             grow(floorMemoryRowChars, rowScale),
             max(
@@ -202,10 +187,8 @@ public enum ContextBudgetPolicy {
         )
     }
 
-    // MARK: - Internals
 
-    /// Preserve windowTokens for tracing even when the floor regime needs no scaling.
-    private static func floorBudget(floors: Floors, windowTokens: Int?) -> Resolved {
+    static func floorBudget(floors: Floors, windowTokens: Int?) -> Resolved {
         Resolved(
             relevantChars: floors.relevantChars,
             recallRowLimit: floorRecallRowLimit,
@@ -220,7 +203,6 @@ public enum ContextBudgetPolicy {
         )
     }
 
-    /// Truncate scaled values without undercutting the floor.
     private static func grow(_ value: Int, _ scale: Double) -> Int {
         max(value, Int(Double(value) * scale))
     }

@@ -24,7 +24,6 @@ public enum ChatSurfaceBackgroundWork {
         turnCompleted: @escaping @Sendable (String) -> Void
     ) -> TelegramProgressChatHandlerWithAttachments {
         let handler: TelegramProgressChatHandlerWithAttachments = { chatId, text, mediaAttachments, context in
-            // Approval continuations stay in the interrupted turn's session.
             // Forum topics isolate sessions; absent topics address the whole chat.
             let destination = TelegramDestination(chatId: chatId, threadId: context.threadId)
             let sessionId: String
@@ -53,7 +52,6 @@ public enum ChatSurfaceBackgroundWork {
                 threadId: destination.threadId.map(String.init),
                 requesterUserId: context.fromUserId.map(String.init)
             )
-            // Shared attachments keep document ingestion and Trust policy in Core.
             let chatAttachments: [MultimodalAttachment] = mediaAttachments.compactMap { media in
                 guard let bytes = media.bytes, !bytes.isEmpty else { return nil }
                 guard let resolved = media.chatTypeAndMime else { return nil }
@@ -70,7 +68,6 @@ public enum ChatSurfaceBackgroundWork {
             let request = TurnRequest(
                 message: effectiveText,
                 sessionID: sessionId,
-                // Freeze routing before branch selection and context assembly.
                 attachments: chatAttachments,
                 persona: nil,
                 surface: "telegram",
@@ -105,7 +102,6 @@ public enum ChatSurfaceBackgroundWork {
 
     public static let systemPermissionsSpeechCardId = "system-permissions-speech"
 
-    /// The live grant owns clearance; each denied episode is told once through the same attention port as the other body notices.
     public static func fileSystemPermissionNotice(
         capability: String,
         dataRoot: URL,
@@ -138,7 +134,6 @@ public enum ChatSurfaceBackgroundWork {
                 }
                 try await notifications.tell(Matter(id: id, form: .ask, from: "system_permissions",
                     title: content.title, summary: String(content.summary.prefix(500)), words: content.detail,
-                    // The person's Trust page holds the Mac permissions; the System Settings deep link stays in the words.
                     open: "page:trust",
                     choices: [.init(id: "view", label: "View"), .init(id: "archive", label: "Archive"),
                               .init(id: "dismiss", label: "Dismiss")]),
@@ -149,7 +144,6 @@ public enum ChatSurfaceBackgroundWork {
         }
     }
 
-    /// Missing or refused grants leave the episode open; only a measured grant resolves it.
     public static func retireSystemPermissionCardIfGranted(
         dataRoot: URL,
         permissionStatus: @escaping @Sendable () -> SpeechPermissionSnapshot

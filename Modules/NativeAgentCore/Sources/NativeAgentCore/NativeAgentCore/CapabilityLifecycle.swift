@@ -28,7 +28,6 @@ public enum CapabilityLifecycle {
         set { authority.withLock { $0.peerTrust = newValue } }
     }
 
-    /// The engine binds the checked Trust reader; publication supplies its own root.
     public static var keepAuthority: @Sendable (URL) -> Bool {
         get { authority.withLock { $0.keepTrust } }
         set { authority.withLock { $0.keepTrust = newValue } }
@@ -46,7 +45,7 @@ public enum CapabilityLifecycle {
 
     public static func peerRefusal(_ who: String, tap: String?) -> ToolFailureError {
         ToolFailureError("\(who) is an untrusted source, so it cannot change senses, abilities or skills on this run. "
-            + (tap.map { "The owner can trust this source at \($0) to authorize future runs." }
+            + (tap.map { "The user can trust this source at \($0) to authorize future runs." }
                ?? """
                    The saved steer has no authenticated contact binding. It cannot be elevated by renaming it; obtain a new request through an authenticated \
                    connected agent, or let the work go.
@@ -58,7 +57,7 @@ public enum CapabilityLifecycle {
         if let refusal = turnWriteCheck(turn)() { throw refusal }
     }
 
-    /// Admission of code is separate from the owner's off-switch.
+    /// Admission of code is separate from the user's off-switch.
     public static func requireKeep(ownerAuthorized: Bool) throws {
         guard ownerAuthorized else {
             throw NSError(domain: "CapabilityLifecycle", code: 403, userInfo: [NSLocalizedDescriptionKey:
@@ -66,11 +65,11 @@ public enum CapabilityLifecycle {
         }
     }
 
-    /// Attribute off-switches to the person, the agent or an untrusted peer; trusted-agent turns carry the agent attribution.
+    /// Attribute off-switches to the user, the agent or an untrusted peer; trusted-agent turns carry the agent attribution.
     public static let offActors: Set<String> = ["owner", "hers", "peer", "agent"]
 
     public static func requiresOwnerToEnable(isOff: Bool, disabledBy: String?) -> Bool {
-        // Unattributed off-switches belong to the person; only the person may lift them.
+        // Unattributed off-switches belong to the user; only the user may lift them.
         !["hers", "peer", "agent"].contains(disabledBy ?? "") && (isOff || disabledBy != nil)
     }
 
@@ -83,10 +82,9 @@ public enum CapabilityLifecycle {
         return max(newest + 1, requested)
     }
 
-    /// Only world stops an upgrade can fix count; decision and person-only hand-backs do not.
+    /// Only world stops an upgrade can fix count; decision and user-only hand-backs do not.
     public static let worldStops: Set<String> = ["state_changed", "stale_version"]
 
-    /// `reason@step` when the same world stop at the same step ended 2 of the last 3 runs (`runs` oldest first, each `reason@step`).
     public static func repeatedStop(_ runs: [String]) -> String? {
         let last = runs.suffix(3).filter { worldStops.contains(String($0.split(separator: "@").first ?? "")) }
         return Dictionary(grouping: last, by: { $0 }).first { $0.value.count >= 2 }?.key

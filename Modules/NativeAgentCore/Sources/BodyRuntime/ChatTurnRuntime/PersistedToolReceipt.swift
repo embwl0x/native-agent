@@ -15,7 +15,6 @@ extension SwiftNativeTurnEngine {
             // Preserve effect evidence before bounding oversized saved receipts.
             if case .string(let kept)? = fields["landedEffect"] { landed.insert(kept); return }
             let reply = ToolResult(value)
-            // Primitive script rows attest their own read-only class.
             let own = if case .string(let effect)? = fields["effect"] { effect }
                 else if case .bool(let read)? = fields["read_only"] { read ? "read" : "write" } else { String?.none }
             // Explicit effects win ("none" did not land, even executed); execution answers only without them.
@@ -72,7 +71,7 @@ enum PersistedToolReceipt {
             }
             if case .object(let selection)? = original["selection"] {
                 evidence["selection"] = .object(selectScalars(selection,
-                    keys: ["mode", "find", "around", "matching_paragraphs", "returned_match_paragraphs",
+                    keys: ["mode", "find", "paragraphs_around", "matching_paragraphs", "returned_match_paragraphs",
                            "has_more_matches", "whole_text_returned", "returned_characters", "note"],
                     budget: 1_000, prefix: "selection.", omitted: &omitted))
             }

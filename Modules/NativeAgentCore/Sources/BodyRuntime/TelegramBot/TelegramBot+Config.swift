@@ -6,7 +6,6 @@ import DeskCore
 import NativeAgentShared
 // Blueprint: | `TelegramBot+Config.swift` | `voice_max_bytes`, `ownerUserId`, `readConfigurationStatus`: locked grants and revisions |
 
-/// Credential-free configuration for management surfaces. Runtime configuration remains authoritative; a surface may supply its resolved routing selection.
 public struct TelegramConfigurationSummary: Sendable, Equatable {
     public let tokenConfigured: Bool
     public let allowedChatIds: [String]
@@ -27,7 +26,6 @@ public struct TelegramConfigurationSummary: Sendable, Equatable {
     }
 }
 
-// MARK: - TelegramConfig
 // Back up configuration locally, exclude it from export, and sync no credentials to the phone (PrivacyMap: telegram).
 
 public struct TelegramConfig: Sendable, Equatable {
@@ -52,7 +50,7 @@ public struct TelegramConfig: Sendable, Equatable {
     public let tokenConfigured: Bool
     public let allowedChatIds: Set<Int64>
     public let allowedUserIds: Set<Int64>
-    /// A private chat id is its user's id. Chat-only setups may identify the owner too, provided there is exactly one private destination.
+    /// A private chat id is its user's id. Chat-only setups may identify the user too, provided there is exactly one private destination.
     public var ownerUserId: Int64? {
         let owners = allowedUserIds.isEmpty ? Set(allowedChatIds.filter { $0 > 0 }) : allowedUserIds
         guard owners.count == 1, let owner = owners.first, owner > 0 else { return nil }
@@ -142,7 +140,6 @@ public struct TelegramConfig: Sendable, Equatable {
         }
     }
 
-    // MARK: parsing helpers
 
     /// Missing settings may bootstrap; present settings retain their declared types.
     @discardableResult

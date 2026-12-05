@@ -8,7 +8,6 @@ import PersistenceCore
 import ProviderRouting
 // Blueprint: | `AgentContactHealth.swift` | `not_reached`, `repair`, `agent.verify`; Reply health requires exchange evidence. |
 
-/// Saved exchanges alone prove reply health; refresh is single-flight per root and never resends.
 public actor AgentContactHealth {
     public static let shared = AgentContactHealth()
     private var running: Set<String> = []
@@ -18,16 +17,21 @@ public actor AgentContactHealth {
     private var grokVerifiers: [String: @Sendable (String) async throws -> Void] = [:]
     private var cardsRead: Set<String> = []
 
-    /// Presence is live evidence independent of saved reply health.
     public nonisolated static func read(dataRoot: URL) throws -> [String: AgentLocalHealth] {
+        try read(dataRoot: dataRoot, peers: AgentPeerStore(dataRoot: dataRoot).list())
+    }
+
+    nonisolated static func read(dataRoot: URL, peers: [AgentPeerContact], recipes: AgentRecipeStore.Snapshot? = nil) throws -> [String: AgentLocalHealth] {
         var health = try AgentLocalHealth.checkedRead(dataRoot).mapValues {
             var evidence = $0
             evidence.retainReplyEvidence()
             return evidence
         }
-        let peers = try AgentPeerStore(dataRoot: dataRoot).list()
+        let recipes = recipes ?? AgentRecipeStore.snapshot()
         for peer in peers {
-            guard let presence = ChatGPTDotIPCTransport.owns(peer) ? dotPresence(dataRoot: dataRoot) : checkIn(peer) else { continue }
+            guard let presence = ChatGPTDotIPCTransport.owns(peer, recipes: recipes)
+                ? dotPresence(dataRoot: dataRoot)
+                : checkIn(peer, recipes: recipes) else { continue }
             let key = "peer:" + peer.id
             if health[key] == nil { health[key] = AgentLocalHealth(status: "unchecked", detail: "", checkedAt: .distantPast, authenticated: false) }
             health[key]?.present(presence)
@@ -37,8 +41,13 @@ public actor AgentContactHealth {
 
     /// A pull host's last call is evidence of that call; its next call owns delivery.
     public nonisolated static func checkIn(_ peer: AgentPeerContact) -> AgentLocalHealth? {
-        guard peer.transport == .mcpHost, !ChatGPTDotIPCTransport.owns(peer),
-              AgentPeerStore.hostRowID(peer.endpoint).flatMap(AgentHostDirectory.row(named:))?.reachedLive != true else { return nil }
+        guard peer.transport == .mcpHost else { return nil }
+        return checkIn(peer, recipes: AgentRecipeStore.snapshot())
+    }
+
+    nonisolated static func checkIn(_ peer: AgentPeerContact, recipes: AgentRecipeStore.Snapshot) -> AgentLocalHealth? {
+        guard peer.transport == .mcpHost, !ChatGPTDotIPCTransport.owns(peer, recipes: recipes),
+              AgentPeerStore.hostRowID(peer.endpoint, recipes: recipes).flatMap({ recipes.hostsByID[$0] })?.reachedLive != true else { return nil }
         let at = peer.provenInboundAt.flatMap(NativeTimestampFormat.parseISO8601)
         if peer.provenInboundAt != nil, at == nil {
             return AgentLocalHealth(status: "unknown",
@@ -65,8 +74,6 @@ public actor AgentContactHealth {
         await refresh(dataRoot: dataRoot)
     }
 
-    /// Only explicit verification runs the contact’s own send dry; background health never resends. Protocol checks may learn evidence; desktop labels cannot
-    /// be guessed, and a pass closes only faults it exercised.
     package static func repair(turn: Turn, mac: MacOperationContext, conversation: AgentConversationContext, _ agent: String, dataRoot: URL,
         workspace: String? = nil, perform: AgentConversationSession.Dispatch) async throws -> JSONValue {
         let store = AgentPeerStore(dataRoot: dataRoot)
@@ -161,7 +168,6 @@ public actor AgentContactHealth {
         version.range(of: #"\d+(\.\d+)+"#, options: .regularExpression).map { String(version[$0]) } ?? String(version.prefix { $0 != "\n" })
     }
 
-    /// The route's fields, never its prose, establish whether anything left. Preserve positive or uncertain effects even in a contradictory receipt.
     private nonisolated static func sentNothing(_ receipt: [String: JSONValue]) -> Bool {
         // The route’s `sent` field owns wire evidence; generic envelope effects speak only when it is absent.
         if case .bool(let sent)? = receipt["sent"] { return !sent }
@@ -182,9 +188,9 @@ public actor AgentContactHealth {
         var stalled: Date?
     }
 
-    /// Refresh and presentation share the rule: only possible delivery can establish a broken reply path.
-    private nonisolated static func replyEvidence(_ history: [AgentConversationRecord], peer: AgentPeerContact?) -> ReplyEvidence {
-        let pullReplyProof = peer.flatMap(Self.checkIn) == nil ? nil : peer?.provenOutboundAt
+    private nonisolated static func replyEvidence(_ history: [AgentConversationRecord], peer: AgentPeerContact?,
+                                                  recipes: AgentRecipeStore.Snapshot) -> ReplyEvidence {
+        let pullReplyProof = peer.flatMap { Self.checkIn($0, recipes: recipes) } == nil ? nil : peer?.provenOutboundAt
         let good = (history.flatMap { $0.exchanges ?? [] }.filter { $0.reply != nil }.map { $0.settledAt ?? $0.sentAt }
             + [peer?.roundTripProof?.at, peer?.mcpReturnProof?.at,
                pullReplyProof].compactMap { $0.flatMap(NativeTimestampFormat.parseISO8601) }).max()
@@ -219,7 +225,8 @@ public actor AgentContactHealth {
             """
     }
 
-    private nonisolated static func notReached(_ row: AgentConversationRecord, peer: AgentPeerContact?, good: Date?) -> AgentLocalHealth {
+    private nonisolated static func notReached(_ row: AgentConversationRecord, peer: AgentPeerContact?, good: Date?,
+                                               recipes: AgentRecipeStore.Snapshot) -> AgentLocalHealth {
         let receipt = row.sendEvidence
         let reason = receipt["detail"]?.stringValue ?? receipt["error"]?.stringValue ?? receipt["execution_error"]?.stringValue
             ?? receipt["reason"]?.stringValue ?? "The send did not run."
@@ -227,7 +234,7 @@ public actor AgentContactHealth {
         let code = receipt["reason"]?.stringValue
         if peer?.transport == .desktopChat {
             let trusted = SystemMacAXElementSource().isTrusted()
-            let installed = peer?.appBundleIDs.contains { AgentHostRow.applicationURL($0) != nil } == true
+            let installed = peer?.appBundleIDs(recipes: recipes).contains { AgentHostRow.applicationURL($0) != nil } == true
             // Without a blocker code, report readable prerequisites without inferring causes from prose.
             if trusted && installed && (code == nil || code == "accessibility_permission_missing") {
                 detail += code == nil
@@ -281,23 +288,25 @@ public actor AgentContactHealth {
                  try AgentLocalHealth.checkedRead(dataRoot))
             }
         } catch { return }
-        let probes: [(String, Probe)] = peers.map { ("peer:" + $0.id, probe($0)) }
+        let recipes = AgentRecipeStore.snapshot()
+        let probes: [(String, Probe)] = peers.map { ("peer:" + $0.id, probe($0, recipes: recipes)) }
         var observations: [Probe: AgentLocalHealth] = [:]
         var repairs: [(String, Probe, AgentPeerContact?, String)] = []
         for (agent, probe) in probes {
             let history = records.filter { $0.agent == agent }
             let peer = peers.first { "peer:" + $0.id == agent }
-            let evidence = Self.replyEvidence(history, peer: peer)
+            let evidence = Self.replyEvidence(history, peer: peer, recipes: recipes)
             let good = evidence.good, failure = evidence.failure
             let interrupted = evidence.interrupted, stalled = evidence.stalled
             let operation = failure?.operationID
             // Inbound-only contacts have no outbound reply path to mark broken.
-            let inboundOnly = peer.map { ChatGPTDotIPCTransport.owns($0) && ChatGPTDotIPCTransport.snapshot(at: dataRoot).inboundOnly } == true
-            // Unavailable alone says nothing about delivery; the send receipt owns reply health.
+            let inboundOnly = peer.map {
+                ChatGPTDotIPCTransport.owns($0, recipes: recipes) && ChatGPTDotIPCTransport.snapshot(at: dataRoot).inboundOnly
+            } == true
             let broken = inboundOnly ? nil : failure?.updatedAt
             if !inboundOnly, broken == nil, interrupted == nil, stalled == nil,
                let unsent = evidence.unsent {
-                let observed = Self.notReached(unsent, peer: peer, good: good)
+                let observed = Self.notReached(unsent, peer: peer, good: good, recipes: recipes)
                 if observed.replyStatus != previous[agent]?.replyStatus || observed.detail != previous[agent]?.detail
                     || observed.failureOperation != previous[agent]?.failureOperation || observed.lastGoodAt != previous[agent]?.lastGoodAt
                     || previous[agent]?.brokenSince != nil || previous[agent]?.repairFor != nil || previous[agent]?.repairDetail != nil
@@ -307,10 +316,11 @@ public actor AgentContactHealth {
                 continue
             }
             let proof = peer?.roundTripProof ?? peer?.mcpReturnProof
-            let appVersion = peer?.appBundleIDs.compactMap(AgentHostRow.applicationURL).first
+            let appBundleIDs = peer?.appBundleIDs(recipes: recipes) ?? []
+            let appVersion = appBundleIDs.compactMap(AgentHostRow.applicationURL).first
                 .flatMap { AgentPeerContact.appVersion(at: $0.path) }
             // Changed app, program or recipe identity invalidates proof without establishing a repairable fault.
-            let recipe = peer?.recipeID.flatMap(AgentRecipeStore.recipe)
+            let recipe = peer?.recipeID(recipes: recipes).flatMap(recipes.recipe)
             // One dry run per launch fills unread card evidence without sending.
             if let peer, peer.transport == .a2a, recipe?.host.a2a?.read == nil, cardsRead.insert(peer.id).inserted {
                 Task {
@@ -336,8 +346,7 @@ public actor AgentContactHealth {
             let programShown = programVersion.map(Self.shortVersion)
             let unverified = recipeChanged || programChanged
                 || (peer?.transport == .desktopChat && proof != nil && (proof?.appVersion == nil || appVersion == nil))
-                || (peer?.appBundleIDs.isEmpty == false && proof?.appVersion.map { $0 != appVersion } == true)
-            // Inbound-only contacts have no outbound reply path to judge.
+                || (!appBundleIDs.isEmpty && proof?.appVersion.map { $0 != appVersion } == true)
             if !inboundOnly, broken != nil || interrupted != nil || stalled != nil || unverified {
                 var observed = previous[agent] ?? AgentLocalHealth(status: "broken", detail: "", checkedAt: Date(), authenticated: false)
                 observed.status = broken != nil ? "broken" : interrupted != nil ? "interrupted"
@@ -345,8 +354,8 @@ public actor AgentContactHealth {
                 observed.brokenSince = broken
                 observed.lastGoodAt = good
                 observed.failureOperation = operation
-                // Transport evidence distinguishes an undeliverable send from a broken reply path.
-                let dotWords: String? = if let peer, ChatGPTDotIPCTransport.owns(peer), !ChatGPTDotIPCTransport.snapshot(at: dataRoot).available,
+                let dotWords: String? = if let peer, ChatGPTDotIPCTransport.owns(peer, recipes: recipes),
+                    !ChatGPTDotIPCTransport.snapshot(at: dataRoot).available,
                     case .object(let state) = ChatGPTDotIPCTransport.snapshot(at: dataRoot).readiness, let why = state["detail"]?.stringValue, !why.isEmpty {
                     """
                         Sends to \(peer.name) cannot be delivered: \(why) \(peer.name) can still reach the agent by running the local message \
@@ -373,7 +382,6 @@ public actor AgentContactHealth {
                    peer?.transport != .grokBot || grokVerifiers[key] != nil {
                     observed.repairFor = reason
                     observed.repairAttemptedAt = Date()
-                    // Use the repair evidence from the send without running it again.
                     if case .object(let repair)? = failure?.sendEvidence["repair"],
                        let found = repair["detail"]?.stringValue {
                         observed.repairDetail = found
@@ -398,7 +406,6 @@ public actor AgentContactHealth {
                 observed.status = "installed"
                 observed.detail = "Installed; no reply proven yet"
             }
-            // Inbound-only contacts have no outbound fault to repair.
             observed.repairAttemptedAt = observed.status == "inbound_only" ? nil : previous[agent]?.repairAttemptedAt
             observed.repairFor = observed.status == "inbound_only" ? nil : previous[agent]?.repairFor
             if let old = previous[agent] { arrive(agent, from: old, to: observed, peers: peers, dataRoot: dataRoot) }
@@ -440,13 +447,13 @@ public actor AgentContactHealth {
                 let found = try await Self.cardCheck(peer)
                 detail = (found["detail"]?.stringValue ?? "") + (Self.passed(.object(found))
                     ? " An actual reply is still unproven; run agent.verify for \(name)."
-                    : " Fix its recipe with agent.recipe_write, or ask \(name)'s owner to restore its card, then run agent.verify.")
+                    : " Fix its recipe with agent.recipe_write, or ask the operator of \(name) to restore its card, then run agent.verify.")
             } else if let peer, peer.transport == .nativeAgent {
                 let result = try await AgentPeerDiscovery.resolve(conversation: conversation, peer.endpoint.appendingPathComponent("agent/card"),
                     bearerToken: AgentPeerCredentials.read(peerID: peer.id))
                 detail = result.transport == peer.transport
                     ? "Connection check passed; an actual reply is still unproven. Run agent.verify for \(name)."
-                    : "Connection check failed. Ask \(name)'s owner to restore its advertised reply endpoint, then run agent.verify."
+                    : "Connection check failed. Ask the operator of \(name) to restore its advertised reply endpoint, then run agent.verify."
             } else {
                 if probe == .dot { ChatGPTDotIPCTransport.reconnectMac(dataRoot: dataRoot) }
                 let result = await inspect(probe, dataRoot: dataRoot)
@@ -470,7 +477,6 @@ public actor AgentContactHealth {
         catch { nativeLog("AgentContactHealth: could not save verification: %@", error.localizedDescription) }
     }
 
-    /// Card checks may learn changes, but readiness cannot establish reply proof.
     private static func cardCheck(_ peer: AgentPeerContact) async throws -> [String: JSONValue] {
         let token = try AgentPeerCredentials.read(peerID: peer.id)
         var conversation = AgentConversationContext()
@@ -478,7 +484,6 @@ public actor AgentContactHealth {
         return await AgentPeerDiscovery.a2aCheck(conversation: conversation, peer, bearerToken: token, sending: true).receipt
     }
 
-    /// A contact falling into a problem, or recovering from one, is a body happening: owed, it opens a thought at once. The check's time is the occurrence.
     private func arrive(_ agent: String, from old: AgentLocalHealth, to new: AgentLocalHealth,
                         peers: [AgentPeerContact], dataRoot: URL) {
         let problems: Set<String> = ["signed_out", "unavailable"]
@@ -504,10 +509,10 @@ public actor AgentContactHealth {
         case dot
     }
 
-    private func probe(_ peer: AgentPeerContact) -> Probe {
+    private func probe(_ peer: AgentPeerContact, recipes: AgentRecipeStore.Snapshot) -> Probe {
         // An IPC follower, rather than app installation, proves the ChatGPT reply path.
-        if ChatGPTDotIPCTransport.owns(peer) { return .dot }
-        let host = AgentPeerStore.hostRowID(peer.endpoint).flatMap { AgentHostDirectory.row(named: $0) }
+        if ChatGPTDotIPCTransport.owns(peer, recipes: recipes) { return .dot }
+        let host = AgentPeerStore.hostRowID(peer.endpoint, recipes: recipes).flatMap { recipes.hostsByID[$0] }
         // Launches follow installed program updates, so an update alone is not a fault.
         if let host, let executable = host.acp?.executable ?? host.commandLine?.executable {
             return .command(executable, host.resolveExecutable(executable))
@@ -538,7 +543,6 @@ public actor AgentContactHealth {
             appQueries.removeValue(forKey: probe)
             return appObservation(observation)
         case .command(let name, let path):
-            // Inspect files without launching; only exchanges establish whether the model answers.
             guard let path, FileManager.default.isExecutableFile(atPath: path) else {
                 return result("unavailable", "Program not installed — \(name)")
             }

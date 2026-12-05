@@ -42,20 +42,20 @@ extension AppActions {
             Read branch, changes and recent commits; omitted cwd uses the app's verified source checkout, or workspace when none exists; returns cwd
             """, read: true),
         .fold("shell", "shell", """
-            Run a command with sh; cwd defaults to your workspace, relative cwd starts there; select the source checkout with explicit cwd
+            Run a command with sh; cwd defaults to the workspace, relative cwd starts there; select the source checkout with explicit cwd
             """,
               warn: """
                   Requires Full Mac file access. Only a literal command certified by the shell owner reads (including pwd, df and simple git \
                   log/status/diff/show); shell syntax and all other commands remain writes. Certified reads run under read-only confinement. Invalid cwd or \
                   another pre-launch refusal returns execution:not_run, effect:none.
-                  """),
+                  """, resultSchema: shellResultSchema),
         .fold("bash", "shell", """
-            Run a command with bash; cwd defaults to your workspace, relative cwd starts there; select the source checkout with explicit cwd
+            Run a command with bash; cwd defaults to the workspace, relative cwd starts there; select the source checkout with explicit cwd
             """,
               warn: """
                   Requires Full Mac file access. The same read certification and confinement as shell.run applies; all other commands remain writes. \
                   Pre-launch refusals return execution:not_run, effect:none.
-                  """),
+                  """, resultSchema: shellResultSchema),
         .fold("swift_build", "shell"),
         .fold("swift_test", "shell"),
         .fold("remote_node_list", "shell", read: true),

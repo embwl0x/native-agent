@@ -4,7 +4,6 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `AgentScreenRooms+Core.swift` | `AgentScreen`: `familyRoom`, `coreAction`, `coreProjection` |
 
-/// Named families expose action arguments when no dedicated room claims the name.
 extension AgentScreen {
     struct Family { let name: String; let about: String; let tools: [String] }
 
@@ -50,7 +49,6 @@ extension AgentScreen {
     }
 }
 
-/// Use app {find} for action discovery; rooms expose only their own offered verbs.
 extension AgentScreen {
     static let coreDestinations: [AgentWorkspaceDestination] = [
         .init(id: "notify", title: "Notify", summary: "Send a notification now to this Mac or the paired phone; no read.",
@@ -81,7 +79,6 @@ extension AgentScreen {
         }
     }
 
-    /// Show failed checks before healthy ones so the needed repair leads.
     static func coreProjection(tool: String, input: [String: JSONValue], result: JSONValue) -> WorkspacePage? {
         guard tool == "app", input["item"] == .string("doctor"), case .object(let read) = result,
               case .object(let row)? = read["item"], row["checks"] != nil else { return nil }

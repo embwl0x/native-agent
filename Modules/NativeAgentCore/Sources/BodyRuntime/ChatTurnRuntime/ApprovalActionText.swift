@@ -14,7 +14,6 @@ public enum ApprovalActionText {
             || key.hasSuffix("id") || key.hasSuffix("ids")
     }
 
-    /// The act in the person's words (an `app` action by its own label), never the tool id.
     public static func sentence(tool: String, input: [String: JSONValue] = [:]) -> String {
         "Allow this: \(ApprovalWords.call(tool: tool, input: .object(input)).act)?"
     }

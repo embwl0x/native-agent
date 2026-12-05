@@ -25,13 +25,38 @@ public enum AgentRecipeStore {
         public var hostDigest: String { get throws { try JSONValue.fromEncodable(host).digest } }
     }
 
+    public struct Snapshot: Sendable {
+        public let recipes: [Recipe]
+        public let rows: [AgentHostRow]
+        public let hosts: [AgentHostRow]
+        public let recipesByID: [String: Recipe]
+        public let hostsByID: [String: AgentHostRow]
+
+        public func recipe(_ id: String) -> Recipe? { recipesByID[id] }
+
+        public func host(named name: String) -> AgentHostRow? {
+            hostsByID[name] ?? AgentHostDirectory.named(name, in: hosts) { $0 }
+        }
+    }
+
     private struct Loaded: Sendable {
         var root: URL
         var recipes: [Recipe]
         var problems: [String: String]
+        var snapshot: Snapshot
+
+        init(root: URL, recipes: [Recipe], problems: [String: String]) {
+            self.root = root
+            self.recipes = recipes
+            self.problems = problems
+            let rows = recipes.map(\.host)
+            let hosts = rows.filter { $0.route != .a2a }
+            let recipesByID = Dictionary(recipes.map { ($0.host.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let hostsByID = Dictionary(hosts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            self.snapshot = Snapshot(recipes: recipes, rows: rows, hosts: hosts, recipesByID: recipesByID, hostsByID: hostsByID)
+        }
     }
 
-    /// Reuse the catalog only while the folder and every read file retain their stat identities.
     private struct Catalog: Sendable {
         var root: URL?
         var stamps: [String: SnapshotTailOpLog.FileStamp] = [:]
@@ -40,35 +65,34 @@ public enum AgentRecipeStore {
 
     private static let catalog = Mutex<Catalog>(Catalog())
 
-    public static var recipes: [Recipe] { withLoaded { $0.recipes } }
+    public static func snapshot(dataRoot: URL? = nil) -> Snapshot { readLoaded(dataRoot: dataRoot).snapshot }
 
-    public static var rows: [AgentHostRow] { recipes.map(\.host) }
+    public static var recipes: [Recipe] { snapshot().recipes }
+
+    public static var rows: [AgentHostRow] { snapshot().rows }
 
     /// Effectful callers must not launch a retained stale catalog generation.
     public static func requireAvailable() throws {
-        try withLoaded { state -> Result<Void, ToolFailureError> in
-            guard let failure = state.problems["catalog"] else { return .success(()) }
-            return .failure(ToolFailureError(failure, effects: .none, owner: folder(state.root).path,
-                nextCall: ToolFailureError.call("app", ["action": .string("agent.recipe")]),
-                code: "agent_recipe_catalog_unavailable",
-                instruction: "Repair the named source, then read the recipe catalog again."))
-        }.get()
+        let state = readLoaded()
+        guard let failure = state.problems["catalog"] else { return }
+        throw ToolFailureError(failure, effects: .none, owner: folder(state.root).path,
+            nextCall: ToolFailureError.call("app", ["action": .string("agent.recipe")]),
+            code: "agent_recipe_catalog_unavailable",
+            instruction: "Repair the named source, then read the recipe catalog again.")
     }
 
-    public static func recipe(_ id: String) -> Recipe? { withLoaded { $0.recipes.first { $0.host.id == id } } }
+    public static func recipe(_ id: String) -> Recipe? { snapshot().recipe(id) }
 
-    /// Setup uses the same checked current catalog as routing and display.
     public static func grokRoutine(dataRoot: URL) throws -> AgentHostRow.GrokRoutine {
-        try withLoaded(dataRoot: dataRoot) { state -> Result<AgentHostRow.GrokRoutine, ShapeError> in
-            guard state.root.standardizedFileURL == dataRoot.standardizedFileURL else {
-                return .failure(ShapeError(description: "The loaded agent recipes belong to a different data root"))
-            }
-            if let failure = state.problems["catalog"] ?? state.problems["grok-bot"] { return .failure(ShapeError(description: failure)) }
-            guard let routine = state.recipes.first(where: { $0.host.id == "grok-bot" })?.host.grokRoutine else {
-                return .failure(ShapeError(description: "host.grokRoutine is missing from agents/recipes/grok-bot.json"))
-            }
-            return .success(routine)
-        }.get()
+        let state = readLoaded(dataRoot: dataRoot)
+        guard state.root.standardizedFileURL == dataRoot.standardizedFileURL else {
+            throw ShapeError(description: "The loaded agent recipes belong to a different data root")
+        }
+        if let failure = state.problems["catalog"] ?? state.problems["grok-bot"] { throw ShapeError(description: failure) }
+        guard let routine = state.snapshot.recipesByID["grok-bot"]?.host.grokRoutine else {
+            throw ShapeError(description: "host.grokRoutine is missing from agents/recipes/grok-bot.json")
+        }
+        return routine
     }
 
     /// Seed missing A2A recipes, but report unreadable existing files instead of replacing them.
@@ -96,7 +120,6 @@ public enum AgentRecipeStore {
         }.get()
     }
 
-    /// Trust must inspect the validated recipe’s actual launch.
     public static func launch(_ id: String, dataRoot: URL) throws -> AgentHostLaunches.Launch {
         guard validID(id) else { throw ShapeError(description: "Invalid host recipe identity.") }
         let file = folder(dataRoot).appendingPathComponent(id + ".json")
@@ -126,31 +149,29 @@ public enum AgentRecipeStore {
     }
 
     public static func read(host: String?) -> JSONValue {
-        withLoaded { state in
-            let folder = folder(state.root)
-            if let failure = state.problems["catalog"] {
-                return .object(["status": .string("unavailable"), "detail": .string(failure),
-                    "stale": .bool(!state.recipes.isEmpty), "folder": .string(folder.path),
-                    "problems": .object(state.problems.mapValues(JSONValue.string))])
-            }
-            guard let host else {
-                return .object(["status": .string("ok"), "recipes": .array(state.recipes.map { recipe in .object([
-                    "host": .string(recipe.host.id), "name": .string(recipe.host.displayName), "route": .string(recipe.host.route.rawValue),
-                    "recipe_version": .int(Int64(recipe.recipeVersion)), "source": .string(recipe.source)]) }),
-                    "problems": .object(state.problems.mapValues(JSONValue.string)), "folder": .string(folder.path)])
-            }
-            guard let recipe = AgentHostDirectory.named(host, in: state.recipes, \.host) else { return unknown(host, state) }
-            var result: [String: JSONValue] = ["status": .string("ok"), "host": .string(recipe.host.id),
-                "path": .string(folder.appendingPathComponent(recipe.host.id + ".json").path),
-                "recipe": (try? JSONValue.fromEncodable(recipe)) ?? .null]
-            if let previous = try? JSONValue.parse(Data(contentsOf: folder.appendingPathComponent(recipe.host.id + ".previous.json"))) {
-                result["previous"] = previous
-            }
-            return .object(result)
+        let state = readLoaded()
+        let folder = folder(state.root)
+        if let failure = state.problems["catalog"] {
+            return .object(["status": .string("unavailable"), "detail": .string(failure),
+                "stale": .bool(!state.recipes.isEmpty), "folder": .string(folder.path),
+                "problems": .object(state.problems.mapValues(JSONValue.string))])
         }
+        guard let host else {
+            return .object(["status": .string("ok"), "recipes": .array(state.recipes.map { recipe in .object([
+                "host": .string(recipe.host.id), "name": .string(recipe.host.displayName), "route": .string(recipe.host.route.rawValue),
+                "recipe_version": .int(Int64(recipe.recipeVersion)), "source": .string(recipe.source)]) }),
+                "problems": .object(state.problems.mapValues(JSONValue.string)), "folder": .string(folder.path)])
+        }
+        guard let recipe = AgentHostDirectory.named(host, in: state.recipes, \.host) else { return unknown(host, state) }
+        var result: [String: JSONValue] = ["status": .string("ok"), "host": .string(recipe.host.id),
+            "path": .string(folder.appendingPathComponent(recipe.host.id + ".json").path),
+            "recipe": (try? JSONValue.fromEncodable(recipe)) ?? .null]
+        if let previous = try? JSONValue.parse(Data(contentsOf: folder.appendingPathComponent(recipe.host.id + ".previous.json"))) {
+            result["previous"] = previous
+        }
+        return .object(result)
     }
 
-    /// Writes require the complete checked shape at its read version; retain the replaced file for explicit undo.
     public static func write(host: String, document: JSONValue, undoing receipt: JSONValue? = nil) -> JSONValue {
         let given: Recipe
         do { given = try validated(document) }
@@ -187,7 +208,6 @@ public enum AgentRecipeStore {
             let file = folder(state.root).appendingPathComponent(id + ".json")
             let previous = folder(state.root).appendingPathComponent(id + ".previous.json")
             do {
-                // Compare and write under the same file lock, retaining the replaced version.
                 return try CredentialFileLock.withLock(file) {
                     // A concurrent hand edit wins and must never be overwritten unseen.
                     let onDisk = try validated(file: file)
@@ -259,7 +279,6 @@ public enum AgentRecipeStore {
         }.get()
     }
 
-    /// Retain the replaced version for explicit undo.
     private static func commit(_ saved: inout Recipe, host: AgentHostRow, source: String, file: URL, previous: URL) throws {
         let next = saved.recipeVersion.addingReportingOverflow(1)
         guard saved.recipeVersion > 0, !next.overflow else {
@@ -290,7 +309,7 @@ public enum AgentRecipeStore {
                 changed.
                 """),
             "remedy": Repair.reconcile(instruction: """
-                Inspect the recipe and any previous-version file on disk before another write; ask the person to resolve the reported storage \
+                Inspect the recipe and any previous-version file on disk before another write; ask the user to resolve the reported storage \
                 failure, preserving every version.
                 """,
                 nextCall: .object(["tool": .string("app"), "input": .object(["action": .string("files.read"),
@@ -302,7 +321,6 @@ public enum AgentRecipeStore {
                  "detail": .string(state.problems[AgentHostDirectory.normalize(host)] ?? "No recipe for \(host). agent.recipe with no host lists them.")])
     }
 
-    /// Reads and writes must share one shape check.
     private static func validated(_ document: JSONValue) throws -> Recipe {
         try document.validate(schema: writeArgumentSchema)
         let recipe = try document.decodedExactly(as: Recipe.self)
@@ -325,9 +343,37 @@ public enum AgentRecipeStore {
         return try validated(document)
     }
 
+    private static func readLoaded(dataRoot: URL? = nil) -> Loaded {
+        let cached: (root: URL, stamps: [String: SnapshotTailOpLog.FileStamp], read: Loaded)? = catalog.withLock { state in
+            guard let root = state.root, let read = state.read, read.root == root else { return nil }
+            return (root, state.stamps, read)
+        }
+        if let cached, let currentStamps = stamps(folder(cached.root)), currentStamps == cached.stamps {
+            let verified = catalog.withLock { state -> Loaded? in
+                guard state.root == cached.root, let read = state.read, read.root == cached.root,
+                      state.stamps == currentStamps else { return nil }
+                return read
+            }
+            if let verified { return verified }
+        }
+        return catalog.withLock { state in
+            let root = state.root ?? dataRoot ?? PersistenceCore.defaultDataRoot()
+            let before = stamps(folder(root))
+            let current: Loaded
+            if let read = state.read, read.root == root, let before, before == state.stamps {
+                current = read
+            } else {
+                current = scan(root, seedMissing: state.root == nil)
+                let after = stamps(folder(root))
+                state = Catalog(root: current.root, stamps: after ?? [:], read: after != nil && after == before ? current : nil)
+            }
+            state.root = current.root
+            return current
+        }
+    }
+
     private static func withLoaded<T: Sendable>(dataRoot: URL? = nil, _ body: @Sendable (inout Loaded) -> T) -> T {
         catalog.withLock { catalog in
-            // Reads and writes share a lock; retained snapshots serve only while every file identity is unchanged.
             let root = catalog.root ?? dataRoot ?? PersistenceCore.defaultDataRoot()
             let before = stamps(folder(root))
             var current: Loaded
@@ -335,7 +381,6 @@ public enum AgentRecipeStore {
                 current = read
             } else {
                 current = scan(root, seedMissing: catalog.root == nil)
-                // A file that moved during the scan leaves nothing retained.
                 let after = stamps(folder(root))
                 catalog = Catalog(root: current.root, stamps: after ?? [:], read: after != nil && after == before ? current : nil)
             }
@@ -359,11 +404,10 @@ public enum AgentRecipeStore {
 
     private static func folder(_ root: URL) -> URL { root.appendingPathComponent("agents/recipes", isDirectory: true) }
 
-    /// The shipped host recipes; restart steps do not prove connection, and conflicting configuration contracts cannot seed a host.
     private static let shippedHosts = Result<[AgentHostRow], Error> {
         guard let file = Bundle.module.url(forResource: "agent-hosts", withExtension: "json") else {
             throw ShapeError(
-                description: "The bundled agent-hosts.json seed is missing; tell the person this copy of NativeAgent is missing its agent host recipes")
+                description: "The bundled agent-hosts.json seed is missing; tell the user this copy of NativeAgent is missing its agent host recipes")
         }
         return try JSONValue.parse(Data(contentsOf: file)).decodedExactly(as: [AgentHostRow].self)
     }
@@ -385,7 +429,7 @@ public enum AgentRecipeStore {
         do {
             guard let file = Bundle.module.url(forResource: "grok-routine", withExtension: "json") else {
                 throw ShapeError(
-                    description: "The bundled grok-routine.json seed is missing; tell the person this copy of NativeAgent is missing its Grok navigation seed")
+                    description: "The bundled grok-routine.json seed is missing; tell the user this copy of NativeAgent is missing its Grok navigation seed")
             }
             let routine = try JSONValue.parse(Data(contentsOf: file)).decodedExactly(as: AgentHostRow.GrokRoutine.self)
             if let index = hosts.firstIndex(where: { $0.id == "grok-bot" }) { hosts[index].grokRoutine = routine }
@@ -475,7 +519,6 @@ public enum AgentRecipeStore {
         }))
     }
 
-    /// Recipe repair stays owed until its write succeeds; unknown hosts require a checked full document.
     private static func owe(_ root: URL, id: String, file: URL, words: String, recipe host: AgentHostRow?) {
         var call = ToolFailureError.call("app", ["action": .string("files.read"), "args": .object(["path": .string(file.path)])])
         if let host {

@@ -4,7 +4,6 @@ import PersistenceCore
 // Blueprint: | `MacFourVerbs+MenuCommands.swift` | `MacFourVerbs`: Menu/popup actions retain ambiguity, effect verification and read failures |
 
 extension MacFourVerbs {
-    /// Explicit menu paths keep their own owner so they cannot resolve as same-named window controls.
     func menuCommandReply(
         _ target: String, verb: MacActVerb, app: String?, seen before: Sighting,
         turn: Turn, context: MacOperationContext
@@ -42,7 +41,6 @@ extension MacFourVerbs {
         return await pressMenu(path, body, screen: "", turn: turn, context: context)
     }
 
-    /// One menu press with its refusal carried whole: the checker's own error, reason and remedy reach the agent, never a generic "the app refused it".
     func pressMenu(_ path: String, _ body: [String: JSONValue], screen: String, turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply {
         let pressed: MacControlResult
         do { pressed = try await host.dispatch(action: "menu_press", body: body, turn: turn, context: context) } catch {
@@ -54,14 +52,10 @@ extension MacFourVerbs {
         return await pressedMenu(pressed, path: path, app: Self.string(body["app"]), screen: screen, turn: turn, context: context)
     }
 
-    /// What a menu press says, for an act's menu path and the direct `menu_press` alike: the sentence, then the screen after it (`app`'s
-    /// window, the front one only when nil), or why that screen could not be read. A refusal carries `screen`, the look
-    /// it was refused against.
     public func pressedMenu(_ pressed: MacControlResult, path: String, app: String?, screen: String, turn: Turn,
         context: MacOperationContext) async -> MacFourVerbsReply {
         if pressed.error == "front_changed" {
-            // The person took the front during the lookup: their choice stands.
-            return MacFourVerbsReply(ok: false, text: "The person changed apps; nothing pressed.",
+            return MacFourVerbsReply(ok: false, text: "The user changed apps; nothing pressed.",
                 detail: Self.operationDetail(pressed).merging(["error": .string("owner_changed_apps"), "menu_path": .string(path)]) { _, new in new })
         }
         if pressed.ok {
@@ -87,7 +81,6 @@ extension MacFourVerbs {
         return MacFourVerbsReply(ok: false, text: "Couldn't press the menu command \(path): \(why)" + screen, detail: detail)
     }
 
-    /// Popup selection verifies the named item's value; an absent option dismisses and reports the available options.
     func selectInPopup(_ popup: ActTarget, option: String, before: Sighting, attention: BurstAttention?, turn: Turn,
         context: MacOperationContext) async -> MacFourVerbsReply {
         func fail(_ words: String, _ error: String, screen: String) -> MacFourVerbsReply {
@@ -115,7 +108,6 @@ extension MacFourVerbs {
         switch await sight(part: nil, turn: turn, context: context) {
         case .seen(let hit): open = hit
         case .blind(let reply):
-            // A failed post-click look cannot erase input already emitted.
             let unseen = fail("Clicked \(Self.name(popup)) but couldn't see whether it opened. " + reply.text,
                               "popup_unobserved", screen: "")
             return MacFourVerbsReply(ok: false, text: unseen.text,
@@ -225,7 +217,6 @@ extension MacFourVerbs {
             + (paths.count == 1 ? "; pass that path." : "; pass the path you mean."))
     }
 
-    /// Parse the accepted name/role grammar once, then ask the menu owner once. A source failure is returned whole and never retried under another name.
     func menuLookup(_ target: String, app: String?, frontPid: Int32? = nil, turn: Turn, context: MacOperationContext) async -> MenuLookup {
         let said = target.trimmingCharacters(in: .whitespacesAndNewlines)
         let roleName = MacMenuBar.isPath(said) ? nil : Self.stripRoleWords(said)
@@ -255,7 +246,6 @@ extension MacFourVerbs {
         return MenuLookup(row: hits.first)
     }
 
-    /// An explicit menu path never names a window target.
     static func isMenuPath(_ target: String) -> Bool {
         MacMenuBar.isPath(target) && MacMenuBar.components(target).count > 1
     }

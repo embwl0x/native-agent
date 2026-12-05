@@ -2,37 +2,46 @@ import Foundation
 import NativeAgentShared
 import PersistenceCore
 
-// Blueprint: | `ApprovalWords.swift` | `ApprovalWords.call`: a tool call in the person's words, the act and what it does, for the card that asks them |
+// Blueprint: | `ApprovalWords.swift` | `ApprovalWords.call`: a tool call in the user's words, the act and what it does, for the card that asks them |
 
 /// A card says what will happen in words, never the call's envelope: the act is an `app` action's own label (or the tool's title), and what
 /// it does is that act with its arguments read plainly, the ones that decide a yes (where, to whom, what runs) first. Every argument shows,
 /// each bounded on its own so a long one never hides another. Internal (`__`) and secret-named fields stay out; every value is redacted
 /// whole before it is bounded, so no cut secret survives.
 public enum ApprovalWords {
+    public static func act(tool: String, input: JSONValue?) -> String {
+        let fields = input?.objectValue ?? [:]
+        if tool == "app", fields["action"] == nil, case .array(let entries)? = fields["actions"] {
+            return bounded("These \(entries.count) together", actLimit)
+        }
+        let title: String
+        if tool == "app", let action = fields["action"]?.stringValue {
+            title = ToolActivityPresentation.act(action)
+        } else {
+            title = ToolActivityPresentation.title(tool)
+        }
+        return bounded(title, actLimit)
+    }
+
     public static func call(tool: String, input: JSONValue?) -> (act: String, says: String) {
         let fields = input?.objectValue ?? [:]
-        // A list of calls asked together says each call in turn, in its own words.
+        let named = Self.act(tool: tool, input: input)
         if tool == "app", fields["action"] == nil, case .array(let entries)? = fields["actions"] {
             let each = entries.map { call(tool: "app", input: $0).says }
-            let named = bounded("These \(entries.count) together", actLimit)
             return (named, each.isEmpty ? named : named + ": " + each.joined(separator: "; "))
         }
-        let act: String
         let args: [String: JSONValue]
-        if tool == "app", let action = fields["action"]?.stringValue {
-            act = ToolActivityPresentation.act(action)
+        if tool == "app", fields["action"]?.stringValue != nil {
             args = fields["args"]?.objectValue ?? [:]
         } else {
-            act = ToolActivityPresentation.title(tool)
             args = fields
         }
-        let named = bounded(act, actLimit)
         let shown = shownFields(args)
         let what = shown.count == 1 ? shown[0].value : shown.map { $0.key + " " + $0.value }.joined(separator: "; ")
         return (named, what.isEmpty ? named : named + ": " + what)
     }
 
-    /// Fields that decide whether the person says yes are named first; order is the display preference, not an allowlist.
+    /// Fields that decide whether the user says yes are named first; order is the display preference, not an allowlist.
     private static let deciding = ["path", "file_path", "paths", "directory", "to", "recipient", "recipients", "chat_id", "channel",
                                    "command", "cmd", "script", "url", "endpoint", "value", "name", "title", "subject"]
 
@@ -42,7 +51,6 @@ public enum ApprovalWords {
             .compactMap { key, value in plain(value).map { (key.replacingOccurrences(of: "_", with: " "), bounded($0, valueLimit)) } }
     }
 
-    /// A value read plainly: a string carrying a JSON list reads as its items, a yes/no as yes or no, an object as its fields.
     private static func plain(_ value: JSONValue) -> String? {
         switch value {
         case .null: return nil
@@ -65,7 +73,6 @@ public enum ApprovalWords {
     private static let actLimit = 80
     private static let valueLimit = 500
 
-    /// Redacted whole, then flattened and bounded.
     private static func bounded(_ text: String, _ limit: Int) -> String {
         let flat = NativeAppSecretRedactor.redactText(text).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return flat.count > limit ? String(flat.prefix(limit)) + "…" : flat

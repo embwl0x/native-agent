@@ -33,8 +33,6 @@ public enum VectorMath {
         return value.isFinite ? value : 0
     }
 
-    /// Each value's deviations above the others' population mean, in linear time. Nil below that mean or with fewer than two others; infinite for zero
-    /// variance.
     public static func standout(_ values: [Double]) -> [Double?] {
         guard values.count >= 3 else { return values.map { _ in nil } }
         let count = Double(values.count), mean = values.reduce(0, +) / count

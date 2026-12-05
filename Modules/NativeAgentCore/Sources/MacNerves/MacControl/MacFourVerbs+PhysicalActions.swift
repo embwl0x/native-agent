@@ -84,7 +84,6 @@ extension MacFourVerbs {
         var reobservedAfterTransientMiss = acquisition.samples > 0
         if !reobservedAfterTransientMiss,
            verb == .drag,
-           // A cross-app destination resolves in its own anchored sight, not a refreshed source window.
            destinationApp == nil,
            let destination {
             // A drag needs two current points. If only its moving destination dropped out, refresh the entire sight and resolve both ends again so an old
@@ -131,7 +130,6 @@ extension MacFourVerbs {
             )
         }
 
-        // Resolve the destination in its named app without changing focus; retain the source anchor.
         if verb == .drag, let destinationApp, let destination {
             return await performCrossAppDrag(
                 source: source,
@@ -206,7 +204,6 @@ extension MacFourVerbs {
         imageFrame: String? = nil, text: String? = nil,
         turn: Turn, context: MacOperationContext
     ) async -> MacFourVerbsReply {
-        // A refusal carries the receipt too: what already happened (a raise) stays on record when the pointer itself sends nothing.
         func refused(_ reply: MacFourVerbsReply) -> MacFourVerbsReply {
             MacFourVerbsReply(ok: false, text: reply.text, detail: reply.detail.merging(receipt) { current, _ in current })
         }

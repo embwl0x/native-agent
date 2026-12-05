@@ -3,7 +3,6 @@ import UIKit
 import NativeAgentShared
 // Blueprint: | `AlivePalette.swift` | Phone haze colours, contrast tokens and page metrics |
 
-// MARK: - The colour setting
 
 extension HazeColor {
     /// Deep haze clears 5:1 for white labels; darken it 30% in light mode so tinted words also clear 5:1 over the brightest haze.
@@ -16,7 +15,6 @@ extension HazeColor {
     }
 }
 
-// MARK: - Tokens
 
 enum AliveMetrics {
     static let cardRadius: CGFloat = 22

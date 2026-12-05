@@ -3,7 +3,6 @@ import PersistenceCore
 // Blueprint: | `AgentA2AWire+Mapping.swift` | `AgentA2AWire`: `canonicalPart`, `wirePart`, `canonicalState` |
 
 extension AgentA2AWire {
-    /// Both directions share canonical 1.0 ProtoJSON; transport admission stays outside.
     public static func canonicalPart(_ value: JSONValue, version: String) throws -> JSONValue {
         guard case .object(var part) = value else { throw WireError.invalid("part must be an object") }
         if version == "0.3" {
@@ -61,7 +60,6 @@ extension AgentA2AWire {
             : "TASK_STATE_" + state.uppercased().replacingOccurrences(of: "-", with: "_")
     }
 
-    /// Project protocol fields without traversing user data or metadata.
     public static func canonicalObject(_ value: JSONValue) throws -> JSONValue {
         guard case .object(var object) = value else { throw WireError.invalid("object") }
         object.removeValue(forKey: "kind")

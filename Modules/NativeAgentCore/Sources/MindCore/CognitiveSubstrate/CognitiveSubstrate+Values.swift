@@ -5,7 +5,6 @@ import PersistenceCore
 
 extension CognitiveSubstrate {
 
-    // The Desk owns requested tasks; cognition cannot extract commitments from conversation.
 
     func isConversationalPresenceStatement(_ lower: String) -> Bool {
         containsAny(lower, [

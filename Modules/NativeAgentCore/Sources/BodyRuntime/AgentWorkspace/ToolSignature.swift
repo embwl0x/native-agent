@@ -4,7 +4,6 @@ import PersistenceCore
 // Blueprint: | `ToolSignature.swift` | `call`, `doorArgs`: checked argument shapes |
 // Required object names remain renderable without properties; explicit open-object door shapes preserve unconstrained arguments.
 
-/// Required fields lead, session fields stay hidden, and the rendered argument line remains copyable.
 public enum ToolSignature {
     private static func properties(_ data: Data) throws -> (props: [String: [String: Any]], required: Set<String>) {
         guard let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -106,7 +105,6 @@ public enum ToolSignature {
         }
     }
 
-    /// Use explicit door shapes when buttons have no native parameter schema.
     public static func doorProperty(_ shape: String) -> JSONValue {
         if shape == "any" { return .object([:]) }
         if shape == "list" { return .object(["type": .string("array")]) }
@@ -116,7 +114,6 @@ public enum ToolSignature {
                 "items": doorProperty(String(shape.dropFirst().dropLast()))])
         }
         if shape.hasPrefix("{"), shape.hasSuffix("}") {
-            // `{a,b?,c?:int}` declares a closed object: its fields' own shapes, `?` optional.
             var properties: [String: JSONValue] = [:]
             var required: [JSONValue] = []
             for field in shape.dropFirst().dropLast().split(separator: ",") {
@@ -139,7 +136,6 @@ public enum ToolSignature {
         return .object(["type": .string(type)])
     }
 
-    /// Examples use angle brackets to distinguish caller-supplied values.
     public static func example(_ schema: JSONValue, name: String) -> JSONValue {
         guard case .object(let props) = schema else { return .string("<\(name)>") }
         if let value = props["const"] { return value }

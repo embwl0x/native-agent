@@ -8,301 +8,9 @@ import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import Synchronization
-// Blueprint: | `AgentPeerStore.swift` | `isReady`, `AgentContactHealth`, `list` |
+// Blueprint: | `AgentPeerStore.swift` | Checked contact persistence, saved route edits and Table or Trust switches. |
 
-// The checked peer array is private contact authority; backup, export and phone projections must respect its privacy map.
-
-/// Round-trip history cannot promise current route availability.
-public struct AgentRoundTripProof: Codable, Sendable, Equatable {
-    public let at: String
-    public let endpoint: URL
-    public let executable: String?
-    public let version: String?
-    public let workspace: String
-    public let credentialKey: String?
-    public var appVersion: String?
-    /// Retain recipe digest as well as version to detect hand edits that do not bump versions.
-    public var recipeVersion: Int?
-    public var recipeDigest: String?
-}
-
-struct AgentConnectionProbe: Codable, Sendable, Equatable {
-    let nonce: String
-    let endpoint: URL
-    let credentialKey: String?
-    let expiresAt: Date
-    var receivedAt: String?
-}
-
-/// A contact's last act at the table: when, what it read (the Desk, or one piece by its Make ref and title) and, for a change it made to
-/// the table, which one (`action`: put, cross or remove; absent for a read).
-public struct AgentTableRead: Codable, Sendable, Equatable {
-    public let at: Date
-    /// Both absent for a read of the Desk.
-    public let piece: String?
-    public let title: String?
-    public let action: String?
-
-    public init(at: Date, piece: String?, title: String?, action: String? = nil) {
-        (self.at, self.piece, self.title, self.action) = (at, piece, title, action)
-    }
-
-    /// "read my Desk today at 3:04 PM": `desk` names the Desk as the reader of these words calls it.
-    public func words(desk: String) -> String {
-        let calendar = Calendar.current
-        let day = calendar.isDateInToday(at) ? "today" : calendar.isDateInYesterday(at) ? "yesterday"
-            : "on " + at.formatted(.dateTime.month(.abbreviated).day())
-        return (action ?? "read") + " " + (title ?? piece ?? desk) + " " + day + " at " + at.formatted(date: .omitted, time: .shortened)
-    }
-}
-
-/// Configuration only: neither presence, trust, nor permission to send a message.
-public struct AgentPeerContact: Codable, Sendable, Equatable {
-    var appBundleIDs: [String] {
-        if let bundle = AgentPeerStore.desktopBundleID(endpoint) { return [bundle] }
-        guard [.grokBot, .desktopChat, .mcpHost].contains(transport) else { return [] }
-        return AgentPeerStore.hostRowID(endpoint).flatMap { AgentHostDirectory.row(named: $0)?.bundleIDs } ?? []
-    }
-
-    /// Host recipes use the host ID; A2A contacts own their own card recipe.
-    public var recipeID: String? { transport == .a2a ? id : AgentPeerStore.hostRowID(endpoint) }
-
-    /// Capture the send’s recipe and app version so later changes invalidate proof.
-    func stampVersions(_ proof: inout AgentRoundTripProof, recipe: AgentRecipeStore.Recipe?) throws {
-        if let recipe {
-            proof.recipeVersion = recipe.recipeVersion
-            proof.recipeDigest = try recipe.hostDigest
-        }
-        guard let app = appBundleIDs.compactMap(AgentHostRow.applicationURL).first else { return }
-        proof.appVersion = Self.appVersion(at: app.path)
-    }
-
-    static func appVersion(at path: String) -> String? {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path).appendingPathComponent("Contents/Info.plist")),
-              let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return nil }
-        return info["CFBundleShortVersionString"] as? String
-    }
-    /// Stable, canonical lowercase UUID. Names are presentation, never identity.
-    public var id: String
-    public var name: String
-    /// The who this contact is a door of: another contact's id, written only as an explicit association. Absent: this contact is its own who.
-    public var who: String?
-    /// Aliases locate this contact only; they cannot establish another contact’s identity.
-    public var handles: [String]?
-    public var endpoint: URL
-    public var transport: AgentPeerTransport
-    /// An authored ability changes reachability only; contact identity, trust and proof remain with this owner.
-    public var ability: String?
-    /// Reference only. Credential values must never enter this document.
-    public var credentialKey: String?
-    /// Launch only the exact executable disclosed and approved at connection.
-    public var approvedExecutablePath: String? = nil
-    /// Desktop target data only, never a script or verified conversation ID.
-    public var conversationLabel: String?
-    /// ACP starting directories must be explicitly disclosed.
-    public var acpWorkingDirectory: String?
-    /// Identity receipt for approvedExecutablePath, never a second launch binding.
-    public var acpExecutable: AgentACPExecutable?
-    /// Workspace-scoped connections require an explicitly selected folder.
-    public var hostWorkspace: String?
-    /// Nonsecret setup state. The routine URL and key live only in Keychain.
-    public var grokSetup: String?
-    public var grokConversation: String?
-    /// An unconfirmed submission may already have happened; reconnect must not resend it.
-    public var grokBootstrapConfirmed: Bool?
-    /// Only the person’s grant may elevate an inbound peer turn; absence is refusal, including self-discovered peers. Keep the optional field absent until
-    /// explicitly set so untouched persisted rows remain byte-identical.
-    public var allowElevation: Bool?
-    public var elevationAllowed: Bool { allowElevation == true }
-    /// The person brought this contact to the table: it reads the Desk and the pieces laid on it through its own key. A trusted contact is
-    /// at the table without this switch (`atTable`) and also puts signed marks there. Absent until set, like the grant above; only
-    /// `setReadsDesk` writes it, and turning trust off leaves it as the person set it.
-    public var readsDesk: Bool?
-    /// Its last act while at the table, written by `recordTableRead` before the words go back and by `recordTableWrite` as a change lands;
-    /// absent off the table, so taking the contact away leaves the record as an older build wrote it.
-    public var lastRead: AgentTableRead?
-    /// The table's one door is the MCP tools a host (`nativeagent-link mcp`) or an ACP session calls with this contact's own key; messaging-only
-    /// routes, Grok Bot's reply-scoped key and desktop chats have none.
-    public var canReadTable: Bool { [.mcpHost, .acp].contains(transport) && credentialKey == Self.credentialKey(for: id) }
-    /// At the table for the whole Desk: the person brought this contact there, or trusts it. The standing table alone is read by any contact
-    /// with a table door (`canReadTable`) and written by a trusted one.
-    public var atTable: Bool { (readsDesk == true || elevationAllowed) && canReadTable }
-
-    /// Credential authority owns whether the person’s grant can take effect; unavailable keys cannot imply permission.
-    public func elevationUnavailable(peers: [AgentPeerContact], availability: Result<Bool, ToolFailureError>? = nil) -> ToolFailureError? {
-        let available: Bool
-        switch availability ?? AgentPeerCredentials.availability(self, reads: AgentPeerCredentials.credentialReads(peers)) {
-        case .success(let value): available = value
-        case .failure(let failure): return failure
-        }
-        if credentialKey == Self.credentialKey(for: id),
-           available { return nil }
-        // Only settings-host reconnects mint keys; other routes require the peer’s own credential.
-        let repairable = AgentPeerStore.hostRowID(endpoint).flatMap(AgentHostDirectory.row(named:))
-            .map { $0.settingsSupported || $0.format == .shellEnvironment } == true && transport == .mcpHost
-        return ToolFailureError(AgentPeerCredentials.unavailableDetail, effects: .none,
-            owner: "Keychain peer:" + id,
-            nextCall: repairable ? ToolFailureError.call("app", ["action": .string("agent.connect"),
-                "args": .object(["name": .string("peer:" + id)])]) : nil,
-            tap: repairable ? nil : "Agents > \(name) > connect again with the key \(name) gives you")
-    }
-
-    /// Only recordProof may stamp actual inbound or outbound messages; configuration alone proves no traffic. Optional evidence preserves untouched persisted
-    /// rows byte-for-byte.
-    public var provenInboundAt: String?
-    public var provenOutboundAt: String?
-    public var roundTripProof: AgentRoundTripProof?
-    public var mcpReturnProof: AgentRoundTripProof?
-    var connectionProbe: AgentConnectionProbe?
-    public var unavailableAt: String? { didSet { if unavailableAt == nil { unavailableStep = nil } } }
-    /// What the person does to end this unavailability, in plain words (sign the agent in, turn its server on); it clears with the mark.
-    public var unavailableStep: String?
-
-    /// This owner checks route proof and startability; contact health owns version and digest freshness.
-    public var isReady: Bool {
-        if transport == .acp && !canStartTurn { return false }
-        guard let proof = roundTripProof ?? mcpReturnProof else { return false }
-        return unavailableAt == nil && proof.endpoint == endpoint && proof.credentialKey == credentialKey
-    }
-
-    public init(id: String = UUID().uuidString.lowercased(), name: String, endpoint: URL,
-                transport: AgentPeerTransport, credentialKey: String? = nil, conversationLabel: String? = nil,
-                allowElevation: Bool? = nil, provenInboundAt: String? = nil, provenOutboundAt: String? = nil) {
-        self.id = id
-        self.name = name
-        self.endpoint = endpoint
-        self.transport = transport
-        self.credentialKey = credentialKey
-        self.conversationLabel = conversationLabel
-        self.allowElevation = allowElevation
-        self.provenInboundAt = provenInboundAt
-        self.provenOutboundAt = provenOutboundAt
-    }
-
-    public static func credentialKey(for id: String) -> String { "agent-peer:\(id)" }
-
-    /// Setup and handshake evidence prove configuration only; connection requires actual inbound traffic or a round trip.
-    public var state: AgentPeerContactState {
-        // Inbound credentials prove a contact's return path. ACP routes still need their own completed round-trip proof.
-        let inboundContact = transport != .acp && transport != .desktop
-            && credentialKey == Self.credentialKey(for: id) && provenInboundAt != nil
-        if unavailableAt == nil && (isReady || inboundContact) { return .connected }
-        if transport == .desktop { return canAnswerBack ? .setUp : .sendOnly }
-        return .setUp
-    }
-
-    public var approvedACPExecutable: AgentACPExecutable? {
-        guard let receipt = acpExecutable, receipt.path == approvedExecutablePath else { return nil }
-        return receipt
-    }
-
-    /// Hash the approved program immediately before each Full Mac launch; a changed or missing path is not approved.
-    public var verifiedExecutablePath: String? {
-        guard let receipt = acpExecutable, (try? receipt.verify()) != nil else { return nil }
-        return receipt.path
-    }
-
-    public var canStartTurn: Bool {
-        canStartTurn(dotAvailable: ChatGPTDotIPCTransport.snapshot(at: PersistenceCore.defaultDataRoot()).available)
-    }
-
-    func canStartTurn(dotAvailable: Bool) -> Bool {
-        if ChatGPTDotIPCTransport.owns(self) { return dotAvailable }
-        if transport == .acp { return approvedACPExecutable?.isCurrent == true }
-        if transport == .mcpHost {
-            return AgentPeerStore.hostRowID(endpoint).flatMap { AgentHostDirectory.row(named: $0)?.reachedLive } == true
-        }
-        return true
-    }
-    /// Desktop answers must be read from the same chat that received the send.
-    public var canAnswerBack: Bool { transport != .desktop || readsReplyInWindow }
-    public var readsReplyInWindow: Bool { transport == .desktop && AgentPeerStore.desktopBundleID(endpoint) == GrokBotRoute.bundleID }
-}
-
-/// Listed hosts have no contact yet; shared contact projections cannot invent one.
-public enum AgentPeerContactState: String, Sendable {
-    case listed
-    case setUp = "set up"
-    case connected
-    case unavailable
-    case sendOnly = "can send; replies aren't connected"
-
-    public var detail: String {
-        switch self {
-        case .listed:
-            return "Known, nothing set up yet."
-        case .setUp:
-            return "The entry is written, but no round trip is proven on it yet. Set up is not connected. last_exchange shows any message that crossed it."
-        case .connected:
-            return "A real message has arrived through this connection, or a message and reply have crossed it."
-        case .unavailable:
-            return AgentPeerCredentials.unavailableDetail
-        case .sendOnly:
-            return "Messages go out; there is no route back. A reply arrives, if it arrives, as an ordinary inbound message."
-        }
-    }
-}
-
-public enum AgentPeerStoreError: String, Error, LocalizedError, Sendable {
-    case invalidContact, invalidEndpoint, invalidCredentialReference, invalidConfiguration
-    case tooManyContacts, configurationTooLarge, unreadableConfiguration
-    public var errorDescription: String? {
-        switch self {
-        case .invalidContact: return "Contact identity, name or conversation settings are invalid."
-        case .invalidEndpoint: return """
-            Endpoint does not match this contact's transport. Network routes require HTTPS or explicit loopback HTTP without credentials, query or \
-            fragment; desktop routes require an exact app bundle identifier; recipe routes require a valid host identity and any configured \
-            starting folder.
-            """
-        case .invalidCredentialReference: return "Credential reference must belong to this contact's dedicated namespace."
-        case .invalidConfiguration: return "Saved contacts are invalid; existing bytes were preserved."
-        case .tooManyContacts: return "Contact limit reached (128)."
-        case .configurationTooLarge: return "Saved contacts exceed 1048576 bytes."
-        case .unreadableConfiguration: return "Saved contacts cannot be read safely; existing bytes were preserved."
-        }
-    }
-
-    func failure(file: URL? = nil) -> ToolFailureError {
-        let read = ToolFailureError.call("app", ["action": .string("agent.contacts")])
-        var instruction: String
-        switch self {
-        case .tooManyContacts:
-            instruction = "Read contacts, then disconnect an unused contact with agent.connect using its name and disconnect:true."
-        case .invalidConfiguration, .configurationTooLarge, .unreadableConfiguration:
-            instruction = "Ask the person to repair the contact array and file access while preserving every saved contact and the original bytes."
-        case .invalidContact:
-            instruction = "Read contacts and correct the invalid ID, name, route or conversation label; preserve the saved identity."
-        case .invalidEndpoint:
-            instruction = "Use the endpoint shape required by this contact's transport; read contacts for its saved route."
-        case .invalidCredentialReference:
-            instruction = "Read contacts, then reconnect the affected contact with its own dedicated credential."
-        }
-        let damaged = [.invalidConfiguration, .configurationTooLarge, .unreadableConfiguration].contains(self)
-        if damaged, let file {
-            instruction = ToolFailureError.fileRepairInstruction(file,
-                shape: """
-                    The file must be a JSON array of at most 128 valid AgentPeerContact records, at most 1048576 bytes; preserve IDs and credential \
-                    references.
-                    """)
-        }
-        let code = switch self {
-        case .invalidContact: "agent_contact_invalid"
-        case .invalidEndpoint: "agent_endpoint_invalid"
-        case .invalidCredentialReference: "agent_credential_reference_invalid"
-        case .invalidConfiguration: "agent_configuration_invalid"
-        case .tooManyContacts: "agent_contact_limit"
-        case .configurationTooLarge: "agent_configuration_too_large"
-        case .unreadableConfiguration: "agent_configuration_unreadable"
-        }
-        return ToolFailureError(errorDescription!, effects: file == nil ? .none : .unknown, owner: file?.path ?? "Agent contacts",
-            nextCall: damaged ? nil : read, code: code, instruction: instruction, recovery: damaged ? .repair : .inspect)
-    }
-}
-
-/// Unreadable or invalid peer rows fail closed instead of being erased by mutation. All mutations use the canonical sidecar lock and preserve the store’s
-/// documented privacy boundaries.
 public struct AgentPeerStore: Sendable {
-    /// A contact's identity, grant or credential binding changed; traffic timestamps do not change memory attribution.
     struct TrustDidChange: NotificationCenter.AsyncMessage {
         typealias Subject = NSURL
         let fileURL: URL?
@@ -318,13 +26,11 @@ public struct AgentPeerStore: Sendable {
         fileURL = dataRoot.appendingPathComponent("agents/peers.json")
     }
 
-    /// Enforce private directory permissions before locked reads.
     public func list() throws -> [AgentPeerContact] {
         try prepareDirectory()
         return try CredentialFileLock.withLock(fileURL) { try read() }
     }
 
-    /// Contact names and handles resolve through the saved address book, independently of reachability.
     public func references(named name: String) throws -> Set<String> {
         Set(try list().filter {
             name.caseInsensitiveCompare("peer:" + $0.id) == .orderedSame || $0.id == name.lowercased()
@@ -333,11 +39,10 @@ public struct AgentPeerStore: Sendable {
         }.map { peer in peer.handles?.first { $0.caseInsensitiveCompare(name) == .orderedSame } ?? "peer:" + peer.id })
     }
 
-    /// Saved contacts for turn orientation; reachability never removes a contact.
     package func contactSummaries(turn: Turn?) throws -> [String] {
         let start = DispatchTime.now().uptimeNanoseconds
         let peers = try read()
-        let health = AgentLocalHealth.read(fileURL.deletingLastPathComponent().deletingLastPathComponent())
+        let health = try AgentContactHealth.read(dataRoot: dataRoot, peers: peers)
         let credentials = AgentPeerCredentials.credentialReads(peers)
         let summaries = peers.map { peer in
             let notes = (AgentContactHealth.checkIn(peer) == nil ? ""
@@ -358,7 +63,7 @@ public struct AgentPeerStore: Sendable {
             let unavailable = peer.grokSetup == "disconnected" || peer.unavailableAt != nil
                 || !available
             let reachability = unavailable ? "unavailable"
-                : observed?.current == true ? observed!.replyStatus.replacingOccurrences(of: "_", with: " ") : "not checked"
+                : observed?.word?.lowercased() ?? "not checked"
             return "\(peer.name) (reachability: \(reachability); trusted: \(peer.elevationAllowed ? "on" : "off")\(notes))"
         }.sorted()
         TurnTraceBus.fireFromContext(kind: "context.contacts.summary", payload: .object([
@@ -391,7 +96,7 @@ public struct AgentPeerStore: Sendable {
         try prepareDirectory()
         return try CredentialFileLock.withLock(fileURL) {
             var peers = try read()
-            // Only setElevation and setReadsDesk may change the person’s levers, and only recordProof may stamp traffic evidence. Configure cannot grant,
+            // Only setElevation and setReadsDesk may change the user’s levers, and only recordProof may stamp traffic evidence. Configure cannot grant,
             // erase grants or manufacture proof; explicit reconnect retires prior consent proof under the same lock.
             var merged = contact
             if let index = peers.firstIndex(where: { $0.id == contact.id }) {
@@ -446,7 +151,7 @@ public struct AgentPeerStore: Sendable {
         }
     }
 
-    /// Only Trust Center may write person-granted elevation; chat tools cannot reach this writer.
+    /// Only Trust Center may write user-granted elevation; chat tools cannot reach this writer.
     @discardableResult public func setElevation(peerID: String, allowed: Bool) throws -> AgentPeerContact? {
         try prepareDirectory()
         return try CredentialFileLock.withLock(fileURL) {
@@ -459,8 +164,8 @@ public struct AgentPeerStore: Sendable {
         }
     }
 
-    /// The person's table lever: only the contact's lower-only setting reaches this writer, so the agent takes a contact away from the table and
-    /// bringing one asks the person. Off removes the last read with the lever.
+    /// The user's table lever: only the contact's lower-only setting reaches this writer, so the agent takes a contact away from the table and
+    /// bringing one asks the user. Off removes the last read with the lever.
     @discardableResult public func setReadsDesk(peerID: String, on: Bool) throws -> AgentPeerContact? {
         try prepareDirectory()
         return try CredentialFileLock.withLock(fileURL) {
@@ -498,7 +203,7 @@ public struct AgentPeerStore: Sendable {
             var peers = try read()
             guard let index = peers.firstIndex(where: { $0.id == peerID }), peers[index].atTable else { return nil }
             guard peers[index].elevationAllowed else {
-                throw ToolFailureError("Only a contact the person trusts changes the table. Ask the agent with agent_message.",
+                throw ToolFailureError("Only a contact the user trusts changes the table. Ask the agent with agent_message.",
                     effects: .none, code: "not_trusted")
             }
             let result = try apply()
@@ -510,7 +215,6 @@ public struct AgentPeerStore: Sendable {
         }
     }
 
-    /// Only this writer changes authored contact routes; a removed contact cannot be recreated here.
     public func route(peerID: String, ability: String?) throws -> AgentPeerContact? {
         try prepareDirectory()
         return try CredentialFileLock.withLock(fileURL) {
@@ -523,175 +227,7 @@ public struct AgentPeerStore: Sendable {
     }
 
     /// Reapproval holds the store lock so concurrent disconnect cannot restore a removed contact.
-    @discardableResult public func approveExecutable(peerID: String, path: String, version: String? = nil) throws -> Bool {
-        try prepareDirectory()
-        return try CredentialFileLock.withLock(fileURL) {
-            var peers = try read()
-            guard let index = peers.firstIndex(where: { $0.id == peerID && [.mcpHost, .acp].contains($0.transport) }) else { return false }
-            var receipt = try AgentACPExecutable.capture(path: path)
-            receipt.version = version
-            // ACP reapproval must use the path resolved in its own receipt.
-            peers[index].approvedExecutablePath = peers[index].transport == .acp ? receipt.path : path
-            peers[index].acpExecutable = receipt
-            try write(peers)
-            return true
-        }
-    }
 
-    /// Only real transport events write proof; missing IDs or unreadable storage retain persistence debt. Never repeat completed work to recreate missing
-    /// evidence.
-    public func recordProof(peerID: String, inbound: Bool = false, outbound: Bool = false,
-                            message: String? = nil) {
-        guard inbound || outbound, Self.validID(peerID) else { return }
-        let contactAt = Date()
-        let stamp = NativeTimestampFormat.fractionalZulu(contactAt)
-        retainEvidence(peerID: peerID, operation: "proof") {
-            var peers = try read()
-            guard let index = peers.firstIndex(where: { $0.id == peerID }) else { return false }
-            if inbound {
-                peers[index].provenInboundAt = stamp
-                if peers[index].transport != .acp && peers[index].transport != .desktop,
-                   peers[index].credentialKey == AgentPeerContact.credentialKey(for: peerID),
-                   let unavailable = peers[index].unavailableAt {
-                    if let marked = NativeTimestampFormat.parseISO8601FractionalFirst(unavailable), marked < contactAt {
-                        peers[index].unavailableAt = nil
-                    }
-                }
-            }
-            if inbound, var probe = peers[index].connectionProbe,
-               probe.receivedAt == nil, probe.expiresAt > Date(),
-               probe.endpoint == peers[index].endpoint, probe.credentialKey == peers[index].credentialKey,
-               message?.trimmingCharacters(in: .whitespacesAndNewlines) == probe.nonce {
-                probe.receivedAt = stamp
-                peers[index].connectionProbe = probe
-            }
-            if outbound { peers[index].provenOutboundAt = stamp }
-            try write(peers)
-            return true
-        }
-    }
-
-    /// One outstanding challenge per contact, bound to its current return route.
-    package func beginConnectionProbe(peerID: String, timeout: TimeInterval) throws -> String {
-        try prepareDirectory()
-        return try CredentialFileLock.withLock(fileURL) {
-            var peers = try read()
-            guard let index = peers.firstIndex(where: { $0.id == peerID && $0.transport == .mcpHost }) else {
-                throw AgentPeerStoreError.invalidContact.failure(file: fileURL)
-            }
-            let nonce = AgentHostDirectory.probeToken + ":" + UUID().uuidString.lowercased()
-            peers[index].connectionProbe = AgentConnectionProbe(nonce: nonce, endpoint: peers[index].endpoint,
-                credentialKey: peers[index].credentialKey, expiresAt: Date().addingTimeInterval(timeout))
-            try write(peers)
-            return nonce
-        }
-    }
-
-    /// Consume this exact challenge once; unrelated, stale and replayed traffic cannot prove it.
-    package func finishConnectionProbe(peerID: String, nonce: String, ran: Bool, workspace: String,
-                                       recipe: AgentRecipeStore.Recipe? = nil) throws -> Bool {
-        try CredentialFileLock.withLock(fileURL) {
-            var peers = try read()
-            guard let index = peers.firstIndex(where: { $0.id == peerID }),
-                  let probe = peers[index].connectionProbe, probe.nonce == nonce else { return false }
-            peers[index].connectionProbe = nil
-            let peer = peers[index]
-            let arrived = ran && probe.receivedAt != nil && probe.endpoint == peer.endpoint
-                && probe.credentialKey == peer.credentialKey
-            if arrived, let at = probe.receivedAt {
-                peers[index].mcpReturnProof = AgentRoundTripProof(at: at, endpoint: peer.endpoint,
-                    executable: nil, version: nil, workspace: workspace, credentialKey: peer.credentialKey)
-                try peer.stampVersions(&peers[index].mcpReturnProof!, recipe: recipe)
-                peers[index].unavailableAt = nil
-            }
-            try write(peers)
-            return arrived
-        }
-    }
-
-    /// Only a transport-validated response proves a round trip; inbound traffic alone cannot. Capture the recipe used when the send began, not the current
-    /// recipe.
-    public func recordRoundTrip(peerID: String, executable: String? = nil,
-                                version: String? = nil, workspace: String, recipe: AgentRecipeStore.Recipe? = nil) {
-        retainEvidence(peerID: peerID, operation: "round-trip") {
-            var peers = try read()
-            guard let index = peers.firstIndex(where: { $0.id == peerID }) else { return false }
-            let peer = peers[index]
-            var proof = AgentRoundTripProof(
-                at: NativeTimestampFormat.fractionalZulu(Date()), endpoint: peer.endpoint,
-                executable: executable, version: version, workspace: workspace, credentialKey: peer.credentialKey)
-            try peer.stampVersions(&proof, recipe: recipe)
-            peers[index].roundTripProof = proof
-            peers[index].unavailableAt = nil
-            try write(peers)
-            return true
-        }
-    }
-
-    /// An answer clears the unavailable mark (and its step) made before the attempt it answered; a mark made since stands. A reach that
-    /// proves less than the person's step (a handshake, when the step is signing in) leaves a mark with a step in place.
-    public func clearUnavailable(peerID: String, before: Date, keepingStep: Bool = false) {
-        retainEvidence(peerID: peerID, operation: "answered") {
-            var peers = try read()
-            guard let index = peers.firstIndex(where: { $0.id == peerID }), let stamp = peers[index].unavailableAt,
-                  !(keepingStep && peers[index].unavailableStep != nil),
-                  let marked = NativeTimestampFormat.parseISO8601FractionalFirst(stamp), marked < before else { return false }
-            peers[index].unavailableAt = nil
-            try write(peers)
-            return true
-        }
-    }
-
-    /// Clear marks only from the requested boundary while preserving ambiguous same-second timestamps.
-    public func clearUnavailable(peerID: String, since: Date) {
-        retainEvidence(peerID: peerID, operation: "clear-unavailable") {
-            var peers = try read()
-            guard let index = peers.firstIndex(where: { $0.id == peerID }),
-                  let stamp = peers[index].unavailableAt else { return false }
-            let fractional = stamp.contains(".")
-            guard let marked = NativeTimestampFormat.parseISO8601FractionalFirst(stamp), marked >= since,
-                  fractional || marked > since else { return false }
-            peers[index].unavailableAt = nil
-            try write(peers)
-            return true
-        }
-    }
-
-    /// `step` is what the person does to end it, when the cause is theirs to end; a mark without one names no step.
-    public func recordUnavailable(peerID: String, step: String? = nil) {
-        retainEvidence(peerID: peerID, operation: "unavailable") {
-            var peers = try read()
-            guard let index = peers.firstIndex(where: { $0.id == peerID }) else { return false }
-            peers[index].unavailableAt = NativeTimestampFormat.fractionalZulu(Date())
-            peers[index].unavailableStep = step
-            try write(peers)
-            return true
-        }
-    }
-
-    private func retainEvidence(peerID: String, operation: String, _ mutation: () throws -> Bool) {
-        do {
-            try prepareDirectory()
-            if try CredentialFileLock.withLock(fileURL, mutation) {
-                RepairOwed.settle(fileURL.deletingLastPathComponent().deletingLastPathComponent(),
-                    operation: "agent.contact.evidence:" + peerID + ":" + operation,
-                    evidence: .init(source: fileURL.path, id: peerID))
-            }
-        } catch { recordEvidenceFailure(peerID: peerID, operation: operation, error: error) }
-    }
-
-    public func recordEvidenceFailure(peerID: String, operation: String, error: Error) {
-        RepairOwed.owe(fileURL.deletingLastPathComponent().deletingLastPathComponent(),
-            id: UUID().uuidString.lowercased(), kind: .act,
-            operation: "agent.contact.evidence:" + peerID + ":" + operation, owner: fileURL.path,
-            words: """
-                Contact \(peerID) \(operation) evidence could not be retained: \(error.localizedDescription). Its completed work must not be resent \
-                to replace missing evidence.
-                """,
-            lever: "Repair the contact evidence store, then reconcile the original operation's receipt.")
-    }
-
-    /// Discovery cannot replace an existing identity or its credentials. Exact routes reuse identity under the store lock; desktop labels scope routes.
     @discardableResult public func insertDiscovered(_ contact: AgentPeerContact) throws -> AgentPeerContact {
         try Self.validate(contact)
         try prepareDirectory()
@@ -702,7 +238,6 @@ public struct AgentPeerStore: Sendable {
             if let existing = matches.first { return existing }
             guard !peers.contains(where: { $0.id == contact.id }) else { throw AgentPeerStoreError.invalidContact.failure(file: fileURL) }
             guard peers.count < Self.maximumContacts else { throw AgentPeerStoreError.tooManyContacts.failure(file: fileURL) }
-            // A discovered peer is never elevated. See `setElevation`.
             var fresh = contact
             fresh.allowElevation = nil
             fresh.readsDesk = nil
@@ -725,14 +260,20 @@ public struct AgentPeerStore: Sendable {
             (lhs.transport != .mcpHost || lhs.hostWorkspace == rhs.hostWorkspace)
     }
 
-    /// Only known host recipes may establish mcp endpoint identity.
     public static func hostRowID(_ endpoint: URL) -> String? {
+        hostRowID(endpoint, readRecipes: AgentRecipeStore.snapshot())
+    }
+
+    public static func hostRowID(_ endpoint: URL, recipes: AgentRecipeStore.Snapshot) -> String? {
+        hostRowID(endpoint, readRecipes: recipes)
+    }
+
+    private static func hostRowID(_ endpoint: URL, readRecipes: @autoclosure () -> AgentRecipeStore.Snapshot) -> String? {
         if let bundle = desktopBundleID(endpoint) {
-            return AgentHostDirectory.rows.first { $0.route == .desktopChat && $0.bundleIDs.contains(bundle) }?.id
+            return readRecipes().hosts.first { $0.route == .desktopChat && $0.bundleIDs.contains(bundle) }?.id
         }
         guard let host = endpoint.host, ["mcp://" + host, "acp://" + host, "grok://" + host].contains(endpoint.absoluteString) else { return nil }
-        guard AgentHostDirectory.rows.contains(where: { $0.id == host }) else { return nil }
-        return host
+        return readRecipes().hostsByID[host] != nil ? host : nil
     }
 
     public static func desktopBundleID(_ endpoint: URL) -> String? {
@@ -824,11 +365,11 @@ public struct AgentPeerStore: Sendable {
         }
     }
 
-    private static func validID(_ id: String) -> Bool {
+    static func validID(_ id: String) -> Bool {
         UUID(uuidString: id)?.uuidString.lowercased() == id
     }
 
-    private func prepareDirectory() throws {
+    func prepareDirectory() throws {
         let directory = fileURL.deletingLastPathComponent()
         var info = stat()
         if unsafe lstat(directory.path, &info) == 0 {
@@ -841,7 +382,7 @@ public struct AgentPeerStore: Sendable {
         guard chmod(directory.path, 0o700) == 0 else { throw AgentPeerStoreError.unreadableConfiguration.failure(file: fileURL) }
     }
 
-    fileprivate func read() throws -> [AgentPeerContact] {
+    func read() throws -> [AgentPeerContact] {
         let fd = unsafe Darwin.open(fileURL.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
         if fd < 0 {
             if errno == ENOENT { return [] }
@@ -864,13 +405,13 @@ public struct AgentPeerStore: Sendable {
             guard peers.count <= Self.maximumContacts, Set(peers.map(\.id)).count == peers.count else {
                 throw AgentPeerStoreError.invalidConfiguration.failure(file: fileURL)
             }
-            let hosts = AgentHostDirectory.rows
+            let hosts = AgentRecipeStore.snapshot().hosts
             for peer in peers { try Self.validate(peer, hosts: hosts) }
             return peers
         } catch { throw AgentPeerStoreError.invalidConfiguration.failure(file: fileURL) }
     }
 
-    private func write(_ peers: [AgentPeerContact]) throws {
+    func write(_ peers: [AgentPeerContact]) throws {
         let previous = try read()
         guard peers != previous else { return }
         var peers = peers
@@ -887,8 +428,12 @@ public struct AgentPeerStore: Sendable {
         let data = try encoder.encode(peers)
         guard data.count <= Self.maximumConfigurationBytes else { throw AgentPeerStoreError.configurationTooLarge.failure(file: fileURL) }
         try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: fileURL)
-        let root = fileURL.deletingLastPathComponent().deletingLastPathComponent()
-        Task.detached(priority: .utility) { await AgentContactHealth.shared.refresh(dataRoot: root) }
+        let healthChanged = previous.map { var p = $0; p.lastRead = nil; return p }
+            != peers.map { var p = $0; p.lastRead = nil; return p }
+        if healthChanged {
+            let root = fileURL.deletingLastPathComponent().deletingLastPathComponent()
+            Task.detached(priority: .utility) { await AgentContactHealth.shared.refresh(dataRoot: root) }
+        }
         if let retired { renameRelinked(from: previous, to: peers, retired: retired) }
         if Self.trustIdentity(peers) != Self.trustIdentity(previous) {
             NotificationCenter.default.post(TrustDidChange(fileURL: fileURL), subject: fileURL as NSURL)
@@ -901,130 +446,7 @@ public struct AgentPeerStore: Sendable {
         }
     }
 
-    /// Committed relinks rename memory's recorded principals in save order; a retired ID clears only after its rename lands.
-    private func renameRelinked(from previous: [AgentPeerContact], to peers: [AgentPeerContact], retired held: [String: [RetiredLink]]) {
-        let now = Set(peers.map(\.id)), before = Set(previous.map(\.id))
-        let file = fileURL.deletingLastPathComponent().appendingPathComponent("retired-links.json")
-        var retired = held
-        for old in previous where !now.contains(old.id) {
-            let links = retired[Self.linkKey(old), default: []]
-            if !links.contains(where: { $0.id == old.id }) {
-                retired[Self.linkKey(old)] = links + [RetiredLink(id: old.id, allowElevation: old.allowElevation, readsDesk: old.readsDesk)]
-            }
-        }
-        // An id still saved is no retired link, wherever it was retired from (a contact moved to a new route keeps its id).
-        retired = retired.mapValues { $0.filter { !now.contains($0.id) } }.filter { !$0.value.isEmpty }
-        var renames: [(from: String, to: String)] = []
-        let added = peers.filter { !before.contains($0.id) }
-        for new in added {
-            let key = Self.linkKey(new)
-            // Two new contacts on one link name no one agent: its retired ids wait.
-            guard let ids = retired[key], added.count(where: { Self.linkKey($0) == key }) == 1 else { continue }
-            renames += ids.map(\.id).filter { $0 != new.id }.map { ("peer:" + $0, "peer:" + new.id) }
-        }
-        if retired != held {
-            do {
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-                try SwiftNativePersistenceCore.writeDataAtomicDurable(try encoder.encode(retired), to: file)
-            } catch { nativeLog("Contacts: retired links could not be kept (%@)", error.localizedDescription) }
-        }
-        guard !renames.isEmpty else { return }
-        let dataRoot = fileURL.deletingLastPathComponent().deletingLastPathComponent()
-        // A root with no memory store has no roots to rename; opening one would create it.
-        guard SwiftNativeMemoryV2.usesDefaultDataRoot(dataRoot)
-            || FileManager.default.fileExists(atPath: dataRoot.appendingPathComponent("memory/memory.sqlite").path) else { return }
-        let pending = renames
-        // Renames run in the order the saves landed (A then B then C), and a retired id clears only once its rename has landed; one that
-        // fails stays retired for a later relink on its link.
-        Self.renames.withLock { last in
-            let previous = last
-            last = Task {
-                await previous?.value
-                for rename in pending {
-                    do {
-                        _ = try await SwiftNativeMemoryV2.resolvedStorage(dataRoot: dataRoot).renamePrincipal(rename.from, to: rename.to)
-                    } catch {
-                        nativeLog("Contacts: memories naming %@ still name it, not %@ (%@)", rename.from, rename.to, error.localizedDescription)
-                        continue
-                    }
-                    let operation = "agent.contact.retired-cleanup:" + rename.from
-                    do {
-                        try Self.clearRetired(String(rename.from.dropFirst("peer:".count)), file: file)
-                        await RepairOwed.settle(dataRoot, operation: operation,
-                            evidence: .init(source: file.path, id: rename.from)).value
-                    } catch {
-                        await RepairOwed.owe(dataRoot, id: UUID().uuidString.lowercased(), kind: .act,
-                            operation: operation, owner: file.path,
-                            words: "Memory rename from \(rename.from) to \(rename.to) succeeded. "
-                                + "Retired-link cleanup at \(file.path) remains: \(error.localizedDescription)",
-                            lever: "Repair the named retired-link dictionary, then remove only the retired ID whose memory rename succeeded; "
-                                + "do not repeat the rename.").value
-                    }
-                }
-            }
-        }
-    }
 
-    private static let renames = Mutex<Task<Void, Never>?>(nil)
-
-    /// One link: an endpoint and, for an ACP host, the folder it starts in, so two workspaces of one host are two links.
-    static func linkKey(_ contact: AgentPeerContact) -> String {
-        contact.endpoint.absoluteString + (contact.acpWorkingDirectory.map { "|" + $0 } ?? "")
-    }
-
-    /// A retired link: the old id, and the person's own levers on it as they last were.
-    struct RetiredLink: Codable, Equatable {
-        let id: String
-        let allowElevation: Bool?
-        let readsDesk: Bool?
-    }
-
-    static func retiredLinks(_ file: URL) throws -> [String: [RetiredLink]] {
-        do { return try JSONDecoder().decode([String: [RetiredLink]].self, from: Data(contentsOf: file)) }
-        catch CocoaError.fileReadNoSuchFile { return [:] }
-        catch {
-            throw ToolFailureError("Retired links at \(file.path) are unreadable: " + error.localizedDescription,
-                effects: .unknown, owner: file.path, code: "agent_retired_links_unavailable",
-                instruction: "Repair the named retired-link dictionary from retained evidence; preserve its contact IDs, Trust and Desk switches.")
-        }
-    }
-
-    /// The same agent relinked keeps the levers the person set on it (Trust's elevation, the Desk): a contact added on a link that a contact
-    /// left, in this save or an earlier one, takes that contact's levers as they last were. Nothing is raised that the person had not set,
-    /// and elevation only follows where it can stand (the new contact's own credential holds).
-    private func carryLevers(from previous: [AgentPeerContact], to peers: [AgentPeerContact],
-                             retired: [String: [RetiredLink]]) -> [AgentPeerContact] {
-        let before = Set(previous.map(\.id)), now = Set(peers.map(\.id))
-        var retired = retired
-        for old in previous where !now.contains(old.id) {
-            retired[Self.linkKey(old), default: []].append(RetiredLink(id: old.id, allowElevation: old.allowElevation, readsDesk: old.readsDesk))
-        }
-        let added = peers.filter { !before.contains($0.id) }
-        var out = peers
-        for (index, peer) in out.enumerated() where !before.contains(peer.id) {
-            let key = Self.linkKey(peer)
-            guard added.count(where: { Self.linkKey($0) == key }) == 1, let last = retired[key]?.last(where: { $0.id != peer.id }) else { continue }
-            if peer.readsDesk == nil, last.readsDesk == true { out[index].readsDesk = true }
-            if peer.allowElevation == nil, last.allowElevation == true {
-                out[index].allowElevation = true
-                if out[index].elevationUnavailable(peers: out) != nil { out[index].allowElevation = nil }
-            }
-        }
-        return out
-    }
-
-    /// A retired id whose rename landed leaves the record.
-    static func clearRetired(_ id: String, file: URL) throws {
-        var held = try retiredLinks(file)
-        guard held.values.contains(where: { $0.contains(where: { $0.id == id }) }) else { return }
-        held = held.mapValues { $0.filter { $0.id != id } }.filter { !$0.value.isEmpty }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(try encoder.encode(held), to: file)
-    }
-
-    /// Compare the canonical fields read by principal/name resolution and credential-backed grants, without persisting another truth.
     private static func trustIdentity(_ peers: [AgentPeerContact]) -> JSONValue {
         .array(peers.sorted { $0.id < $1.id }.map { peer in
             .object(["id": .string(peer.id), "name": .string(peer.name), "who": peer.who.map(JSONValue.string) ?? .null,
@@ -1032,18 +454,5 @@ public struct AgentPeerStore: Sendable {
                      "transport": .string(peer.transport.rawValue), "credentialKey": peer.credentialKey.map(JSONValue.string) ?? .null,
                      "allowed": .bool(peer.elevationAllowed)])
         })
-    }
-}
-
-extension AgentContactIdentity {
-    public init(dataRoot: URL, peers: [AgentPeerContact]? = nil) throws {
-        let contacts = try peers ?? AgentPeerStore(dataRoot: dataRoot).read()
-        self.init(contacts: contacts)
-    }
-    public init(contacts: [AgentPeerContact]) {
-        self.init(peers: contacts.map { peer in
-            ["id": peer.id, "name": peer.name, "who": peer.who, "endpoint": peer.endpoint.absoluteString,
-             "transport": peer.transport.rawValue].compactMapValues { $0 }
-        }, handles: Dictionary(uniqueKeysWithValues: contacts.map { ($0.id, $0.handles ?? []) }))
     }
 }

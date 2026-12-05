@@ -32,7 +32,6 @@ public struct NativeAgentBuildIdentity: Sendable, Equatable {
         unavailableReason = reason
     }
 
-    /// Presentation only; never reconstructs an identity from incomplete stamps.
     public var description: String {
         if let unavailableReason { return "Build identity unavailable: \(unavailableReason)" }
         return "\(version) (\(build))"
@@ -125,7 +124,6 @@ public struct NativeAgentBuildIdentity: Sendable, Equatable {
             .write(to: path, options: .atomic)
     }
 
-    /// Whether a stamp's identity fields name this build: version, build, source revision and content.
     public func sameBuild(as stamp: [String: Any]) -> Bool {
         guard unavailableReason == nil else { return false }
         return stamp["version"] as? String == version && stamp["build"] as? String == build

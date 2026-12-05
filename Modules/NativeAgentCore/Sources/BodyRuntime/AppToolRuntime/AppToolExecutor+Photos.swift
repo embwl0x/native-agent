@@ -25,8 +25,10 @@ extension AppToolExecutor {
         let media: String
         switch input["media_type"] {
         case nil: media = "all"
-        case .string(let value)? where ["all", "image", "video"].contains(value): media = value
-        default: return Self.failure("invalid_media_type", "media_type must be all, image or video.")
+        case .string("all")?: media = "all"
+        case .string("image")?, .string("photo")?, .string("photos")?: media = "image"
+        case .string("video")?, .string("videos")?: media = "video"
+        default: return Self.failure("invalid_media_type", "media_type must be all, image (photo or photos), or video (videos).")
         }
         let limit: Int
         switch input["limit"] {

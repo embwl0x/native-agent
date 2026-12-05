@@ -5,14 +5,11 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `DeskFaceActions.swift` | Desk's Mac-only places (editors, palette, clipboard, the item shown) as links its rows open, and the owner code behind desk.refresh, desk.remind and desk.veto |
 
-/// What the Mac's mounted Desk view opens: an editor, the palette, research, or the clipboard. Nothing here runs through a door.
 public enum DeskFaceRequest: Sendable {
     case findItem, newTask, research
     case note(String), reply(String), copy(String)
 }
 
-/// Where a Desk row's Mac-only link leads, read from the Desk as it stands: something the Mac's Desk view opens, or the item it shows
-/// (nil: the board).
 public enum DeskFaceOpening: Sendable {
     case request(DeskFaceRequest)
     case show(String?)
@@ -58,8 +55,6 @@ enum DeskMacPlace: Equatable {
 }
 
 @MainActor extension NativeAgentEngine {
-    /// What a Desk row's Mac-only link asks of the Mac's Desk view, read from the Desk as it stands; nil when the item is not such a place
-    /// (a Desk item's handle, which the page opens). A place whose item or reference is gone throws.
     public func deskOpening(item: String) async throws -> DeskFaceOpening? {
         guard let place = DeskMacPlace(item: item) else { return nil }
         let gone = PartCallError(code: "action_unavailable", message: "That is no longer on the Desk. Read the Desk again; nothing opened.")
@@ -90,8 +85,6 @@ enum DeskMacPlace: Equatable {
         return "Desk readings refreshed; any unavailable sources are named on the page."
     }
 
-    /// A reminder switch: a position, and the scope it names, every project (global), one project, or one Desk item on the board read now
-    /// (the lookups); written through the reminder settings' owner (the effect).
     func deskRemind(_ input: [String: JSONValue]) async throws -> HostVerbEffect {
         guard case .bool(let on)? = input["value"] else {
             throw PartCallError(code: "invalid_value", message: "A reminder switch takes value true or false; nothing changed.")
@@ -130,11 +123,8 @@ enum DeskMacPlace: Equatable {
         }
     }
 
-    /// What a reminder switch names.
     enum DeskRemindScope { case global, project(String), item(DeskItem) }
 
-    /// The person's Veto: `handle` names an open pursuit on the Desk board, read now (the lookup); the pursuit veto owner closes it (the
-    /// effect).
     func deskVeto(_ input: [String: JSONValue]) async throws -> HostVerbEffect {
         let handle = input["handle"]?.stringValue ?? ""
         guard let item = await desk.loadPage().boardItems.first(where: { $0.handle == handle }), !item.status.isTerminal,

@@ -18,18 +18,21 @@ public enum NativeAppSecretRedactor {
         }
     }()
 
+    private static let memo = TextMemo<String>(byteBound: 16 << 20)
+
     public static func redactText(_ value: String) -> String {
-        TurnSecretRedactor.redactText(
-            NativeAgentSecretRedactor.redactText(value), patterns: appOnlyPatterns,
-            replacement: NativeAgentSecretRedactor.digestReplacement
-        )
+        memo.value(for: value) { text in
+            TurnSecretRedactor.redactText(
+                NativeAgentSecretRedactor.redactText(text), patterns: appOnlyPatterns,
+                replacement: NativeAgentSecretRedactor.digestReplacement
+            )
+        }
     }
 
     public static func isSecretArgName(_ name: String) -> Bool {
         NativeAgentSecretRedactor.isSecretName(name, use: .approval)
     }
 
-    /// Withhold secret-named values at every depth and scrub credentials from remaining strings.
     public static func redactArguments(_ value: JSONValue) -> JSONValue {
         switch value {
         case .object(let fields):

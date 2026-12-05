@@ -11,7 +11,8 @@ package final class ChatTurnExecution: Sendable {
         var waiting = false
         var filedPromise = false
         var capabilityNote: String?
-        var attachedPixels: [String: (fingerprint: String, frameID: String, image: String)] = [:]
+        var attachedPixels: [String: (fingerprint: String, frameID: String, image: String, imageID: String)] = [:]
+        var replyImages: [(id: String, block: LLMContentBlock)] = []
         var records: [ToolDispatchRecord] = []
         var pending: JSONValue?
         var pendingID: String?
@@ -37,18 +38,20 @@ package final class ChatTurnExecution: Sendable {
             return text.isEmpty ? nil : text
         }
     }
-    /// A matching source fingerprint reuses the window's frame while its image remains in context.
-    package func attachedPixelFrame(window: String, fingerprint: String) -> String? {
+    package func attachedPixelFrame(window: String, fingerprint: String) -> (frameID: String, imageID: String)? {
         state.withLock { state in
-            guard let attached = state.attachedPixels[window], attached.fingerprint == fingerprint else { return nil }
-            return attached.frameID
+            guard let attached = state.attachedPixels[window], attached.fingerprint == fingerprint,
+                  state.replyImages.contains(where: { $0.id == attached.imageID }) else { return nil }
+            return (attached.frameID, attached.imageID)
         }
     }
-    /// `image` names the attached picture; nil keeps the one already attached.
     package func notePixelsAttached(window: String, fingerprint: String, frameID: String, image: String? = nil) {
         state.withLock { state in
-            guard let image = image ?? state.attachedPixels[window]?.image else { return }
-            state.attachedPixels[window] = (fingerprint, frameID, image)
+            if let image {
+                state.attachedPixels[window] = (fingerprint, frameID, image, frameID)
+            } else {
+                state.attachedPixels[window]?.frameID = frameID
+            }
         }
     }
     /// A released or replaced context image cannot identify its window.
@@ -56,6 +59,13 @@ package final class ChatTurnExecution: Sendable {
         state.withLock { state in
             state.attachedPixels = state.attachedPixels.filter { images.contains($0.value.image) }
         }
+    }
+    package func keepReplyImages(_ images: [(id: String, block: LLMContentBlock)]) {
+        guard !images.isEmpty else { return }
+        state.withLock { $0.replyImages = Array(($0.replyImages + images).suffix(LocalToolImage.roundImages)) }
+    }
+    package func replyImage(_ id: String) -> LLMContentBlock? {
+        state.withLock { $0.replyImages.last { $0.id == id }?.block }
     }
     package var toolRecords: [ToolDispatchRecord] { state.withLock { $0.records } }
     package func keepTools(_ values: [ToolDispatchRecord]) { state.withLock { $0.records += values } }
@@ -70,13 +80,11 @@ package final class ChatTurnExecution: Sendable {
     package var waitingForApproval: Bool { state.withLock { $0.waiting } }
     package func waitForApproval() { state.withLock { $0.waiting = true } }
 
-    // MARK: Inline interactions
     // A need stops every surface's tool loop to avoid repeatedly hitting the missing dependency.
     // Carry its durable ID so resolution can resume the same interaction once after relaunch.
     /// Text-only routes must say the card's own copy instead of sending silence.
     package var waitingInteraction: InlineInteraction? { state.withLock { $0.pendingNeed } }
     package var waitingForInteraction: Bool { state.withLock { $0.pendingInteraction != nil } }
-    /// Compute transcript card prose once so persistence and transport share the same sentence.
     package var waitingTranscriptRow: String? { state.withLock { $0.waitingRow } }
     package func keepWaitingRow(_ row: String, synthesized: Bool = false) {
         state.withLock { state in
@@ -84,13 +92,12 @@ package final class ChatTurnExecution: Sendable {
             state.waitingRowSynthesized = synthesized
         }
     }
-    /// Only synthesized card prose is mechanical to the felt organ; model-authored prose remains experience.
     package var waitingTranscriptRowIsSynthesized: Bool {
         state.withLock { state in
             return state.waitingRow != nil && state.waitingRowSynthesized
         }
     }
-    /// First need wins: the turn suspends on the one the person is being shown,
+    /// First need wins: the turn suspends on the one the user is being shown,
     /// and a later round cannot overwrite which interaction is being awaited.
     package func waitForInteraction(_ need: InlineInteraction) {
         state.withLock { state in
@@ -109,17 +116,14 @@ package final class ChatTurnExecution: Sendable {
         // Every surface persists the card-lane row; expanded transport prose stays out of the transcript.
         let row = prose.isEmpty ? need.cardLaneProse : prose
         execution.keepWaitingRow(row, synthesized: prose.isEmpty)
-        // Card-rendering surfaces keep the agent's prose when present and add no transport explanation.
         guard turn.replyIsTextOnly else { return row }
         let spoken = need.textLaneProse
         guard !spoken.isEmpty else { return prose }
         let suffix = prose.isEmpty ? spoken : "\n\n" + spoken
-        // Progress carries the synthesized suffix before the execution scope ends.
         execution.keepStreamSuffix(suffix)
         return prose + suffix
     }
 
-    /// The text-lane sentence `waitingReply` added, consumed once through progress.
     package func keepStreamSuffix(_ text: String) {
         state.withLock { state in
             state.streamSuffix = text
@@ -132,7 +136,6 @@ package final class ChatTurnExecution: Sendable {
         }
     }
 
-    /// Persist the precomputed card-lane sentence for waiting turns; the card itself carries the remaining detail.
     package func transcriptReply(_ reply: String) -> String {
         waitingTranscriptRow ?? reply
     }

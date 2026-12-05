@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `CognitiveSubstrate.swift` | `CognitiveSubstrate`: `waitForMaintenanceTransition`, `beginMaintenanceTransition` |
+// Blueprint: | `CognitiveSubstrate.swift` | Resident cognitive state, continuity, observation, maintenance and lifecycle |
 
 public actor CognitiveSubstrate {
     var configuration: CognitiveConfiguration
@@ -11,9 +11,7 @@ public actor CognitiveSubstrate {
     var conversationDataRoot: URL {
         store?.databaseURL.deletingLastPathComponent().deletingLastPathComponent() ?? defaultDataRoot()
     }
-    /// Persistence health admits writes only after successful restore or Clear.
     var persistenceHealth: CognitivePersistenceHealth = .disabled
-    /// Stages whose last write failed; each has one owed repair.
     var unsavedStages: Set<String> = []
     /// True once a restore has read the agent's saved mind (or cleared it). A second restore over a live resident never runs (`restorePersistentState`).
     var persistenceRestored = false
@@ -22,15 +20,17 @@ public actor CognitiveSubstrate {
     /// The per-piece writes the Clear hold discarded, by (kind, id). A failed Clear names them in one owed repair; a successful one drops the list. `kind`
     /// "snapshot" is the node field.
     var forgettingDiscarded: [(kind: String, id: UUID)] = []
-    /// Once loaded or explicitly cleared, resident families own removals too.
     var residentRestoreIsAuthoritative = false
     var restoreInFlight = false
-    var field = ContinuityField()
-    /// Actor-owned episode and schema stores, shared with sibling extensions; no external writer.
+    var field = ContinuityField() {
+        didSet { cachedTopicNovelty = nil }
+    }
     var episodes: [UUID: CognitiveEpisodeReference] = [:]
     var schemaProposals: [UUID: CognitiveSchemaProposal] = [:]
-    /// Care artifacts own lived concerns; bootstrap markers prevent repeated imports and vector identity includes exact text plus embedding epoch.
-    var cares: [UUID: CognitiveCare] = [:]
+    var cares: [UUID: CognitiveCare] = [:] {
+        didSet { cachedTopicNovelty = nil }
+    }
+    var cachedTopicNovelty: (floorAt: Date, incomingAt: Date, unfamiliar: Double)?
     var careMigration: CognitiveCareMigration?
     var careRetiredMigration: JSONValue?
     var careVectors: [UUID: (text: String, epoch: String, vector: [Float])] = [:]
@@ -70,32 +70,26 @@ public actor CognitiveSubstrate {
     var recentCaringEncounters: [CaringAppraisalRequest.RecentEncounter] = []
     /// The last few turns per session, both sides, so the appraisal reads a turn in the exchange it happened in. Bounded, clipped, never written to disk.
     var recentTurnsBySession: [String: [CaringAppraisalRequest.ContextTurn]] = [:]
-    /// The slow felt layer — reflection-written, day-scale decay (see +Mood.swift).
     var disposition = CognitiveDisposition()
     /// "path|kind" → day bucket: at most one nudge per key per day; pruned to the current day. Claims persist with disposition so a same-day restart cannot
     /// re-nudge.
     var resolutionPatternNudgeDay: [String: String] = [:]
     /// Every integrated night persists with its effect; a later night cannot erase an older journal's proof after a failed checkpoint.
     var dreamDispositionNights: Set<String> = []
-    var dreamIntegrations: [String: Task<Bool, Never>] = [:]
+    var dreamIntegrations: [String: Task<Bool, Error>] = [:]
     /// Bounded transitions record source, before, after-decay and after-contribution to distinguish fading from experience.
     var dispositionTransitions: [CognitiveDispositionTransition] = []
-    /// Bounded rejected associations and one disposition undo share the `mind_ledger` row.
     var associationSuppressions: [CognitiveAssociationSuppression] = []
     var dispositionUndo: CognitiveUndoEntry?
-    // Read projections share this actor-owned intervention map.
     var ablations: [String: Bool] = [:]
 
     /// The night's mood without a source, spent over the first accepted waking turns. Persists with its claim key in `dream_residue` so a restart neither loses
     /// nor re-mints it.
     var dreamResidue: CognitiveDreamResidue?
-    /// One residue per night, keyed by committed dream id or local calendar day.
     var dreamResidueClaims: Set<String> = []
-    /// Older checkpoints claimed residue before saving its felt event. Only a still-owed night replays it.
     var unconfirmedDreamClaims: Set<String> = []
     /// Unsettled attention rows share the field's checkpoint: a saved application always retains its replay identity.
     var attentionLanding: AttentionLanding?
-    /// Bound recall nudges to one per node per hour.
     var lastRefeltAt: [UUID: Date] = [:]
     /// Per-RECORD re-feel refractory beside the per-node one: every recall turn mints a fresh node naming the same record.
     var lastRefeltRecordAt: [String: Date] = [:]
@@ -125,7 +119,6 @@ public actor CognitiveSubstrate {
         }
     }
 
-    /// Wake every waiter once; each re-checks the hold.
     func releaseLifecycleHold() {
         lifecycleHoldDone.resume()
         lifecycleHoldDone = ScopedWaiter()
@@ -138,12 +131,10 @@ public actor CognitiveSubstrate {
         }
     }
 
-    /// Pair transition ownership with deferred release in `runMaintenanceChecked`.
     func beginMaintenanceTransition() {
         maintenanceTransitionDone = ScopedWaiter()
     }
 
-    /// Resume each parked waiter once; later transitions get fresh waiters.
     func endMaintenanceTransition() {
         maintenanceTransitionDone?.resume()
         maintenanceTransitionDone = nil
@@ -151,7 +142,6 @@ public actor CognitiveSubstrate {
 
     var lastUserPresenceAt: Date?
     var lastWarmPresenceAt: Date?
-    /// Persist the consolidation clock; absent evidence leaves the first pass due.
     var lastEmotionalConsolidationAt: Date?
     var verificationNodeMayExist = false
     static let verificationWorkspaceMaxAge: TimeInterval = 6 * 60 * 60
@@ -166,29 +156,25 @@ public actor CognitiveSubstrate {
         var nodeKey: String
         var recordedAt: Date
         var sessionId: String?
+        var careID: UUID? = nil
     }
     var pendingCompletion: PendingCompletion?
 
     /// How long a completion stays open to being re-felt. Past this the next message is a new beginning, not a verdict on the last thing the agent said.
     static let pendingCompletionMaxAge: TimeInterval = 10 * 60
 
-    /// Memory-only landing verdicts in −1…1, keyed by node for exemplar ranking. Pruning retains live nodes and the newest `landingScoreCapacity` entries.
     private var landingScores: [UUID: (score: Double, at: Date)] = [:]
     static let landingScoreCapacity = 256
 
-    /// One resident cadence value, frozen by value and committed only on acceptance.
     var capsulePresentationState = CognitiveCapsulePresentationState()
     /// Counters stop growing once every cadence gate is satisfied.
     static let soundRutTurnCounterCap = 10_000
-    /// Set when an accepted turn moved the durable cadence ledger; cleared by `flushCapsulePresentationIfNeeded`.
     var capsulePresentationDirty = false
 
-    /// Immutable Sound-ranking inputs for one frozen capsule epoch.
     func soundLandingScoreSnapshot() -> [UUID: Double] {
         landingScores.mapValues(\.score)
     }
 
-    /// Stamp a bounded landing verdict on the node a completion produced.
     func stampLandingScore(_ score: Double, forNodeId id: UUID, at now: Date) {
         let bounded = (score).clampedSigned()
         if bounded == 0 {
@@ -200,7 +186,6 @@ public actor CognitiveSubstrate {
         pruneLandingScores()
     }
 
-    /// Prune vanished nodes and enforce `landingScoreCapacity` at every stamp so long-lived processes remain bounded.
     private func pruneLandingScores() {
         let liveIds = Set(field.peekNodes().map(\.id))
         landingScores = landingScores.filter { liveIds.contains($0.key) }
@@ -241,16 +226,19 @@ public actor CognitiveSubstrate {
         }
     }
 
-    /// All name-dependent projections share the checked profile owner.
+    var userNameSettled = false
+    var careEmbeddingSettled = false
     func oweUserNameRead(_ error: Error) {
+        userNameSettled = false
         RepairOwed.owe(conversationDataRoot, id: "profile-name:" + UUID().uuidString, kind: .run,
             operation: "persona.profile.name", owner: "memory/profile.json",
-            words: "The person's saved name is unavailable: \(error.localizedDescription)",
+            words: "The user's saved name is unavailable: \(error.localizedDescription)",
             tap: "Repair memory/profile.json, preserving its content, then refresh the inner life.")
     }
 
     func oweCareEmbedding(_ error: Error) {
         guard !(error is CancellationError) else { return }
+        careEmbeddingSettled = false
         RepairOwed.owe(conversationDataRoot, id: "care-embedding:" + UUID().uuidString, kind: .run,
             operation: "cognition.cares.embedding", owner: "memory/embedding",
             words: "Care interpretation is unavailable because the resident embedder failed: \(error.localizedDescription)",
@@ -258,12 +246,18 @@ public actor CognitiveSubstrate {
     }
 
     func checkedUserName() -> String? {
-        do { return try dependencies.userName().trimmingCharacters(in: .whitespacesAndNewlines) }
-        catch { oweUserNameRead(error); return nil }
+        do {
+            let name = try dependencies.userName().trimmingCharacters(in: .whitespacesAndNewlines)
+            if !userNameSettled {
+                userNameSettled = true
+                RepairOwed.settle(conversationDataRoot, operation: "persona.profile.name", evidence: .init(source: "memory/profile.json", id: "checked-read"))
+            }
+            return name
+        } catch { oweUserNameRead(error); return nil }
     }
 
     var userAddress: String {
-        guard let name = checkedUserName() else { return "the person (saved name unavailable)" }
+        guard let name = checkedUserName() else { return "the user (saved name unavailable)" }
         return name.isEmpty ? "you" : name
     }
     public init(
@@ -283,7 +277,6 @@ public actor CognitiveSubstrate {
                     failureDetail: CognitivePersistenceError.storeUnavailable.description
                 )
             } else {
-                // `.ready` means the store is open and the agent's mind is not yet read.
                 self.persistenceHealth = CognitivePersistenceHealth(status: .ready, writesBlocked: true)
             }
         }
@@ -304,7 +297,6 @@ public actor CognitiveSubstrate {
                 failureDetail: CognitivePersistenceError.storeUnavailable.description
             )
         } else if persistenceHealth.status == .disabled {
-            // Persistence switched back on: writes open again only if the agent's mind was already read in this process; otherwise the next restore opens them.
             persistenceHealth = CognitivePersistenceHealth(
                 status: persistenceRestored ? .healthy : .ready, writesBlocked: !persistenceRestored)
         }
@@ -335,7 +327,6 @@ public actor CognitiveSubstrate {
         clearResidentState()
     }
 
-    /// The resident half of Clear, synchronous: `forgetMind` calls it while it itself holds the maintenance transition.
     func clearResidentState() {
         // A maintenance transaction may be suspended in the store actor. Its failure rollback must recognize this explicit lifecycle reset as a newer mutation
         // and never resurrect the cleared in-memory state.
@@ -376,7 +367,6 @@ public actor CognitiveSubstrate {
         pendingVerificationEvictions.removeAll(keepingCapacity: false)
         verificationEvictionEpoch &+= 1
         pendingCompletion = nil
-        // Landing and presentation ledgers describe the field being cleared.
         landingScores.removeAll(keepingCapacity: false)
         capsulePresentationState = CognitiveCapsulePresentationState()
         // Invalidate caring context, ledgers and in-flight verdicts; none may dose after Clear.
@@ -393,7 +383,6 @@ public actor CognitiveSubstrate {
     /// resident state. After commit, return any self-file deletion failure separately.
     public func forgetMind() async throws -> String? {
         guard let store else { throw CognitivePersistenceError.storeUnavailable }
-        // One hold for Clear and restore: wait out a restore in flight.
         await waitForLifecycleHold()
         // Drain replay, then hold maintenance and microcycle ownership through Clear so no suspended commit can land after forgetting.
         await waitForMaintenanceTransition(includingReplay: true)
@@ -484,7 +473,6 @@ public actor CognitiveSubstrate {
         return .success(selfFileDeletionError)
     }
 
-    /// Release Clear's holds: the lifecycle hold, the maintenance transition and the microcycle commit ownership (handed to a waiting microcycle).
     private func endForgetting() {
         forgettingInFlight = false
         if microcycleWaiters.isEmpty { maintenanceCommitInFlight = false }
@@ -493,7 +481,6 @@ public actor CognitiveSubstrate {
         releaseLifecycleHold()
     }
 
-    /// The resident affect and field after a successful Clear (every other family is empty or re-seeded by `establishCares`).
     private func saveResidentAfterForgetting() async {
         guard configuration.enabled, configuration.persistenceEnabled else { return }
         await notingPersistence("snapshot") { try await persistAffectAndNodes() }

@@ -8,16 +8,14 @@ import PersistenceCore
 // Every speech entry shares locked claims, destination reconciliation and append so duplicate attempts never write twice.
 // Only a committed transcript row proves posting; only clean absence permits recovery.
 
-/// Keep unprompted speakers exhaustive so widening this boundary requires an explicit caller case.
 public enum ProactiveSpeechCaller: String, Sendable, CaseIterable, Equatable {
     case morningBrief = "morning_brief"
     case reachOut = "reach_out"
 }
 
-/// Return a typed outcome so suppression cannot be mistaken for a posted message.
 public enum ProactiveSpeechOutcome: Sendable, Equatable {
     case posted(sessionId: String, messageRunId: String)
-    case duplicate(sessionId: String)
+    case duplicate(sessionId: String, messageRunId: String)
 }
 
 public enum ProactiveSpeechError: Error, LocalizedError {
@@ -35,9 +33,7 @@ public enum ProactiveSpeechError: Error, LocalizedError {
 }
 
 struct ProactiveSpeechClaim: Sendable, Equatable {
-    /// Bound recent keys while preserving their oldest-first eviction order.
     var recentKeys: [String]
-    /// Where each claimed message belongs, including an uncertain append.
     var destinations: [String: Destination]
 
     struct Destination: Sendable, Equatable {
@@ -48,7 +44,6 @@ struct ProactiveSpeechClaim: Sendable, Equatable {
         }
     }
 
-    /// Share the same bounded claim history across every entry point for this caller.
     static let recentKeyCap = 16
 
     var jsonValue: JSONValue {
@@ -163,7 +158,7 @@ extension SwiftNativeChatOrchestrationClient {
                         && object["source"] == .string(caller.rawValue)
                         && metadata["proactiveSpeechIdempotencyKey"] == .string(idempotencyKey)
                 }
-                if committed { return .duplicate(sessionId: recorded.sessionId) }
+                if committed { return .duplicate(sessionId: recorded.sessionId, messageRunId: recorded.runId) }
                 // Clean absence under the same lock proves the prior append
                 // ended without this row. Complete that claim at its original destination.
                 destination = recorded

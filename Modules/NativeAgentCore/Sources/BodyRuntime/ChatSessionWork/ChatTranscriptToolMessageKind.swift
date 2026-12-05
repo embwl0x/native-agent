@@ -14,7 +14,7 @@ public enum ChatTranscriptToolMessageKind {
         return pendingApprovalID(in: value)
     }
 
-    /// Use the filed reason for the card's title and detail because it carries what the person is being asked.
+    /// Use the filed reason for the card's title and detail because it carries what the user is being asked.
     package static func pendingApprovalReason(in value: JSONValue) -> String? {
         let reply = ToolResult(value)
         guard case .object(let object) = reply.payload,

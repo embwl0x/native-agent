@@ -6,14 +6,12 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `NativeAgentMCPWire.swift` | MCP negotiation, parsing, caller-supplied request identity and reply projection |
 
-/// Stateless MCP transport projection only. Chat admission, context and receipts stay with the canonical bridge and chat owners.
 enum NativeAgentMCPWire {
     enum Action {
         case message(body: [String: Any], replayBody: Data, wait: (seconds: Int, progressToken: ID?),
                      project: @Sendable (Int, [String: Any]) -> [String: Any])
         case reply(requestID: String, sessionID: String, offset: Int, waitSeconds: Int, artifactID: String?,
                    project: @Sendable ([String: Any]) -> [String: Any])
-        /// A read of the table; the route decides whether this contact is at it.
         case table(arguments: [String: JSONValue], project: @Sendable ([String: Any], Bool) -> [String: Any])
         case immediate(status: Int, body: [String: Any])
         case acceptedNotification
@@ -37,7 +35,6 @@ enum NativeAgentMCPWire {
 
     typealias Held = (messages: [[String: String]], remaining: Int)
 
-    /// Include held messages beside either tool’s ordinary result.
     static func parse(_ json: [String: Any]?, byteCount: Int, defaultSession: String? = nil, held: Held = ([], 0), refusal: String? = nil) -> Action {
         guard byteCount <= 100_000, let json else {
             return failure(.null, code: -32700, message: "Expected one bounded JSON-RPC request.")
@@ -75,7 +72,7 @@ enum NativeAgentMCPWire {
                     Talk with \(PeerFacingIdentity.agentName) through persistent full chat sessions. agent_message waits for the reply (up to \
                     wait_seconds) and returns it; status enqueued means queued, not finished, so read the rest with agent_reply. Keep the returned \
                     session and request IDs. Never resend solely because a reply is missing. agent_desk reads \(PeerFacingIdentity.agentName)'s \
-                    Desk once the person brings you to the table. \(heldNote)
+                    Desk once the user brings you to the table. \(heldNote)
                     """
             ])
         case "ping": return success(id, result: [:])
@@ -91,7 +88,6 @@ enum NativeAgentMCPWire {
         }
     }
 
-    /// Validate the call envelope and select its tool.
     private static func callTool(_ id: ID, params: [String: Any], defaultSession: String?, held: Held, refusal: String?) -> Action {
         guard let name = params["name"] as? String,
               let args = params["arguments"] as? [String: Any] else {
@@ -112,7 +108,6 @@ enum NativeAgentMCPWire {
         return failure(id, code: -32602, message: "Unknown tool. Use tools/list.")
     }
 
-    /// Build the message replay body and its response projection.
     private static func parseMessage(_ id: ID, args: [String: Any], params: [String: Any],
                                      defaultSession: String?, held: Held, refusal: String?) -> Action {
         guard Set(args.keys).isSubset(of: ["text", "session_id", "request_id", "wait_seconds", "reply_to", "as"]),
@@ -125,8 +120,6 @@ enum NativeAgentMCPWire {
             return failure(id, code: -32602, message: "as is a short name for your own conversation: nonblank, at most 120 characters.")
         }
         if let refusal { return failure(id, code: -32602, message: refusal) }
-        // The id is the transport's replay locator. Omitted, it is the caller's own conversation; one naming another of this contact's
-        // conversations runs there (AgentBridgePrincipal.storedConversation).
         let session: String
         if let supplied = args["session_id"] {
             guard let value = supplied as? String, validSession(value) else {
@@ -185,7 +178,6 @@ enum NativeAgentMCPWire {
             ]
             if status >= 400 && status < 500 { result["status"] = "rejected" }
             if !accepted, let detail = receipt["detail"] { result["detail"] = detail }
-            // A waited response must project the task’s current retained state.
             var failed = !accepted
             if accepted, let state = receipt["original_status"] as? String {
                 for key in ["reply", "attachments", "completionDelivery", "deliveryId", "offset", "has_more", "next_offset", "original_status", "run_id",
@@ -198,7 +190,6 @@ enum NativeAgentMCPWire {
                     result["read_with"] = ["tool": "agent_reply", "arguments": ["session_id": session, "request_id": request, "offset": next]]
                 }
                 let execution = ChatToolOutcome.ExactResultClass(rawValue: receipt["execution_result_class"] as? String ?? "")
-                // A message the agent's turn in progress read has no answer of its own: that turn's reply answers it.
                 if execution == .succeeded, let steered = receipt["result"] as? [String: Any], steered["status"] as? String == "steered" {
                     result["status"] = "steered"
                     result["detail"] = receipt["detail"]
@@ -236,7 +227,6 @@ enum NativeAgentMCPWire {
         })
     }
 
-    /// Validate the reply locator and build its response projection.
     private static func parseReply(_ id: ID, args: [String: Any], held: Held) -> Action {
         guard Set(args.keys).isSubset(of: ["session_id", "request_id", "offset", "wait_seconds", "artifact_id"]),
               let session = args["session_id"] as? String, validSession(session),
@@ -328,7 +318,6 @@ enum NativeAgentMCPWire {
         return inner.count + outer.count <= heldBudget
     }
 
-    /// A deterministic projection of the canonical task's file payload, never another retained store.
     private static func artifactBytes(_ fields: [String: Any]) throws -> Data {
         try JSONSerialization.data(withJSONObject: fields.filter { ["attachments", "delegated_completions"].contains($0.key) },
             options: [.sortedKeys])
@@ -488,7 +477,7 @@ enum NativeAgentMCPWire {
              "annotations": ["readOnlyHint": true, "idempotentHint": true, "openWorldHint": false]],
             ["name": "agent_desk", "description": """
                 piece:"\(BoardDocument.tableRef)" reads \(agent)'s standing table, its marks and live cards: any saved contact may. The rest of \
-                \(agent)'s Desk is yours once the person has brought you to the table or trusts you: the same reading \(agent) has of it, \
+                \(agent)'s Desk is yours once the user has brought you to the table or trusts you: the same reading \(agent) has of it, \
                 with handles. With handle, one item, whose on_the_table lists pieces; \
                 a make_ref reads that piece's \
                 source. next_read and next_archive_read name \(agent)'s own desk_read and desk.read: pass their arguments to agent_desk. It \

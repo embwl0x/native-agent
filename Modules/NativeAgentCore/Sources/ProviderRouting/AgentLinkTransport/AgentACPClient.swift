@@ -1,14 +1,11 @@
 import Darwin
-import Dispatch
 import Foundation
-import SenseCore
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
+import SenseCore
 import Synchronization
-// Blueprint: | `AgentACPClient.swift` | ACP turns and retained connections; shared memory pressure releases idle resumable sessions first, preserving restoration outcomes |
-
-private let agentLinkLog = ModuleLog(category: "AgentLinkTransport")
+// Blueprint: | `AgentACPClient.swift` | ACP handshake, conversation turns, permissions and process shutdown |
 
 /// EOF cannot prove a prompt response; sends never retry, launch a shell or grant optional services or permissions.
 public actor AgentACPClient {
@@ -20,15 +17,13 @@ public actor AgentACPClient {
         package let stopReason: String
         package let continued: Bool
         package var prompt: String? = nil
-        /// The model the agent said its session uses, when it says.
         package var model: String? = nil
-        /// Said when the session runs in a mode other than the recipe's, because the recipe's is not offered.
         package var modeNote: String? = nil
         package var completed: Bool { stopReason == "end_turn" }
     }
     public enum Failure: String, Error, LocalizedError {
         case unavailable, executableChanged, interrupted, appQuit, invalidResponse, timedOut, tooLarge, busy, sessionUnavailable, signInRequired
-        case initializationTimedOut, sessionStartupTimedOut, modeSetupTimedOut
+        case initializationTimedOut, sessionStartupTimedOut, modeSetupTimedOut, inputLimit
         public var errorDescription: String? {
             switch self {
             case .busy: "This conversation is already answering. Wait for that reply before sending another message."
@@ -38,11 +33,11 @@ public actor AgentACPClient {
                 """
             case .unavailable: "The other agent could not start. Check its installation and sign-in."
             case .signInRequired: """
-                The other agent is not signed in to its own service, so it would not go on. The person signs it in once in its own app or terminal \
+                The other agent is not signed in to its own service, so it would not go on. The user signs it in once in its own app or terminal \
                 (for a command-line agent, its login command); then the conversation continues where it was.
                 """
             case .executableChanged: "The approved program changed or is missing. Review a fresh connection approval. Nothing ran."
-            case .interrupted: "The other agent stopped before finishing. Do not resend automatically."
+            case .interrupted: "The connection was interrupted. Completion is unconfirmed. Do not resend automatically."
             case .appQuit: "The app quit before the other agent finished, which ended its turn. Nothing was resent."
             case .invalidResponse: "The other agent sent an unreadable answer. Completion is not confirmed."
             case .timedOut: "The other agent did not finish after prompt delivery began. Delivery and completion are unconfirmed. Do not resend automatically."
@@ -59,18 +54,18 @@ public actor AgentACPClient {
                 reconnecting.
                 """
             case .tooLarge: "The other agent's answer exceeded the size limit. Completion is not confirmed."
+            case .inputLimit: "The outgoing pipe data exceeds the byte limit. The message was not queued."
             }
         }
     }
 
-    /// Recipe disagreement before the prompt write proves nothing was sent.
     package struct Mismatch: Error {
         package let method: String
         package let code: Int64?
         package let detail: String
     }
 
-    /// Unavailable permission evidence is not the person's refusal; preserve owner and cancellation-write errors.
+    /// Unavailable permission evidence is not the user's refusal; preserve owner and cancellation-write errors.
     package struct PermissionUnavailable: Error, LocalizedError {
         package let cause: any Error
         package var settlementFailure: String? = nil
@@ -99,6 +94,8 @@ public actor AgentACPClient {
     private var processID: pid_t = 0
     private let input = Pipe()
     private let output = Pipe()
+    private var writer: AgentACPPipeWriter?
+    private var cancelWrite: AgentACPPipeWriter.Receipt?
     private final class PendingRequest {
         let done = ScopedWaiter()
         var result: Result<JSONValue, Error>?
@@ -110,6 +107,7 @@ public actor AgentACPClient {
         request.done.resume()
     }
     private var permissions: [String: (JSONValue, Task<Void, Never>)] = [:]
+    private var replies: [JSONValue: AgentACPPipeWriter.Receipt] = [:]
     private var nextID: Int64 = 0
     private var sessionID: String?
     package var currentSessionID: String? { sessionID }
@@ -119,7 +117,6 @@ public actor AgentACPClient {
     private var replayedPrompt: String?
     private var peerCredential: String?
     private var receivedBytes = 0
-    /// A bounded turn caps what it reads; a job's turn runs to its own end.
     private var bounded = true
     private var permission: Permission?
     private var update: Update?
@@ -127,14 +124,12 @@ public actor AgentACPClient {
     private var pipeReader: AgentACPPipeReader?
     private var deadline: Task<Void, Never>?
     private var deadlineGeneration = 0
-    /// The watch of the call the current turn serves, and the running program attached to it.
     private var life: TurnDeadline?
     private var lifeID: UUID?
     private var started = false
     private var closing = false
     private nonisolated let endedFlag = Atomic<Bool>(false)
 
-    /// Whether this connection has ended: its program exited, its pipe failed, or it was closed. Readable without waiting on the connection.
     package nonisolated var hasEnded: Bool { endedFlag.load(ordering: .acquiring) }
     private var tree: ProcessTreeSnapshot?
     private var cleanup: Task<String?, Never>?
@@ -144,19 +139,15 @@ public actor AgentACPClient {
     private var prompting = false
     /// A written prompt belongs to the peer's turn; callers must not treat its later failure as a failed send.
     package private(set) var delivered = false
-    /// What the agent said in the current turn so far: a turn that ends in an error still shows the agent's own words.
     package var said: String { text }
     private var active = false
     private var restoredHistory = false
     private var replayingPrompt = false
     private var initialized: JSONValue?
     private var advertised: [String]?
-    /// The mode this session runs in, picked from the agent's own offer; nil when it offers none.
     private var chosenMode: String?
     private var modeNote: String?
 
-    /// How much a mode lets the agent do without asking, read from its name: 0 asks (ask, default, plan, chat), 1 edits on its own
-    /// (accept edits), 2 acts on its own (auto, yolo, bypass, don't ask).
     static func latitude(_ mode: String) -> Int {
         let name = mode.lowercased()
         if ["yolo", "bypass", "dont_ask", "dontask", "don't", "never", "danger", "full", "auto"].contains(where: name.contains) { return 2 }
@@ -209,7 +200,6 @@ public actor AgentACPClient {
             try Task.checkCancellation()
             let initialized = try await handshake(executable: executable, arguments: arguments, directory: directory,
                 environment: environment, approvedExecutable: approvedExecutable, timeout: nil)
-            // What the call waits on from here is this running program: alive while its process group runs, dead once it has exited.
             if let life, lifeID == nil, let group = OwnedProcessGroup.owner(processID) {
                 lifeID = life.attach(group.callLife(what: named))
             }
@@ -243,7 +233,6 @@ public actor AgentACPClient {
                     } catch {
                         try Task.checkCancellation()
                         if let failure { throw failure }
-                        // Signing in continues this conversation; it is never a reason to abandon it.
                         if (error as? Failure) == .signInRequired { throw error }
                         // Only -32601/-32602 prove recipe mismatch; other errors mean restoration failed.
                         if let refused = error as? Mismatch, [-32601, -32602].contains(refused.code) { throw refused }
@@ -309,18 +298,18 @@ public actor AgentACPClient {
                 "prompt": .array([.object(["type": .string("text"), "text": .string(message)])])])
             guard case .string(let reason)? = response.objectValue?["stopReason"],
                   ["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"].contains(reason) else { throw Failure.invalidResponse }
-            // An agent that ends its turn over a permission request it stopped waiting on has withdrawn it: its card goes, and it was not granted.
-            withdrawOpenPermissions()
             try Task.checkCancellation()
             return Reply(sessionID: id, text: text, stopReason: deniedPermission ? "permission_denied" : reason,
                 continued: continued, model: model, modeNote: modeNote)
-        } onCancel: { Task { await self.cancel(error: CancellationError()) } }
+        } onCancel: { Task { await self.stopConnection(CancellationError()) } }
         deadlineGeneration += 1
         deadline?.cancel(); deadline = nil
         return reply
         } catch {
-            let reportedError: any Error = (error as? Failure == .timedOut && !prompting) ? startupTimeout : error
-            shutdown()
+            if Task.isCancelled { await stopConnection(CancellationError()) }
+            let cause = Task.isCancelled ? failure ?? error : error
+            let reportedError: any Error = (cause as? Failure == .timedOut && !prompting) ? startupTimeout : cause
+            fail(reportedError)
             await retainCleanupResult()
             reader?.cancel()
             try? output.fileHandleForReading.close()
@@ -345,7 +334,6 @@ public actor AgentACPClient {
         }
         if !started {
             started = true
-            // The sole supported wrapper must receive the approved path.
             if let approvedExecutable {
                 guard executable == approvedExecutable.path ||
                     (executable == "/usr/bin/sandbox-exec" && arguments.count >= 3 &&
@@ -361,6 +349,7 @@ public actor AgentACPClient {
             try? output.fileHandleForWriting.close()
             let pipeReader = try AgentACPPipeReader(handle: output.fileHandleForReading)
             self.pipeReader = pipeReader
+            writer = try AgentACPPipeWriter(handle: input.fileHandleForWriting) { pipeReader.cancel(throwing: Failure.interrupted) }
             try? output.fileHandleForReading.close()
             reader = Task { [weak self] in
                 do {
@@ -397,7 +386,6 @@ public actor AgentACPClient {
         return initialized
     }
 
-    /// Discovery runs only the handshake, then stops the program without sending a prompt.
     package func initialize(executable: String, arguments: [String], directory: URL, environment: [String: String],
                             approvedExecutable: AgentACPExecutable, timeout: Duration) async throws -> JSONValue {
         guard !active, !started else { throw Failure.busy }
@@ -407,7 +395,7 @@ public actor AgentACPClient {
             let result = try await withTaskCancellationHandler {
                 try await handshake(executable: executable, arguments: arguments, directory: directory,
                                     environment: environment, approvedExecutable: approvedExecutable, timeout: timeout)
-            } onCancel: { Task { await self.cancel(error: CancellationError()) } }
+            } onCancel: { Task { await self.stopConnection(CancellationError()) } }
             await close()
             if let terminationFailure {
                 throw ToolFailureError(terminationFailure, effects: .unknown, owner: "ACP process group",
@@ -440,10 +428,8 @@ public actor AgentACPClient {
         return line
     }
 
-    /// `appQuit` only from `closeAll`: the send it cuts off carries that origin.
     package func close(_ error: Failure = .interrupted) async {
-        cancel(error: error)
-        shutdown()
+        await stopConnection(error)
         await retainCleanupResult()
         reader?.cancel()
         try? output.fileHandleForReading.close()
@@ -468,43 +454,27 @@ public actor AgentACPClient {
         do {
             let request = PendingRequest()
             pending[id] = request
-            do { try write(.object(["jsonrpc": .string("2.0"), "id": .int(id),
-                                   "method": .string(method), "params": .object(params)])) }
-            catch { fail(error) }
+            do {
+                let sent = try write(.object(["jsonrpc": .string("2.0"), "id": .int(id), "method": .string(method), "params": .object(params)]))
+                try await sent.wait().get()
+            } catch {
+                if Task.isCancelled { await stopConnection(CancellationError()) } else { fail(error) }
+                throw failure ?? error
+            }
             let done = request.done
             await Task { await done.park() }.value
             return try request.result!.get()
         } catch let refused as Mismatch { throw Mismatch(method: method, code: refused.code, detail: refused.detail) }
     }
 
-    private func write(_ value: JSONValue) throws {
-        var bytes = try value.serializedData(pretty: false)
-        guard bytes.count <= 1_048_576 else { throw Failure.tooLarge }
-        bytes.append(10)
-        // A full pipe must not block timeout or cancellation handlers on this actor.
-        let fd = input.fileHandleForWriting.fileDescriptor
-        let flags = fcntl(fd, F_GETFL)
-        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0,
-              fcntl(fd, F_SETNOSIGPIPE, 1) == 0 else { throw Failure.interrupted }
-        let end = ContinuousClock.now.advanced(by: .seconds(1))
-        try unsafe bytes.withUnsafeBytes { buffer in
-            var offset = 0
-            while offset < buffer.count {
-                guard ContinuousClock.now < end else { throw Failure.timedOut }
-                let count = unsafe Darwin.write(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
-                if count > 0 { offset += count; continue }
-                if count < 0, errno == EINTR { continue }
-                guard count < 0, errno == EAGAIN else { throw Failure.interrupted }
-                var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                let ready = poll(&descriptor, 1, 20)
-                if ready < 0, errno != EINTR { throw Failure.interrupted }
-            }
-        }
+    @discardableResult
+    private func write(_ value: JSONValue) throws -> AgentACPPipeWriter.Receipt {
+        guard let writer else { throw Failure.interrupted }
+        return try writer.submit(AgentACPPipeWriter.frame(value, limit: 1_048_576))
     }
 
     private func receive(_ value: JSONValue) async {
         guard failure == nil else { return }
-        // Every line the agent writes is life of the call its turn serves.
         life?.moved()
         do {
             guard let object = value.objectValue, object["jsonrpc"] == .string("2.0") else { throw Failure.invalidResponse }
@@ -557,6 +527,7 @@ public actor AgentACPClient {
             guard case .int(let id)? = object["id"], let request = pending.removeValue(forKey: id) else {
                 throw Failure.invalidResponse
             }
+            defer { if prompting { prompting = false; withdrawOpenPermissions() } }
             if let error = object["error"] {
                 let detail = (try? error.serialize(pretty: false)) ?? ""
                 if error.objectValue?["code"] == .int(-32000) {
@@ -613,11 +584,16 @@ public actor AgentACPClient {
                                "error": .object(["code": .int(-32601), "message": .string("This operation is not available.")])]))
             return
         }
+        replies = replies.filter { $0.value.isPending }
         guard prompting, params["sessionId"] == sessionID.map(JSONValue.string), sessionID != nil,
               params["toolCall"]?.objectValue != nil, case .array(let options)? = params["options"],
-              permissions.count < 16 else { throw Failure.invalidResponse }
+              permissions.count + replies.count < 16, replies[id] == nil else { throw Failure.invalidResponse }
         let key = String(decoding: try id.serializedData(pretty: false), as: UTF8.self)
         guard permissions[key] == nil else { throw Failure.invalidResponse }
+        if cancelWrite != nil {
+            try respondPermission(id: id, selection: nil)
+            return
+        }
         // Never choose allow_always, even if it is the agent's only allow option.
         let allow = options.first { $0.objectValue?["kind"] == .string("allow_once") }?.objectValue?["optionId"]
         let deny = options.first { $0.objectValue?["kind"] == .string("reject_once") }?.objectValue?["optionId"]
@@ -647,6 +623,10 @@ public actor AgentACPClient {
     }
 
     private func withdrawOpenPermissions() {
+        writer?.retire(Array(replies.values) + [cancelWrite].compactMap { $0 })
+        replies.removeAll()
+        cancelWrite = nil
+        if writer?.isClosed == true { fail(Failure.interrupted) }
         guard !permissions.isEmpty else { return }
         for (_, open) in permissions { open.1.cancel() }
         permissions.removeAll()
@@ -654,48 +634,56 @@ public actor AgentACPClient {
     }
 
     private func permissionResult(key: String, selection: JSONValue?, allowed: Bool) {
-        guard failure == nil, let (id, _) = permissions.removeValue(forKey: key) else { return }
+        guard !Task.isCancelled, failure == nil, let (id, _) = permissions.removeValue(forKey: key) else { return }
         if !allowed { deniedPermission = true }
         do { try respondPermission(id: id, selection: selection) } catch { fail(error) }
     }
 
     private func permissionUnavailable(key: String, cause: any Error) {
-        guard failure == nil, permissions[key] != nil else { return }
+        guard !Task.isCancelled, failure == nil, permissions[key] != nil else { return }
         cancel(error: PermissionUnavailable(cause: cause))
     }
 
     private func respondPermission(id: JSONValue, selection: JSONValue?) throws {
+        replies[id] = try write(permissionReply(id: id, selection: selection))
+    }
+
+    private func permissionReply(id: JSONValue, selection: JSONValue?) -> JSONValue {
         var outcome: [String: JSONValue] = ["outcome": .string("cancelled")]
         if case .string(let option)? = selection { outcome = ["outcome": .string("selected"), "optionId": .string(option)] }
-        try write(.object(["jsonrpc": .string("2.0"), "id": id, "result": .object(["outcome": .object(outcome)])]))
+        return .object(["jsonrpc": .string("2.0"), "id": id, "result": .object(["outcome": .object(outcome)])])
     }
 
     /// ACP cancellation answers open permission requests as cancelled but keeps the session for the next message.
-    func requestCancel() -> Bool {
-        guard prompting, failure == nil, !closing, sessionID != nil else { return false }
-        do { try cancelSession(notify: write) } catch { return false }
-        return true
+    func requestCancel() async -> Bool {
+        guard prompting, failure == nil, !closing, cancelWrite == nil, let writer else { return false }
+        do {
+            for (key, (id, task)) in permissions {
+                try respondPermission(id: id, selection: nil)
+                task.cancel()
+                permissions.removeValue(forKey: key)
+            }
+            let sent = try writer.submit(cancelFrame())
+            cancelWrite = sent
+            try await withTaskCancellationHandler { try await sent.wait().get() } onCancel: {
+                Task { await self.withdrawCancel(sent) }
+            }
+            return !Task.isCancelled && cancelWrite === sent && failure == nil
+        } catch { return false }
     }
 
-    private func cancelSession(notify: (JSONValue) throws -> Void) throws {
-        var errors: [String] = []
-        if let sessionID {
-            do {
-                try notify(.object(["jsonrpc": .string("2.0"), "method": .string("session/cancel"),
-                                    "params": .object(["sessionId": .string(sessionID)])]))
-            } catch { errors.append("session/cancel: " + error.localizedDescription) }
-        }
-        for (_, (id, task)) in permissions {
-            task.cancel()
-            do { try respondPermission(id: id, selection: nil) }
-            catch { errors.append("permission cancellation: " + error.localizedDescription) }
-        }
-        permissions.removeAll()
-        guard errors.isEmpty else {
-            throw ToolFailureError(errors.joined(separator: "; "), effects: .unknown,
-                owner: "ACP connection", tap: "Agents → open the contact's conversation",
-                code: "agent_acp_cancellation_unconfirmed", instruction: "Inspect the original peer turn before sending again.", recovery: .reconcile)
-        }
+    private func withdrawCancel(_ sent: AgentACPPipeWriter.Receipt) {
+        if cancelWrite === sent, writer?.retire([sent]) == true { cancelWrite = nil }
+    }
+
+    private func cancelFrame() throws -> Data {
+        guard let sessionID else { throw Failure.invalidResponse }
+        return try AgentACPPipeWriter.frame(.object(["jsonrpc": .string("2.0"), "method": .string("session/cancel"),
+            "params": .object(["sessionId": .string(sessionID)])]), limit: 1_048_576)
+    }
+
+    private nonisolated func stopConnection(_ error: any Error) async {
+        await settle { await self.cancel(error: error) }
     }
 
     /// A late timer must not kill a session that has advanced beyond the timed operation.
@@ -706,8 +694,20 @@ public actor AgentACPClient {
 
     private func cancel(error: any Error) {
         guard failure == nil else { return }
-        do { if prompting { try cancelSession(notify: write) } }
+        do {
+            if prompting {
+                guard let writer else { throw Failure.interrupted }
+                var frames = [(try cancelFrame(), cancelWrite)]
+                for id in Array(replies.keys) + permissions.values.map(\.0) {
+                    frames.append((try AgentACPPipeWriter.frame(permissionReply(id: id, selection: nil), limit: 1_048_576), replies[id]))
+                }
+                try writer.interrupt(frames)
+            }
+        }
         catch let settlementError {
+            RepairOwed.owe(dataRoot, id: "acp-interrupt:" + String(processID), kind: .message, operation: "agent.acp.interrupt:" + String(processID),
+                owner: "ACP process group " + String(processID), words: "The ACP interrupt is unconfirmed: " + settlementError.localizedDescription,
+                lever: "Inspect the original peer turn before sending again.")
             if var unavailable = error as? PermissionUnavailable {
                 unavailable.settlementFailure = settlementError.localizedDescription
                 fail(unavailable)
@@ -739,7 +739,8 @@ public actor AgentACPClient {
         reader?.cancel()
         for (_, (_, task)) in permissions { task.cancel() }
         permissions.removeAll()
-        try? input.fileHandleForWriting.close()
+        replies.removeAll()
+        if let writer { writer.close() } else { try? input.fileHandleForWriting.close() }
         // Keep the leader waitable until group escalation ends so its PID/PGID cannot be reused.
         let child = processID
         let snapshot = tree.map { ProcessTreeReaper.snapshot(rootPID: $0.rootPID, retaining: $0) }
@@ -747,200 +748,4 @@ public actor AgentACPClient {
             await AgentACPProcess.finish(child, snapshot: snapshot)
         }
     }
-}
-
-/// Per-process kernel readiness avoids an idle pipe starving other connections on Foundation's shared reader. One consumer preserves wire order and
-/// backpressure without blocking reads or per-chunk tasks.
-final class AgentACPPipeReader: Sendable {
-    let chunks: AsyncThrowingStream<Data, Error>
-    private let continuation: AsyncThrowingStream<Data, Error>.Continuation
-    private let source: any DispatchSourceRead
-    private let fd: Int32
-    private let state = Mutex((bufferedChunks: 0, suspended: false))
-
-    init(handle: FileHandle) throws {
-        let owned = dup(handle.fileDescriptor)
-        guard owned >= 0 else { throw AgentACPClient.Failure.unavailable }
-        let flags = fcntl(owned, F_GETFL)
-        guard flags >= 0, fcntl(owned, F_SETFL, flags | O_NONBLOCK) == 0,
-              fcntl(owned, F_SETFD, FD_CLOEXEC) == 0 else {
-            Darwin.close(owned)
-            throw AgentACPClient.Failure.unavailable
-        }
-        fd = owned
-        let pair = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(16))
-        chunks = pair.stream; continuation = pair.continuation
-        source = DispatchSource.makeReadSource(fileDescriptor: owned,
-            queue: DispatchQueue(label: "nativeagent.acp.pipe.\(owned)", qos: .userInitiated))
-        source.setEventHandler { [weak self] in self?.drain() }
-        source.setCancelHandler { Darwin.close(owned) }
-        continuation.onTermination = { [weak self] _ in self?.cancel() }
-        source.resume()
-    }
-
-    func consumed() {
-        state.withLock {
-            $0.bufferedChunks -= 1
-            if $0.suspended { $0.suspended = false; source.resume() }
-        }
-    }
-
-    func cancel() {
-        state.withLock {
-            if $0.suspended { $0.suspended = false; source.resume() }
-            source.cancel()
-        }
-        continuation.finish()
-    }
-
-    deinit { cancel() }
-
-    private func drain() {
-        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
-        while true {
-            let readable = state.withLock { state in
-                guard !source.isCancelled else { return false }
-                if state.bufferedChunks == 16 {
-                    state.suspended = true; source.suspend()
-                    return false
-                }
-                return true
-            }
-            guard readable else { return }
-            let count = buffer.withUnsafeMutableBytes { unsafe Darwin.read(fd, $0.baseAddress, $0.count) }
-            if count > 0 {
-                state.withLock { $0.bufferedChunks += 1 }
-                switch continuation.yield(Data(buffer.prefix(count))) {
-                case .enqueued: continue
-                case .dropped:
-                    continuation.finish(throwing: AgentACPClient.Failure.interrupted)
-                    cancel(); return
-                case .terminated: cancel(); return
-                @unknown default:
-                    continuation.finish(throwing: AgentACPClient.Failure.interrupted)
-                    cancel(); return
-                }
-            }
-            if count == 0 { cancel(); return }
-            if errno == EINTR { continue }
-            if errno == EAGAIN || errno == EWOULDBLOCK { return }
-            continuation.finish(throwing: AgentACPClient.Failure.interrupted)
-            cancel(); return
-        }
-    }
-}
-
-/// Conversation processes stay owned until explicit release, replacement or idle memory-pressure release.
-package actor AgentACPConnections {
-    package static let shared = AgentACPConnections()
-    package struct Lease: Sendable { let key: String; let generation: UUID; package let client: AgentACPClient }
-    private struct Entry {
-        let client: AgentACPClient
-        let peer: String
-        let configuration: String
-        var generation: UUID = UUID()
-        var busy: Bool
-    }
-    private var entries: [String: Entry] = [:]
-    private var pressureObservation: Task<Void, Never>?
-
-    deinit { pressureObservation?.cancel() }
-
-    private func observePressure() {
-        guard pressureObservation == nil else { return }
-        let changes = MemoryPressureSense.changes
-        pressureObservation = Task { [weak self] in
-            for await level in changes {
-                guard !Task.isCancelled else { return }
-                await self?.releaseIdle(under: level)
-            }
-        }
-    }
-
-    private func releaseIdle(under level: MemoryPressureSense.Level) async {
-        guard level != .normal else { return }
-        let before = entries.count
-        defer { agentLinkLog("ACP memory pressure %@: %ld retained conversations before, %ld after", "\(level)", before, entries.count) }
-        var other: [(String, Entry)] = []
-        for (key, entry) in entries.filter({ !$0.value.busy }) {
-            if await entry.client.canRestoreSession {
-                await releaseIdle(key, generation: entry.generation, resumable: true)
-            } else if level == .critical {
-                other.append((key, entry))
-            }
-        }
-        for (key, entry) in other {
-            await releaseIdle(key, generation: entry.generation, resumable: false)
-        }
-    }
-
-    private func releaseIdle(_ key: String, generation: UUID, resumable: Bool) async {
-        // Capability reads and earlier closes suspend this actor: a newly leased or replaced entry is never ours to release.
-        guard let pressure = MemoryPressureSense.current,
-              pressure == .critical || (resumable && pressure == .warning),
-              let entry = entries[key], entry.generation == generation, !entry.busy else { return }
-        entries.removeValue(forKey: key)
-        agentLinkLog("ACP contact %@: released under memory pressure", entry.peer)
-        await entry.client.close()
-    }
-
-    package func acquire(peer: String, conversation: String?, configuration: String, dataRoot: URL) async throws -> Lease {
-        observePressure()
-        let key = peer + ":" + (conversation ?? UUID().uuidString)
-        if let entry = entries[key] {
-            guard !entry.busy else { throw AgentACPClient.Failure.busy }
-            // A program that exited on its own is closed here and replaced, so its next message restores the session where the agent can.
-            if entry.configuration == configuration, entry.client.dataRoot == dataRoot.standardizedFileURL, !entry.client.hasEnded {
-                let generation = UUID()
-                entries[key]?.busy = true
-                entries[key]?.generation = generation
-                return Lease(key: key, generation: generation, client: entry.client)
-            }
-            entries.removeValue(forKey: key)
-            await entry.client.close()
-            guard entries[key] == nil else { throw AgentACPClient.Failure.busy }
-        }
-        let client = AgentACPClient(dataRoot: dataRoot)
-        let entry = Entry(client: client, peer: peer, configuration: configuration, busy: true)
-        entries[key] = entry
-        return Lease(key: key, generation: entry.generation, client: client)
-    }
-
-    @discardableResult
-    package func finish(_ lease: Lease, peer: String, conversation: String?) async -> Bool {
-        guard let entry = entries[lease.key], entry.generation == lease.generation else { return false }
-        entries.removeValue(forKey: lease.key)
-        guard let conversation else { await entry.client.close(); return true }
-        let key = peer + ":" + conversation
-        guard entries[key] == nil else { await entry.client.close(); return false }
-        entries[key] = Entry(client: entry.client, peer: peer, configuration: entry.configuration, busy: false)
-        if let pressure = MemoryPressureSense.current { await releaseIdle(under: pressure) }
-        return true
-    }
-
-    /// A supplied id targets one turn; first sends without an id cancel through their own task/lease.
-    package func cancelTurn(peer: String, conversation: String?) async -> Bool {
-        let busy = entries.filter { $0.value.busy && $0.key.hasPrefix(peer + ":") }
-        guard let conversation, let entry = busy[peer + ":" + conversation] else { return false }
-        return await entry.client.requestCancel()
-    }
-
-    package func closeAll() async {
-        pressureObservation?.cancel()
-        pressureObservation = nil
-        let owned = entries.values
-        entries.removeAll()
-        await withTaskGroup(of: Void.self) { group in
-            for entry in owned { group.addTask { await entry.client.close(.appQuit) } }
-        }
-    }
-
-    package func revoke(peer: String) async {
-        let keys = entries.keys.filter { $0.hasPrefix(peer + ":") }
-        for key in keys {
-            guard let entry = entries.removeValue(forKey: key) else { continue }
-            await entry.client.close()
-        }
-    }
-
 }

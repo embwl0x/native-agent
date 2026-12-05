@@ -6,19 +6,14 @@ import DeskCore
 import PersistenceCore
 import SenseCore
 import NativeAgentShared
-// Blueprint: | `NativeCognitionRuntime+TurnPresentation.swift` | `NativeCognitionRuntime`. |
+// Blueprint: | `NativeCognitionRuntime+TurnPresentation.swift` | Project cognition for a turn and bind its presentation |
 
 extension NativeCognitionRuntime {
     private static let bodyLineRefreshInterval: TimeInterval = 20 * 60
 
     /// Read only published owner projections on the live turn path; cold turns may receive nil but never wait for bootstrap or I/O.
-    public nonisolated func attentionSignals(at date: Date) async -> CognitiveAttentionSignals? {
-        let trace = CognitiveAttentionTraceContext.recorder
-        trace?.recordAdmission()
-        guard !Task.isCancelled else {
-            trace?.markCancellationObserved()
-            return nil
-        }
+    public nonisolated func attentionSignals(at date: Date) -> CognitiveAttentionSignals? {
+        guard !Task.isCancelled else { return nil }
         return attentionProjection.read(at: date)
     }
 

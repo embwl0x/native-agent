@@ -17,8 +17,6 @@ extension TranscriptFragment {
     }
 }
 
-/// Right-seated bubble on the house's soft surface, corners 14/14/4/14; the text sits inside by paragraph indents set at render.
-/// A provenance or bridge line, when the message has one, sits above the bubble at its trailing edge.
 final class TranscriptUserFragment: TranscriptFragment {
     private lazy var tag: (text: NSAttributedString, symbol: NSImage?)? = {
         guard let label = paragraphAttributes[TranscriptKey.tagLabel] as? String else { return nil }
@@ -87,7 +85,6 @@ final class TranscriptCodeFragment: TranscriptFragment {
         ])
     }
 
-    /// From the text's own start back by the inset padding, to the column's trailing gutter.
     var insetRect: CGRect {
         guard let start = textStartX else { return .zero }
         let left = start - TranscriptMetrics.codePadH

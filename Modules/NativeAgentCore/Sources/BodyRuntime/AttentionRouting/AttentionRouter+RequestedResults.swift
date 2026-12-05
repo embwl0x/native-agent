@@ -16,37 +16,56 @@ extension AttentionRouter {
         var helpers: [ShelfEntry] = []
         do { helpers = try shelf.pendingConditionNotifications() }
         catch { storageFailure = error }
-        let directory = dataRoot.appendingPathComponent("chat/messages", isDirectory: true)
+        let directory = dataRoot.appendingPathComponent("chat/messages", isDirectory: true).standardizedFileURL
         var paths: [URL] = []
-        do {
-            paths = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-                .filter { $0.pathExtension == "jsonl" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        } catch CocoaError.fileReadNoSuchFile { }
-        catch { storageFailure = storageFailure ?? error }
-        var retained: [URL: SnapshotTailOpLog.FileStamp] = [:]
+        let dirStamp = SnapshotTailOpLog.fileStamp(directory)
+        if let dirStamp, case .present = dirStamp,
+           let cached = cachedMessagesDir, cached.url == directory, cached.stamp == dirStamp {
+            paths = cached.paths
+        } else {
+            do {
+                let listed = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+                    .filter { $0.pathExtension == "jsonl" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+                paths = listed
+                if let dirStamp, case .present = dirStamp, SnapshotTailOpLog.fileStamp(directory) == dirStamp {
+                    cachedMessagesDir = (directory, dirStamp, listed)
+                } else {
+                    cachedMessagesDir = nil
+                }
+            } catch CocoaError.fileReadNoSuchFile {
+                cachedMessagesDir = nil
+            } catch {
+                cachedMessagesDir = nil
+                storageFailure = storageFailure ?? error
+            }
+        }
+        var retained: [URL: ScannedResultFile] = [:]
         var deliveries: [(URL, JSONValue, [String: JSONValue])] = []
         for path in paths {
-            let previous = settledResultFiles[path]
-            if let previous, previous == ContactThread.regularFileRevision(at: path) {
+            let previous = scannedResultFiles[path]
+            if let previous, previous.stamp == ContactThread.regularFileRevision(at: path) {
                 retained[path] = previous
+                for item in previous.pending { deliveries.append((path, item.row, item.intent)) }
                 continue
             }
-            let read: (rows: [JSONValue], newlineRevision: SnapshotTailOpLog.FileStamp?)
-            do { read = try await ContactThread.readCheckedRows(at: path, after: previous) }
+            let read: ContactThread.CheckedRows
+            do { read = try await ContactThread.readCheckedRows(at: path, after: previous?.stamp) }
             catch {
                 nativeLog("requested_result: transcript unavailable, retained for retry: %@", error.localizedDescription)
                 storageFailure = storageFailure ?? error
                 continue
             }
-            var pending = false
+            var filePending: [(row: JSONValue, intent: [String: JSONValue])] = read.incremental ? (previous?.pending ?? []) : []
             for row in read.rows {
                 guard let intent = Self.pendingResult(row) else { continue }
-                pending = true
-                deliveries.append((path, row, intent))
+                filePending.append((row, intent))
             }
-            if !pending { retained[path] = read.newlineRevision }
+            for item in filePending { deliveries.append((path, item.row, item.intent)) }
+            if let rev = read.newlineRevision {
+                retained[path] = ScannedResultFile(stamp: rev, pending: filePending)
+            }
         }
-        settledResultFiles = retained
+        scannedResultFiles = retained
         let total = deliveries.count + helpers.count
         guard total > 0 else {
             resultRetryOffset = 0

@@ -15,13 +15,13 @@ extension AppActions {
         // Each Mac verb re-enters its own gate so accessibility, MacAttention and saved levels still apply; mac/guided owns the act guide.
         .fold("screen", "mac", "Read the live screen as words; lists running apps when NativeAgent is frontmost. "
               + "app reads a running app's window without activation; part zooms in; "
-              + "pixels:true is a picture of the desktop", read: true),
+              + "pixels:true adds a picture: with app, of that window only, where it sits; without app, of the desktop", read: true),
         .fold("act", "mac", "Act by name with verb + target (click, type with text, key, select, scroll…), or one flow "
               + "with steps:[…]: names, menu paths ('Format > Make Plain Text'), chords or {verb,target,text,mode}; "
               + "steps can carry holding and button, including image points with at/from. "
               + "Each step verifies on a fresh read; first failure stops the flow. app names the window: "
               + "act in front if frontmost, otherwise where it sits (brought forward while "
-              + "Shotgun is up)", actArgs, screen: true),
+              + "Shotgun is up)", actArgs, screen: true, proves: "mac.look"),
         .fold("go", "mac", "Open an app, file, folder, http/https URL or System Settings pane, then read a fresh "
               + "screen. Without front it opens/launches behind (in front while Shotgun is up) and reads that "
               + "app's window; use front:true only when asked to bring it forward", screen: true),
@@ -49,6 +49,7 @@ extension AppActions {
                     """),
         .fold("mac_screenshot_save", "mac"),
         .fold("mac_location", "mac", "Where this Mac is", read: true),
+        .fold("location_read", "mac", "Read the user's location for weather here or nearby places", read: true),
         .fold("mac_volume", "mac", "Read or change volume; no args reads only", readWhen: ["level": .null, "adjust": .null, "muted": .null]),
         .fold("activity_query", "mac", read: true),
         .fold("context_lookup", "capabilities", read: true),

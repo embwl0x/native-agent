@@ -10,7 +10,6 @@ import PersistenceCore
 import os
 // Blueprint: | `AgentPeerDiscovery.swift` | `AgentPeerDiscovery`, `probe`, `Launch`, `agentProgramLaunch` |
 
-/// Bounded read-only discovery. A website, an HTTP success, or an unsupported protocol is not a connected agent. No contact or credential is written here.
 package enum AgentPeerDiscovery {
     static func localCandidates(ports: Set<Int>) -> [URL] {
         ports.filter { (1...65535).contains($0) }.sorted().flatMap { port in
@@ -21,7 +20,6 @@ package enum AgentPeerDiscovery {
     }
 
     static func localCard(_ url: URL) async throws -> AgentDiscoveryCandidate? {
-        // Validate every candidate before requests; only a readable supported card establishes an agent.
         guard let response = try? await AgentPeerHTTP.getLoopbackCard(url), (200..<300).contains(response.statusCode),
               case .object(let card)? = response.json, card["name"] != nil,
               ["skills", "capabilities", "protocolVersion", "supportedInterfaces"].contains(where: { card[$0] != nil }) else { return nil }
@@ -45,7 +43,6 @@ package enum AgentPeerDiscovery {
         return candidate
     }
 
-    /// Read process paths without running programs.
     static func runningPrograms() -> [String] {
         var pids = [pid_t](repeating: 0, count: Int(max(0, proc_listallpids(nil, 0))) + 64)
         let count = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride)))
@@ -71,7 +68,6 @@ package enum AgentPeerDiscovery {
         return programs.contains(main) ? ["process: " + main] : []
     }
 
-    /// Recipes own installation evidence; settings and running programs only annotate it. An app name alone establishes no messaging route.
     static func scanLocal() async -> [AgentDiscoveryCandidate] {
         let programs = runningPrograms()
         let fm = FileManager.default
@@ -135,7 +131,6 @@ package enum AgentPeerDiscovery {
             for await candidate in group { if let candidate { cards.append(candidate) } }
         }
         var endpoints: Set<URL> = []
-        // An id a recipe already holds is that recipe's: its draft is never offered over it.
         return await (programs + settings).map { found in
             guard let id = found.draft?.id, AgentRecipeStore.recipe(id) != nil else { return found }
             var held = found
@@ -148,7 +143,6 @@ package enum AgentPeerDiscovery {
         } + cards.sorted { $0.id < $1.id }.filter { endpoints.insert($0.endpoint ?? $0.cardURL!).inserted }
     }
 
-    /// The caller’s launch rule owns whether a found program may run, including any sandbox command.
     package enum Launch: Sendable {
         case run(@Sendable (_ executable: String, _ arguments: [String]) -> [String])
         case refused(String)
@@ -209,14 +203,12 @@ package enum AgentPeerDiscovery {
 
     /// Only an initialization answer proves ACP connectability; clients can carry the same method signatures.
     static func acpPrograms(_ bundles: [Bundle], launch: Launch?, dataRoot: URL) async -> [AgentDiscoveryCandidate] {
-        // Missing login PATH must retain its own failure reason.
         guard case .success(let environment) = AgentHostCommandLines.loginEnvironment else { return [] }
         let fm = FileManager.default
         @Sendable func program(_ path: String) -> Bool {
             var info = stat()
             return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && access(path, X_OK) == 0
         }
-        // Use each file’s declared program name to avoid duplicate candidates.
         var programs: [String: URL] = [:]
         let folders = (environment["PATH"] ?? "").components(separatedBy: ":").filter { $0.hasPrefix("/") }
         for folder in folders {
@@ -253,13 +245,11 @@ package enum AgentPeerDiscovery {
                 return !missing.isEmpty
             }) else { return nil }
             guard !Task.isCancelled, signatureStamp(path) == stamp else { return nil }
-            // Retain launcher bytes only; binaries need just their signature bit.
             let retainedHead = head.flatMap { $0.starts(with: Data("#!".utf8)) ? $0 : nil } ?? Data()
             let carries = missing.isEmpty
             programSignatures.withLock { $0[path] = ProgramSignature(stamp: stamp, carries: carries, head: retainedHead) }
             return (carries, retainedHead)
         }
-        /// ACP candidates require method bytes or an explicitly named launcher, without running them.
         @Sendable func signature(_ path: String, beside: Bool) -> String? {
             guard let read = scan(path) else { return nil }
             if read.carries { return "carries ACP's session/new and session/prompt" }
@@ -287,7 +277,6 @@ package enum AgentPeerDiscovery {
                         let name = link.lastPathComponent
                         guard let why = says(name) ? "its name says acp" : signature(file, beside: link.path != file) else { return nil }
                         var seen = ["acp: \(link.path): \(why)"]
-                        // A recipe authored from this draft owns its find even if resolution moved.
                         let row = rows.first { $0.installation.executables.values.contains(file) }
                             ?? AgentRecipeStore.recipe(recipeID(name, "acp", file)).flatMap { $0.seededFrom == "discovery" ? $0.host : nil }
                         var arguments = row?.acp?.arguments, answer: [String: JSONValue] = [:]
@@ -307,7 +296,6 @@ package enum AgentPeerDiscovery {
                             }
                             guard let arguments else { seen.append("entry: its --help names no ACP entry"); break }
                             seen.append("entry: \(([name] + arguments).joined(separator: " "))" + (row?.acp != nil ? " (its recipe)" : ""))
-                            // Use only the transport’s declared start arguments.
                             let started = command(file, arguments)
                             do {
                                 if case .object(let result) = try await AgentACPClient(dataRoot: dataRoot).initialize(executable: started[0],
@@ -376,7 +364,6 @@ package enum AgentPeerDiscovery {
         return nil
     }
 
-    /// Use settings files as MCP host evidence, scoped to the installed application named by their folder.
     static func mcpSettings(_ bundles: [Bundle]) -> [AgentDiscoveryCandidate] {
         let fm = FileManager.default, home = fm.homeDirectoryForCurrentUser.path
         let apps = MacAppIndex.installed(bundles).filter { !$0.url.path.hasPrefix("/System/") && $0.bundleID?.hasPrefix("com.apple.") != true }
@@ -392,7 +379,6 @@ package enum AgentPeerDiscovery {
                 }
             }
         }
-        // A recipe-named file belongs to that recipe’s discovery pass.
         let known = Set(AgentHostDirectory.rows.flatMap { ([$0.configPath] + ($0.configPaths ?? [])).map(AgentHostDirectory.expand) })
         return files.compactMap { folder, path in
             var bytes = Data()
@@ -426,7 +412,6 @@ package enum AgentPeerDiscovery {
             + "-" + SHA256.hash(data: Data((route + "\u{0}" + canonical).utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Merge only established host matches; unrelated finds keep separate identities.
     static func merged(_ found: [AgentDiscoveryCandidate]) -> [AgentDiscoveryCandidate] {
         var rows: [AgentDiscoveryCandidate] = []
         for candidate in found {

@@ -3,9 +3,7 @@ import SenseCore
 import PersistenceCore
 
 // Blueprint: | `CognitiveCare.swift` | Care stance, relationships, depth and bounded story; durable merge links retain movement evidence |
-/// A care holds stance, relationships, depth, open questions and lived story; charge is derived from the story.
 public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
-    /// How deep it runs, which sets how long a feeling about it lasts.
     public enum Depth: String, Sendable, Equatable, Codable, CaseIterable {
         case now, lately, season, life
 
@@ -18,7 +16,6 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
             }
         }
     }
-    /// A stance makes a care an opinion.
     public struct Stance: Sendable, Equatable, Codable {
         public var text: String
         public var because: String
@@ -31,7 +28,9 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
         }
     }
     public enum Mover: String, Sendable, Equatable, Codable, CaseIterable {
-        case them, her, world
+        case them, her, world, agent
+
+        public var current: Self { self == .her ? .agent : self }
     }
     public struct DepthChange: Sendable, Equatable, Codable {
         public var from: Depth
@@ -46,7 +45,6 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
             public var open: Bool
         }
         public var at: Date
-        /// -1...1: away from or toward what the agent cares about.
         public var moved: Double
         public var by: Mover
         public var who: String?
@@ -56,11 +54,8 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
         public var depthChange: DepthChange?
         /// A proposed change, held as evidence until the agent's night confirms it.
         public var stancePressure: Stance?
-        /// The position accepted at this moment, retained as evidence for her self reading.
         public var stanceChange: Stance?
-        /// Only an observed gap closure counts as evidence.
         public var closedGap: Bool?
-        /// The interpretation observed her reply saying or doing something about this care.
         public var answered: Bool?
         /// Actual state on either side of this mutation; absent on older evidence, never reconstructed from later state.
         public var pressure: Pressure?
@@ -71,7 +66,7 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
                     closedGap: Bool? = nil, stanceChange: Stance? = nil, answered: Bool? = nil) {
             self.at = at
             self.moved = moved.isFinite ? min(1, max(-1, moved)) : 0
-            self.by = by
+            self.by = by.current
             self.who = who
             self.felt = String(felt.prefix(CognitiveCare.feltCharacters))
             self.note = String(note.prefix(CognitiveCare.noteCharacters))
@@ -83,7 +78,6 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
             self.answered = answered
         }
     }
-    /// Movements older than the newest `storyMovements`, folded into one line.
     public struct Folded: Sendable, Equatable, Codable {
         public var count: Int
         public var sumMoved: Double
@@ -117,11 +111,9 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
     }
     public var id: UUID
     public var about: String
-    /// Person keys it is held between; empty means the agent's alone.
     public var with: [String]
     public var depth: Depth
     public var stance: Stance?
-    /// The gap: an unanswered question or unfinished thing. nil is settled.
     public var open: String?
     public var story: [Moment]
     public var folded: Folded?
@@ -143,14 +135,14 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
         while seen.insert(current).inserted, let care = cares[current] {
             if let next = care.mergedInto { current = next; continue }
             guard let marker = care.story.last(where: {
-                $0.by == .her && $0.moved == 0 && $0.felt == "came together" && $0.note.hasPrefix("became part of ")
+                $0.by.current == .agent && $0.moved == 0 && $0.felt == "came together" && $0.note.hasPrefix("became part of ")
             }) else { return current }
             // Match the donor's bounded note to the survivor's same-night entry; missing or ambiguous evidence cannot authorize undoing a merge.
             let survivors = cares.values.filter { candidate in
                 candidate.id != care.id && Set(candidate.with) == Set(care.with)
                     && marker.note == String("became part of \(candidate.about)".prefix(Self.noteCharacters))
                     && candidate.story.contains {
-                        $0.at == marker.at && $0.source == marker.source && $0.by == .her
+                        $0.at == marker.at && $0.source == marker.source && $0.by.current == .agent
                             && $0.felt == "came together" && !$0.note.hasPrefix("became part of ")
                     }
             }
@@ -167,7 +159,6 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
     public static let feltCharacters = 40
     /// The newest movements kept whole; every depth change is always kept.
     public static let storyMovements = 24
-    /// Notes get the same recent-history window, independently of movements.
     public static let storyNotes = storyMovements
     /// Pressure keeps distinct proposals across days, so within-day volume cannot consume the evidence needed for a life's 14-day span.
     public static let stancePressureDays = 24
@@ -188,9 +179,18 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
         self.updatedAt = updatedAt
         for moment in story { recordHistory(moment) }
     }
-    /// Recent movement, signed, each decayed on this care's clock at read time.
     public func charge(at now: Date) -> Double {
         story.reduce(0) { $0 + movementCharge($1, at: now) }
+    }
+
+    /// How much it is on the agent's mind now: its movement on one clock for every care, a thought's (`Depth.now`), so what moved her in
+    /// the last hours is what she thinks about. Depth sets how long the feeling lasts (`charge`), not how long one moment holds her attention.
+    public func onMind(at now: Date) -> Double {
+        story.reduce(0) { $0 + onMind($1, at: now) }
+    }
+
+    func onMind(_ moment: Moment, at now: Date) -> Double {
+        moment.moved * pow(0.5, max(0, now.timeIntervalSince(moment.at)) / Depth.now.halfLife)
     }
 
     func movementCharge(_ moment: Moment, at now: Date) -> Double {

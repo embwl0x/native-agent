@@ -101,14 +101,11 @@ public struct VisionSize: Sendable, Equatable {
     }
 }
 
-// MARK: - The text layer's output
 
 public struct VisionTextBox: Sendable, Equatable {
     public let text: String
     public let rect: VisionRect
-    /// Carry Vision’s own confidence unchanged so text uncertainty is not replaced by invented certainty.
     public let confidence: Double
-    /// Retain pass provenance so callers can tell whether conditional tiling ran.
     public let source: String
 
     public init(text: String, rect: VisionRect, confidence: Double, source: String = "whole_frame") {

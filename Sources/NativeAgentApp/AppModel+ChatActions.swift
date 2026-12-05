@@ -81,7 +81,6 @@ extension AppModel {
         )
     }
 
-    /// Nil `sessionId` targets the conversation on screen.
     func writeScratch(key: String, value: String, sessionId: String? = nil) async -> AppMutationResult {
         do {
             let sessionId = sessionId ?? (activeChatSessionId.isEmpty ? nil : activeChatSessionId)

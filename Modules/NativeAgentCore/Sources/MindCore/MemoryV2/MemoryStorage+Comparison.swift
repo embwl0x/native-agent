@@ -20,7 +20,6 @@ extension MemoryStorage {
         return mode == .canonical ? text.trimmingCharacters(in: CharacterSet(charactersIn: ".!?,;:\"'` ")) : text
     }
 
-    /// Preserve caller order and admission recency.
     static func semanticDuplicate(
         _ left: String, _ right: String, similarity: Double
     ) -> Bool {

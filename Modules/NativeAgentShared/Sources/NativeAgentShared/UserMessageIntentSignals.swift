@@ -2,7 +2,6 @@ import Foundation
 
 // Blueprint: | `UserMessageIntentSignals.swift` | `UserMessageIntentSignals`: lexical signals grant no effect authority; the window and the body read one control-phrase match |
 
-/// Pure lexical work and control-handoff recognition; never effect authority.
 public enum UserMessageIntentSignals {
     /// Explicit requests, including answer-only work, rather than topic words such as "code" in an ordinary conversation about someone's day.
     public static func explicitlyRequestsWork(_ text: String) -> Bool {
@@ -28,7 +27,6 @@ public enum UserMessageIntentSignals {
         return controlHandoffCommands.contains(command)
     }
 
-    /// An explicit takeover request hands the agent the work at the current point.
     public static func isTakeOver(_ text: String) -> Bool {
         text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             .range(of: #"^(?:please )?(?:(?:can|could|will|would) you )?(?:please )?take over(?:$|[\s,:.!?])"#,

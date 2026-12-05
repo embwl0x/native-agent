@@ -13,7 +13,7 @@ public struct InlineInteractionDescriptor: Codable, Sendable, Equatable {
         case chromeSetup = "chrome_setup"
         case pairDevice = "pair_device"
         case macPermissionGrant = "mac_permission_grant"
-        /// Cards cannot change the person’s standing Trust posture; they must open its owning page.
+        /// Cards cannot change the user’s standing Trust posture; they must open its owning page.
         case trustPostureRequired = "trust_posture_required"
         case providerGroupModel = "provider_group_model"
         case providerAPIKey = "provider_api_key"
@@ -21,7 +21,6 @@ public struct InlineInteractionDescriptor: Codable, Sendable, Equatable {
         /// Capability changes go through Trust’s writer.
         case capabilityFlag = "capability_flag"
         case inlineChoice = "inline_choice"
-        /// Known id, no executable control on this build. Renders unavailable.
         case unavailable
         case unknown
 
@@ -120,7 +119,6 @@ public struct InlineCardField: Sendable, Equatable {
     public var helper: String?
     public var isSecret: Bool
     public var id: String
-    /// An optional field never holds the primary back.
     public var isOptional: Bool
 
     public init(label: String, placeholder: String, helper: String? = nil, isSecret: Bool = true,

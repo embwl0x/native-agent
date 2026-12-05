@@ -32,7 +32,6 @@ public struct TurnTraceEvent: Sendable, Equatable {
     public static func isTerminalKind(_ kind: String) -> Bool { terminalKinds.contains(kind) }
     public let sessionId: String?
     public let surface: String?
-    /// Captured from the held turn's envelope, or trace correlation for an emitter without a turn.
     public let destinationId: String?
     public let threadId: String?
     /// Callers redact content; turn payloads are bounded, standalone receipts retain their content under the shared feed's retention budget.
@@ -61,7 +60,6 @@ public struct TurnTraceEvent: Sendable, Equatable {
                       "status": .string(status), "createdAt": .string(createdAt)]
     }
 
-    /// Live emitters supply their held turn; reconstruction explicitly supplies nil and keeps the recorded payload.
     public init(
         turnId: String,
         ts: Date = Date(),
@@ -140,7 +138,6 @@ public struct TurnTraceEvent: Sendable, Equatable {
         self.payload = boundedPayload
     }
 
-    /// Bound previews while retaining lifecycle fields, byte count and digest. Model receipts and the full feeling field keep their own evidence.
     static func boundPayload(
         _ value: JSONValue,
         turnId: String,
@@ -230,7 +227,6 @@ public struct TurnTraceEvent: Sendable, Equatable {
                 "stableBytes", "dynamicBytes", "userMessageBytes",
                 "userBlockBytes", "preparationMs",
                 "promptTextBytes", "imagePayloadBytes", "segmented",
-                // Preserve the composer's component measurements and bounded memoryRecall object when snapshot previews are summarized.
                 "historyMessageBytes", "historyMessageCount",
                 "volatileBlockBytes", "personaSourceBytes", "memoryRecall",
                 "toolCatalogSystemBytes", "toolCatalogBriefBytes", "toolCatalogMeasurementError",
@@ -286,7 +282,6 @@ public struct TurnTraceEvent: Sendable, Equatable {
             }
             summary.removeValue(forKey: key)
         }
-        // The ordinary scalar manifest fits its reserved budget; the full feeling field retains its separate place.
         return .object(summary)
     }
 
@@ -326,7 +321,6 @@ public struct TurnTraceEvent: Sendable, Equatable {
     static func boundString(_ s: String) -> String {
         let cap = maxPayloadStringChars
         guard s.count > cap else { return s }
-        // Keep truncation explicit: preserve a prefix and append its marker.
         let prefix = String(s.prefix(cap))
         return prefix + "…[+\(s.count - cap) chars]"
     }
@@ -451,7 +445,6 @@ public struct TurnTraceEvent: Sendable, Equatable {
         return try? Date.ISO8601FormatStyle().parse(s)
     }
 
-    /// Share Sendable timestamp formatting across writes and repeated summary reads.
     static let fractionalISO8601 = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
 
     /// Turn rows use fractional timestamps for chronological replay; standalone diagnostics preserve their six-field receipt envelope.

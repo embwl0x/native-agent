@@ -2,14 +2,18 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ScheduledReads.swift` | `ScheduledReads`: create, list and cancel checked `watch:<id>` and `scan:<id>` clock times |
+// Blueprint: | `ScheduledReads.swift` | Durable watch and scan declarations, source delivery, cancellation and saved baselines |
 
-/// What the agent schedules through `schedule.*`: a watch (a read through the app door whose new rows come to the agent as news) or a proactive scan.
-/// Each is one time on the one clock, its payload beside it; the clock delivers it to the `watch` or `scan` owner. A new watch is also delivered once
-/// as it is made, and that read is its baseline.
 public enum ScheduledReads {
-    /// The kind the agent names, and the clock owner it is delivered to.
     static let owners: [String: String] = ["connector_action": "watch", "proactive_scan": "scan"]
+    package static let remindersRecipeID = "local_reminders_watch"
+    package static let calendarRecipeID = "local_calendar_watch"
+    package static let calendarAction = "calendar.upcoming"
+    private static let changeActions = [
+        "watch:" + remindersRecipeID: "reminders.query",
+        "watch:" + calendarRecipeID: calendarAction,
+    ]
+    private static let onChange = "on_change"
 
     public static func create(_ input: [String: JSONValue], dataRoot: URL, parts: @escaping AppActionBinding.PartLookup, now: Date = Date()) async throws -> JSONValue {
         let kind = input["kind"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
@@ -36,54 +40,53 @@ public enum ScheduledReads {
         payload["name"] = .string(named.isEmpty ? (kind == "proactive_scan" ? "Proactive scan" : "Watch " + (payload["actionId"]?.stringValue ?? "")) : named)
         let key = input["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let id = clockID(key.isEmpty ? UUID().uuidString.lowercased() : key, owner: owner)
-        let when = try timing(input, now: now)
+        let zone = TimeZone.current
+        let when = try timing(input, now: now, zone: zone, admitsSource: admitsSource(id, payload: payload))
         let clock = OneClock.at(dataRoot)
-        guard try await clock.times(owner: owner).allSatisfy({ $0.id != id || $0.ended == true }) else {
-            throw TriggerSchedulerError.schedulerInvalid("A scheduled read with id \(id) already exists; cancel it first or choose another id", path: "$.id")
-        }
         let made = UUID().uuidString.lowercased()
         payload["made"] = .string(made)
-        let time = OneClock.Time(id: id, rhythm: when.rhythm, next: when.next, payload: .object(payload))
-        try await clock.declare(time, creating: true)
-        var receipt: [String: JSONValue] = ["status": .string("completed"), "read": try row(time)]
+        var time = OneClock.Time(id: id, rhythm: when.rhythm, next: when.next, zone: zone, payload: .object(payload))
+        if when.sourceDriven { time.sourceDriven = true }
+        let accepted = try await clock.declare(time, creating: true)
+        var receipt: [String: JSONValue] = ["status": .string("completed"), "read": try row(accepted)]
         if owner == "watch" { receipt["baseline"] = .string(try await baseline(id, made: made, clock: clock)) }
         return .object(receipt)
     }
 
-    /// A watch's baseline is what its read sees as it is made: its owner reads it once now, before the creation is answered, so whatever comes
-    /// after is news. Says what that read established.
     private static func baseline(_ id: String, made: String, clock: OneClock) async throws -> String {
-        guard try await clock.deliverNow(id) else {
-            return "No mind takes watch deliveries yet, so nothing was read now; the first scheduled read takes the baseline."
+        guard try await clock.deliverNow(id, when: { $0.payload?.objectValue?["made"] == .string(made) }) else {
+            return "Unknown: no delivery was admitted for this watch binding. The first completed read takes the baseline."
         }
-        let current = try await clock.times(owner: "watch").first(where: { $0.id == id })?.payload?.objectValue
-        guard current?["made"] == .string(made), let seen = current?["seen"]?.arrayValue else {
-            return "The baseline read did not complete; its cause is owed as repair on clock/times.json > \(id). "
-                + "The first scheduled read that completes takes the baseline."
+        guard let current = try await clock.times(owner: "watch").first(where: { $0.id == id }),
+              current.payload?.objectValue?["made"] == .string(made) else {
+            return "Unknown: the original watch binding is no longer pending."
         }
-        return "Read once now: \(seen.count) observation\(seen.count == 1 ? "" : "s") are the baseline, and anything new after it is news."
+        guard let seen = try checkedPayload(current)["seen"]?.arrayValue else {
+            return "Unknown: no baseline was saved for \(id). The first completed read takes the baseline."
+        }
+        return "Observed: the saved baseline contains \(seen.count) observation\(seen.count == 1 ? "" : "s")."
+    }
+
+    package static func deliverEventKitWatch(_ recipeID: String, dataRoot: URL, signalledAt: ContinuousClock.Instant) async throws {
+        try await OneClock.at(dataRoot).deliverSource(clockID(recipeID, owner: "watch"), signalledAt: signalledAt)
     }
 
     public static func list(dataRoot: URL) async throws -> JSONValue {
         let clock = OneClock.at(dataRoot)
         var rows: [JSONValue] = []
-        for owner in owners.values.sorted() { rows += try await clock.times(owner: owner).map { try row($0) } }
+        for owner in owners.values.sorted() { rows += try await clock.times(owner: owner).map { try row($0, includeTiming: true) } }
         return .object(["status": .string("completed"), "count": .int(Int64(rows.count)), "reads": .array(rows)])
     }
 
-    /// A read's id on the clock: its owner's prefix exactly once, whether or not the agent's id already carries it.
     static func clockID(_ key: String, owner: String) -> String {
         key.hasPrefix(owner + ":") ? key : owner + ":" + key
     }
 
-    /// Withdraw one scheduled read by its id: a read with exactly that id, else (for a bare id only) the id with its owner's prefix added; an
-    /// unknown or ambiguous id refuses.
     public static func cancel(_ id: String, dataRoot: URL) async throws -> JSONValue {
         let wanted = id.trimmingCharacters(in: .whitespacesAndNewlines)
         let clock = OneClock.at(dataRoot)
         var times: [OneClock.Time] = []
         for owner in owners.values.sorted() { times += try await clock.times(owner: owner) }
-        // An id that already names its kind (`watch:…`, `scan:…`) is only ever that read; a bare id may be any kind's.
         let named = owners.values.contains { wanted.hasPrefix($0 + ":") }
         var matches = times.filter { $0.id == wanted }
         if matches.isEmpty, !named { matches = times.filter { $0.id == clockID(wanted, owner: $0.owner) } }
@@ -91,7 +94,12 @@ public enum ScheduledReads {
             throw ToolFailureError("No scheduled read is called \(id).", argumentPath: "$.job_id", accepted: "An id from schedule.list.", effects: .none)
         }
         let withdrawn = try row(time)
-        try await clock.withdraw(time.id)
+        let made = time.payload?.objectValue?["made"]
+        guard try await clock.withdraw(time.id, when: {
+            $0.isSourceDriven == time.isSourceDriven && $0.payload?.objectValue?["made"] == made
+        }) else {
+            return .object(["status": .string("unknown"), "reason": .string("The scheduled read changed or another cancellation is settling.")])
+        }
         return .object(["status": .string("completed"), "withdrawn": withdrawn])
     }
 
@@ -107,34 +115,55 @@ public enum ScheduledReads {
         }
     }
 
-    /// Exactly one of in_minutes (one moment), interval_seconds (a rhythm) or schedule (a rhythm, or one moment as `{type: once, at}` or a time string).
-    static func timing(_ input: [String: JSONValue], now: Date) throws -> (rhythm: JSONValue?, next: Date) {
+    package static func setSourceDeadline(_ deadline: Date?, read: OneClock.Time, dataRoot: URL) async throws {
+        try await OneClock.at(dataRoot).setSourceDeadline(deadline, for: read)
+    }
+
+    private static func admitsSource(_ id: String, payload: [String: JSONValue]) -> Bool {
+        guard let action = changeActions[id], payload["actionId"] == .string(action) else { return false }
+        if action == calendarAction, let input = payload["input"]?.objectValue {
+            return ["day", "range", "days"].allSatisfy { input[$0] == nil }
+        }
+        return true
+    }
+
+    static func timing(_ input: [String: JSONValue], now: Date, zone: TimeZone, admitsSource: Bool)
+        throws -> (rhythm: JSONValue?, next: Date, sourceDriven: Bool) {
+        func next(_ fields: [String: JSONValue]) throws -> Date { try SchedulerJobNormalizer.checkedNextOccurrence(fields, after: now, zone: zone) }
         let supplied = ["in_minutes", "interval_seconds", "schedule"].filter { input[$0] != nil && input[$0] != .null }
         guard supplied.count == 1 else { throw TriggerSchedulerError.schedulerInvalid("Supply exactly one of schedule, in_minutes or interval_seconds") }
         if let minutes = input["in_minutes"], minutes != .null {
-            return (nil, try SchedulerJobNormalizer.checkedNextOccurrence(try SchedulerJobNormalizer.onceInMinutes(minutes, now: { now }), after: now))
+            return (nil, try next(try SchedulerJobNormalizer.onceInMinutes(minutes, now: { now })), false)
         }
         if let seconds = input["interval_seconds"], seconds != .null {
             guard case .int(let count) = seconds, count >= 60 else {
                 throw TriggerSchedulerError.schedulerInvalid("interval_seconds must be an integer of at least 60", path: "$.interval_seconds")
             }
             let fields: [String: JSONValue] = ["type": .string("every"), "seconds": .int(count)]
-            return (.object(fields), try SchedulerJobNormalizer.checkedNextOccurrence(fields, after: now))
+            return (.object(fields), try next(fields), false)
         }
         switch input["schedule"] {
         case .object(let fields)?:
-            if SchedulerJobNormalizer.scheduleType(fields) == "once" { return (nil, try SchedulerJobNormalizer.checkedNextOccurrence(fields, after: now)) }
-            guard let rhythm = SchedulerJobNormalizer.rhythm(.object(fields)), case .object(let checked) = rhythm else {
-                // The grammar's own words say what does not read; a shape it reads but that names no rhythm kind is refused here.
-                _ = try SchedulerJobNormalizer.checkedNextOccurrence(fields, after: now)
+            let type = try SchedulerJobNormalizer.admittedKind(fields, field: "schedule")
+            if type == onChange {
+                guard admitsSource, fields.count == 1 else {
+                    throw TriggerSchedulerError.schedulerInvalid(
+                        "on_change is for local_reminders_watch with reminders.query or local_calendar_watch with an hours_ahead calendar.upcoming read",
+                        path: "$.schedule")
+                }
+                return (nil, now, true)
+            }
+            if type == "once" { return (nil, try next(fields), false) }
+            guard let rhythm = SchedulerJobNormalizer.rhythm(.object(fields), zone: zone), case .object(let checked) = rhythm else {
+                _ = try next(fields)
                 throw TriggerSchedulerError.schedulerInvalid("schedule.type must name once, every, hourly, daily, weekly, monthly or cron", path: "$.schedule")
             }
-            return (rhythm, try SchedulerJobNormalizer.checkedNextOccurrence(checked, after: now))
+            return (rhythm, try next(checked), false)
         case .string(let text)?:
-            if let rhythm = SchedulerJobNormalizer.rhythm(.string(text)), case .object(let checked) = rhythm {
-                return (rhythm, try SchedulerJobNormalizer.checkedNextOccurrence(checked, after: now))
+            if let rhythm = SchedulerJobNormalizer.rhythm(.string(text), zone: zone), case .object(let checked) = rhythm {
+                return (rhythm, try next(checked), false)
             }
-            return (nil, try SchedulerJobNormalizer.checkedNextOccurrence(["type": .string("once"), "at": .string(text)], after: now))
+            return (nil, try next(["type": .string("once"), "at": .string(text)]), false)
         default:
             throw TriggerSchedulerError.schedulerInvalid("schedule must be an object or a time string", path: "$.schedule")
         }
@@ -145,6 +174,10 @@ public enum ScheduledReads {
               case .object(let payload)? = time.payload,
               case .string? = payload["name"] else {
             throw TriggerSchedulerError.persistenceFailure("Scheduled read \(time.id) has no valid saved payload and name; repair clock/times.json.")
+        }
+        if time.isSourceDriven, !admitsSource(time.id, payload: payload)
+            || time.rhythm != nil || payload["made"]?.stringValue?.isEmpty != false {
+            throw TriggerSchedulerError.persistenceFailure("Scheduled read \(time.id) has an invalid change-driven binding; repair clock/times.json.")
         }
         if let seen = payload["seen"] {
             guard case .array(let keys) = seen,
@@ -168,15 +201,41 @@ public enum ScheduledReads {
         return payload
     }
 
-    static func row(_ time: OneClock.Time) throws -> JSONValue {
+    static func row(_ time: OneClock.Time, includeTiming: Bool = false) throws -> JSONValue {
         var payload = try checkedPayload(time)
         payload["seen"] = nil
         payload["made"] = nil
         guard let name = payload.removeValue(forKey: "name") else {
             throw TriggerSchedulerError.persistenceFailure("Scheduled read \(time.id) has no saved name; repair clock/times.json.")
         }
-        return .object(["id": .string(time.id), "kind": .string(time.owner == "scan" ? "proactive_scan" : "connector_action"),
-                        "name": name, "rhythm": time.rhythm ?? .null,
-                        "next": .string(NativeTimestampFormat.fractionalUTCOffset(time.next)), "payload": .object(payload)])
+        var row: [String: JSONValue] = ["id": .string(time.id), "kind": .string(time.owner == "scan" ? "proactive_scan" : "connector_action"),
+            "name": name, "rhythm": time.rhythm ?? .null,
+            "next": time.deliveryDate.map { .string(NativeTimestampFormat.fractionalUTCOffset($0)) } ?? .null,
+            "payload": .object(payload)]
+        if time.isSourceDriven { row["delivery"] = .string(onChange) }
+        if includeTiming, time.owner == "watch" {
+            if let fire = time.lastSourceFire {
+                let fields = fire.objectValue
+                let at = NativeTimestampFormat.parseOptionalISO8601FractionalFirst(fields?["at"]?.stringValue)
+                let wake = fields?["wake"]?.stringValue
+                row["last_fire"] = if at != nil, wake == "change" || wake == "clock" { fire }
+                    else { .object(["status": .string("unknown"), "reason": .string("The saved watch fire is unreadable.")]) }
+            } else if let delivered = time.delivered {
+                row["last_fire"] = OneClock.fireEvidence(at: delivered, wake: "clock")
+            } else {
+                row["last_fire"] = .object(["status": .string("unknown"), "reason": .string("This watch has no saved fire.")])
+            }
+        }
+        if time.isSourceDriven, includeTiming {
+            let timing = if time.sourceDeadline == nil {
+                "Fires on change."
+            } else if payload["actionId"] == .string(calendarAction) {
+                "Fires on change. The next time is a backstop re-read when the next event enters the calendar window."
+            } else {
+                "Fires on change. The next time is a backstop re-read."
+            }
+            row["timing"] = .string(timing)
+        }
+        return .object(row)
     }
 }

@@ -23,7 +23,6 @@ struct AgentScreenView: View {
         let scope = appModel.activeChatSessionId
         SurfaceLayoutContent(appModel.shellLayout) { layout in
         ShellFrame {
-            // Use the native sidebar so every room remains reachable within the window.
             List(ShellAgentRooms.names(layout), id: \.self,
                  selection: Binding<String?>(get: { room }, set: { if let next = $0 { room = next } })) { name in
                 Text(name).font(ShellType.label)
@@ -109,7 +108,7 @@ struct AgentScreenView: View {
 enum ShellAgentRooms {
     static func names(_ layout: SurfaceLayoutAvailability) -> [String] {
         var names = ["home"]
-        for name in (layout.contentNames("places", profile: ShellViewMode.agent)
+        for name in (layout.contentNames("places", profile: SimpleViewMode.agent)
                      + ["people", "helpers", "mac", "conversations", "windows", "arrivals", "work"]).map(AppDoorNames.resolve)
             where !names.contains(name) { names.append(name) }
         return names

@@ -3,14 +3,12 @@ import Synchronization
 import MacNerves
 import MindCore
 import Darwin
-import CryptoKit
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `ClaudeBridgeMessageRuntime.swift` | HTTP waits never own accepted turns. |
+// Blueprint: | `ClaudeBridgeMessageRuntime.swift` | Claude bridge reply waits and settlement through accepted turn exit. |
 
-/// Authenticate before transport selection and delivery projection enter the conversation owner.
 public protocol ClaudeBridgeMessagePort: Sendable {
     var dataRoot: URL { get }
     func activeSessionID(dataRoot: URL) throws -> String?
@@ -20,7 +18,6 @@ public protocol ClaudeBridgeMessagePort: Sendable {
     func publishChatTurnCompleted(sessionID: String?) async
 }
 
-/// Retained task admission, execution and durable receipts belong to AgentContactTasks, not HTTP routing.
 public final class ClaudeBridgeMessageRuntime: Sendable {
     public typealias Response = @Sendable (Int, [String: Any], @escaping @Sendable (Bool) -> Void) -> Void
     private typealias PreparedResponse = @Sendable (Int, [String: Any]) -> Void
@@ -130,7 +127,6 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
         let preparedImages = Self.prepareBridgeImages(json["image_paths"] as? [String] ?? [])
         let attachments = preparedImages.attachments
         let imageSkips = preparedImages.skips
-        // Peers default to their own conversation; scripts use the active chat.
         let selectedSession: String?
         do {
             if requestedSessionId != nil { selectedSession = nil }
@@ -158,7 +154,7 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
             let from = principal.peerID.map { "peer:" + $0 } ?? "another agent"
             do {
                 if try AgentConversationStore(dataRoot: dataRoot).offerBridgeReplyToInlineWait(
-                    agent: owner, messageID: claudeReplyID, text: rawText, from: from, steeredBy: [from]) {
+                    agent: owner, messageID: claudeReplyID, answerID: UUID().uuidString, text: rawText, from: from, steeredBy: [from]) {
                     response(200, ["status": "ok", "ack": "answered_inline", "messageId": claudeReplyID])
                     return
                 }
@@ -221,14 +217,13 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
         return record
     }
 
-    /// Both HTTP response modes settle through the same owner, independently of acknowledgement.
     private func settleMessageReply(turn: Turn, _ resp: ChatResponse, request: TurnRequest,
         principal: AgentBridgePrincipal, owner: String, claudeReplyID: String?, replyText: String,
         requestID: String, started: Date, sessionID: String?, enqueued: Bool = false) async throws -> [String: Any] {
         let turnSession = resp.sessionId ?? sessionID
         await port.publishChatTurnCompleted(sessionID: turnSession)
         try await Self.settleContactReply(turn: turn, resp, request: request, principal: principal, owner: owner,
-            replyID: claudeReplyID, replyText: replyText, session: turnSession, client: chatClient(),
+            replyID: claudeReplyID, answerID: requestID, replyText: replyText, session: turnSession, client: chatClient(),
             sender: port.completionSender(dataRoot: turn.dataRoot))
         let durationMs = Int(Date().timeIntervalSince(started) * 1000)
         let reply = ChatResponse.answerOnly(resp.output, workingCommentaryCharacters: resp.workingCommentaryCharacters)
@@ -247,7 +242,6 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
         return result
     }
 
-    /// Prepared turns use the same retained worker as all contact doors; the latch owns only HTTP waiting.
     private func handleRetainedMessage(response: @escaping PreparedResponse, request: TurnRequest, dataRoot: URL,
         principal: AgentBridgePrincipal, owner: String, claudeReplyID: String?, rawText: String,
         requestID: String, started: Date, digest: String, ackMode: String?) {
@@ -343,7 +337,6 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
                 result["execution_terminal"] = task.state.terminal
                 result["execution_result_class"] = task.state == .completed ? "succeeded"
                     : task.state == .failed ? "failed" : task.state.terminal ? "cancelled" : "unknown"
-                // contactReply's "ok" acknowledges a read, not successful work; status names the work's own outcome.
                 result["status"] = task.state == .completed ? "completed" : task.state.rawValue
                 if let recovery = task.replyRecovery {
                     result["retrieval_result_class"] = "failed"
@@ -360,7 +353,6 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
         }
     }
 
-    /// The agent's turn in progress read this message: its reply answers it, so this request carries no answer of its own, only where to read it.
     static func steeredOutcome(_ steered: TurnAdmission.Steered) -> AgentContactOutcome {
         let request = steered.requestID.map { " Its answer is the reply to request \($0)." } ?? ""
         return AgentContactOutcome(state: .completed, parts: [], detail: "Read by the agent's turn in progress." + request,
@@ -394,7 +386,6 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
         let recovery = failures.isEmpty ? nil : AgentContactReplyRecovery(source: "chat/messages/\(response.sessionId ?? "").jsonl",
             detail: failures.joined(separator: "; ") + ". Repair the produced files and read this task again; do not repeat the turn.")
         var metadata = result
-        // Retain onward-delivery verdicts so later reads see the same evidence.
         for key in ["reply", "runId", "sessionId", "execution_result_class", "execution_terminal"] { metadata.removeValue(forKey: key) }
         let detail = response.statusDetail ?? (response.terminalState == nil
             ? "The turn returned without a terminal execution observation. Read its retained run; do not repeat the work." : nil)
@@ -402,16 +393,12 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
             replyRecovery: recovery, toolResult: JSONValue(fromFoundation: metadata))
     }
 
-    /// Serialize reply receipts; failure preserves the turn and owes exact receipt repair.
 
-    /// Return local attachment handles without embedding base64 in HTTP or durable receipts. Validate image files once and retain a specific reason for every
-    /// skipped image; only allowlisted senders may name themselves.
     static let scriptSenders: Set<String> = ["install_app.sh"]
 
     static func withImageSkipNote(_ text: String, _ skips: [String]) -> String {
         guard !skips.isEmpty else { return text }
         let noun = skips.count == 1 ? "image" : "images"
-        // Attachment notices name the failure and how the sender can recover.
         return text + "\n\n[\(skips.count) \(noun) not attached: " + skips.joined(separator: "; ")
             + ". The sender can resend the file\(skips.count == 1 ? "" : "s").]"
     }
@@ -488,27 +475,25 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
     }
 
     /// Persist the answer before settling its receipt and exchange; copies retain its attested speaker and steering stamp.
-    static func recordClaudeReply(to messageID: String, text: String, sessionId: String?, owner: String,
+    static func recordClaudeReply(to messageID: String, answerID: String, text: String, sessionId: String?, owner: String,
                                    principal: AgentBridgePrincipal, request: TurnRequest, dataRoot: URL) throws {
         let steeredBy: [String] = if case .some(.some(let origin)) = request.origin { origin.peerSources ?? [] } else { [] }
         _ = try AgentConversationStore(dataRoot: dataRoot)
-            .settleReply(agent: owner, messageID: messageID, text: text, landedIn: sessionId,
+            .settleReply(agent: owner, messageID: messageID, answerID: answerID, text: text, landedIn: sessionId,
                          from: principal.peerID.map { "peer:" + $0 } ?? "another agent", steeredBy: steeredBy)
     }
 
-    /// Live and restart-recovered builder turns settle through the same owner.
     static func settleContactReply(turn: Turn, _ response: ChatResponse, request: TurnRequest,
-        principal: AgentBridgePrincipal, owner: String, replyID: String?, replyText: String,
+        principal: AgentBridgePrincipal, owner: String, replyID: String?, answerID: String, replyText: String,
         session: String?, client: SwiftNativeChatOrchestrationClient,
         sender: any AgentBridgeCompletionSending) async throws {
         guard let replyID else { return }
-        try recordClaudeReply(to: replyID, text: replyText, sessionId: session,
+        try recordClaudeReply(to: replyID, answerID: answerID, text: replyText, sessionId: session,
             owner: owner, principal: principal, request: request, dataRoot: turn.dataRoot)
         try await answerAskingChat(turn: turn, replyTo: replyID, response: response, turnSession: session,
             owner: owner, client: client, sender: sender)
     }
 
-    /// Return answers from the contact’s own session to the original asking chat.
     private static func answerAskingChat(turn: Turn, replyTo messageID: String, response: ChatResponse,
         turnSession: String?, owner: String, client: SwiftNativeChatOrchestrationClient,
         sender: any AgentBridgeCompletionSending) async throws {
@@ -523,8 +508,8 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
               }), row.scopeSessionID != turnSession else { return }
         let deliveryId = owner + "-reply:" + messageID
         let route = AgentBridgeCompletionRoute(asking: row, turnSessionId: turnSession)
-        let digest = SHA256.hash(data: Data(answer.utf8)).map { String(format: "%02x", $0) }.joined()
-        let lifecycle = CodexCompletionLifecycle.claudeReplies(dataRoot: dataRoot)
+        let digest = SHA256Hex.of(utf8: answer)
+        let lifecycle = ReplyCompletionLedger.claudeReplies(dataRoot: dataRoot)
         // Deduplicate resent answers so the asking chat receives one reply.
         guard try await lifecycle.claim(deliveryId: deliveryId, requestDigest: digest, sessionId: turnSession,
                                          responseRunId: response.runId, route: route) == .start else { return }
@@ -560,28 +545,4 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
         }
     }
 
-}
-
-extension CodexCompletionLifecycle {
-    static func claudeReplies(dataRoot: URL) -> Self {
-        let root = InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot)
-        return Self(receiptURL: root.appendingPathComponent("claude-bridge/message-replies.jsonl"), dataRoot: dataRoot)
-    }
-}
-
-extension TurnAdmission {
-    /// Register the run for Stop before session admission waits; repeated acceptance of the same traced run is idempotent.
-    static func admittedRun<T>(turn: Turn, arrival: TurnArrival, dataRoot: URL, waitForCapacity: Bool = false,
-                               isolation: isolated (any Actor)? = #isolation,
-                               operation: (Turn) async throws -> T) async throws -> Admitted<T> {
-        let flag = turn.session.map { session in
-            ChatCancelFlag.accept(dataRoot: dataRoot, sessionId: session, runId: turn.run, turnId: turn.id) }
-        defer { flag.map(ChatCancelFlag.finish) }
-        return try await TurnTraceContext.$turnId.withValue(turn.id) {
-            try await TurnAdmission.shared.run(dataRoot: dataRoot, sessionID: turn.session, arrival: arrival, runID: turn.run,
-                waitForCapacity: waitForCapacity, turn: turn) { admitted in
-                try await operation(admitted)
-            }
-        }
-    }
 }

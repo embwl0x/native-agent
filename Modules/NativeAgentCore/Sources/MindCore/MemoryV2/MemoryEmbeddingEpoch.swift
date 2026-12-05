@@ -172,6 +172,7 @@ extension SwiftNativeMemoryV2 {
                     case .landed, .superseded: break
                     case .archived(let reason): nativeLog("[memory-epoch] archived %@: %@", row.id, reason)
                     case .unreadable(let reason): nativeLog("[memory-epoch] unreadable owed memory %@: %@", row.id, reason)
+                    case .conflictingReviews(let reason): nativeLog("[memory-epoch] conflicting supersession reviews for %@: %@", row.id, reason)
                     }
                 }
             }

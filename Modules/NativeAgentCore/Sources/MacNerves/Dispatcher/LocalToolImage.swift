@@ -9,7 +9,6 @@ import UniformTypeIdentifiers
 
 // Blueprint: | `LocalToolImage.swift` | `LocalToolImage`: explicitly supplied image sinks and bounded thumbnails; pixels never enter durable receipts |
 
-/// Pixels live only in the admitted tool call's model continuation, never in JSON tool results, transcript receipts, result paging, or tool notices.
 public enum LocalToolImage {
     public static let maximumBytes = 8 * 1024 * 1024
 
@@ -34,7 +33,6 @@ public enum LocalToolImage {
         "browser.open_url",
     ]
 
-    /// A missing-pixels note stays model-readable so the response cannot claim an unseen image was inspected.
     public struct ProducedImage: Sendable {
         public let shown: Bool
         public let note: String
@@ -42,7 +40,6 @@ public enum LocalToolImage {
         public let height: Int?
     }
 
-    /// The caller produced this file inside its own data root during this turn, so delivery needs no additional path gate.
     public static func showProducedImage(at url: URL, name: String? = nil, sink: Sink?) -> ProducedImage {
         func skipped(_ reason: String) -> ProducedImage {
             ProducedImage(shown: false, note: reason, width: nil, height: nil)
@@ -75,7 +72,8 @@ public enum LocalToolImage {
             guard CGImageDestinationFinalize(destination), encoded.length > 0, encoded.length <= maximumBytes else {
                 return skipped("Not shown inline: \(label) could not be decoded as an image.")
             }
-            guard !Task.isCancelled, sink.accept(.image(
+            let id = Turn.mintID()
+            guard !Task.isCancelled, sink.accept(id: id, block: .image(
                 mediaType: "image/jpeg", base64: (encoded as Data).base64EncodedString(),
                 name: label, byteSize: encoded.length
             )) else {
@@ -85,7 +83,7 @@ public enum LocalToolImage {
                 shown: true,
                 note: """
                     Shown below this result as a JPEG thumbnail, long edge \(producedThumbnailMaxPixelSize)px. The full-size file is at the \
-                    path above.
+                    path above. \(replyHint(id))
                     """,
                 width: thumbnail.pixels.width, height: thumbnail.pixels.height
             )
@@ -219,28 +217,30 @@ public enum LocalToolImage {
 
     public final class Sink: Sendable {
         private struct State {
-            var images: [LLMContentBlock] = []
+            var images: [(id: String, block: LLMContentBlock)] = []
             var taken = 0
             var closed = false
         }
         private let state = Mutex(State())
         public let round: Round
         public init(round: Round = Round()) { self.round = round }
-        fileprivate func accept(_ block: LLMContentBlock) -> Bool {
+        fileprivate func accept(id: String, block: LLMContentBlock) -> Bool {
             guard case .image(_, _, _, let size) = block else { return false }
             return state.withLock { state in
                 guard !state.closed, round.take(size) else { return false }
-                state.images.append(block); state.taken += size
+                state.images.append((id, block)); state.taken += size
                 return true
             }
         }
-        public func finish(success: Bool) -> [LLMContentBlock] {
-            return state.withLock { state in
+        public func finish(success: Bool, keeping: ([(id: String, block: LLMContentBlock)]) -> Void) -> [LLMContentBlock] {
+            let images = state.withLock { state in
                 state.closed = true
                 defer { state.images = [] }
                 if !success { round.giveBack(state.images.count, state.taken) }
                 return success ? state.images : []
             }
+            keeping(images)
+            return images.map { $0.block }
         }
     }
 
@@ -248,9 +248,13 @@ public enum LocalToolImage {
         .object(["ok": .bool(false), "status": .string("failed"), "error": .string(reason)])
     }
 
+    package static func replyHint(_ id: String) -> String {
+        "Only you see it. Show it to the user with reply.attach {image: \"\(id)\"}."
+    }
+
     /// Encoded produced pixels need no path authorization; enforce the delivery ceiling here rather than trust the caller.
     public static func deliverPNG(
-        _ data: Data, name: String, width: Int, height: Int, mediaType: String = "image/png", sink: Sink?
+        _ data: Data, name: String, id: String = Turn.mintID(), width: Int, height: Int, mediaType: String = "image/png", sink: Sink?
     ) -> JSONValue {
         guard !data.isEmpty, data.count <= maximumBytes else {
             return failure("Image must be nonempty and at most 8 MiB.")
@@ -258,7 +262,7 @@ public enum LocalToolImage {
         guard let sink else {
             return failure("Image pixels require a model turn's call; this direct text-only call cannot display an image.")
         }
-        guard !Task.isCancelled, sink.accept(.image(
+        guard !Task.isCancelled, sink.accept(id: id, block: .image(
             mediaType: mediaType, base64: data.base64EncodedString(),
             name: name, byteSize: data.count
         )) else {
@@ -266,9 +270,9 @@ public enum LocalToolImage {
         }
         return .object([
             "status": .string("ok"), "image_pixels": .bool(true),
-            "name": .string(name),
+            "name": .string(id),
             "width": .int(Int64(width)), "height": .int(Int64(height)),
-            "note": .string("Actual image follows this result."),
+            "note": .string("It follows this result. " + replyHint(id)),
         ])
     }
 

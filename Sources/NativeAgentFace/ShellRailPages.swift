@@ -27,26 +27,15 @@ struct SurfaceLayoutContent<Content: View>: View {
     }
 }
 
-// Blueprint: | `ShellRailPages.swift` | `SurfaceLayoutContent`: checked layout; `ShellRailTab`: canonical tab routing |
+// Blueprint: | `ShellRailPages.swift` | Checked layout display, tab matching and saved selection, Diagnostics page |
 
 
-enum ShellRailTab {
-    static func storageKey(_ item: SidebarItem) -> String { "shell.tab.\(item.rawValue)" }
-
-    /// Share layout order between page routes and command search.
-    @MainActor static func all(_ layout: SurfaceLayoutAvailability) -> [(page: SidebarItem, tabs: [ShellTab<String>])] {
-        [(.memories, shown(.memories, MemoriesFaceNavigation.tabs, layout)),
-         (.personality, shown(.personality, PersonalityFaceDestinations.tabs, layout)),
-         (.diagnostics, shown(.diagnostics, DiagnosticsRailPage.tabs, layout))]
-    }
-
-    @MainActor static func shown(_ page: SidebarItem, _ tabs: [ShellTab<String>], _ layout: SurfaceLayoutAvailability) -> [ShellTab<String>] {
-        layout.arranged("tabs." + page.rawValue.lowercased(), profile: ShellViewMode.advanced, tabs) { $0.key }
-    }
+extension ShellRailTab {
+    nonisolated static func storageKey(_ item: SidebarItem) -> String { "shell.tab.\(item.rawValue)" }
 
     @MainActor static func match(_ word: String, page: SidebarItem, layout: SurfaceLayoutAvailability?) -> String? {
         let tabs = layout.flatMap { all($0).first(where: { $0.page == page })?.tabs } ?? []
-        let destinations = page == .personality ? PersonalityFaceDestinations.tabs : []
+        let destinations = page == .personality ? personality : []
         return (tabs + destinations).first {
             $0.key.caseInsensitiveCompare(word) == .orderedSame || $0.title.caseInsensitiveCompare(word) == .orderedSame
         }?.key
@@ -54,7 +43,7 @@ enum ShellRailTab {
 }
 
 extension View {
-    /// Keep an unavailable saved selection visible until the person chooses a tab.
+    /// Keep an unavailable saved selection visible until the user chooses a tab.
     @MainActor func keepsShownTab(
         _ tabs: [ShellTab<String>],
         _ selection: Binding<String>
@@ -112,16 +101,11 @@ struct DiagnosticsRailPage: View {
 
     private struct RunSelection: Identifiable { let id: String }
 
-    static var tabs: [ShellTab<String>] {
-        [ShellTab(key: "diagnostics", title: "Diagnostics"), ShellTab(key: "Cognition", title: "Cognition"),
-            ShellTab(key: "Inspector", title: "Chat turn details")]
-    }
-
     var body: some View {
         SurfaceLayoutContent(appModel.shellLayout) { layout in
         ShellTabbedPage(
             title: "Diagnostics",
-            tabs: ShellRailTab.shown(.diagnostics, Self.tabs, layout),
+            tabs: ShellRailTab.shown(.diagnostics, ShellRailTab.diagnostics, layout),
             selection: tab
         ) { key in
             switch key {
@@ -134,10 +118,11 @@ struct DiagnosticsRailPage: View {
             }
         }
         .sheet(item: Binding(get: { appModel.diagnosticsRunID.map(RunSelection.init) },
-                            set: { if $0 == nil { appModel.diagnosticsRunID = nil } })) { run in
+                            set: { if $0 == nil { appModel.diagnosticsRunID = nil } }),
+               onDismiss: { ApplicationLifetime.shared.detailDismissed(parent: "diagnostics") }) { run in
             ShellRunDetail(id: run.id)
         }
-        .keepsShownTab(Self.tabs, tab)
+        .keepsShownTab(ShellRailTab.diagnostics, tab)
         }
     }
 }
@@ -150,6 +135,28 @@ private struct ShellRunDetail: View {
         Group {
             if let record = detail?.record { RunDetailSheet(run: record) }
             else { FaceReadStatus(state: detail?.state).padding() }
-        }.modifier(FaceObservation(demand: .key(.run(id))))
+        }
+        .background {
+            if let detail, detail.id == id {
+                switch detail.state {
+                case .ready:
+                    if detail.record?.id == id {
+                        landing(failure: nil)
+                    } else {
+                        landing(failure: "The Diagnostics run read returned no exact record.")
+                    }
+                case .unavailable(let failure): landing(failure: failure.localizedDescription)
+                case .waiting: EmptyView()
+                }
+            }
+        }
+        .modifier(FaceObservation(demand: .key(.run(id))))
+    }
+
+    private func landing(failure: String?) -> some View {
+        Color.clear.onChange(of: ApplicationLifetime.shared.navigationReadID, initial: true) { _, readID in
+            ApplicationLifetime.shared.detailApplied(parent: "diagnostics", page: "diagnostics", item: id, readID: readID, failure: failure)
+        }
+        .onDisappear { ApplicationLifetime.shared.detailRemoved(page: "diagnostics", item: id) }
     }
 }

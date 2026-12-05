@@ -6,7 +6,6 @@ import ProviderRouting
 import SenseCore
 // Blueprint: | `EngineProviders.swift` | One checked root-specific settings/catalog owner across surfaces |
 
-/// Share checked root-specific provider settings, catalog and routing across pickers, setup, Telegram and phone.
 @MainActor
 public final class ProvidersFacade {
     public nonisolated let dataRoot: URL
@@ -21,7 +20,6 @@ public final class ProvidersFacade {
     var catalogRefreshStarted: Date?
     var catalogRefreshTask: Task<SettingsRefreshOutcome, Never>?
     private var missingModelRoutesTask: Task<Void, Never>?
-    /// Accounts whose provider is being asked for its list now, as the catalog's one refresh in flight.
     var askingModelRoutes: Set<String> = []
     private var sessionReads: [String: LatestRead] = [:]
     private var faceDeliveries: [UUID: FaceDeliveryReceipt] = [:]
@@ -69,7 +67,6 @@ public final class ProvidersFacade {
                 }
             }
             let context: SessionContextStatus?
-            // A helper uses its own context preparation and the shared verbatim-tail boundary.
             if !sessionID.isEmpty, contract == nil, let choice {
                 context = try await RuntimeReadouts.getSessionContext(sessionId: sessionID,
                     model: choice.model, providerID: choice.provider, dataRoot: dataRoot)
@@ -132,8 +129,6 @@ public final class ProvidersFacade {
                 notifications: [ChatGPTAccountModelRefresh.DidRefresh.name])
             self.accountModelUpdatesTask = Task { [weak self] in
                 _ = await self?.refreshSettings(refreshCatalog: false) { error, _ in error.localizedDescription }
-                // Launch starts asking, once, each connected provider with no complete list under a day old for its current credential (an install upgraded
-                // with a credential and no list). File events below only read again, never ask.
                 self?.startAskingMissingModelLists()
                 for await _ in events {
                     guard let self else { return }
@@ -175,11 +170,6 @@ public final class ProvidersFacade {
         Task { @MainActor [weak self] in self?.startAskingMissingModelLists() }
     }
 
-    /// Starts asking and returns at once: each connected provider with no complete list under a day old for its current credential is asked once, the same
-    /// per-provider ask a Refresh makes, through the one fetch owner, as the catalog's one refresh in flight (Providers shows it refreshing;
-    /// `provider.cancel_refresh` stops it). While it runs those accounts say "Asking <provider> for its models…"; when it lands, or is cancelled,
-    /// settings are read again in a task of their own and show the list or the plain sentence. A read never waits for it, and nothing here reads a
-    /// credential on the main actor: which routes are missing (credential locks, the Keychain) is worked out off it, as the task's first step.
     public func startAskingMissingModelLists() {
         guard catalogRefreshTask == nil, missingModelRoutesTask == nil else { return }
         let dataRoot = self.dataRoot
@@ -188,7 +178,6 @@ public final class ProvidersFacade {
             guard let self else { return }
             self.missingModelRoutesTask = nil
             guard !routes.isEmpty, !Task.isCancelled, self.catalogRefreshTask == nil else { return }
-            // The asking state is set from what was found, and shown at once.
             self.askingModelRoutes = Set(routes)
             self.catalogRefreshStarted = Date()
             self.catalogRefreshTask = Task {
@@ -204,7 +193,6 @@ public final class ProvidersFacade {
         }
     }
 
-    /// A saved key or a finished sign-in asks that provider for its model list at once, and shows the answer.
     public nonisolated func fetchModelListInBackground(after providerID: String) {
         guard FirstPartyModelDiscovery.isLiveRoute(providerID) else { return }
         let dataRoot = self.dataRoot
@@ -230,7 +218,6 @@ public final class ProvidersFacade {
     }
 }
 
-// MARK: - Connections
 
 extension ProvidersFacade {
     public nonisolated func disconnectProvider(_ id: String) async throws -> (ok: Bool, detail: String) {
@@ -266,7 +253,6 @@ extension ProvidersFacade {
         }
     }
 
-    /// Presentation must derive discovery, readiness, bookkeeping and model contracts from ProviderRouting.
     public nonisolated static func connections(from snapshot: ProviderCatalogSnapshot) throws -> [ProviderInfo] {
         snapshot.providers.map { provider in
             do {
@@ -299,10 +285,8 @@ extension ProvidersFacade {
                 var authStatus: ProviderAuthStatus
                 let models: [ProviderModelInfo]
                 do {
-                    authStatus = try JSONDecoder.nativeAgent.decode(
-                        ProviderAuthStatus.self, from: JSONEncoder().encode(provider.oauthStatus))
-                    models = try JSONDecoder.nativeAgent.decode(
-                        [ProviderModelInfo].self, from: JSONEncoder().encode(provider.modelCatalog))
+                    authStatus = try (provider.oauthStatus ?? .null).decoded(as: ProviderAuthStatus.self)
+                    models = try (provider.modelCatalog ?? .null).decoded(as: [ProviderModelInfo].self)
                 } catch {
                     throw ProviderRoutingError.underlying("""
                         Provider \(provider.id) authentication/model catalog could not be read: \(error.localizedDescription). Repair the reported catalog \
@@ -379,7 +363,6 @@ public extension NativeAgentEngine {
 
 }
 
-// MARK: - Catalog
 
 extension ProvidersFacade {
     @concurrent public nonisolated func modelCatalog(
@@ -400,7 +383,6 @@ extension ProvidersFacade {
             guard refresh else { return nil }
             return await MoonshotModelCatalog.refreshSaved(dataRoot: dataRoot).map { "Moonshot: \($0)" }
         }()
-        // Every connected first-party route asks its provider again; each failure names its account.
         async let firstPartyRefresh: [String] = {
             guard refresh else { return [] }
             return await FirstPartyModelDiscovery.refreshConnected(dataRoot: dataRoot)
@@ -463,7 +445,6 @@ extension ProvidersFacade {
             source: "first_party_capabilities_plus_signed_codex_and_openrouter",
             models: baseline,
             reasoningEfforts: efforts,
-            // When the lists were last fetched: now for a refresh that fetched them all, else the saved list's own time.
             updatedAt: (refresh && refreshFailures.isEmpty ? Date() : openRouterRead.fetchedAt).map { $0.formatted(.iso8601) },
             catalogFreshness: catalogFreshness.rawValue,
             catalogNote: catalogNote
@@ -471,10 +452,8 @@ extension ProvidersFacade {
     }
 }
 
-// MARK: - Writes
 
 extension ProvidersFacade {
-    /// Accept only advertised sign-in modes; omission selects the provider’s first advertised mode.
     public nonisolated func configureProvider(
         id: String, apiKey: String?, authMode: String, defaultModel: String? = nil, expectedRevision: String? = nil
     ) async throws {
@@ -497,8 +476,6 @@ extension ProvidersFacade {
             config["api_key"] = .string(key)
         }
         if let model = defaultModel?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
-            // A default-model choice: offered, or the default already saved (`ModelSlot.mayHold`); Save and Test keep the saved default. A model
-            // the account has no row for is left to routing, as before.
             let row = provider.models.first { $0.id == model }
             if row != nil, !ModelSlot.mayHold(model, row: row, savedInSlot: provider.default_model) {
                 throw NSError(domain: "NativeAgentProvider", code: 409, userInfo: [

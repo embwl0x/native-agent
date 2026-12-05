@@ -26,7 +26,11 @@ extension SwiftNativeChatOrchestrationClient {
         let started = DispatchTime.now().uptimeNanoseconds
         let turnID = turn.id
         let answerID = turn.replyRow?.messageId(turn: turn.id, session: bot.sessionID) ?? UUID().uuidString
-        let input = try Self.turnAttachmentInput(message: message, attachments: attachments, dataRoot: dataRoot, runId: run)
+        let flag = ChatCancelFlag.accept(dataRoot: dataRoot, sessionId: bot.sessionID, runId: run, turnId: turnID)
+        defer { ChatCancelFlag.finish(flag) }
+        let input = try await SwiftNativeTurnEngine.untilStopped(flag) { [dataRoot] in
+            try await Self.turnAttachmentInput(message: message, attachments: attachments, dataRoot: dataRoot, runId: run)
+        }
         let execution = ChatTurnExecution(mechanicalRow: .botReceipt)
         let choices = ReplyChoices()
         let turn = turn.with(\.execution, execution).with(\.replyChoices, choices).with(\.run, run)
@@ -59,9 +63,6 @@ extension SwiftNativeChatOrchestrationClient {
             toolSchemaFingerprint: SwiftNativeTurnEngine.toolSchemaFingerprint(schemas)))
         await seed.sentContext.persist(sessionID: bot.sessionID, runID: run,
             userMessageID: replacingUserID, dataRoot: dataRoot)
-        let flag = ChatCancelFlag.accept(dataRoot: dataRoot, sessionId: bot.sessionID, runId: run,
-            turnId: turnID)
-        defer { ChatCancelFlag.finish(flag) }
         var modelCall = LLMCall(turn: turn, surface: "bot", purpose: "other", session: bot.sessionID)
         modelCall.systemSegments = layout.segments
         modelCall.currentUserIndex = seed.currentUserIndex
@@ -74,12 +75,12 @@ extension SwiftNativeChatOrchestrationClient {
             turn: turn, work: work) { work in
             try await TurnDispatchClosure.withTurn(dataRoot: dataRoot, turn: turn) {
                 try await SwiftNativeTurnEngine.untilStopped(flag) {
-                    let active = turn.with(\.offeredTools, ["app"])
+                    let active = turn.with(\.offeredTools, ["app"]).with(\.verifiedSessionID, bot.sessionID)
                         .with(\.capabilityNote, { execution.keepCapabilityNote($0) })
                     return await self.standingBotExecution(bot, choice: choice, progress: progress, run: run,
                         deliverySurface: deliverySurface, execution: execution, schemas: schemas, codec: codec,
                         providerNames: providerNames, windowTokens: windowTokens, context: context, seed: seed, system: layout.system,
-                        dispatcher: dispatcher,
+                        dispatcher: dispatcher, cancelFlagPath: flag,
                         turn: active, call: call.with(\.turn, active), work: work)
                 }
             }
@@ -90,7 +91,6 @@ extension SwiftNativeChatOrchestrationClient {
         } } }
     }
 
-    /// The helper's replayed conversation and contact thread, fitted to its model's window.
     private func standingBotContext(
         _ bot: BotDefinition, choice: ProviderTurnChoice, turn: Turn, run: String, replacing: Bool,
         input: TurnAttachmentInput, schemas: [LLMToolSchema], codec: ToolCallCodec
@@ -118,8 +118,8 @@ extension SwiftNativeChatOrchestrationClient {
         var historyRowCharacters: [String: Int] = [:]
         var historySnapshot: SessionHistoryTail?
         var contextWindow = "0:"
-        if let admitted = SessionHistoryMessages.admission(
-            messages: rows, historyLimit: historyLimit, budget: historyBudget) {
+        if let admitted = await SessionHistoryMessages.admission(
+            messages: rows, dataRoot: dataRoot, historyLimit: historyLimit, budget: historyBudget) {
             let projected = SessionHistoryMessages.project(admitted)
             messages = projected.messages
             historyRowCharacters = projected.rowCharacters
@@ -128,7 +128,6 @@ extension SwiftNativeChatOrchestrationClient {
         }
         let system = try BotChatContract.instructions(for: bot)
         var contactThread = ""
-        // Keep each helper's requested words in its own transcript so its conversation remains its memory.
         let agentName = PersonaCompiler.agentDisplayName(dataRoot: dataRoot)
         let thread = try ContactThread.lines(dataRoot: dataRoot, owner: bot.sessionID, tailBytes: 96_000)
         do {
@@ -163,16 +162,17 @@ extension SwiftNativeChatOrchestrationClient {
     func dispatchStandingBotCall(_ call: ParsedToolCall, bot: BotDefinition, run: String, imageRound: LocalToolImage.Round,
                                  providerNames: ProviderToolNameMap, dispatcher: any ToolDispatchClient,
                                  execution: ChatTurnExecution, progress: TurnEventSink?,
-                                 turn activeTurn: Turn, work: ChatTurnWork) async throws -> (JSONValue, [LLMContentBlock]) {
+                                 turn activeTurn: Turn, work: ChatTurnWork) async throws -> (ToolDispatchRecord, LLMContentBlock, [LLMContentBlock]) {
         let prepared = SwiftNativeTurnEngine.PreparedToolCall(pairedId: call.id, requestedName: call.name,
             internalName: CanonicalToolNameDispatcher.canonical(call.name), dispatchInput: call.input,
             ranCall: ToolNameAliases.ranCall(call.name, input: call.input))
         let invocationID = prepared.invocationID
         let turn = activeTurn.with(\.invocationID, invocationID)
+        turn[HeldSends.Carries.self]?.admit(invocationID)
         await progress?(.toolUse(name: call.name, input: .object(call.input)))
         let result: JSONValue
         let sink = LocalToolImage.pixelCapableTools.contains(ToolNameAliases.canonical(call.name)) ? LocalToolImage.Sink(round: imageRound) : nil
-        if let refusal = SwiftNativeTurnEngine.modelCallRefusal(
+        if let refusal = call.declarationFailure ?? SwiftNativeTurnEngine.modelCallRefusal(
             name: CanonicalToolNameDispatcher.canonical(call.name), input: call.input,
             providerTools: providerNames) {
             result = await ChatToolDispatchTracer.traceUndispatched(turn: turn, tool: call.name, input: call.input,
@@ -186,33 +186,32 @@ extension SwiftNativeChatOrchestrationClient {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                if let ended = CallBound.ended(error, name: call.name) { result = ended }
+                if let ended = AppToolExecutor.endedDispatch(error, name: call.name, tool: call.name, input: call.input) { result = ended }
                 else { result = ChatToolOutcome.failure(error: error, tool: call.name) }
             }
         }
-        let translated = ToolNameAliases.appCallPointers(result)
-        let reply = ToolResult(SwiftNativeTurnEngine.repeatedReceipt(translated, name: call.name, input: call.input,
-            priorDispatches: execution.toolRecords, appDoor: true))
-        SwiftNativeTurnEngine.traceRepeatedReceipt(reply.payload, original: translated, tool: call.name, turn: turn)
-        let ran = ToolNameAliases.ranCall(call.name, input: call.input)
-        execution.keepTools([ToolDispatchRecord(id: call.id, name: call.name, input: call.input, ranCall: ran, result: reply.payload)])
+        let (record, block) = await SwiftNativeTurnEngine.makeSlotOutputs(prepared: prepared, result: result,
+            isError: !ChatToolOutcome.outputLooksSuccessful(result), priorDispatches: execution.toolRecords,
+            dataRoot: dataRoot, appDoor: true, turn: turn)
+        let ok = ChatToolOutcome.outputLooksSuccessful(record.result)
+        turn[HeldSends.Carries.self]?.finish(invocationID, result: record.result)
+        execution.keepTools([record])
         let saved = await settle { () -> Result<Void, Error> in
             do {
                 try await self.appendToolMessage(sessionId: bot.sessionID, runId: run, toolName: prepared.requestedName,
                     invocationID: invocationID,
-                    input: .object(prepared.dispatchInput), ranCall: ran,
-                    result: reply.payload, ok: ChatToolOutcome.outputLooksSuccessful(reply.payload, verdict: reply.outcome), source: "bot",
+                    input: .object(record.input), ranCall: record.ranCall,
+                    result: record.result, ok: ok, source: "bot",
                     turn: turn)
                 return .success(())
             } catch { return .failure(error) }
         }
         try saved.get()
-        await progress?(.toolResult(name: call.name, output: reply.payload))
-        return (reply.payload, sink?.finish(success: ChatToolOutcome.outputLooksSuccessful(reply.payload,
-            verdict: reply.outcome) && !Task.isCancelled) ?? [])
+        await progress?(.toolResult(name: call.name, output: record.result))
+        let images = sink?.finish(success: ok && !Task.isCancelled, keeping: execution.keepReplyImages) ?? []
+        return (record, block, images)
     }
 
-    /// Saves the helper's reply as its turn ends: a stopped or failed reply as its partial, any other as its answer.
     private func persistStandingBotReply(
         _ executed: BotTurnReply, bot: BotDefinition, choice: ProviderTurnChoice, progress: TurnEventSink?, turn: Turn,
         flag: URL, execution: ChatTurnExecution, choices: ReplyChoices, envelope: TurnEnvelope?, taint: PeerDataTaint?,
@@ -224,7 +223,7 @@ extension SwiftNativeChatOrchestrationClient {
             reply.status = .stopped
             reply.detail = reason
         }
-        let attachments = ChatGeneratedImageArtifacts.attachments(from: execution.toolRecords, chosen: choices.paths, dataRoot: dataRoot)
+        let attachments = ChatGeneratedImageArtifacts.attachments(from: execution.toolRecords, chosen: choices.paths(for: turn), dataRoot: dataRoot)
         reply.artifacts = attachments.map {
             var artifact = BotArtifact(name: $0.name ?? "Artifact", path: $0.path ?? "")
             artifact.type = $0.type; artifact.mime = $0.mime; artifact.byteSize = $0.byteSize
@@ -238,7 +237,7 @@ extension SwiftNativeChatOrchestrationClient {
                 if let reason = stopReadFailure {
                     await progress?(.notice(kind: "stop_marker_unreadable", text: reason))
                 }
-                if outcome.status == .stopped || outcome.status == .failed {
+                if [.stopped, .interrupted, .failed].contains(outcome.status) {
                     _ = try await TurnTraceContext.$turnId.withValue(turnID) {
                         try await self.persistPartialIfNeeded(sessionId: bot.sessionID, runId: run, text: outcome.reply,
                             attachments: attachments, cancelled: outcome.status == .stopped,

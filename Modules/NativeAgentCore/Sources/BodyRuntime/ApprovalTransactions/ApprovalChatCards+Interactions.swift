@@ -17,7 +17,6 @@ extension SwiftNativeApprovalInbox {
 extension ApprovalChatCards {
     public static let interactionMirrorKind = "interaction_mirror"
 
-    /// An open request is mirrored into the person's conversation through the one mirror approvals use.
     @discardableResult
     public static func postInteraction(_ card: InlineInteraction, sessionID: String, dataRoot: URL) async -> Outcome {
         guard card.state.isOpen, !Task.isCancelled else { return .skipped }
@@ -75,7 +74,6 @@ extension ApprovalChatCards {
     private static let noAnswer: Set<String> = ["card.not_now", "inbox.not_now", "inbox.mark_read", "inbox.archive", "inbox.acknowledge",
                                                 "inbox.dismiss", "inbox.open_on_mac"]
 
-    /// The row's Telegram buttons while it holds an answer Telegram runs; none otherwise, and its card reads as a line.
     static func telegramKeyboard(_ row: PartFace.Row?, dataRoot: URL) throws -> [JSONValue] {
         guard let row else { return [] }
         var answering = row
@@ -115,7 +113,6 @@ extension ApprovalChatCards {
         NativeAgentEngine.forRoot(root).interactions.telegramFiler.withLock { $0 }
     }
 
-    /// Button edits name the accepted message; the record's claim is the edit receipt, never a second card-status flag.
     static func settleTelegramCopy(id: String, sessionID: String, dataRoot: URL, filer: TelegramApprovalFiler) async {
         do {
             try await filer.recoverInteractionReceipt(id: id, dataRoot: dataRoot)

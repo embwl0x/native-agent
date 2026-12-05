@@ -43,7 +43,9 @@ public struct MacIntegrationDeliveryActions: ChatMacIntegrationToolBridge {
     }
 
     public func calendarListUpcoming(input: [String: JSONValue]) async throws -> JSONValue {
-        try await LocalPIMConnectorActions.calendarListUpcoming(input: input, handsBack: held().context.handsBack)
+        let operation = try held()
+        return try await LocalPIMConnectorActions.calendarListUpcoming(input: input, handsBack: operation.context.handsBack,
+            includesNextEntry: operation.turn.envelope?.workIdentity == NativeAgentEngine.calendarWatchWork)
     }
 
     public func calendarCalendars(input: [String: JSONValue]) async throws -> JSONValue {
@@ -217,7 +219,6 @@ public struct MacIntegrationDeliveryActions: ChatMacIntegrationToolBridge {
 
 }
 
-/// MacControl's words tell a matter pinned to the Mac; its OS receipt proves the banner.
 public struct MacNotificationPosting: NotificationPosting {
     private let turn: Turn?
 

@@ -5,7 +5,6 @@ import PersistenceCore
 // Blueprint: | `NativeAgentA2AWire+REST.swift` | `AgentContactA2AEndpoint.handleREST` |
 
 extension AgentContactA2AEndpoint {
-    // REST JSON responses carry [String: Any] until the transport encodes them.
     public enum RESTResponse: @unchecked Sendable {
         case json(Int, [String: Any], onSent: (@Sendable () async -> Void)? = nil, onFailed: (@Sendable () -> Void)? = nil)
         case stream(AsyncStream<AgentContactEvent>, metadata: JSONValue,

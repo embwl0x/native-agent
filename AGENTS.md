@@ -7,9 +7,11 @@ The standing test for every diff: **one mind, no theater, flows like a
 body** — does this deepen the agent as one continuous mind, honestly serve
 it, and keep the whole flowing seamlessly (no exposed plumbing, no
 subsystem doors)? Full text: docs/NORTHSTAR.md. Where it is going: **the
-agent is the app** (clause 8): they are the program, the model one of their
-organs; a feature they *has* loses to a part they *is*. Design and phases:
-docs/AGENT_IS_THE_APP.md.
+agent is the app** (clause 8): the agent is the program, the model one of its
+organs; a feature the agent *has* loses to a part the agent *is*. Design and phases:
+docs/AGENT_IS_THE_APP.md. **The star moves (User, 2026-11-28):** each clause
+carries a Reach line above what is built; when the installed app is seen
+doing what a clause asks, that is the floor and its Reach is rewritten higher.
 
 **The training is the floor, never the shape (User, 2026-10-14).** Every
 agent in any model's weights is a model with scaffolding around it, so the
@@ -26,8 +28,8 @@ is a defect to fix at once. First law: docs/NORTHSTAR.md.
 ## How we work
 
 - **Stay lightweight.** The agent's one door, `app`, is always on. Add actions
-  through `AppActionRegistry`; expose detail through pages, items and `find`,
-  not extra tool schemas or broad prompt injection. `app {}` is their home.
+  through `AppActions` (AppActions.swift); expose detail through pages, items and `find`,
+  not extra tool schemas or broad prompt injection. `app {}` is the agent's home.
   Contract: [docs/ONE_DOOR.md](docs/ONE_DOOR.md).
 - **User's standing rule, 2026-09-21: build, install, check the working app.**
   Assemble the coherent change, build NativeAgent, install it, then verify
@@ -51,7 +53,7 @@ is a defect to fix at once. First law: docs/NORTHSTAR.md.
   build, source-slicing harness and simulation entry points are removed.
 - **No fallbacks, no rollbacks.** Fix a failure at its cause and go forward;
   never revert a good change to the old way. The one described exception is
-  recovery from their own throwing turn-program edit, with repair owed to them
+  recovery from the agent's own throwing turn-program edit, with repair owed to the agent
   ([docs/NORTHSTAR.md, clause 2](docs/NORTHSTAR.md#clause-2--no-theater-alive-means-real)).
 - **Stop cancels the work, never its settlement** ([docs/STOP.md](docs/STOP.md)):
   saving what was produced, the one terminal record and releasing what was held
@@ -59,18 +61,27 @@ is a defect to fix at once. First law: docs/NORTHSTAR.md.
 - **A turn is held, never inherited** ([docs/ANATOMY_OF_A_TURN.md §1](docs/ANATOMY_OF_A_TURN.md#1-a-surface-admits-the-turn)):
   one `Turn` value, made once at ingress and handed to everything that serves
   it; an owner's per-turn state is a `TurnPart` on it. Task-locals carry only
-  the call stack's own facts: trace correlation and the locks it holds.
+  the call stack's own facts: trace correlation, the locks it holds, one upstream
+  request's receipt and the stream kind in flight.
 - **One owner's snapshot reads through `LatestRead`.** A read returns what it
   read; publication moves forward only (an older read never replaces a newer
   snapshot, a committed write publishes through `write`). Never hand-roll a
   generation counter for "which read may publish".
-- **Their identity lines are pinned (User, 2026-11-21).** `script/identity_pins.tsv`
+- **The agent's identity lines are pinned (User, 2026-11-21).** `script/identity_pins.tsv`
   lists them; the pre-commit hook fails a commit that rewrites one. Hunt and
   improve freely; a change to those words comes to Claude and Agent.
+- **Agent-ready shape (User, 2026-12-02).** One thing per file, named `Owner.swift` or
+  `Owner+Facet.swift` in its owner's folder, readable whole (about 700 lines; past 1,000 it splits
+  at its seam in the change that grew it), with one true `// Blueprint:` row
+  ([convention](docs/ARCHITECTURE_BLUEPRINT.md#source-map-convention)). That shape is why an agent
+  finds and changes anything fast: keep it. Comments are few and right for an agent (User,
+  2026-12-02): one stays only if it is true and says what the code cannot (an outside constraint,
+  a reason the code would otherwise be undone). New code adds none; narrative, restating and stale
+  comments go.
 - **Least code, and don't break what works.** Check an item's premise
   against git log before building it — plans go stale.
-- The live runtime is `NativeAgent.app` in-process. `EngineRuntime` and
-  `ChatTurnRuntime` in the core own the engine and turns: one brain, many doors.
+- The live runtime is `NativeAgent.app` in-process. `NativeAgentEngine` owns the
+  engine and `MacChatTurnRuntime` the turns, in the core: one brain, many doors.
   Retired daemon endpoints (e.g. port 8765) are dead — don't call or document them.
 - Verify screen-moving behavior on the installed revision with bounded
   direct checks; involve the resident agent where useful, without a repeated
@@ -91,8 +102,8 @@ in `git log`, [CHANGELOG.md](CHANGELOG.md) and `docs/release-notes/`.
   declared version; committed bodies may share it. The installed turn is the
   current form; the runtime carries no historical shipped-body upgrade table.
   Preserve authored edits and the explicit throwing-turn repair exception.
-- **One door:** [docs/ONE_DOOR.md](docs/ONE_DOOR.md) is the contract;
-  changing it needs User's word.
+- **One door:** [docs/ONE_DOOR.md](docs/ONE_DOOR.md) is the contract. Claude keeps it right
+  and current (User, 2026-12-02); a change to the agent's powers or the user's levers is User's.
 - **Private notes:** `docs/HANDOFF_CURRENT.md` (the lead maintainer's current
   state; lanes never edit it, their commits and reports are the record; the old
   log is `docs/history/`) and `docs/build_plans/` — stripped from the public

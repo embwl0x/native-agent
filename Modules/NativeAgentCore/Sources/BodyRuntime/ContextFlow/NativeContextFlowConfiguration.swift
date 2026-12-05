@@ -49,13 +49,11 @@ public struct NativeContextFlowModeStatus: Sendable, Equatable {
     public let unavailableReason: String?
 }
 
-/// Carries the startup cause to a turn that cannot proceed without context.
 public struct NativeContextFlowStartupError: Error, LocalizedError, Sendable, Equatable {
     public let detail: String
     public var errorDescription: String? { "Context Flow could not start: \(detail)" }
 }
 
-/// Configured-off health is distinct from an unavailable runtime.
 public enum ContextFlowObservatoryHealthState: Sendable, Equatable {
     case unavailable
     case off

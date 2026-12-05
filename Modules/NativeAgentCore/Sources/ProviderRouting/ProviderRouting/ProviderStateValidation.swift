@@ -5,8 +5,6 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `ProviderStateValidation.swift` | `ProviderStateValidation` enum; `dataIfPresent`, `credential` |
 
-/// Checked inputs for provider credential mutations. Listing and routing retain their own read contracts; unrelated registry rows are never a mutation
-/// gate.
 public enum ProviderStateValidation {
     public static func dataIfPresent(at path: URL) throws -> Data? {
         var info = stat()
@@ -48,7 +46,6 @@ public enum ProviderStateValidation {
     }
 
     public static func credential(_ object: [String: Any]) throws {
-        // Preserve the serialization owner's error for invalid JSON.
         if !JSONSerialization.isValidJSONObject(object) {
             _ = try JSONSerialization.data(withJSONObject: object)
         }

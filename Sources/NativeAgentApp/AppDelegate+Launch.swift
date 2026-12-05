@@ -24,12 +24,7 @@ extension AppDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard !Self.launchDidStart else { return }
         Self.launchDidStart = true
-        if let app = NSWorkspace.shared.frontmostApplication, !PersonOnlyWindows.isOwnProcess(app.processIdentifier) {
-            previousWorkApp = app
-        }
-        NSWorkspace.shared.notificationCenter.addObserver(self,
-            selector: #selector(continuationAppActivated(_:)),
-            name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        _ = MacBodyNerve.lastWorkApp
         // A notification delegate is required to deliver the Desk reminder's identity to the app.
         UNUserNotificationCenter.current().delegate = self
         NativeAgentEngine.installActionLabelsAtLaunch()
@@ -38,12 +33,6 @@ extension AppDelegate {
             defer { Self.launchTask = nil }
             await finishLaunching()
         }
-    }
-
-    @MainActor @objc func continuationAppActivated(_ notification: Notification) {
-        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              !PersonOnlyWindows.isOwnProcess(app.processIdentifier) else { return }
-        previousWorkApp = app
     }
 
     @MainActor
@@ -64,11 +53,7 @@ extension AppDelegate {
             scheduleTerminate: { graceSeconds in
                 DispatchQueue.main.asyncAfter(deadline: .now() + graceSeconds) {
                     ModuleLog.app("[restart_app] settlement wait ended — terminating for relaunch")
-                    // Leave the main-queue block before holding quit; its nested run loop cannot drain MainActor work while that block remains
-                    // stacked.
-                    RunLoop.main.perform(inModes: [.common]) {
-                        MainActor.assumeIsolated { AppDelegate.terminateForRestart() }
-                    }
+                    AppDelegate.terminateFromRunLoop()
                 }
             },
             spawnRelauncher: { _ = try AppRelaunch.spawnDetached(argv: $0) }
@@ -94,7 +79,7 @@ extension AppDelegate {
         )
         NativeAgentEngine.startContextFlowAtLaunch(dataRoot: PersistenceCore.defaultDataRoot())
 
-        // The window process owns the Dock icon and menus; her body runs without one.
+        // The window process owns the Dock icon and menus; the agent's body runs without one.
         NSApp.setActivationPolicy(.accessory)
 
         // Speech consent belongs to a voice action; launch only reconciles an existing grant.
@@ -200,27 +185,13 @@ extension AppDelegate {
         }
     }
 
-    nonisolated private static let restartQuit = Atomic(false)
     @MainActor static var quitWaitingForTurns = false
 
-    /// Restart has already bounded its origin's settlement; its quit still raises every in-flight turn's Stop, skips only the turn wait and
-    /// releases any held quit so the relauncher can reopen.
-    @MainActor
-    static func terminateForRestart() {
-        restartQuit.store(true, ordering: .releasing)
-        NotificationCenter.default.post(NativeAgentEngine.QuitRestartWake())
-        if quitWaitingForTurns { return }
-        NSApp.terminate(nil)
-        // Clear restart intent after a modal veto so an ordinary Quit still waits for turns.
-        restartQuit.store(false, ordering: .releasing)
-    }
-
-    /// Quit, a restart's included, raises each captured turn's Stop; ordinary quit holds for their settlement, then the retained sleep joins
-    /// every tracked turn before its final snapshot. The async hold and termination drain share one joinable settlement, with no clock.
     /// A quit asked again while one is held joins it: the pending termination is answered once, when that one settlement ends.
     @MainActor
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if Self.quitWaitingForTurns { return .terminateLater }
+        ChatCancelFlag.interruptForRestart()
         closeQuitIngress()
         guard ApplicationLifetime.shared.appModel != nil else {
             Self.quitWaitingForTurns = true
@@ -232,28 +203,11 @@ extension AppDelegate {
         }
         let producerDrain = NativeAgentEngine.beginQuitProducerSettlement(appLaunch: Self.launchTask,
             appObservers: [approvalNotificationTask].compactMap { $0 })
-        let runs = NativeAgentEngine.live.turns.inFlightRunIDs()
         let settlement = NativeAgentEngine.beginQuitSleep(after: producerDrain,
             retireBrowser: { BrowserWindowController.shared.stopIPCServer() })
-        let waitsForTurns = !runs.isEmpty
         Self.quitWaitingForTurns = true
-        if waitsForTurns {
-            ModuleLog.app("[quit] stopping %d in-flight turn(s) and holding quit for settlement", runs.count)
-        }
         Task.detached {
             await Self.closeFaceProcess()
-            if waitsForTurns {
-                for turn in NativeAgentEngine.live.turns.inFlightTurns() where runs.contains(turn.runId) {
-                    do {
-                        try await NativeAgentEngine.live.turns.runtime.stop(sessionId: turn.sessionId, runId: turn.runId)
-                    } catch {
-                        ModuleLog.app("[quit] Stop for run %@ in session %@ could not be saved: %@",
-                            turn.runId, turn.sessionId, error.localizedDescription)
-                    }
-                }
-                await NativeAgentEngine.waitForInFlightTurnsBeforeQuit(runs,
-                    isRestarting: { Self.restartQuit.load(ordering: .acquiring) })
-            }
             let slept = await NativeAgentEngine.sleepMind(after: settlement)
             ModuleLog.app("[quit] the agent's sleep: %@", slept)
             await NativeAgentEngine.retireResidentWork(after: settlement, shutdownSenses: { await SensesAssembly.shutdown() })
@@ -268,7 +222,6 @@ extension AppDelegate {
         return .terminateLater
     }
 
-    // Drain native subsystems before process exit.
     @MainActor
     private func closeQuitIngress() {
         Self.launchTask?.cancel()

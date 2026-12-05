@@ -9,7 +9,6 @@ import NativeAgentShared
 
 extension MacFourVerbs {
     public static let selectionVerbs = MacActVerb.allCases.map(\.rawValue) + ["press"]
-    /// Read one executing vocabulary so schema, offers and refusal help cannot drift.
     public static let actionVerbs = Array(Set(selectionVerbs + PhysicalVerb.allCases.map(\.rawValue))).sorted()
 
     static func offeredVerbs(_ verbs: [String]) -> [String] {
@@ -27,7 +26,6 @@ extension MacFourVerbs {
         }
     }
 
-    /// Exact references retain drift checks and ordinary admission; selection receipts preserve the chosen identity.
     public func actSelection(verb: String, handle: String, frameID: String,
                              text: String? = nil, mode: MacTypeMode = .replace, direction: String? = nil, scrollAmount: Int? = nil,
                              app: String? = nil, after: JSONValue? = nil, cleanup: JSONValue? = nil,
@@ -40,7 +38,6 @@ extension MacFourVerbs {
         }
         defer { if ownsSerial { Task { await MacActSerial.shared.release() } } }
         await MacActSerial.shared.ownInputs(context.driver)
-        // An exact act moves the screen on too: a stopped batch in this chat is over.
         if ownsSerial, let root = flowRoot, let session = flowSession { Flow.dropped(root, scope: Self.actFlowScope(session)) }
         let verb = verb == "press" ? "click" : verb
         guard Self.selectionVerbs.contains(verb) else {
@@ -55,8 +52,14 @@ extension MacFourVerbs {
         }
         var body: [String: JSONValue] = ["verb": .string(verb), "handle": .string(handle), "frame_id": .string(frameID)]
         if let app {
-            guard let frame = await MacLookFrameStore.shared.frame(frameId: frameID, context: context),
-                  [frame.appName, frame.bundleId].compactMap({ $0 }).contains(where: { $0.caseInsensitiveCompare(app) == .orderedSame }) else {
+            guard let frame = await MacLookFrameStore.shared.frame(frameId: frameID, context: context) else {
+                let stale = MacLookFrameStore.ResolveFailure.staleFrame
+                return .init(ok: false, text: stale.guidance + " Nothing was sent.", detail: ["error": .string(stale.rawValue)])
+            }
+            let named = [frame.appName, frame.bundleId].compactMap({ $0 }).contains { $0.caseInsensitiveCompare(app) == .orderedSame }
+            let installed = named ? nil : (try? MacApplications.installedApplicationURL(named: app))?.standardizedFileURL
+            guard named || (installed != nil
+                && installed == frame.pid.flatMap({ NSRunningApplication(processIdentifier: $0) })?.bundleURL?.standardizedFileURL) else {
                 return .init(ok: false, text: "That handle does not identify the requested app. Nothing was sent; read its screen again.",
                     detail: ["error": .string("selection_app_mismatch")])
             }
@@ -78,26 +81,40 @@ extension MacFourVerbs {
             let effect = Self.effectWords(output: output)
             let mismatch = effect.status == "acted_mismatch"
             let verified = result.ok && output["verified"] == .bool(true)
-            // Preserve the owner’s redacted distinction between accepted input and an observed effect.
-            detail["selection_result"] = result.toJSON(readContent: context.readContent)
+            var receipt = Self.object(result.toJSON(readContent: context.readContent))
             if !result.ok { detail["error"] = .string(result.error ?? "selection_refused") }
-            // Anchor the reply to the owner’s post-effect app and frame so a redundant look cannot replace its evidence.
-            var screen = "raw view · accessibility · Selected control's closed-loop action receipt."
+            let screen: String?
             if let acted = postRead.walked?.read.app,
                case .seen(let after) = await sight(part: nil, app: acted.bundleIdentifier ?? acted.name, observed: postRead, turn: turn, context: context) {
                 screen = after.render
-                if case .object(var receipt)? = detail["selection_result"] {
-                    receipt["output"] = .object(output.filter { !["frame_id", "frame_ttl_seconds", "glance", "how_to_read"].contains($0.key) })
-                    detail["selection_result"] = .object(receipt)
+                receipt["output"] = .object(output.filter { !["frame_id", "frame_ttl_seconds", "glance", "how_to_read"].contains($0.key) })
+            } else if let glance = output["glance"]?.nonblankString {
+                var view = "raw view · accessibility · " + glance
+                if let id = output["frame_id"]?.nonblankString {
+                    if await MacLookFrameStore.shared.latestFrameId(context: context) == id {
+                        view += " · frame_id: " + id
+                    } else {
+                        let guidance = "The glance's frame is no longer current. Use mac.look for current handles."
+                        var fields = output
+                        fields["frame_id"] = .null
+                        fields["frame_ttl_seconds"] = nil
+                        fields["how_to_read"] = .string(guidance)
+                        receipt["output"] = .object(fields)
+                        view += " · " + guidance
+                    }
                 }
+                screen = view
+            } else {
+                screen = output["how_to_read"]?.nonblankString.map { "raw view · accessibility · " + $0 }
             }
+            detail["selection_result"] = .object(receipt)
             return .init(ok: result.ok && !mismatch,
                 text: (result.ok
                     ? (mismatch ? "The selected effect did not match. "
                         : verified ? "Verified: " : "The selected input was delivered. ") + effect.sentence
                     : "The selected action is unverified: " + (Self.string(output["status_note"]) ?? Self.string(output["detail"])
                         ?? Self.string(output["guidance"]) ?? result.error ?? effect.sentence))
-                    + "\n" + screen,
+                    + (screen.map { "\n" + $0 } ?? ""),
                 detail: detail)
         } catch {
             return Self.unknownActionReply(error, operation: "the selected action",

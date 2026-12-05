@@ -51,7 +51,7 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
             from < to ? (from..<to).contains(hour) : hour >= from || hour < to
         }
         public func words(person: String, day: Date) -> String {
-            guard isValid else { return "The person's rhythm claim is invalid; its time is unavailable." }
+            guard isValid else { return "The user's rhythm claim is invalid; its time is unavailable." }
             switch kind {
             case .quiet: return "\(person) is usually quiet from \(PersonRhythm.time(from * 60, on: day)) to \(PersonRhythm.time(to * 60, on: day))."
             case .startsBy: return "\(person) is usually up by \(PersonRhythm.time(to, on: day))."
@@ -64,7 +64,7 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
         public var claim: Claim
         public init(at: Date, claim: Claim) { self.at = at; self.claim = claim }
         public func words(person: String) -> String {
-            guard claim.isValid else { return "The person's pending rhythm claim is invalid; its time is unavailable." }
+            guard claim.isValid else { return "The user's pending rhythm claim is invalid; its time is unavailable." }
             let calendar = Calendar.current
             let minute = calendar.component(.hour, from: at) * 60 + calendar.component(.minute, from: at)
             if claim.kind == .quiet {
@@ -81,7 +81,6 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
     }
     public private(set) var bins = Array(repeating: Bin(), count: 24)
     public private(set) var claims: [Claim] = []
-    /// Starts are first activity after the longest quiet run, one per local day.
     public private(set) var starts: [Date] = []
     var days: [Day] = []
     var carried = Array(repeating: Bin(), count: 24)
@@ -265,9 +264,9 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
             if let lower = standing(hits, n) { claims.append(Claim(kind: .activeIn, from: h, to: (h + 1) % 24, confidence: lower)) }
         }
     }
-    /// The part of one gap that fell in the person's usual quiet: the hours in which they were absent on most observed days. One observed day is set
+    /// The part of one gap that fell in the user's usual quiet: the hours in which they were absent on most observed days. One observed day is set
     /// aside, since this gap may already be in the bins and cannot be evidence of its own habit, and two more count as present, so thin evidence
-    /// never makes an hour quiet. A day or more is an absence whatever the rhythm: bins keep observing while the person is gone.
+    /// never makes an hour quiet. A day or more is an absence whatever the rhythm: bins keep observing while the user is gone.
     public func usualQuiet(from: Date, to: Date) -> TimeInterval {
         guard to > from, to.timeIntervalSince(from) < 86_400, bins.count == 24, let zone = TimeZone(identifier: timeZone) else { return 0 }
         var calendar = Calendar.current

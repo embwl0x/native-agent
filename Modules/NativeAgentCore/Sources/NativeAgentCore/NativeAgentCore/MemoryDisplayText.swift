@@ -6,7 +6,6 @@ import NativeAgentShared
 // Blueprint: | `MemoryDisplayText.swift` | `MemoryDisplayText`: prompt rendering and coverage keys |
 
 public enum MemoryDisplayText {
-    /// Author labels travel beside the fact, through every prompt projection.
     public static func attributed(_ text: String, sources: [String]) -> String {
         let names = sources.map { source in
             String(source.components(separatedBy: .controlCharacters).joined(separator: " ")

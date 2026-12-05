@@ -5,18 +5,14 @@ import PersistenceCore
 import CryptoKit
 // Blueprint: | `StudioConsult.swift` | Immutable consults and checked errors |
 
-// MARK: - Errors
 
 public enum StudioError: Error, LocalizedError, Sendable, Equatable {
-    /// Missing artifact refs require an explicit description-only declaration.
     case consultMissingDescriptionOnlyFlag
-    /// Neither refs nor description leaves nothing to judge.
     case consultHasNothingToJudge
     case consultQuestionMissing
     case unknownConsult(String)
     case malformedConsult(String)
     case invalidIdentifier(String)
-    /// A description-only consult cannot become an encounter.
     case descriptionOnlyConsultCannotBecomeEncounter(String)
     case journalOriginConsultRequiresRef
     case journalWorkTitleMissing
@@ -32,7 +28,6 @@ public enum StudioError: Error, LocalizedError, Sendable, Equatable {
     case amendmentPassageNotFound(String)
     /// Repeated passages are ambiguous; a longer quotation must identify the correction.
     case amendmentPassageNotUnique(String)
-    /// An abstained entry without a response has no passage to correct.
     case amendmentEntryHasNoResponse(String)
     /// Overlapping corrections would nest strike-throughs and misrepresent both amendments.
     case amendmentPassageOverlaps(passage: String, existingAmendmentID: String, existingPassage: String)
@@ -107,13 +102,10 @@ public enum StudioError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
-// MARK: - Consult envelope
 
-/// Keep the filed envelope immutable so reads cannot alter the evidence or imply a verdict.
 public struct StudioConsult: Sendable, Equatable {
     public var id: String
     public var filedAt: String
-    /// Empty artifact refs mean description-only.
     public var artifactRefs: [String]
     public var description: String?
     public var portionAvailable: String?
@@ -122,7 +114,6 @@ public struct StudioConsult: Sendable, Equatable {
     public var stage: String?
     public var constraints: String?
     public var priorDiscussion: String?
-    /// Declare description-only intake explicitly; later readers cannot infer an encounter.
     public var descriptionOnly: Bool
 
     public init(

@@ -24,7 +24,6 @@ public extension ChatAttachmentTypeResolver {
         public init(message: String) { self.message = message }
     }
 
-    /// Shared admission keeps composer attachments under the same type and size rules.
     static func attachmentKind(
         _ url: URL, resolveType: (String) -> (type: String, mime: String)?
     ) -> Result<(type: String, mime: String), AttachmentRefusal> {
@@ -39,7 +38,6 @@ public extension ChatAttachmentTypeResolver {
         return .success(attachmentInfo)
     }
 
-    /// Keep bounded file reads off the main actor.
     @concurrent static func readAttachment(
         _ url: URL, kind: (type: String, mime: String)
     ) async -> Result<NativeAgentShared.MultimodalAttachment, AttachmentRefusal> {

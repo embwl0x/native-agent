@@ -5,55 +5,11 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-
-// Blueprint: | `QuietChatSessionCommands.swift` | `QuietChatSessionCommands`; Effect-free fences and canonical session receipts |
-
-@MainActor
-public protocol QuietChatTranscriptPort: MacChatSessionStore {
-    associatedtype Message: MacChatRetryMessage, ChatTurnFailureMessage, Sendable
-    func structureVersion(for sessionId: String) -> UInt64
-    func setMessages(_ messages: [Message], for sessionId: String)
-    func loadMessages(sessionId: String, cached: Bool) async throws -> [Message]
-    func listArchived() async throws -> [NativeAgentShared.ChatSession]
-}
-
-@MainActor
-public protocol QuietChatSessionCommandPort: MacChatTurnPresentationPort {
-    associatedtype Transcript: QuietChatTranscriptPort
-    var chatCommandTranscripts: Transcript { get }
-    var chatSessionTransactions: MacChatSessionTransactions { get }
-    var dataRootOverride: URL? { get }
-    var chatModel: String { get }
-    var chatProvider: String { get }
-    var statusForAgent: String { get }
-    var otherRunningChatSessionIDs: [String] { get }
-    var quietPinnedChatSessionIDs: [String] { get }
-    func selectChatSession(_ row: NativeAgentShared.ChatSession) async
-    func renameChatSession(id: String, title: String) async
-    func pinChatSessionForDetachedWindow(_ sessionId: String) async -> Bool
-    func unpinQuietChatSession(_ sessionId: String) async -> Bool?
-    func clearQuietChatMessages(sessionId: String) async -> (succeeded: Bool, agentMessage: String)
-    func archiveQuietChat(sessionId: String) async -> (succeeded: Bool, agentMessage: String)
-    func exportQuietChat(session: NativeAgentShared.ChatSession?, sessionId: String, messages: [Transcript.Message]) async throws -> ChatExportResult
-    func publishChatSnapshot()
-    func isQuietSyntheticNotice(_ message: Transcript.Message) -> Bool
-    func regenerateAssistantMessage(_ message: Transcript.Message, parent: Turn) async
-}
-
-/// Window ownership captured by the presentation that receives the command.
-public struct QuietChatSessionScope: Sendable {
-    public var selectedSessionID: String
-    public var detachedSessionIDs: Set<String>
-    public init(selectedSessionID: String, detachedSessionIDs: Set<String>) {
-        self.selectedSessionID = selectedSessionID
-        self.detachedSessionIDs = detachedSessionIDs
-    }
-}
+// Blueprint: | `QuietChatSessionCommands.swift` | Resolve and execute mounted chat-session commands |
 
 /// Session intake shares the canonical turn runtime without selecting conversations; a caller cannot interrupt or wait on itself.
 public enum QuietChatSessionCommands {
 
-    /// Agent sends keep their provenance and never move the owner conversation anchor.
     public static let agentOrigin = ChatMessageOrigin(surface: "chat", agent: "self", authored: .agent)
 
     @MainActor
@@ -140,7 +96,6 @@ public enum QuietChatSessionCommands {
         }
     }
 
-    /// Preview and execution use the same effect-free owner/session fences.
     @MainActor
     public static func fence<Host: QuietChatSessionCommandPort>(
         verb: String, input: [String: JSONValue], reachesUser: Bool, appModel: Host, turn: Turn,
@@ -157,12 +112,12 @@ public enum QuietChatSessionCommands {
         if !reachesUser, ["stop", "archive", "regenerate", "clear"].contains(verb) {
             guard let scope else {
                 return .failure(Refusal(json: failure("window_scope_unavailable",
-                    "The person's visible conversations have not been read. Nothing was interrupted.", session)))
+                    "The user's visible conversations have not been read. Nothing was interrupted.", session)))
             }
             if userIsIn(session.id, scope: scope) {
             return .failure(Refusal(json: failure(
                 "owner_is_in_it",
-                "The person is in \(session.title) (on screen or in its own window), and they did not start this turn. "
+                "The user is in \(session.title) (on screen or in its own window), and they did not start this turn. "
                 + "Ask them first, or leave it to them.",
                 session
             )))
@@ -194,6 +149,9 @@ public enum QuietChatSessionCommands {
         let offset = min(rows.count, max(0, input["offset"]?.scalarText.flatMap { Int($0) } ?? 0))
         let page = rows.dropFirst(offset).prefix(20)
         let next = offset + page.count
+        let root = appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot()
+        let day = await Task.detached { (try? AgentScreen.todayReading(dataRoot: root).conversations) ?? [] }.value
+        let today = Dictionary(day.map { ($0.activity.session, $0.activity) }, uniquingKeysWith: { first, _ in first })
         return .object([
             "status": .string("ok"),
             "conversations": .array(page.map { row in .object([
@@ -205,12 +163,14 @@ public enum QuietChatSessionCommands {
                 "last_message_at": row.lastMessageAt.map(JSONValue.string) ?? .null,
                 "pinned": .bool(pinned.contains(row.id)), "running": .bool(isRunning(row.id, appModel)),
                 "archived": .bool(row.archived == true),
+                "today": today[row.id].map { JSONValue.string(AgentScreen.todayDetail($0, agents: nil)) } ?? .null,
             ]) }),
             "offset": .int(Int64(offset)), "total": .int(Int64(rows.count)),
             "next_offset": next < rows.count ? .int(Int64(next)) : .null,
             "note": .string("""
                 Message count is the indexed transcript count. Message times are conversational message stamps; null means \
-                not recorded. created_at is session creation and last_active is index activity, not message time.
+                not recorded. created_at is session creation and last_active is index activity, not message time. today, when \
+                present, is where the conversation moved today and its lines each way today.
                 """),
         ])
     }
@@ -228,7 +188,7 @@ public enum QuietChatSessionCommands {
         }
         appModel.publishChatSnapshot()
         let session = ChatSessionRef(row: row)
-        return ok(session, changed: true, "Started \(session.title), not shown: the person's screen stays where it is.")
+        return ok(session, changed: true, "Started \(session.title), not shown: the user's screen stays where it is.")
     }
 
     @MainActor
@@ -241,7 +201,7 @@ public enum QuietChatSessionCommands {
         calling: String, reachesUser: Bool, appModel: Host, scope: QuietChatSessionScope?
     ) -> JSONValue {
         guard let scope else {
-            return AppToolExecutor.failure("window_scope_unavailable", "The person's visible conversations have not been read. Nothing was stopped.")
+            return AppToolExecutor.failure("window_scope_unavailable", "The user's visible conversations have not been read. Nothing was stopped.")
         }
         let others = appModel.otherRunningChatSessionIDs.filter {
             $0 != calling && $0 != scope.selectedSessionID && (reachesUser || !scope.detachedSessionIDs.contains($0))
@@ -280,10 +240,10 @@ public enum QuietChatSessionCommands {
         ) else {
             return failure("not_retryable", "The last reply in \(session.title) is not one Try again can re-run.", session)
         }
-        // Agent regeneration cannot answer the owner's real-action replay confirmation.
+        // Agent regeneration cannot answer the user's real-action replay confirmation.
         if let gate = ChatTurnFailure.retryNeedsConfirmation(for: last, in: messages) {
             return failure("needs_confirmation", gate.line() + " "
-                + "Ask the person before starting it over, or send a message that continues from where it stopped.",
+                + "Ask the user before starting it over, or send a message that continues from where it stopped.",
                 session)
         }
         if snapshot.inputHadAttachments {
@@ -346,7 +306,7 @@ public enum QuietChatSessionCommands {
             "session_id": .string(session.id),
             "title": .string(session.title),
             "detail": .string(detail),
-            "note": .string("Done in process through the same action the person's control takes; no click was synthesized."),
+            "note": .string("Done in process through the same action the user's control takes; no click was synthesized."),
         ])
     }
 

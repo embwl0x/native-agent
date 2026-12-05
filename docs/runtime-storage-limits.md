@@ -1,90 +1,48 @@
-# Runtime diagnostic storage limits
+# Runtime storage limits
 
-`PersistenceCore/PersistenceCore/FeedPolicy.swift` defines shared feed limits;
-`PersistenceCore/PersistenceCore/JSONLRetention.swift` selects rows once under the append lock,
-applying the line policy before the byte policy and publishing the result once.
+This answers how long diagnostic evidence stays readable, when the runtime
+reclaims its storage, and which evidence the Inbox keeps in view.
 
-| Feed | Row rotation | Byte rotation |
-|---|---|---|
-| `activity/events.jsonl` | 5,000 → 4,000, preserving rare event kinds | No hard byte cap in this policy |
-| `telegram/receipts.jsonl` | 5,000 → 4,000 | No hard byte cap in this policy |
+## Experience details
 
-Activity and Telegram receipt row checks run on the first append and then every 128 appends,
-so their row triggers can overshoot by 127.
+`ExperienceStore` keeps ordinary turn traces and standalone receipts as details
+in the [experience record](EXPERIENCE.md#storage), which owns detail retention,
+row size and compaction.
 
-Turn traces and standalone receipts are details in `experiences/experiences.sqlite`;
-the record forgets details older than `ExperienceStore.detailHorizon` (14 days) and
-refuses a detail row over 8 MiB. `TurnTraceEvent.swift` summarizes ordinary
-turn-trace payloads at 12 KiB; `llm.call` receipts use the detail owner's 8 MiB
-row ceiling. `tool.dispatch` preserves an inline result up to the shared 8,000-byte
-result limit, or its durable reference; whole-row summaries reserve 12 KiB plus
-six times that limit for JSON escaping, so neither string nor row bounding clips it.
-`ProviderToolResultRecoveryStore` retains a redacted head up to 4 MiB under `tool_results/`,
-with any cut named in body and reference; store-time pruning deletes files at the same 14-day horizon.
-A `context.snapshot` retains its complete first-class `feelingFrame`
-alongside that ordinary summary, also within the shared 8 MiB row ceiling.
-The paragraph is redacted before recording and is exempt from per-string,
-preview and 120-byte cue clipping. The retained field is identical on trace
-readback; an oversized detail write fails explicitly. Its measurement contract
-is in [Subconscious](SUBCONSCIOUS.md#what-reaches-the-model).
+`TurnTraceEvent` summarizes ordinary payloads at 12 KiB. Model-call receipts use
+the detail row ceiling. Tool dispatch keeps the inline result within the shared
+8,000-byte limit or carries its retained reference. A context snapshot keeps
+its complete redacted `feelingFrame` within the detail ceiling. See
+[Subconscious](SUBCONSCIOUS.md#what-reaches-the-model) for what that field measures.
 
-`MacNerves/Browser/BrowserCaptureCache.swift` owns temporary page text, links and
-screenshots. Captures share 128 MiB, 256 groups and seven days, enforced on
-writes. One artifact is limited to 16 MiB and one group to 32 MiB. Matching
-artifacts are evicted together. Unknown files and symlinks are excluded;
-downloads, generated images and user documents are outside this cache.
+`ProviderToolResultRecoveryStore` keeps a redacted result head up to 4 MiB
+under `tool_results/` and names a cut in its reference and body. Its store-time
+cleanup uses the experience detail horizon, checks once per day per root after
+success, and retries a failed cleanup on the next store.
 
-`BodyRuntime/AppToolRuntime/AppToolExecutor+PagePresentation.swift` bounds offscreen page pictures in
-`diagnostics/page_shots/` to seven days, 64 PNGs and 64 MiB on each write.
-The current delivery is protected; inline continuations own their pixel bytes.
-These are replaceable diagnostics, separate from authored images.
+## Rotating feeds and captures
 
-The Shared `FaceLinkLog` keeps the body–face link record
-`diagnostics/FaceLink.log` to the recent past: the write that takes it past 32 MiB
-copies it to `diagnostics/FaceLink.previous.log`, replacing the earlier copy, and
-truncates the record, whose first line says it turned over. At most two records
-are kept.
+| Owner | Evidence and retention |
+|---|---|
+| `JSONLPathOwnedCapPolicy`, enforced by `appendPathOwnedJSONL` | `activity/events.jsonl` and `telegram/receipts.jsonl` trim at a 5,000-row trigger toward 4,000 rows. The activity feed reserves samples of rare kinds. First-append and 128-append stride checks permit up to 127 rows of overshoot between checks. Both feeds use soft 4 MiB bookkeeping triggers and have no hard byte ceiling. |
+| `BrowserCaptureCache` | Browser captures share 128 MiB, 256 groups and seven days, enforced on writes. An artifact is limited to 16 MiB and a group to 32 MiB. Eviction groups only recognized regular capture files and skips unknown names and symlinks. |
+| `AppToolExecutor` | Page PNGs in `diagnostics/page_shots/` trim after a save, at seven days, 64 files and 64 MiB. The current PNG is protected even if it exceeds the byte target. A trim failure returns the saved path before delivery. A delivered inline PNG owns its bytes independently of later file rotation. |
+| `FaceLinkLog` | The body and Face keep `diagnostics/FaceLink.log`, with turnover at 32 MiB. The writer attempts to preserve one previous copy, truncates the current file and records turnover, including a failed copy's cause. |
 
-The daily `DataRootDiskHygieneCheck` reports oversized state; it does not
-automatically delete it or enforce a global quota. Chat recovery backups have
-their own five-per-session policy; see [Data bounds](data-bounds.md).
+`DataRootDiskHygieneCheck` reports oversized state and offers cleanup through
+the user's Inbox. `MaintenanceBackgroundWork` owns the cleanup offer and execution.
 
 ## Recovery and cutoff artifacts
 
-`diagnostics/cutoffs/<turn-or-UUID>[-UUID].txt` belongs to
-`ProviderOutputDiagnostics.writeDiagnostic`: redacted reason and output, with
-the character count. The writer returns and logs its path. It keeps the newest
-100 text files on write and reports retention failures.
-Every Codex call retains its complete produced text here at exit and pipe EOF,
-including after a buffered or streaming caller stops waiting. The
-`codex.reply.produced` detail in `experiences/experiences.sqlite` carries the file path, bounded preview and any
-process or recording cause.
-
-This path is not selected for local backup, production export or a raw phone
-snapshot; PrivacyMap inventories its parent folder. It is a diagnostic review
-candidate, not a proven orphan merely because no dedicated in-app content reader
-exists. `user_prefs.json` retains live readers and is not an orphan store.
-
-Source paths above are under `Modules/NativeAgentCore/Sources/`.
+`ProviderOutputDiagnostics` saves redacted cutoff output and reason under
+`diagnostics/cutoffs/` and keeps the newest 100 text files on write. The Codex
+adapter's `codex.reply.produced` receipt can carry the saved path or the retention
+failure even if the caller stopped waiting. The [Stop law](STOP.md) governs
+settlement.
 
 ## Notification inbox
 
-The inbox is a reading of the experiences addressed to them (`SenseCore/Experiences/ForPerson.swift`), held in memory: open
-matters plus those settled in the last 30 days, newest 500. Nothing is evicted from the record; the reading only
-forgets settled matters past its bound. There is no inbox file, archive shelf or delivery ledger. An unreadable
-record fails the read with its cause; the Mac keeps its previous published cards with the read error, and a phone
-snapshot receives the checked read result.
-
-Actions belong to the filing producer: an explicit empty list stays empty;
-readers do not invent executable controls. The phone always offers local Read
-navigation to the card's own detail, including approval payload previews and
-Doctor repair instructions. Opening detail changes read status only when the
-producer declares `read`. Signed phone dispatch requires an explicit supported
-action and returns `invalid_action`
-for missing or unsupported operations. A completed quiet inbox write stays in
-`done` even if readback fails or its card leaves the live feed: verification is
-`unknown`, with the actual read error when present. Only an observed conflicting
-status produces `did_not_stick`.
-
-The execution link is `related_execution_id`; it is the only key read. Backlog
-scanning consumes that same checked card's links and declared actions. Presentation prose never supplies approval controls.
+`ForPerson` starts its reading with open user matters and up to 500 recent
+matters from the last 30 days. It trims its oldest settled readings toward 500
+while retaining their source in the experience record. Approval decisions and
+phone readback follow the [approval contract](approval-schema.md).

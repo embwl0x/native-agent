@@ -5,8 +5,8 @@ import Foundation
 import NativeAgentShared
 import PersistenceCore
 import os
+// Blueprint: | `EventDeadlinePhysiology.swift` | Observe ordered file, store and deadline signals for the body and root |
 
-// Blueprint: | `EventDeadlinePhysiology.swift` | `EventDeadlinePhysiology`. |
 
 protocol BodySignal: NotificationCenter.AsyncMessage where Subject == NSObject {}
 
@@ -29,7 +29,6 @@ extension NotificationCenter {
     }
 }
 
-/// Events invalidate only; runners reread canonical stores.
 public enum EventDeadlinePhysiology {
     /// Suppress self-write echoes only while every path matches the loop's completed generation.
     /// Without a loop ID deliver all events; system clock notifications always bypass suppression.
@@ -74,7 +73,6 @@ public enum EventDeadlinePhysiology {
         return pair.stream
     }
 
-    /// The source owner selects the files and traversal directories its directory read depends on, without reading their bodies.
     public typealias DirectoryFiles = @Sendable (URL) throws -> [URL]
     /// A file shared with unrelated state can supply the exact value the page reads; nil uses filesystem identity.
     public typealias FileReading = @Sendable (URL) throws -> JSONValue?
@@ -88,10 +86,12 @@ public enum EventDeadlinePhysiology {
         debounceDelay: Duration = .milliseconds(250),
         directoryFiles: @escaping DirectoryFiles = { try FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil) },
         label: String = "",
+        notificationReceived: @escaping @Sendable (Notification.Name) -> Void = { _ in },
+        notificationsArmed: @escaping @Sendable () -> Void = {},
         refresh: @escaping @MainActor @Sendable () async -> Void
     ) async {
         let observation = await readEvents(paths: paths, stores: stores, notifications: notifications,
-            directoryFiles: directoryFiles)
+            directoryFiles: directoryFiles, notificationReceived: notificationReceived, notificationsArmed: notificationsArmed)
         let causes = Mutex(Set<String>())
         let debouncer = StoreReloadDebouncer(delay: debounceDelay) {
             causes.withLock {
@@ -118,7 +118,6 @@ public enum EventDeadlinePhysiology {
         await observation.cancel()
     }
 
-    /// Exact source invalidations without scheduling a reread; the source owner holds and coalesces its work.
     public struct ReadEvents: Sendable {
         public let stream: AsyncStream<String>
         public let cancel: @Sendable () async -> Void
@@ -127,7 +126,9 @@ public enum EventDeadlinePhysiology {
     @concurrent public static func readEvents(
         paths: [URL], stores: Set<StoreChange.Store> = [], notifications: [Notification.Name] = [],
         directoryFiles: @escaping DirectoryFiles = { try FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil) },
-        fileReading: @escaping FileReading = { _ in nil }
+        fileReading: @escaping FileReading = { _ in nil },
+        notificationReceived: @escaping @Sendable (Notification.Name) -> Void = { _ in },
+        notificationsArmed: @escaping @Sendable () -> Void = {}
     ) async -> ReadEvents {
         let normalized = Set(paths.map(\.standardizedFileURL))
         let pair = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -140,7 +141,13 @@ public enum EventDeadlinePhysiology {
                 else if normalized.contains(change.path.standardizedFileURL) { await files.receive() }
             }
         }
-        let tokens = notifications.map { name in ObservationNotifications(center: .default, names: [name]) { pair.continuation.yield(name.rawValue) } }
+        let tokens = notifications.map { name in
+            ObservationNotifications(center: .default, names: [name]) {
+                notificationReceived(name)
+                pair.continuation.yield(name.rawValue)
+            }
+        }
+        notificationsArmed()
         pair.continuation.onTermination = { _ in
             bus.cancel()
             tokens.forEach { $0.cancel() }
@@ -159,16 +166,17 @@ public enum EventDeadlinePhysiology {
     /// An unreadable identity cannot suppress its owner's read, which reports the source failure.
     private actor ReadFiles {
         private struct File: Equatable {
-            let type: FileAttributeType
-            let device: UInt64
-            let inode: UInt64
-            let size: UInt64
-            let modified: Date
+            let mode: mode_t
+            let device: dev_t
+            let inode: ino_t
+            let size: off_t
+            let modifiedSeconds: Int
+            let modifiedNanoseconds: Int
         }
         private enum Identity: Equatable {
             case missing
             case file(File)
-            case directory(device: UInt64, inode: UInt64)
+            case directory(device: dev_t, inode: ino_t)
             case value(JSONValue)
         }
         private let paths: Set<URL>
@@ -202,8 +210,9 @@ public enum EventDeadlinePhysiology {
         func receive(initial: Bool = false) {
             guard !stopped else { return }
             var selected: Set<URL> = []
+            var parents: [String: (resolved: String, isDirectory: Bool, linksLeft: Int)] = [:]
             do {
-                try Self.subscriptions(paths, into: &selected)
+                try Self.subscriptions(paths, parents: &parents, into: &selected)
                 if !selected.isSubset(of: watched) { arm(selected.union(watched)) }
                 var current: [URL: Identity] = [:]
                 for path in paths {
@@ -225,7 +234,10 @@ public enum EventDeadlinePhysiology {
                         }
                     }
                 }
-                try Self.subscriptions(Set(current.keys), into: &selected)
+                let extra = Set(current.keys).subtracting(paths)
+                if !extra.isEmpty {
+                    try Self.subscriptions(extra, parents: &parents, into: &selected)
+                }
                 if selected != watched { arm(selected) }
                 defer { previous = current }
                 if !initial, current != previous { changed.yield("file") }
@@ -249,38 +261,74 @@ public enum EventDeadlinePhysiology {
             previous?.cancel()
         }
 
-        private static func subscriptions(_ paths: Set<URL>, into selected: inout Set<URL>) throws {
+        private static func appendPath(_ base: String, component: String) -> String {
+            base == "/" ? "/" + component : base + "/" + component
+        }
+
+        private static func parentPath(_ path: String) -> String {
+            let parent = (path as NSString).deletingLastPathComponent
+            return parent.isEmpty ? "/" : parent
+        }
+
+        private static func subscriptions(
+            _ paths: Set<URL>,
+            parents: inout [String: (resolved: String, isDirectory: Bool, linksLeft: Int)],
+            into selected: inout Set<URL>
+        ) throws {
             for path in paths {
-                var remaining = ArraySlice(path.standardizedFileURL.pathComponents.dropFirst())
-                var resolved = URL(fileURLWithPath: "/", isDirectory: true)
-                // The kernel's symlink traversal limit also bounds expanding cycles such as link -> link/child.
-                var linksLeft = Int(MAXSYMLINKS)
-                while let component = remaining.first {
-                    remaining = remaining.dropFirst()
-                    if component == "." { continue }
-                    if component == ".." { resolved = resolved.deletingLastPathComponent(); continue }
-                    let next = resolved.appendingPathComponent(component)
-                    let attributes: [FileAttributeKey: Any]
-                    do { attributes = try FileManager.default.attributesOfItem(atPath: next.path) }
-                    catch let error as CocoaError where error.isFileAbsent { resolved = next; continue }
-                    catch { selected.insert(resolved); throw error }
-                    guard let type = attributes[.type] as? FileAttributeType else {
-                        selected.insert(resolved)
-                        throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: next.path])
-                    }
-                    if type == .typeSymbolicLink {
-                        selected.insert(resolved)
-                        guard linksLeft > 0 else { throw POSIXError(.ELOOP) }
-                        linksLeft -= 1
-                        let target = try FileManager.default.destinationOfSymbolicLink(atPath: next.path)
-                        if target.hasPrefix("/") { resolved = URL(fileURLWithPath: "/", isDirectory: true) }
-                        remaining = ArraySlice(target.split(separator: "/").map(String.init) + Array(remaining))
-                    } else {
-                        resolved = next
-                    }
+                let standardized = path.standardizedFileURL.path
+                let parent = parentPath(standardized)
+                let start: (resolved: String, isDirectory: Bool, linksLeft: Int)
+                if let known = parents[parent] {
+                    start = known
+                } else {
+                    // The kernel's symlink traversal limit also bounds expanding cycles such as link -> link/child.
+                    var linksLeft = Int(MAXSYMLINKS)
+                    let parentComponents = parent.split(separator: "/").map(String.init)
+                    let resolved = try walk(ArraySlice(parentComponents), from: "/", isDirectory: true, linksLeft: &linksLeft, into: &selected)
+                    start = (resolved.path, resolved.isDirectory, linksLeft)
+                    parents[parent] = start
                 }
-                selected.insert(resolved.standardizedFileURL)
+                var linksLeft = start.linksLeft
+                let leaf = standardized == "/" ? "" : (standardized as NSString).lastPathComponent
+                let resolved = leaf.isEmpty
+                    ? (path: start.resolved, isDirectory: start.isDirectory)
+                    : try walk([leaf], from: start.resolved, isDirectory: start.isDirectory, linksLeft: &linksLeft, into: &selected)
+                selected.insert(URL(fileURLWithPath: resolved.path, isDirectory: resolved.isDirectory).standardizedFileURL)
             }
+        }
+
+        /// Resolve `components` from `start`, following links; every link's parent is watched, so a change to the link reaches its owner.
+        private static func walk(_ components: ArraySlice<String>, from start: String, isDirectory startDirectory: Bool, linksLeft: inout Int,
+                                 into selected: inout Set<URL>) throws -> (path: String, isDirectory: Bool) {
+            var remaining = components
+            var resolved = start
+            var isDirectory = startDirectory
+            while let component = remaining.first {
+                remaining = remaining.dropFirst()
+                if component == "." || component.isEmpty || component == "/" { continue }
+                if component == ".." { resolved = parentPath(resolved); isDirectory = true; continue }
+                let next = appendPath(resolved, component: component)
+                var info = stat()
+                if unsafe lstat(next, &info) != 0 {
+                    let code = errno
+                    if code == ENOENT { resolved = next; isDirectory = false; continue }
+                    selected.insert(URL(fileURLWithPath: resolved, isDirectory: isDirectory))
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+                }
+                if info.st_mode & mode_t(S_IFMT) == mode_t(S_IFLNK) {
+                    selected.insert(URL(fileURLWithPath: resolved, isDirectory: isDirectory))
+                    guard linksLeft > 0 else { throw POSIXError(.ELOOP) }
+                    linksLeft -= 1
+                    let target = try FileManager.default.destinationOfSymbolicLink(atPath: next)
+                    if target.hasPrefix("/") { resolved = "/"; isDirectory = true }
+                    remaining = ArraySlice(target.split(separator: "/").map(String.init) + Array(remaining))
+                } else {
+                    resolved = next
+                    isDirectory = info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR)
+                }
+            }
+            return (resolved, isDirectory)
         }
 
         private func failed() {
@@ -298,24 +346,24 @@ public enum EventDeadlinePhysiology {
             watcher = nil
         }
 
-        private static func file(_ url: URL) throws -> File {
-            let attributes = try FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)
-            guard let type = attributes[.type] as? FileAttributeType,
-                  let device = attributes[.systemNumber] as? NSNumber,
-                  let inode = attributes[.systemFileNumber] as? NSNumber,
-                  let size = attributes[.size] as? NSNumber,
-                  let modified = attributes[.modificationDate] as? Date else {
-                throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: url.path])
-            }
-            return File(type: type, device: device.uint64Value, inode: inode.uint64Value, size: size.uint64Value, modified: modified)
-        }
-
         private static func identity(_ url: URL) throws -> Identity {
-            let entry: File
-            do { entry = try file(url) }
-            catch let error as CocoaError where error.isFileAbsent { return .missing }
-            guard entry.type == .typeDirectory else { return .file(entry) }
-            return .directory(device: entry.device, inode: entry.inode)
+            var info = stat()
+            if stat(url.path, &info) != 0 {
+                let code = errno
+                if code == ENOENT { return .missing }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+            }
+            if info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) {
+                return .directory(device: info.st_dev, inode: info.st_ino)
+            }
+            return .file(File(
+                mode: info.st_mode & mode_t(S_IFMT),
+                device: info.st_dev,
+                inode: info.st_ino,
+                size: info.st_size,
+                modifiedSeconds: info.st_mtimespec.tv_sec,
+                modifiedNanoseconds: info.st_mtimespec.tv_nsec
+            ))
         }
     }
 }

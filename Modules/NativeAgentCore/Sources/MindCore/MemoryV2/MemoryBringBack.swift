@@ -13,13 +13,11 @@ public enum MemoryBringBack {
     public static let source = "memories.bring_back"
     /// A brought-back memory names its original id here; a duplicate fold keeps it in that memory's `duplicate_occurrences`.
     public static let originKey = "brought_back_from"
-    /// The name an archive goes by when its profile names no agent.
     public static let defaultName = "Agent"
     static let correctionLinkKeys = ["corrected_by", "superseded_by"]
     static let carriedKeys = ["kind", "tags", "importance", "confidence", "pinned", "privacy", "permittedSurfaces",
                               "correction_subject", MemoryStorage.explicitValidityKey] + correctionLinkKeys
 
-    /// One old memory, ready for the write: what it says, whether it was archived, the telling its provenance names and the principals it recorded.
     public struct Memory: Sendable {
         public let id: String
         public let content: String
@@ -31,7 +29,6 @@ public enum MemoryBringBack {
     }
 
     public struct Prepared: Sendable {
-        /// The archive's file or folder name, and the past self it holds ("<name> of <Mon d>").
         public let archive: String
         public let label: String
         public let active: Int
@@ -40,12 +37,10 @@ public enum MemoryBringBack {
         public let alreadyHere: Int
         /// Active rows the old store kept out of recall (corrected, contradicted, graduated): they land archived, never live again.
         public let outOfRecall: Int
-        /// The active and archived memories not already here.
         public let memories: [Memory]
         /// Each archive principal a memory here still names: today's identity of the same agent, and for a teller's name, the archive
         /// contact's name its told roots take.
         public let renames: [String: (to: String, teller: String?)]
-        /// Memories here that name one of them.
         public let toRename: Int
 
         public var words: String {
@@ -59,9 +54,7 @@ public enum MemoryBringBack {
         public let words: String
     }
 
-    // MARK: - Prepare: every lookup, nothing written
 
-    /// Reads the archive and the current store's brought-back ids. An archive that cannot be read throws `archive_unreadable`.
     @concurrent public static func prepare(from: URL, into dataRoot: URL) async throws -> Prepared {
         let copy = FileManager.default.temporaryDirectory.appendingPathComponent("bring-back-" + UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: copy) }
@@ -116,9 +109,7 @@ public enum MemoryBringBack {
                         renames: renames, toRename: here.held.count(where: { !$0.isDisjoint(with: renames.keys) }))
     }
 
-    // MARK: - Contacts: an archive principal as today's identity of the same agent
 
-    /// One contact as an `agents/peers.json` holds it: who it is, the names it answers to, where it is reached.
     private struct Contact {
         let id: String
         let name: String
@@ -126,7 +117,6 @@ public enum MemoryBringBack {
         let handles: [String]
     }
 
-    /// The contacts an `agents/peers.json` holds; a missing or unreadable file holds none, and an entry with no id or name is skipped.
     private static func contacts(_ file: URL) -> [Contact] {
         guard let data = try? Data(contentsOf: file), let entries = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else {
             return []
@@ -138,7 +128,7 @@ public enum MemoryBringBack {
     }
 
     /// Today's identity of an archive principal, and the archive contact's name. `peer:<id>` is that archive contact; any other agent principal
-    /// (a teller: `relays` reads first, so never the person) is the one archive contact whose name or a handle is the teller or one of its words.
+    /// (a teller: `relays` reads first, so never the user) is the one archive contact whose name or a handle is the teller or one of its words.
     /// Its today's contact has the same endpoint, else the same name. Nil when either is not exactly one: an agent unknown today stays as recorded.
     private static func translated(_ principal: String, archive: [Contact], today: [Contact]) -> (principal: String, name: String)? {
         guard !MemoryDataProvenance.material.contains(principal) else { return nil }
@@ -188,7 +178,6 @@ public enum MemoryBringBack {
             let file = beside.appendingPathComponent(name)
             if files.fileExists(atPath: file.path) { try files.copyItem(at: file, to: memory.appendingPathComponent(copyName)) }
         }
-        // The archive's contacts, beside its memory folder: who its principals were.
         let peers = beside.deletingLastPathComponent().appendingPathComponent("agents/peers.json")
         if files.fileExists(atPath: peers.path) {
             let agents = copy.appendingPathComponent("agents", isDirectory: true)
@@ -198,7 +187,6 @@ public enum MemoryBringBack {
         return memory.appendingPathComponent("memory.sqlite")
     }
 
-    /// `memory/memory.sqlite` under a folder (or the folder's own `memory.sqlite`), the shallowest one.
     static func storeFile(in folder: URL) -> URL? {
         for candidate in ["memory/memory.sqlite", "memory.sqlite"] {
             let file = folder.appendingPathComponent(candidate)
@@ -209,7 +197,6 @@ public enum MemoryBringBack {
         return found.min { $0.pathComponents.count < $1.pathComponents.count }
     }
 
-    /// One old row, as its own columns hold it. Metadata that is not a JSON object reads as nil.
     struct Old {
         let id: String
         let content: String
@@ -247,8 +234,6 @@ public enum MemoryBringBack {
         }
     }
 
-    /// The original ids the current store already holds on any row, whatever its status (corrected, graduated, archived or forgotten), its own
-    /// or folded into another memory's occurrences, and each row's root principals; read through this reader's own read-only connection.
     static func broughtBack(store: URL) throws -> (ids: Set<String>, held: [Set<String>]) {
         guard FileManager.default.fileExists(atPath: store.path) else { return ([], []) }
         var configuration = Configuration()
@@ -269,7 +254,6 @@ public enum MemoryBringBack {
         return (ids, held)
     }
 
-    /// "<name> of <Mon d>": the archive's agent and the day of its last memory. A validated name may contain commas.
     static func label(name: String?, last: Date?) -> String {
         let name = name.flatMap(MemoryRoot.validName) ?? defaultName
         guard let last else { return name }
@@ -280,7 +264,6 @@ public enum MemoryBringBack {
         return MemoryRoot.validName("\(name) of \(day.string(from: last))") ?? name
     }
 
-    /// The write keeps correction links and subjects beside kind, tags, importance, confidence, pin, dates and the original id.
     static func metadata(_ old: Old) -> JSONValue {
         var fields: [String: JSONValue] = [:]
         for key in carriedKeys { if let value = old.metadata?[key] { fields[key] = value } }
@@ -292,7 +275,6 @@ public enum MemoryBringBack {
         return .object(fields)
     }
 
-    // MARK: - Roots: the recorded provenance, as the root fold read it
 
     /// Told by someone, or known some way by a name it recorded: that how, by that name, from when it was first known. Stated with no name:
     /// remembered, by the archive's past self, from when it was written. Nothing recorded: kept from when it was written. A row already rooted
@@ -303,7 +285,7 @@ public enum MemoryBringBack {
         guard let fields = old.metadata else { return (MemoryRoot.Telling(how: .kept, since: written), [MemoryDataProvenance.unreadableRoots]) }
         func named(_ how: MemoryRoot.How, _ by: String?, _ at: Date?) -> MemoryRoot.Telling {
             if how == .kept { return .init(how: .kept, since: written) }
-            // The person's words, relayed by someone ("<person> via <relay>"), are the person's telling.
+            // The user's words, relayed by someone ("<person> via <relay>"), are the user's telling.
             let by = by.map { relays($0, person: person) ? person ?? $0 : (how == .told ? teller($0) : nil) ?? $0 }
             if let by = by.flatMap(MemoryRoot.validName) { return .init(how: how, by: by, since: at ?? written) }
             return .init(how: .remembered, by: label, since: written)
@@ -325,7 +307,6 @@ public enum MemoryBringBack {
         return (named(how, text("provenance_by"), past(at)), through)
     }
 
-    /// The teller is the person, or names the person as whose words it carried ("<person> via <relay>", "<relay> relaying <person>").
     static func relays(_ teller: String, person: String?) -> Bool {
         guard let person = person?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !person.isEmpty else { return false }
         let teller = teller.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -340,7 +321,7 @@ public enum MemoryBringBack {
     static func past(_ date: Date?) -> Date? { date.flatMap { $0 <= Date() ? $0 : nil } }
 
     /// Every principal a row recorded, read as the fold read them: damaged evidence is an unresolved boundary, never a clean attestation, and a
-    /// teller who is not the person, in a told row naming no peer, is the boundary itself.
+    /// teller who is not the user, in a told row naming no peer, is the boundary itself.
     static func principals(_ fields: [String: JSONValue], person: String?) -> [String] {
         var through: [String] = []
         for key in ["peer_sources", "peer_data_sources", "untrusted_sources"] {
@@ -371,7 +352,6 @@ public enum MemoryBringBack {
         return Array(Set(through)).sorted()
     }
 
-    // MARK: - Run: the agent's own write, one memory at a time
 
     /// Each memory through `store`, with its archive status in that same write. One memory's refusal never stops the rest.
     /// The write embeds each memory (or owes its vector to the store's fill) and pokes the graph hook; an owner whose store carries no graph

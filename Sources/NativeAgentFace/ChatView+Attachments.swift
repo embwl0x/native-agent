@@ -112,7 +112,6 @@ extension ChatView {
         )
     }
 
-    /// Share bounded intake across picker, paste and drop.
     func attachLocalFile(_ url: URL, sessionId: String) {
         ChatAttachmentTypeResolver.attachLocalFile(
             url,

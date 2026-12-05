@@ -10,7 +10,34 @@ extension DreamCycleRunner {
     private static let convCharBudget: Int = 160_000
     private static let convCountLimit: Int = 600
 
-    // MARK: cross-session message gather
+
+    static func mayHaveRecentMessages(since mark: Date, dataRoot: URL) -> Bool {
+        let fm = FileManager.default
+        let messagesDir = dataRoot.appendingPathComponent("chat", isDirectory: true)
+            .appendingPathComponent("messages", isDirectory: true)
+        let names: [String]
+        do { names = try fm.contentsOfDirectory(atPath: messagesDir.path) }
+        catch CocoaError.fileReadNoSuchFile { return false }
+        catch { return true }
+        let conversations: SessionConversation
+        do { conversations = try SessionConversation(dataRoot: dataRoot, includingArchived: true) }
+        catch { return true }
+        for name in names where name.hasSuffix(".jsonl") {
+            let url = messagesDir.appendingPathComponent(name)
+            let mtime: Date
+            do {
+                let attrs = try fm.attributesOfItem(atPath: url.path)
+                mtime = (attrs[.modificationDate] as? Date) ?? .distantPast
+            } catch {
+                return true
+            }
+            if mtime.addingTimeInterval(3600) <= mark { continue }
+            let sid = (name as NSString).deletingPathExtension
+            guard conversations.kind(sid)?.isOwnWork != true, !conversations.isHelper(sid) else { continue }
+            return true
+        }
+        return false
+    }
 
     /// Gather eligible conversation across sessions, oldest whole exchange first, until the budget is full. The returned mark is the last
     /// exchange read, so what did not fit is the next dream's first material; tool/system rows are not identity input.
@@ -58,10 +85,8 @@ extension DreamCycleRunner {
                 var messageId: String?
                 if case .string(let r)? = obj["role"] { role = r.lowercased() }
                 if case .string(let c)? = obj["content"] { content = c }
-                // Use the row's canonical ID to join felt origins and claim lineage.
                 if case .string(let mid)? = obj["id"] { messageId = mid }
                 if content.isEmpty { continue }
-                // Only agent and user speech shape identity; exclude tool/system rows.
                 if !Self.identityRoles.contains(role.lowercased()) { continue }
                 let metadata: [String: JSONValue]
                 switch obj["metadata"] {
@@ -122,7 +147,6 @@ extension DreamCycleRunner {
             if pickedEntries.isEmpty {
                 for entry in exchange.rows.sorted(by: { $0.index > $1.index }) {
                     var length = rowLength(entry.row)
-                    // A single message larger than a whole dream is read from its end.
                     if pickedEntries.isEmpty, length > Self.convCharBudget {
                         clippedIndex = entry.index
                         length = Self.convCharBudget
@@ -145,7 +169,6 @@ extension DreamCycleRunner {
         if let last = newest, stoppedAt == last, let first = firstAt, first < last {
             newest = last.addingTimeInterval(-0.001)
         }
-        // Restore chronology so the dream reads a day rather than a ranking.
         pickedEntries.sort { $0.index < $1.index }
         // Rows remain citable without a run; only known runs establish exchange grouping.
         var sources: [DreamSourceRef] = []

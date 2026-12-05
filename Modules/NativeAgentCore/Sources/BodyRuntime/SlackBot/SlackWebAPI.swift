@@ -4,7 +4,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `SlackWebAPI.swift` | Canonical text sends; strict response envelopes and delivery evidence |
 
-/// Slack Web API HTTP mechanics, replies and uploads. Callers own token grants, setup validation, reconciliation sessions and connection-proof policy.
 public enum SlackWebAPI {
     private static let replySession: URLSession = {
         let configuration = URLSessionConfiguration.default
@@ -188,7 +187,6 @@ public enum SlackWebAPI {
             )
         }
 
-        // The bytes go only while the destination and token are still authorized.
         try authorizeUpload()
         _ = try resolvedToken(override: tokenOverride, dataRoot: dataRoot)
         var uploadReq = URLRequest(url: uploadURL)
@@ -350,12 +348,12 @@ public enum SlackWebAPI {
             let fix: String? = switch error {
             case "not_authed", "invalid_auth", "token_revoked", "account_inactive":
                 """
-                The owner can sign in to Slack by requesting a setup card in chat or opening Connectors in Advanced view.
+                The user can sign in to Slack by requesting a setup card in chat or opening Connectors in Advanced view.
                 """
             case "missing_scope":
                 """
-                The owner must add \((response["needed"] as? String) ?? "the required scope") in the Slack app settings, \
-                then sign in to Slack by requesting a setup card in chat or opening Connectors in Advanced view.
+                Someone with permission to edit the Slack app settings must add \((response["needed"] as? String) ?? "the required scope"). \
+                The user can then sign in to Slack by requesting a setup card in chat or opening Connectors in Advanced view.
                 """
             case "not_in_channel": "The bot isn't in that channel; invite it there with /invite first."
             case "ratelimited": "Slack is rate limiting; wait a minute before trying again."

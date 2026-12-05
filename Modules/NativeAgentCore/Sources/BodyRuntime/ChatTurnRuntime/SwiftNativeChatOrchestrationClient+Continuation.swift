@@ -1,0 +1,310 @@
+import Foundation
+import MindCore
+import NativeAgentCore
+import PersistenceCore
+import DeskCore
+import SenseCore
+import ProviderRouting
+import NativeAgentShared
+// Blueprint: | `SwiftNativeChatOrchestrationClient+Continuation.swift` | Recover saved replies and reconstruct checked continuation input |
+
+extension SwiftNativeChatOrchestrationClient {
+    public static func retainRequestedResult(dataRoot: URL, sessionId: String, runId: String, deliveryId: String) async throws {
+        guard NativeAgentChatSessionID.normalizedPathComponent(sessionId) == sessionId else { throw CocoaError(.fileReadInvalidFileName) }
+        let path = dataRoot.appendingPathComponent("chat/messages/\(sessionId).jsonl")
+        try await SwiftNativePersistenceCore.withFileLock(path) {
+            let read = try await SwiftNativePersistenceCore.readJSONLReporting(path)
+            guard read.report.malformedLineCount == 0, !read.report.trailingPartialLine,
+                  read.rows.allSatisfy({ if case .object = $0 { return true }; return false }) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            var rows = read.rows
+            guard let index = rows.lastIndex(where: { row in
+                guard case .object(let fields) = row, fields["role"] == .string("assistant"),
+                      case .object(let metadata)? = fields["metadata"] else { return false }
+                return fields["runId"] == .string(runId) || metadata["answerFor"] == .string(deliveryId)
+            }), case .object(var fields) = rows[index], case .object(var metadata)? = fields["metadata"],
+                case .string(let savedRun)? = fields["runId"] else { throw CocoaError(.fileReadCorruptFile) }
+            guard metadata["resultDelivery"] == nil else { return }
+            metadata["resultDelivery"] = .object(["eventId": .string(deliveryId), "state": .string("pending"),
+                "sessionId": .string(sessionId), "runId": .string(savedRun)])
+            fields["metadata"] = .object(metadata)
+            rows[index] = .object(fields)
+            try ContactThread.replace(rows, to: path)
+        }
+    }
+
+    /// Settle delivery before retiring its checkpoint so relaunch can confirm through the route's ledger without resending.
+    /// Only `completed` or `sent_unconfirmed` settle it; `accepted_by_transport` is transport evidence alone.
+    /// Log failed settlement writes without holding the checkpoint.
+    @concurrent public static func settleReplyCheckpoint(dataRoot: URL, sessionId: String, runId: String, verdict: String) async throws {
+        for checkpoint in try replyCheckpoints(dataRoot: dataRoot, sessionId: sessionId, runId: runId).matching
+            where checkpoint.deliveryPending {
+            if let key = checkpoint.owedDelivery(status: "completed")?.key {
+                let settle: ExperienceStore.Change? = switch verdict {
+                case "completed": .obligation(key: key, phase: .accepted)
+                case "sent_unconfirmed", "let_go": .letGo(key: key, reason: .abandoned)
+                default: nil
+                }
+                if let settle {
+                    let answer = Experience.answer(run: runId)
+                    await ExperienceStore.record(dataRoot, answer) { try await $0.append([settle], to: answer) }.value
+                }
+            }
+            try checkpoint.remove(dataRoot: dataRoot)
+        }
+    }
+
+    /// A damaged file may be this run's: its answer stays owed.
+    public static func hasReplyCheckpoint(dataRoot: URL, sessionId: String, runId: String) throws -> Bool {
+        let found = try replyCheckpoints(dataRoot: dataRoot, sessionId: sessionId, runId: runId)
+        return !found.matching.isEmpty || !found.damaged.isEmpty
+    }
+
+    /// Unreadable checkpoints stay owed but schedule no recovery until their contents can be read.
+    public static func hasResumableReplyCheckpoint(dataRoot: URL, sessionId: String, runId: String) throws -> Bool {
+        try !replyCheckpoints(dataRoot: dataRoot, sessionId: sessionId, runId: runId).matching.isEmpty
+    }
+
+    public static func removeReplyCheckpoint(dataRoot: URL, sessionId: String, runId: String) throws {
+        for checkpoint in try replyCheckpoints(dataRoot: dataRoot, sessionId: sessionId, runId: runId).matching {
+            try checkpoint.remove(dataRoot: dataRoot)
+        }
+    }
+
+    /// Read checkpoints independently; retain and name unreadable files because they may belong to this run.
+    static func replyCheckpoints(dataRoot: URL, sessionId: String, runId: String) throws
+        -> (matching: [TurnCheckpoint], damaged: [String]) {
+        var found: (matching: [TurnCheckpoint], damaged: [String]) = ([], [])
+        for turnId in try TurnCheckpoint.turnIds(dataRoot: dataRoot, sessionId: sessionId) {
+            do {
+                if let checkpoint = try TurnCheckpoint.read(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId),
+                   checkpoint.stoppedReason == nil, checkpoint.runId == runId { found.matching.append(checkpoint) }
+            } catch {
+                found.damaged.append(turnId)
+                nativeLog("Turn checkpoint %@ is unreadable and may be run %@; its answer stays owed: %@",
+                          turnId, runId, error.localizedDescription)
+            }
+        }
+        return found
+    }
+
+    /// Silence has no transcript row: the agent's experience records the choice and its settled answer obligation.
+    public static func silentTurn(dataRoot: URL, sessionId: String?, runId: String, turnId: String? = nil) throws -> String? {
+        let store = ExperienceStore.at(dataRoot)
+        guard let answer = try store.recordedExperience(Experience.answer(run: runId)),
+              let silence = answer.evidence.first(where: { $0.source == "silence" }),
+              turnId == nil || silence.id == turnId else { return nil }
+        if let sessionId, !answer.evidence.contains(.init(source: "conversation", id: sessionId)) { return nil }
+        guard answer.kind == .answer, answer.outcome?.domain == "turn", answer.outcome?.status == "completed",
+              answer.face == nil, answer.addressedTo.isEmpty, answer.owes.isEmpty,
+              let heardID = answer.cause.first, let heard = try store.recordedExperience(heardID),
+              heard.owes["answer"]?.phase == .accepted, heard.owes["answer"]?.evidence == silence else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return silence.id
+    }
+
+    @concurrent public static func savedReply(dataRoot: URL, sessionId: String, runId: String?, turnId: String? = nil,
+                                  deliveryId: String? = nil, requestDigest: String? = nil) async throws -> ChatResponse? {
+        guard NativeAgentChatSessionID.normalizedPathComponent(sessionId) == sessionId else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        let path = dataRoot.appendingPathComponent("chat/messages/\(sessionId).jsonl")
+        let read = try await SwiftNativePersistenceCore.withFileLock(path) { try await SwiftNativePersistenceCore.readJSONLReporting(path) }
+        guard read.report.malformedLineCount == 0, !read.report.trailingPartialLine,
+              read.rows.allSatisfy({ if case .object = $0 { return true }; return false }) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let rows = read.rows
+        guard let runId = try runId ?? deliveryId.flatMap({
+            try CodexCompletionTranscriptEvidence.recoverRunId(from: rows, deliveryId: $0,
+                requestDigest: requestDigest, sessionId: sessionId)
+        }) else { return nil }
+        for row in rows.reversed() {
+            guard case .object(let fields) = row, fields["role"] == .string("assistant"),
+                  fields["runId"] == .string(runId), fields["sessionId"] == .string(sessionId),
+                  case .object(let metadata)? = fields["metadata"],
+                  case .string(let content)? = fields["content"] else { continue }
+            if turnId == nil, !runId.isEmpty, fields["id"] == .string(runId), metadata["answerFor"] == .string(runId) {
+                return ChatResponse(runId: runId, model: "explicit-assistant-reply", output: content, sessionId: sessionId,
+                    attachments: try CodexCompletionTranscriptEvidence.decodeAttachments(metadata["attachments"]), terminalState: .completed)
+            }
+            guard metadata["completionState"] != nil,
+                  let raw = metadata["outcomeObservation"], let outcome = ResponseOutcomeObservationV2(jsonValue: raw),
+                  outcome.sessionID == sessionId, fields["id"] == .string(outcome.messageID),
+                  metadata["turnTraceId"] == .string(outcome.turnID),
+                  turnId == nil || outcome.turnID == turnId,
+                  let model = outcome.providerModel, case .string(let status)? = metadata["terminalState"],
+                  let state = TurnEngineResult.TerminalState(rawValue: status) else { continue }
+            var response = ChatResponse(runId: runId, model: model, reasoningEffort: outcome.reasoningEffort,
+                output: content, sessionId: sessionId,
+                attachments: try CodexCompletionTranscriptEvidence.decodeAttachments(metadata["attachments"]), terminalState: state)
+            if case .int(let count)? = metadata["workingCommentaryChars"] { response.workingCommentaryCharacters = Int(count) }
+            if state != .completed {
+                response.runtimeStatus = state == .waiting ? "waiting on you" : state.rawValue
+                if case .string(let failure)? = metadata["error"] { response.statusDetail = failure }
+            }
+            let answerRef = Self.transcriptRef(sessionId, outcome.messageID)
+            let heardID = TurnEnvelope.fromPersistedMetadata(metadata["envelope"])?.answerExperienceID ?? outcome.turnID
+            var recordedTurn = Turn(dataRoot: dataRoot, id: outcome.turnID, run: runId, session: sessionId)
+            recordedTurn.envelope = TurnEnvelope.fromPersistedMetadata(metadata["envelope"])
+                ?? fields["source"]?.stringValue.map { TurnEnvelope(surface: ChatThreadKind.surface(transcriptSource: $0)) }
+            if let origin = metadata["origin"] {
+                recordedTurn.origin = try JSONDecoder().decode(ChatMessageOrigin.self, from: JSONEncoder().encode(origin))
+            }
+            let line = ContactThread.Line(fields)
+            let sources = line.steeredBy + (metadata["untrusted_sources"]?.arrayValue?.compactMap(\.stringValue) ?? ["unrecorded"])
+                + (line.contact ? [line.stamp.source ?? "another agent"] : [])
+            // Preserve the turn's original birth across recovery.
+            await Self.recordAnswer(runID: runId, heardID: heardID, evidence: answerRef, state: state,
+                dataRoot: dataRoot, words: content, attachments: response.attachments ?? [],
+                steeredBy: line.provenanceFailure == nil ? recordedTurn.steeringStamp(sources: sources) : ["unrecorded"],
+                conversation: (sessionId, outcome.turnID))
+            return response
+        }
+        if try silentTurn(dataRoot: dataRoot, sessionId: sessionId, runId: runId, turnId: turnId) != nil {
+            return ChatResponse(runId: runId, model: "", output: "", sessionId: sessionId, terminalState: .completed)
+        }
+        return nil
+    }
+
+    func settleTurnCheckpoint(_ terminal: TurnTraceEvent, sessionId: String, runId: String) async throws {
+        let silent = terminal.payload.objectValue?["silence"] == .string(terminal.turnId)
+        // This turn's own checkpoint, read alone: a damaged sibling never holds it.
+        var checkpoints = try [TurnCheckpoint.read(dataRoot: dataRoot, sessionId: sessionId, turnId: terminal.turnId)]
+            .compactMap { $0 }.filter { $0.runId == runId }
+        for index in checkpoints.indices {
+            if case .object(let payload) = terminal.payload,
+               payload["status"] == .string("completed") || payload["status"] == .string("waiting"),
+               checkpoints[index].hasRedeliveryOwner, !silent {
+                // Persist ownership before the terminal so a kill at either write remains resumable.
+                checkpoints[index].deliveryPending = true
+                try checkpoints[index].write(dataRoot: dataRoot)
+            } else { checkpoints[index].deliveryPending = false }
+        }
+        if case .object(let payload) = terminal.payload,
+           payload["status"] == .string("completed") || payload["status"] == .string("waiting"), !silent {
+            do { try await TurnContinuationRuntime.retainMirrorIntent(sessionId: sessionId, runId: runId, dataRoot: dataRoot) }
+            catch { nativeLog("Reply mirror remains owed: %@", error.localizedDescription) }
+        }
+        try await turnTraceBus.deliverDurably(terminal)
+        for checkpoint in checkpoints {
+            if !checkpoint.deliveryPending { try checkpoint.remove(dataRoot: dataRoot) }
+        }
+    }
+
+    public func resumeTurn(_ checkpoint: TurnCheckpoint, request: TurnRequest,
+                           progress: TurnEventSink? = nil, turn: Turn, work: ChatTurnWork) async throws -> ChatResponse {
+        guard try DataRootLife.isCurrent(checkpoint.lifeID, in: dataRoot) else { throw CancellationError() }
+        let history = try await history.messagesWithStats(forSessionId: checkpoint.sessionId, strictEvidence: true)
+        guard history.stats.malformedRowCount == 0, history.stats.invalidShapeRowCount == 0 else {
+            throw ChatOrchestrationError.underlying("Repair this turn's transcript before resuming it.")
+        }
+        let rows = history.messages.filter { SessionHistoryPromptRenderer.renderable($0)?.runId == checkpoint.runId }
+        if let response = try await Self.savedReply(dataRoot: dataRoot, sessionId: checkpoint.sessionId,
+                                                    runId: checkpoint.runId, turnId: checkpoint.turnId) {
+            let state = response.terminalState ?? .completed
+            let reason: TurnEngineResult.TerminalReason = state == .completed ? .replyCompleted
+                : state == .waiting ? .interactionRequired : state == .failed ? .executionFailed
+                : state == .stopped ? .cancelled : .incomplete
+            let terminal = TurnTraceEvent(turnId: checkpoint.turnId, kind: "turn.terminal",
+                sessionId: checkpoint.sessionId, surface: checkpoint.surface, payload: .object([
+                    "schema": .string("metacognition.observed.v1"), "status": .string(state.rawValue),
+                    "terminalReason": .string(reason.rawValue), "observedBy": .string("checkpoint_recovery"),
+                    "silence": response.isSilentCompletion ? .string(checkpoint.turnId) : .null]), turn: turn)
+            let settled: Result<Void, any Error> = await settle { [self] in
+                do {
+                    try await settleTurnCheckpoint(terminal, sessionId: checkpoint.sessionId, runId: checkpoint.runId)
+                    return .success(())
+                } catch { return .failure(error) }
+            }
+            try settled.get()
+            return response
+        }
+        var request = request
+        var restoredTurn = turn
+        restoredTurn.fileAccess = checkpoint.fileAccess
+        if let ceiling = checkpoint.fileAccessCeiling { restoredTurn.fileAccessCeiling = ceiling }
+        // Joined readings replay from the held log, outside history, which ends before this turn's first shown input.
+        let joinedRuns = Set((checkpoint.log ?? []).compactMap { $0.objectValue?["arrival"]?.objectValue?["run"]?.stringValue })
+        if let boundary = history.messages.first(where: { row in
+            guard row.role == "user", let run = row.extras?.objectValue?["runId"]?.stringValue else { return false }
+            return run == checkpoint.runId || joinedRuns.contains(run)
+        }) {
+            guard let id = boundary.extras?.objectValue?["id"]?.stringValue else {
+                throw ChatOrchestrationError.underlying("The resumed turn's history boundary has no row identity; repair its transcript.")
+            }
+            restoredTurn.rows.replacementUserMessageID = id
+        }
+        if let input = checkpoint.hiddenInput {
+            request.message = checkpoint.userMessage
+            request.suppressUserAppend = true
+            request.persona = input.persona
+            request.origin = .some(try input.origin.map {
+                try JSONDecoder().decode(ChatMessageOrigin.self, from: $0.serializedData(pretty: false))
+            })
+            request.attachments = input.attachments
+            request.codexCompletion = .some(try input.completion.map {
+                try JSONDecoder().decode(CodexCompletionTranscriptBinding.self, from: $0.serializedData(pretty: false))
+            })
+            request.queryUserMessage = .some(input.queryUserMessage)
+            request.threadKind = input.threadKind
+            request.ownedSessionID = input.ownedSessionID
+            request.verifiedSessionID = .some(input.verifiedSessionID)
+            restoredTurn.rows.hiddenInput = input
+            restoredTurn.rows.questionRunID = input.questionRunID
+        } else {
+            guard let user = rows.first(where: { $0.role == "user" }) else {
+                throw ChatOrchestrationError.underlying("The resumed turn's saved user message is missing; repair its transcript.")
+            }
+            guard case .object(let fields)? = user.extras, case .object(let metadata)? = fields["metadata"] else {
+                throw ChatOrchestrationError.underlying("The resumed turn's input metadata is missing; repair its transcript.")
+            }
+            if case .string(let persona)? = metadata["persona"] { request.persona = persona }
+            request.origin = try metadata["origin"].map {
+                try JSONDecoder().decode(ChatMessageOrigin.self, from: $0.serializedData(pretty: false))
+            }
+            request.attachments = try CodexCompletionTranscriptEvidence.savedAttachments(metadata["attachments"])
+        }
+        if case .some(.some(var origin)) = request.origin, let elevated = origin.elevatedPeerSources {
+            origin.peerSources = Array(Set((origin.peerSources ?? []) + elevated)).sorted()
+            origin.elevatedPeerSources = nil
+            request.origin = .some(origin)
+        }
+        let turn = restoredTurn
+        var record = checkpoint
+        let sources = rows.flatMap { row -> [String] in
+            guard case .object(let fields)? = row.extras, case .object(let metadata)? = fields["metadata"],
+                  case .array(let saved)? = metadata["untrusted_sources"] else { return [] }
+            return saved.compactMap { if case .string(let source) = $0 { return source }; return nil }
+        }
+        let admitted = PeerDataTaint.carried(turn: turn, surface: request.surface)
+        let taint = PeerDataTaint(dataRoot: turn.dataRoot, restoring: (record.peerSources ?? []) + (record.answeredPeers ?? [])
+            + sources + admitted.sources, elevated: admitted.elevated)
+        try await work.journal?.resume()
+        return try await holding(turn.with(\.peerSteering, taint)) { turn in
+        record.peerSources = taint.checkpointSources
+        record.answeredPeers = taint.elevatedSources
+        return try await TurnTraceContext.$turnId.withValue(record.turnId) {
+        try await holding(turn.with(\.resumingCheckpoint, record)) { turn in
+        try await holding(work.with(\.resumedRows, rows)) { work in
+            if let bot = turn.standingBot {
+                return try await holding(request.turn(dataRoot: turn.dataRoot, id: record.turnId, parent: turn).with(\.resumingCheckpoint, record)) { turn in
+                    try await chat(message: request.message, sessionId: checkpoint.sessionId,
+                        choice: turn.providerChoice, tokenLimit: bot.budget.tokens, surface: request.surface,
+                        fileAccess: request.fileAccess, suppressUserAppend: true, mechanicalRow: .botReceipt,
+                        progress: progress, turn: turn, work: work)
+                }
+            }
+            return try await chat(message: request.message, sessionId: request.sessionID, model: request.model,
+                reasoningEffort: request.reasoningEffort, fileAccess: request.fileAccess,
+                attachments: request.attachments, persona: request.persona, surface: request.surface,
+                suppressUserAppend: request.suppressUserAppend, progress: progress,
+                turn: request.turn(dataRoot: turn.dataRoot, id: record.turnId, parent: turn), serviceTier: request.serviceTier ?? nil, work: work)
+        }
+        }
+        }
+        }
+    }
+}

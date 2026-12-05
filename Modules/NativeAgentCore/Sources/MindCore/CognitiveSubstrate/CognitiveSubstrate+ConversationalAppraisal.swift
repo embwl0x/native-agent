@@ -37,11 +37,9 @@ extension CognitiveSubstrate {
         return false
     }
 
-    /// Only received affection or care increases warmth; it otherwise eases.
     nonisolated func relationalWarmthBoost(in text: String) -> Double {
         let lower = text.lowercased()
         guard !lower.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return 0 }
-        // Unambiguous affection and care use the shared high-tier phrase groups.
         let affectionateEmoji = containsAny(lower, Self.caringEmoji)
         if affectionateEmoji || Self.containsUnnegatedPhrase(
             lower, phrases: Self.highTierRelationalPhrases
@@ -62,13 +60,11 @@ extension CognitiveSubstrate {
         return 0
     }
 
-    /// Conversational appraisal reads user-authored summaries, never the agent's replies or tool output.
     static func isUserAuthored(_ kind: CognitiveEventKind) -> Bool {
         kind == .userMessageReceived || kind == .userCorrection
     }
 
     public struct AffectAppraisal: Sendable, Codable {
-        /// Belief evidence judges the supplied statement independently of feeling.
         public struct BeliefReaction: Sendable, Codable {
             public enum Kind: String, Sendable, Codable { case pushback, confirmed }
             public var kind: Kind
@@ -118,7 +114,6 @@ extension CognitiveSubstrate {
         var arousal = 0.0   // Received affection cannot become a deep wound solely because of negative dream residue.
         var affection = false
         var warmthBoost = 0.0
-        /// The affection floor scales by relational source, with the user's weight fixed at 1.0.
         var affectionWeight = 1.0
         public var beliefReaction: BeliefReaction?
         public var chosenRegister: CognitiveRegisterChoice?
@@ -162,7 +157,6 @@ extension CognitiveSubstrate {
             "never mind", "not worth", "you clearly can't", "you clearly cant", "pointless",
         ]) { valence -= 0.22; negative = true }
 
-        // Contempt excludes hypothetical hostility.
         if !hypothetical && containsAny(lower, [
             "what is the point of you", "what's the point of you", "whats the point of you",
             "why do i bother", "why i bother", "why i even bother", "why do i even bother",
@@ -189,7 +183,6 @@ extension CognitiveSubstrate {
             "no, do this", "stop doing", "that's not it", "thats not it", "ignore that and",
         ]) { valence -= 0.06; negative = true }
 
-        // Repair lifts valence only when no negative class matches.
         if !hypothetical && !negative && containsAny(lower, Self.repairPhrases) {
             valence += 0.14
         }
@@ -201,7 +194,6 @@ extension CognitiveSubstrate {
             "that mattered", "that meant a lot", "you caught", "nice catch", "good catch",
         ]) {
             valence += 0.16
-            // Mixed praise and criticism halve the negative contribution; an unmixed sting retains its full weight.
             if negative, valenceAfterNegatives < 0 {
                 valence -= valenceAfterNegatives * 0.5
             }
@@ -219,7 +211,6 @@ extension CognitiveSubstrate {
             "this is fun", "i'm loving", "im loving",
         ]) { valence += 0.12 }
 
-        // Bare affectionate pings apply only after negative matches; full greetings use the phrase path.
         let trimmedWhole = lower.trimmingCharacters(in: .whitespacesAndNewlines)
         let bareGreeting = ["hey", "hi", "yo", "hello", "hey there", "hi there",
                             "morning", "evening"].contains(trimmedWhole)
@@ -239,7 +230,6 @@ extension CognitiveSubstrate {
             "youre the best", "means a lot", "we make a good team", "glad we",
         ]) { valence += 0.10 }
 
-        // Play and flirting lift valence only when no negative class matched.
         if !hypothetical && !negative && (containsAny(lower, ["😏", "😉", "😘"]) || Self.containsUnnegatedPhrase(lower, phrases: [
             "dangerously good", "kind of good at this", "you're good at this", "youre good at this",
             "looking forward to these", "look forward to these", "say something clever",
@@ -251,7 +241,6 @@ extension CognitiveSubstrate {
         return valence
     }
 
-    /// Reaction valence becomes a landing verdict in −1…1; zero stamps nothing.
     static let landingReactionScale = 0.24
     static func landingScore(fromReactionValence valence: Double) -> Double {
         (valence / landingReactionScale).clampedSigned()
@@ -262,7 +251,6 @@ extension CognitiveSubstrate {
     static let associationTermLimit = 6
     static let associationMinimumTermLength = 5
 
-    /// Distinctive terms for bounded capsule association and suppression signatures.
     static func associationTerms(in text: String) -> [String] {
         let lowered = text.lowercased()
         var seen: Set<String> = []
@@ -282,7 +270,6 @@ extension CognitiveSubstrate {
         return Array(candidates.prefix(associationTermLimit))
     }
 
-    /// Keep this small noise floor; ordinary long words do not establish an association.
     static let associationStopWords: Set<String> = [
         "about", "after", "again", "against", "along", "already", "also",
         "always", "another", "anything", "around", "because", "been", "before",
@@ -306,16 +293,12 @@ extension CognitiveSubstrate {
 extension CognitiveSubstrate {
 
     enum RelationalSource: Equatable {
-        /// The configured user carries the full relational weight.
         case user
-        /// An agent's payload-free identity distinguishes its words from the user's.
         case peer(String)
-        /// Unattested imported words carry no identifiable authorship.
         case unknown
         /// Self-authored prose and tool output cannot count as somebody speaking to the agent.
         case selfOrMachine
 
-        /// Source weights are relative to the user's.
         var appraisalWeight: Double {
             switch self {
             case .user: return 1.0
@@ -331,7 +314,6 @@ extension CognitiveSubstrate {
         }
     }
 
-    /// Peer words carry half the user's relational weight through one shared constant.
     static let peerAppraisalWeight = 0.5
     /// Bound subject words more tightly than route provenance so identifiers cannot dominate a felt cue.
     static let peerSubjectCharacterCap = 24
@@ -352,10 +334,8 @@ extension CognitiveSubstrate {
         return .peer(String(name.prefix(peerSubjectCharacterCap)))
     }
 
-    /// The one attestation value that grants peer standing.
     static let peerAuthoredAttestation = "agent"
 
-    /// Scale peers only: semantic appraisal reads lexical warmth as relationship evidence on all lived events, including assistant completions.
     func relationalWarmthBoost(for event: CognitiveEvent, precomputed: Double) -> Double {
         if Self.relationalSource(for: event) == .unknown { return 0 }
         guard case .peer = Self.relationalSource(for: event) else { return precomputed }
@@ -366,6 +346,7 @@ extension CognitiveSubstrate {
     public struct OpenCompletionRead: Sendable, Equatable {
         public let openedAt: Date
         public let expiresAt: Date
+        public let careID: UUID?
     }
 
     /// The open completion slot as of `now`, or nil when nothing is hanging. Applies the same expiry the reconsolidation path applies, so a stale slot reads as
@@ -376,7 +357,8 @@ extension CognitiveSubstrate {
         guard age >= 0, age <= Self.pendingCompletionMaxAge else { return nil }
         return OpenCompletionRead(
             openedAt: pending.recordedAt,
-            expiresAt: pending.recordedAt.addingTimeInterval(Self.pendingCompletionMaxAge)
+            expiresAt: pending.recordedAt.addingTimeInterval(Self.pendingCompletionMaxAge),
+            careID: pending.careID
         )
     }
 }

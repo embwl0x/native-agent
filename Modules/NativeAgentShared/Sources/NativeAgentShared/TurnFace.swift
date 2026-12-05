@@ -16,7 +16,7 @@ public enum TurnPresentationPhase: String, CaseIterable, Sendable, Codable, Equa
     case failed
     case canceled
     case outcomeUnknown = "outcome_unknown"
-    /// An ending of its own: the turn did its part and the next move is the person's. `waiting` is a wait inside a running turn.
+    /// An ending of its own: the turn did its part and the next move is the user's. `waiting` is a wait inside a running turn.
     case waitingOnPerson = "waiting_on_person"
 
     public var isTerminal: Bool {
@@ -40,14 +40,11 @@ public struct MacChatTurnIdentity: Sendable, Equatable, Codable {
     }
 }
 
-/// A turn's approval projected from the canonical inbox, with only proven decisions represented as approved or denied.
 public struct MacChatTurnCardApproval: Sendable, Equatable, Codable {
     public let approvalId: String
-    /// What the call does, in words.
     public let act: String
     public let reason: String?
     public var inputSummary: String? = nil
-    /// Name peer requesters from Trust; the person's own approvals need no requester label.
     public var requester: String? = nil
     public let outcome: ApprovalRequest.Outcome
 
@@ -61,7 +58,6 @@ public struct MacChatTurnCardApproval: Sendable, Equatable, Codable {
         self.outcome = outcome
     }
 
-    /// Only a pending request can be decided from here.
     public var isActionable: Bool { outcome == .pending }
 }
 
@@ -75,18 +71,13 @@ extension MacChatTurnCardApproval {
     }
 }
 
-/// Derive every card field from evidence; views keep no mutable turn state.
 public struct MacChatTurnCardModel: Sendable, Equatable, Codable {
     /// Keep visual register separate from phase so unknown outcomes cannot acquire success or failure treatment.
     public enum Tone: String, Sendable, Equatable, Codable {
         case working
-        /// Observed stalls are not terminal errors.
         case attention
-        /// Unknown terminal outcomes are neither success nor failure.
         case unresolved
-        /// Terminal failure requires typed evidence.
         case failed
-        /// Terminal stop requires typed evidence.
         case canceled
     }
 
@@ -104,13 +95,11 @@ public struct MacChatTurnCardModel: Sendable, Equatable, Codable {
     /// Read approvals from the existing inbox; the card keeps no approval state or authority.
     public let approval: MacChatTurnCardApproval?
 
-    /// The face draws elapsed time from these event timestamps.
     public let clock: Clock
 
     public let thinkingSince: Date?
     /// When reply text arrives alone, retain the duration spent thinking.
     public let thoughtFor: TimeInterval?
-    /// While a step runs: her title once it has run `TurnFace.longStepAfter` ("<name> is still on it").
     public let longStepTitle: String?
 
     /// Use the same timestamps for projection and live readout so their seconds cannot disagree.
@@ -119,7 +108,6 @@ public struct MacChatTurnCardModel: Sendable, Equatable, Codable {
         public let endedAt: Date?
         public let lastMovementAt: Date
         public let isTerminal: Bool
-        /// The running step's start, while one runs: the clock reads that step's time, and a running step is movement.
         public let stepStartedAt: Date?
 
         public init(startedAt: Date, endedAt: Date?, lastMovementAt: Date, isTerminal: Bool, stepStartedAt: Date? = nil) {
@@ -175,7 +163,6 @@ public struct MacChatTurnCardModel: Sendable, Equatable, Codable {
 }
 
 public enum MacChatTurnCardFormat {
-    /// Invalid or unrepresentable intervals have no duration reading.
     public static func duration(_ seconds: TimeInterval) -> String {
         guard seconds.isFinite, seconds >= 0,
               let total = Int(exactly: seconds.rounded()) else { return "Duration unavailable" }
@@ -220,7 +207,6 @@ public enum MacChatTurnCardFormat {
 /// One conversation's finished status. Missing feed input remains unknown; only owner events replace it.
 public struct TurnFace: FaceValue {
     public static let movementNoticeAfter: TimeInterval = 20
-    /// A step that has run this long is a long step: the box says so, and that nothing is stuck.
     public static let longStepAfter: TimeInterval = 30
     public let sessionID: String
     public let turnID: String?
@@ -275,20 +261,17 @@ public struct TurnFace: FaceValue {
         self.nowOn = nowOn
     }
 
-    /// One step of the turn, one identity from its start to its end. Only her acts (calls) are steps; a wait is a state of the turn.
+    /// One step of the turn, one identity from its start to its end. Only the agent's acts (calls) are steps; a wait is a state of the turn.
     public struct Step: Sendable, Equatable, Codable, Identifiable {
         public enum Outcome: String, Sendable, Equatable, Codable { case ok, refused, failed }
         public enum Disposition: String, Sendable, Equatable, Codable {
             case withdrawnBeforeStart, stoppedBeforeStart, effectsUnconfirmed, stopped, failedWithoutEffect, landed, noEffect, effectRecorded
         }
-        /// Its turn and its number there, the same while it runs and after it ends.
         public let id: String
         public let text: String
         public let outcome: Outcome?
         public let disposition: Disposition?
-        /// Started and not yet ended, in a turn still running.
         public let isRunning: Bool
-        /// When it started; a face draws its elapsed time from this, never from a posted tick.
         public let startedAt: Date
         public init(id: String, text: String, outcome: Outcome?, isRunning: Bool, startedAt: Date, disposition: Disposition? = nil) {
             self.id = id; self.text = text; self.outcome = outcome; self.isRunning = isRunning; self.startedAt = startedAt
@@ -315,12 +298,10 @@ public struct TurnFace: FaceValue {
     }
 }
 
-/// "The window follows me": on (the default), the window shows where the running turn's attention is, unless the person has taken it.
 public enum WindowFollowsPreference {
     public static let key = "NativeAgent.window.follows"
 }
 
-/// Membership and payload-free movement for views spanning conversations; room content stays in its own slot.
 public struct TurnSessionsFace: FaceValue {
     public let activeTurnIDs: [String: String]
     public let inFlightTurnIDs: Set<String>
@@ -354,7 +335,6 @@ public struct TurnSessionsFace: FaceValue {
     }
 }
 
-/// One quiet row, with navigation and cancellation reaching the turn's existing owners.
 public struct TurnElsewhereLine: View {
     public let movements: [TurnSessionsFace.Movement]
     public let agentName: String

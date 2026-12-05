@@ -1,0 +1,72 @@
+import Foundation
+import NativeAgentCore
+import PersistenceCore
+// Blueprint: | `AmazonBedrockTransport.swift` | `AmazonBedrockTransport`: bearer-key Chat Completions and native streamed tools for Amazon Ergo |
+
+final class AmazonBedrockTransport: HTTPProviderProfile {
+    static let toolWire = ProviderToolWire.native
+    static let carriesImages = false
+
+    let providerId = "amazon_bedrock"
+    let session = ProviderHTTP.session
+    let telemetry: LLMCallTraceRecorder
+    private let credentialRoot: URL
+
+    private static let endpoint = URL(string: "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1/chat/completions")
+
+    init(dataRootOverride: URL?, telemetryDataRootOverride: URL?) {
+        credentialRoot = dataRootOverride ?? PersistenceCore.defaultDataRoot()
+        telemetry = LLMCallTraceRecorder(dataRootOverride: telemetryDataRootOverride ?? dataRootOverride)
+    }
+
+    var transport: any LLMTransport {
+        HTTPStreamTransport(profile: self, prepare: prepare)
+    }
+
+    func requestOutputTokens(model: String, call: LLMCall) throws -> Int {
+        FirstPartyExecutionControls.budgetedOutputTokens(model: model, providerID: providerId, call: call, dataRoot: credentialRoot) ?? 0
+    }
+
+    private func prepare(_ input: ProviderStreamInput) async throws -> ChatCompletionsWire {
+        let model = input.model
+        let call = input.call
+        guard let descriptor = FirstPartyModelCatalog.shippedDescriptor(for: model, providerID: providerId) else {
+            throw LLMError.modelUnavailable(provider: providerId, model: model)
+        }
+        guard let key = try LLMCredentialResolver.checkedAPIKey(providerConfigFile: "\(providerId).json", dataRoot: credentialRoot) else {
+            throw LLMError.notConfigured(provider: providerId)
+        }
+        let effort = try SwiftNativeProviderRouting.normalizeReasoningEffortStatic(
+            call.admission?.reasoningEffort ?? descriptor.defaultReasoningEffort,
+            model: model, providerID: providerId, supportedReasoningEfforts: descriptor.supportedReasoningEfforts
+        )
+        var body: [String: Any] = [
+            "model": descriptor.id,
+            "messages": try OpenAITransport.chatMessages(messages: input.messages, system: input.system),
+            "reasoning_effort": effort,
+            "stream_options": ["include_usage": true],
+        ]
+        try OpenAITransport.applyTools(to: &body, tools: input.tools)
+        if let allowance = FirstPartyExecutionControls.budgetedOutputTokens(model: model, providerID: providerId, call: call, dataRoot: credentialRoot) {
+            body["max_completion_tokens"] = allowance
+        }
+        let request = try Self.request(key: key, body: body, streaming: true)
+        return ChatCompletionsWire(request: request, label: "Amazon Bedrock", model: descriptor.id, profile: self, call: call)
+    }
+
+    static func request(key: String, body: [String: Any], streaming: Bool) throws -> URLRequest {
+        guard let endpoint else { throw URLError(.badURL) }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        if streaming {
+            applyStreamingLLMHeaders(to: &request)
+        } else {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        var payload = body
+        payload["stream"] = streaming
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        return request
+    }
+}

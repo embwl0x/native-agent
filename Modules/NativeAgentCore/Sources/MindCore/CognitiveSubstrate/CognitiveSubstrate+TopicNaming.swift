@@ -30,7 +30,6 @@ extension CognitiveSubstrate {
         "works", "worked", "working", "runs", "running", "landed",
         "lands", "shipped", "ships", "uses", "used", "using",
         "happened", "happens", "started", "starts", "stopped", "stops",
-        // Duration and counting words cannot name felt objects, independently of summaryStopwords.
         "minute", "minutes", "hour", "hours", "days", "week", "weeks",
         "weekend", "month", "months", "year", "years", "second", "seconds",
         "today", "tonight", "tomorrow", "yesterday", "morning", "afternoon",
@@ -38,12 +37,10 @@ extension CognitiveSubstrate {
         "moment", "moments", "time", "times", "ages",
         "first", "third", "fourth", "last", "next", "once", "twice", "half",
         "three", "four", "five", "seven", "eight", "nine",
-        // Negations and bare adverbs do not name subjects.
         "never", "always", "really", "actually", "probably", "still",
         "already", "almost", "just", "only", "quite", "rather", "very",
         "enough", "instead", "anyway", "though", "whether", "either",
         "neither", "nothing", "everything",
-        // Abstract filler nouns name no subject even when they pass the part-of-speech gate.
         "fact", "facts", "part", "parts", "thing", "things", "point", "points",
         "anyways", "bunch", "kind", "kinds", "sort", "sorts",
         // Bare verbs and contractions are weak; "reading" remains eligible as a noun.

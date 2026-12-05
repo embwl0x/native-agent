@@ -1,33 +1,16 @@
 # NativeAgentCore
 
-Swift package for NativeAgent's core runtime owners. Mac UI, app composition,
-and platform effect adapters live in `Sources/NativeAgentApp` at the repository
-root; shared transport and the iOS app are separate packages/targets.
+Swift package for NativeAgent's core runtime owners. `Sources/NativeAgentApp` holds Mac app composition and platform adapters. `Sources/NativeAgentFace` owns the Mac window. Shared transport and the iOS app have separate targets.
 
 Architecture doc: [`../../docs/ARCHITECTURE_BLUEPRINT.md`](../../docs/ARCHITECTURE_BLUEPRINT.md).
 
 ## Runtime ownership
 
-NativeAgentCore runs inside `NativeAgent.app`, alongside app-owned composition
-and platform adapters. Shipped
-subsystems are unconditionally Swift-native; unsupported edges fail closed with
-an explicit Swift error rather than selecting another process or backend.
-
-The retired migration control plane (`SubsystemFlag`, `RuntimeSnapshot`, and
-`MutableRuntime`) must not be reintroduced. Product capabilities may still have
-real trust, onboarding, or user-preference gates, but those gates belong to their
-canonical subsystem owners and never choose between runtimes.
+NativeAgentCore runs inside `NativeAgent.app`, alongside app-owned composition and platform adapters.
 
 ## Modules
 
-Core package products include persistence, approvals, tool discovery and
-execution, persona, doctor checks, chat orchestration, memory, dreams/REM,
-self-improvement, trust, provider routing, background cognition, connectors,
-and the cognition/organism runtime.
-
-`Sources/` groups implementations by module, and `Package.swift` defines the
-actual products and dependency graph. `NativeAgentEvaluation` and ChatDrive
-are retired and are not products or dependencies in the current manifests.
+`Package.swift` declares nine libraries: NativeAgentCore, NativeAgentChromeRelayCore, PersistenceCore, SenseCore, DeskCore, MacNerves, ProviderRouting, MindCore and BodyRuntime. Their sources live under `Sources/`.
 
 ## Runtime status
 
@@ -44,33 +27,16 @@ Key ownership boundaries:
   **ToolExecution** own chat turns, model routing, recall/writeback, policy, and
   tool dispatch in process.
 - **BackgroundLoops**, **TriggerScheduler**, **DreamREMCycle**, and
-  **BackgroundWork** own unattended work from the Swift app. **EngineRuntime**
-  owns the evaluation artifact reads and manual diagnostic support projections.
-- **PersonaEngine** owns built-in skill guidance and its display inventory;
+  **BackgroundWork** own unattended work from the Swift app. The engine assembles the Diagnostics page from the status and Doctor owners.
+- **PersonaEngine** compiles the selected persona documents and surface guidance.
   **TrustCenter** owns capability-pack admission and the part-installation port.
 - **ToolRegistry**,
   **Research**, **Connectors**, and **MacControl** serve their
   runtime surfaces directly from Swift modules and the shared data root.
-- **DoctorChecks** and release verification are guardrails that specifically
-  check that retired runtime artifacts have not come back.
-
-Historical comments in source may still mention old route names or retired
-behavior when they pin a wire shape, file format, or regression test. Treat
-those as compatibility notes only. New behavior must be implemented in Swift or
-fail closed with an explicit Swift error.
 
 ## Validation runbook
 
-From the repository root, assemble the complete change and build the
-integrated target. There is no automated test suite.
-
-```bash
-swift build --jobs 4 --force-resolved-versions --skip-update
-```
-
-For app-runtime behavior changes, rebuild/install with `./script/install_app.sh`
-before treating the change as shipped. iOS source changes still require an Xcode
-simulator/device build.
+From the repository root, `./script/install_app.sh` builds and installs the integrated Mac app. Check the changed behavior in that installed app.
 
 ## Recovery
 

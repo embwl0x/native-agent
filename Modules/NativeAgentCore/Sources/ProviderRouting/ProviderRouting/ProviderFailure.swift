@@ -3,9 +3,8 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ProviderFailure.swift` | `Diagnostic`, `ToolFailureError`, `repair`: typed failure and repair ownership |
+// Blueprint: | `ProviderFailure.swift` | Typed provider diagnostics, failure classification and work evidence |
 
-/// Adapters translate wire evidence once for recovery and surfaces; cancellation is not a failure.
 public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable {
     case authExpired
     case codexCLISessionExpired
@@ -57,11 +56,11 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
         }
     }
 
-    /// Explicit billing-setup evidence names the account fault; otherwise known HTTP statuses are authoritative.
     public static func http(status: Int, detail: String = "", retryAfter: Int? = nil) -> Self {
         if billingNotConfigured(detail) { return .billingNotConfigured }
         switch status {
-        case 401: return .authExpired
+        // AWS answers a valid key whose IAM identity lacks a permission with 401 and "is not authorized to perform": the key stands.
+        case 401: return detail.lowercased().contains("is not authorized to perform") ? .requestRejected : .authExpired
         case 402: return .quotaExceeded(retryAfter: retryAfter)
         case 429: return quotaExceeded(detail) ? .quotaExceeded(retryAfter: retryAfter) : .rateLimited(retryAfter: retryAfter)
         case 413: return .contextTooLong
@@ -80,7 +79,6 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
         }
     }
 
-    // Text-only wire/CLI errors translate once here so retry and presentation cannot invent separate verdicts.
     static func wireDetail(_ object: [String: Any]) -> String {
         ["type", "code", "error_code", "message", "error"].compactMap { object[$0] as? String }.joined(separator: " ")
     }
@@ -121,7 +119,8 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
 
     private static func authenticationRejected(_ detail: String) -> Bool {
         let text = detail.lowercased()
-        return ["invalid_api_key", "invalid authentication", "authentication_error", "unauthorized", "token expired", "expired token", "invalid token"]
+        return ["invalid_api_key", "invalid authentication", "authentication_error", "unauthorized", "token expired", "expired token", "invalid token",
+                "unrecognizedclientexception"]
             .contains(where: text.contains)
     }
 
@@ -189,7 +188,6 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
         return nil
     }
 
-    /// 408 request timeout, 409 conflict, 425 too-early, 429 rate limit, and every 5xx: all of them describe "ask again", not "you asked wrong".
     static func isRecoverableStatus(_ status: Int) -> Bool {
         switch status {
         case 408, 409, 425, 429:
@@ -222,7 +220,6 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
         return nil
     }
 
-    /// Admission means this request had begun a provider response.
     static func normalize(_ error: Error, admitted: Bool = false) -> Error {
         if error is CancellationError || ((error as? URLError)?.code == .cancelled && Task.isCancelled) { return CancellationError() }
         if admitted, let diagnostic = error as? Diagnostic {
@@ -245,17 +242,14 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
                           admitted: admitted)
     }
 
-    /// Retain transport evidence while people and retry policy still consume the same typed category. Redact before it can reach durable diagnostics.
     public struct Diagnostic: Error, LocalizedError, Sendable, ProviderFailureWrapping {
         public let cause: ProviderFailure
         public let detail: String
         public let deadlineExpired: Bool
-        /// Admission means this request had begun a provider response.
         public let admitted: Bool
         public let repair: ToolFailureError?
         /// Dial count records wire-owned redelivery so surfaces do not replay it.
         public let tries: Int
-        /// Only a provider's explicit delay paces a reconnect; absence supplies no clock.
         public let retryAfter: Int?
         public init(cause: ProviderFailure, detail: String, deadlineExpired: Bool = false, admitted: Bool = false,
                     repair: ToolFailureError? = nil, tries: Int = 1, retryAfter: Int? = nil) {
@@ -335,7 +329,7 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
                 let signIn = NativeOAuthFlow.signInControl(providerID: provider)
                 let owner = connection + " (" + provider + ") saved " + (signIn == nil ? "API key" : "sign-in")
                 let tap = signIn ?? "Providers → Accounts → \(connection) → Add key → protected connection card"
-                let instruction = "Ask the person to reconnect at \(tap)."
+                let instruction = "Ask the user to reconnect at \(tap)."
                 failure = ToolFailureError("provider_auth_expired: \(owner): \(detail). \(instruction)", effects: .none, owner: owner, tap: tap,
                     code: "provider_auth_expired", instruction: instruction, recovery: .repair)
             case .routingUnavailable?, .modelUnavailable?:
@@ -430,7 +424,6 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
         return failure
     }
 
-    /// String-only receipts retain the same typed cause.
     public var encoded: String? { (try? JSONEncoder().encode(self)).map { String(decoding: $0, as: UTF8.self) } }
 
     public static func decoded(_ encoded: String) -> Self? {
@@ -443,7 +436,6 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
     }
 }
 
-/// Wrappers preserve typed recovery and work evidence across module boundaries.
 public protocol ProviderFailureWrapping: Error {
     var providerFailureCause: Error { get }
     var providerWorkState: ProviderFailure.WorkState? { get }
@@ -460,7 +452,6 @@ extension ProviderFailure {
         case outcomeUnknown = "outcome unknown"
     }
 
-    /// The same cause, with the turn's observed progress attached at its owner.
     public struct Report: Error, Codable, Equatable, Sendable, LocalizedError, ProviderFailureWrapping {
         public let cause: ProviderFailure
         public let work: WorkState
@@ -473,8 +464,7 @@ extension ProviderFailure {
         public var errorDescription: String? {
             (cause.errorDescription ?? "The reply could not be completed.") + " Work: " + work.rawValue + "."
         }
-        /// People receive the cause alone; agent peers also receive the work tag.
-        public var personDescription: String {
+        public var userDescription: String {
             (cause.errorDescription ?? "The reply could not be completed.")
                 + (work == .ranPartly ? " Some steps had already run before it stopped." : "")
         }

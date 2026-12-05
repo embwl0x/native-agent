@@ -5,7 +5,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `BackgroundWorkLease.swift` | `BackgroundWorkLease` actor; persisted window claims and release of the holder’s newest unused claim |
 
-/// Durable window claims: reflection takes at most one background slot per Desk-day window. Only the holder’s newest unused claim may be released.
 public actor BackgroundWorkLease {
     private let path: URL
 
@@ -13,7 +12,6 @@ public actor BackgroundWorkLease {
         self.path = dataRoot.appendingPathComponent("background_lease.json")
     }
 
-    /// True iff this call is the first to claim `window`. Persists the claim under the file lock so concurrent callers can't both win.
     public func tryAcquire(holder: String, window: String) async -> Bool {
         let holder = holder.trimmingCharacters(in: .whitespacesAndNewlines)
         let window = window.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -66,7 +64,6 @@ public actor BackgroundWorkLease {
         }) ?? false
     }
 
-    /// Who claimed `window` and when; nil when no claim names it. An unreadable lease throws: it is never read as free or as held.
     public func claim(window: String) async throws -> (holder: String, acquiredAt: String)? {
         try await SwiftNativePersistenceCore.withFileLock(path) { () async throws -> (holder: String, acquiredAt: String)? in
             guard FileManager.default.fileExists(atPath: path.path) else { return nil }

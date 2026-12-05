@@ -8,7 +8,6 @@ import NativeAgentCore
 import SenseCore
 // Blueprint: | `EngineTrust.swift` | Checked policy, audit and capability publication through canonical mutation owners |
 
-/// Audit availability and receipt decoding must remain root-specific.
 public struct MacControlAuditEntry: Identifiable, Decodable, Sendable {
     // Prefer receipt identity so List rows deduplicate reliably.
     public var id: String { receiptID ?? "\(ts)-\(method)" }
@@ -72,7 +71,6 @@ public struct MacControlAuditEntry: Identifiable, Decodable, Sendable {
         blocked = try c.decodeIfPresent(Bool.self, forKey: .blocked)
         blockReason = try c.decodeIfPresent(String.self, forKey: .blockReason)
 
-        // Derive summaries only from required canonical evidence.
         ts = decodedExecutionTime
         method = decodedMethod
         action = method
@@ -120,7 +118,6 @@ public enum MacControlAuditLogRead: Sendable {
 }
 
 
-/// Share one root’s checked Trust policy across surfaces and phone publication; retain `TrustPolicyToolWriter` and backup executors as mutation owners.
 @MainActor
 @Observable
 public final class TrustFacade {
@@ -232,7 +229,6 @@ public final class TrustFacade {
 
     public nonisolated init(
         dataRoot: URL,
-        // Only capability reads require connector binding.
         connectorActionStatuses: (@Sendable () async throws -> [String: String])? = nil
     ) {
         self.dataRoot = dataRoot
@@ -375,7 +371,6 @@ public final class TrustFacade {
     }
 }
 
-// MARK: - Capability catalog
 
 extension TrustFacade {
     /// Missing catalog state has no saved rows; damaged bytes throw and remain unchanged.
@@ -405,7 +400,7 @@ extension TrustFacade {
         }()
 
         let outside = policy.filePolicy?.outsideWorkspaceDefault ?? "deny"
-        let backupRequired = policy.filePolicy?.requireBackupBeforeWrite ?? true
+        let backupRequired = SwiftNativeTrustCenter.requiresBackupBeforeWrite(policy)
 
         return AutonomyKernelSummary(
             status: enabled ? "ok" : "off",

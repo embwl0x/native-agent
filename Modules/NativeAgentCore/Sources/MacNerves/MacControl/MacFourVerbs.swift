@@ -1,13 +1,11 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MacFourVerbs.swift` | `MacFourVerbs` struct |
+// Blueprint: | `MacFourVerbs.swift` | MacFourVerbs host, observation binding and four-verb contracts |
 
-// MARK: - Four verbs — screen · act · go · wait
 // Workspace bindings retain their owner’s identity and admission; image points grant no authority. Withheld labels cannot be named, compiler
 // redaction survives rendering, and typed text is never echoed.
 
-// MARK: - The four verbs
 
 public struct MacFourVerbs: Sendable {
     let host: any MacControlClient

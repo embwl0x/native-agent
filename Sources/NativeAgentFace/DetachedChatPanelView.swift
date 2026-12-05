@@ -13,11 +13,8 @@ struct DetachedChatPanelView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var didInitialLoad = false
-    /// Find, Latest and the at-end signal for this panel's document.
     @State private var transcriptHandle = TranscriptDocumentHandle()
-    /// The turn card's height over the document's end; the document keeps its last line above it.
-    @State private var turnCardHeight: CGFloat = 0
-    /// The app's one presenter of a card's own control: the sheet or panel it opens shows over this panel too.
+    @State private var turnCardClearance = ChatTurnCardClearance()
     private var inlineCards: CardControls { CardControls.shared }
     @State private var isCapturing = false
     @State private var isRetryingLoad = false
@@ -140,9 +137,7 @@ struct DetachedChatPanelView: View {
         ))
     }
 
-    // MARK: - Scrollback
 
-    /// The session as one document; a panel whose session is gone, empty or still loading shows that state instead.
     @ViewBuilder
     private var messageScrollback: some View {
         if !sessionIsAvailable {
@@ -166,27 +161,16 @@ struct DetachedChatPanelView: View {
     }
 
     private var document: some View {
-        TranscriptDocumentView(sessionID: sessionId, bottomInset: turnCardHeight, handle: transcriptHandle)
-            .environment(\.transcriptOpenSettings) { [inlineCards] in inlineCards.openPage(.settings) }
+        DetachedTranscriptDocument(
+            sessionId: sessionId,
+            clearance: turnCardClearance,
+            handle: transcriptHandle,
+            openSettings: { [inlineCards] in inlineCards.openPage(.settings) }
+        )
     }
 
-    /// This session's turn card, faded in and out; its measured height (zero when hidden) is the document's bottom inset.
     private var turnCard: some View {
-        let shows = appModel.turnPart("hasCard", for: sessionId) { $0?.card != nil }
-        return ZStack(alignment: .bottom) {
-            if shows {
-                MacChatTurnCardHost(
-                    sessionId: sessionId,
-                    onStop: { appModel.stopChatStream(sessionId: sessionId) }
-                )
-                .padding(.horizontal, 14)
-                .padding(.bottom, 6)
-                .fixedSize(horizontal: false, vertical: true)
-                .transition(NativeAgentMotion.fade)
-            }
-        }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { turnCardHeight = $0 }
-        .animation(Animation.respecting(NativeAgentMotion.standard, reduceMotion: reduceMotion), value: shows)
+        DetachedTurnCardOverlay(sessionId: sessionId, clearance: turnCardClearance)
     }
 
     private func retryDetachedHistoryLoad() {
@@ -236,64 +220,73 @@ struct DetachedChatPanelView: View {
         )
     }
 
-    // MARK: - Input
 
     private var inputBar: some View {
         VStack(spacing: 8) {
             MacChatOtherSessionsBanner(sessionID: sessionId)
-            if !pendingAttachments.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(pendingAttachments, id: \.id) { att in
-                            AttachmentChip(attachment: att) {
-                                pendingAttachments.removeAll { $0.id == att.id }
+            VStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    if !pendingAttachments.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(pendingAttachments, id: \.id) { att in
+                                    AttachmentChip(attachment: att) {
+                                        pendingAttachments.removeAll { $0.id == att.id }
+                                    }
+                                }
                             }
+                            .padding(.horizontal, 2)
+                        }
+                        .padding(.bottom, 8)
+                    }
+                }
+                .animation(
+                    Animation.respecting(NativeAgentMotion.quick, reduceMotion: reduceMotion),
+                    value: pendingAttachments.count
+                )
+
+                ZStack {
+                    if let toast = toasts.current {
+                        NoticePill(text: toast)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.bottom, 8)
+                            .transition(NativeAgentMotion.fade)
+                    }
+                }
+                .animation(
+                    Animation.respecting(NativeAgentMotion.crossfade, reduceMotion: reduceMotion),
+                    value: toasts.current
+                )
+
+                DetachedChatComposer(
+                    draft: panelDraft,
+                    sessionId: sessionId,
+                    placeholder: "Message \(personaName)…",
+                    voiceInput: voiceInput,
+                    screenCaptureAllowed: screenCaptureAllowed,
+                    screenCaptureDisabled: !sessionIsAvailable || isBusy || isCapturing || !screenCaptureAllowed,
+                    pendingAttachmentCount: pendingAttachments.count,
+                    isRunning: isBusy,
+                    sendAllowed: sessionIsAvailable && !isCapturing && !appModel.providerSavingChatBrain,
+                    inputFocused: $inputFocused,
+                    onToggleVoice: toggleVoice,
+                    onDiscardVoice: discardPanelDictation,
+                    onCaptureScreen: captureScreen,
+                    onAttach: pickFileToAttach,
+                    onDrop: handleDrop,
+                    onStop: { appModel.stopChatStream(sessionId: sessionId) },
+                    onSend: send,
+                    onTranscript: { newVal in
+                        guard voiceAcceptsTranscript else { return }
+                        if ChatTranscriptPresentation.hasVisibleText(newVal) {
+                            panelDraft.dictate(composeVoiceDraft(newVal), revision: voiceDraftRevision)
                         }
                     }
-                    .padding(.horizontal, 2)
-                }
+                )
             }
-
-            if let toast = toasts.current {
-                NoticePill(text: toast)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .transition(NativeAgentMotion.fade)
-            }
-
-            DetachedChatComposer(
-                draft: panelDraft,
-                sessionId: sessionId,
-                placeholder: "Message \(personaName)…",
-                voiceInput: voiceInput,
-                screenCaptureAllowed: screenCaptureAllowed,
-                screenCaptureDisabled: !sessionIsAvailable || isBusy || isCapturing || !screenCaptureAllowed,
-                pendingAttachmentCount: pendingAttachments.count,
-                isRunning: isBusy,
-                sendAllowed: sessionIsAvailable && !isCapturing && !appModel.providerSavingChatBrain,
-                inputFocused: $inputFocused,
-                onToggleVoice: toggleVoice,
-                onDiscardVoice: discardPanelDictation,
-                onCaptureScreen: captureScreen,
-                onAttach: pickFileToAttach,
-                onDrop: handleDrop,
-                onStop: { appModel.stopChatStream(sessionId: sessionId) },
-                onSend: send,
-                onTranscript: { newVal in
-                    // Only live dictation may replace the draft with its cumulative transcript.
-                    guard voiceAcceptsTranscript else { return }
-                    if ChatTranscriptPresentation.hasVisibleText(newVal) {
-                        panelDraft.dictate(composeVoiceDraft(newVal), revision: voiceDraftRevision)
-                    }
-                }
-            )
-
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .animation(
-            Animation.respecting(NativeAgentMotion.quick, reduceMotion: reduceMotion),
-            value: pendingAttachments.count
-        )
     }
 
     private func send() {
@@ -463,6 +456,39 @@ struct DetachedChatPanelView: View {
         toasts.show(message)
     }
 
+}
+
+private struct DetachedTranscriptDocument: View {
+    let sessionId: String
+    let clearance: ChatTurnCardClearance
+    let handle: TranscriptDocumentHandle
+    let openSettings: @Sendable @MainActor () -> Void
+
+    var body: some View {
+        TranscriptDocumentView(sessionID: sessionId, bottomInset: clearance.measuredHeight, handle: handle)
+            .environment(\.transcriptOpenSettings, openSettings)
+    }
+}
+
+private struct DetachedTurnCardOverlay: View {
+    let sessionId: String
+    let clearance: ChatTurnCardClearance
+    @Environment(AppModel.self) private var appModel
+
+    var body: some View {
+        let shows = appModel.turnPart("hasCard", for: sessionId) { $0?.card != nil }
+        ChatTurnStepsFace(
+            sessionID: sessionId,
+            showsStatus: shows,
+            onStop: { appModel.stopChatStream(sessionId: sessionId) },
+            horizontalInset: 14,
+            bottomInset: 6
+        )
+        .id(sessionId)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            if clearance.measuredHeight != height { clearance.measuredHeight = height }
+        }
+    }
 }
 
 enum DetachedChatSessionPresentation: Equatable {

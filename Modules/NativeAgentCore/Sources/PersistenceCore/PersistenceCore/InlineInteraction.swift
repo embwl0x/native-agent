@@ -1,7 +1,6 @@
 import Foundation
 import NativeAgentShared
-
-// Blueprint: | `InlineInteraction.swift` | `InlineInteraction`: durable card/continuation contract; owners retain authority |
+// Blueprint: | `InlineInteraction.swift` | Check durable card and continuation state and decoding |
 
 /// Display state grants no authority; resolution checks the canonical owner. Dispatch, transcript and renderers share this durable receipt. Unknown
 /// kinds/states remain inert evidence; identity, action and continuation must satisfy the current contract.
@@ -9,7 +8,6 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
     /// Wire version of this value. Bumped only for a shape change readers must notice; additive optional fields do not bump it.
     public static let currentVersion = 1
 
-    // MARK: Kind
 
     /// Cards branch on control kind, never service name, so connectors need only a registry row.
     public enum Kind: String, Codable, Sendable, Equatable, CaseIterable {
@@ -23,7 +21,6 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         case apiKey = "api_key"
         /// `target` is an existing, user-configurable capability flag ID.
         case capability
-        /// A bounded question; `options` carries the answers.
         case choose
         /// A kind this build does not know. Renders unavailable.
         case unknown
@@ -34,9 +31,7 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         }
     }
 
-    // MARK: Options
 
-    /// One answer in a `choose`, or one model in a `model_choice`.
     public struct Option: Codable, Sendable, Equatable, Identifiable {
         public var id: String
         public var label: String
@@ -49,11 +44,9 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         }
     }
 
-    // MARK: Scope
 
     /// A request-only model choice never changes the Work group's stored choice.
     public enum Scope: String, Codable, Sendable, Equatable {
-        /// Bind the choice to the resumed request only; no stored change.
         case thisRequestOnly = "this_request_only"
         /// Write the choice through the group's own owner, as Providers does.
         case persistent
@@ -68,7 +61,6 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         }
     }
 
-    // MARK: Access mode
 
     /// A refused read must not grant write access. The raise site carries the requested axis through card scope to the permission owner.
     public enum AccessMode: String, Codable, Sendable, Equatable {
@@ -89,7 +81,6 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         public var wantsRead: Bool { self != .write }
         public var wantsWrite: Bool { self != .read }
 
-        /// The phrase the card uses on its scope line.
         public var phrase: String {
             switch self {
             case .read: return "read only"
@@ -99,23 +90,20 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         }
     }
 
-    // MARK: Secret
 
     /// Secret grants carry destinations and optional sign-in parameters, never the secret value.
     public struct SecretAsk: Codable, Sendable, Equatable {
         public var hosts: [String]
         public var programs: [String]
         public var signIn: SignIn?
-        /// The person is asked to remove the secret instead of granting it.
         public var remove: Bool?
         /// Where it is kept for now and stops going once this grant is kept.
         public var stops: [String]?
 
         /// An OAuth authorization-code sign-in with PKCE through a loopback redirect, or with `device` in place of `authorize` a device sign-in (RFC 8628).
-        /// `authorize` may carry extra query parameters of its own. A client secret is never here: the person types it on the card.
+        /// `authorize` may carry extra query parameters of its own. A client secret is never here: the user types it on the card.
         public struct SignIn: Codable, Sendable, Equatable {
             public var authorize: String?
-            /// The device authorization endpoint of a device sign-in.
             public var device: String?
             public var token: String
             public var clientID: String
@@ -124,10 +112,11 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
             public var redirect: String?
             /// "basic" selects HTTP Basic; nil sends credentials in the token request body.
             public var clientAuth: String?
+            public var resource: String?
             public init(authorize: String?, device: String? = nil, token: String, clientID: String, scopes: String? = nil, redirect: String? = nil,
-                        clientAuth: String? = nil) {
+                        clientAuth: String? = nil, resource: String? = nil) {
                 self.authorize = authorize; self.device = device; self.token = token; self.clientID = clientID
-                self.scopes = scopes; self.redirect = redirect; self.clientAuth = clientAuth
+                self.scopes = scopes; self.redirect = redirect; self.clientAuth = clientAuth; self.resource = resource
             }
         }
 
@@ -141,7 +130,6 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         }
     }
 
-    // MARK: Outcome / state
 
     /// Canonical owners verify outcomes; receipts contain only bounded, credential-free IDs and prose.
     public struct Outcome: Codable, Sendable, Equatable {
@@ -189,7 +177,6 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
             }
         }
 
-        /// A terminal continuation may run at most once.
         public var isTerminal: Bool { !isOpen && !isUnknown }
 
         public var isUnknown: Bool {
@@ -215,7 +202,6 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         }
     }
 
-    // MARK: Waiting on
 
     /// The one thing a running permission card waits on: one of its own targets still off in macOS, or the one restart that makes its launch-applied grants
     /// take effect. Written only by the card's own walk; every other transition clears it. On the wire it is the target ID, or "restart".
@@ -244,7 +230,6 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         }
     }
 
-    // MARK: Continuation
 
     /// Runtime-owned durable record of a suspended request, including captured replay input. The mobile card projection omits it; resolution still checks
     /// canonical owners and signature provenance.
@@ -252,7 +237,6 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         public enum Mode: String, Codable, Sendable, Equatable {
             /// Replay the captured tool call through the ordinary gated dispatcher once setup is verified.
             case retryBlockedTool = "retry_blocked_tool"
-            /// A direct request resumes the turn without replaying a tool.
             case continueTurn = "continue_turn"
 
             public init(from decoder: any Decoder) throws {
@@ -298,7 +282,7 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         public var toolArgumentsJSON: String?
         public var mode: Mode
         public var state: ResumeState
-        /// The person's text when no provider accepted the request and no user row was persisted; other needs resume from the saved conversation.
+        /// The user's text when no provider accepted the request and no user row was persisted; other needs resume from the saved conversation.
         public var resumeText: String?
         /// Stable ID for the continuation turn, so a duplicate resolve from a second surface lands on the same claim instead of a second turn.
         public var resumeRunId: String
@@ -312,7 +296,6 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         public var signatureReceipt: String?
         /// A running turn that receives this result owns the continuation; recording its identity prevents a second turn.
         public var resumedByTurnId: String?
-        /// Peer provenance of the suspended turn; nil carries no peer evidence.
         public var peerSources: [String]?
         public var elevatedPeerSources: [String]?
 
@@ -349,7 +332,6 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         }
     }
 
-    // MARK: Stored properties
 
     /// Consent stays settled when only its continuation failed. The retained reason belongs to that waiting continuation.
     public var continuationFailure: String? {
@@ -362,24 +344,20 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
     /// Bumped on every transition. A resolve carrying a stale revision is refused, which is what makes duplicate clicks safe.
     public var revision: Int
     public var kind: Kind
-    /// Canonical ID of the thing being connected/enabled/chosen. Empty for `choose`.
     public var target: String
     /// The rest of a predictable chain: when the checker can know a request needs Mac Control AND Desktop access, it raises ONE need listing both and the
-    /// person grants once.
+    /// user grants once.
     public var additionalTargets: [String]
-    /// Permission needs carry the requested axis; other kinds carry none.
     public var mode: AccessMode?
     public var title: String
     public var why: String
     public var primaryActionLabel: String
     public var secondaryActionLabel: String?
-    /// Every decline explains its consequence so the person knows what they give up.
+    /// Every decline explains its consequence so the user knows what they give up.
     public var declineConsequence: String
     public var persistenceNote: String?
-    /// One sentence above the card without repeating its rows; nil uses `textLaneProse`.
     public var cardProse: String?
     public var options: [Option]
-    /// The primary and secondary actions apply at different scopes.
     public var primaryScope: Scope?
     public var state: State
     public var createdAt: Date
@@ -395,7 +373,6 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
     /// under each, so the agent reads what was answered as any of those calls' receipt. Nil on cards raised outside a traced call.
     public var receiptIDs: [String]?
 
-    // MARK: Init
 
     public init(
         version: Int = InlineInteraction.currentVersion,
@@ -443,7 +420,6 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         self.secret = secret
     }
 
-    /// One grant covers the primary capability and its predictable chain.
     public var allTargets: [String] {
         target.isEmpty ? additionalTargets : [target] + additionalTargets
     }
@@ -464,7 +440,6 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         return line + " \u{2014} " + consequence
     }
 
-    /// Card surfaces use one sentence because the card already carries the details.
     public var cardLaneProse: String {
         let written = (cardProse ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return written.isEmpty ? textLaneProse : written
@@ -494,10 +469,8 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         return first.lowercased() + rest
     }
 
-    // MARK: Transitions
     // Transitions are value-level and always bump `revision`; the resolver owns durability and the single-continuation claim.
 
-    /// A tap starts a fresh walk; the walk records what it waits on at its first read.
     public func running() -> InlineInteraction {
         var copy = self
         copy.state = .running
@@ -542,7 +515,6 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         return copy
     }
 
-    // MARK: Codable
     // `state` is a discriminated object. Missing core evidence never creates an executable pending card; optional content remains optional.
 
     private enum CodingKeys: String, CodingKey {
@@ -645,48 +617,5 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         case .unknown(let raw): wire = WireState(name: raw, outcome: nil, reason: nil)
         }
         try container.encode(wire, forKey: .state)
-    }
-}
-
-// MARK: - Transcript vocabulary
-
-/// Wire constants shared by the writer, the renderer, and the resolver, so none of them re-guesses the other's spelling.
-public enum InlineInteractionWire {
-    /// `metadata.kind` on the persisted `role: "tool"` row. PRESERVED after settlement, so "GitHub connected" stays a compact card in scrollback.
-    public static let transcriptKind = "inline_interaction"
-    public static let metadataKey = "interaction"
-    public static let waitingStatus = "needs_input"
-    public static let needsKey = "needs"
-    public static let toolName = "request_interaction"
-
-    /// Canonical JSON encoder/decoder for the transcript: ISO-8601 dates so a row is readable, diffable, and stable across surfaces.
-    public static func encoder() -> JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
-        return encoder
-    }
-
-    public static func decoder() -> JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return decoder
-    }
-
-    package static func checkedCard(in row: JSONValue, lifeID: String?) throws -> InlineInteraction? {
-        guard let metadata = row.objectValue?["metadata"]?.objectValue,
-              metadata["kind"] == .string(transcriptKind) else { return nil }
-        guard let raw = metadata[metadataKey] else {
-            throw PersistenceCoreError.ioFailure("The saved interaction card has no interaction payload. Repair its transcript row.")
-        }
-        var card = try decoder().decode(InlineInteraction.self, from: raw.serializedData(pretty: false))
-        if let lifeID, let continuation = card.continuation,
-           DataRootLife.life(of: continuation.lifeID) != lifeID,
-           [.waiting, .claimed, .replaying, .stopped].contains(continuation.state) {
-            card.continuation?.state = .stopped
-            card.continuation?.reason = DataRootLife.stoppedReason
-            card.state = .stopped(reason: DataRootLife.stoppedReason)
-        }
-        return card
     }
 }

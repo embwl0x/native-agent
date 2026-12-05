@@ -16,7 +16,6 @@ extension NativeAgentEngine {
     }
 }
 
-/// Workspace and action reads share the engine’s connector owner.
 @MainActor
 extension ConnectorReadiness {
     @discardableResult

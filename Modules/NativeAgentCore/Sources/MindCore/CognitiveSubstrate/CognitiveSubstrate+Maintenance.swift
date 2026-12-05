@@ -4,7 +4,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `CognitiveSubstrate+Maintenance.swift` | `CognitiveSubstrate`: microcycle settlement, maintenance deadlines and emotional consolidation |
 
-/// Analytic reads do not need a maintenance checkpoint.
 public struct CognitiveMaintenanceOpportunity: Sendable, Equatable {
     public var generatedAt: Date
     public var dueReasons: [String]
@@ -56,7 +55,6 @@ extension CognitiveSubstrate {
                 // Resident sensory admission defers its per-event affect and node writes here. Affect, consumed residue, nodes, pruning and the receipt settle
                 // in one canonical SQLite transaction.
                 var artifacts = affectCheckpoint()
-                // The resident ingest's accepted-turn tick (and any unflushed cadence move) rides the same transaction.
                 if capsulePresentationDirty {
                     capsulePresentationDirty = false
                     flushedPresentation = true
@@ -69,7 +67,7 @@ extension CognitiveSubstrate {
                     ))
                 }
                 try await persistMaintenanceTransition(
-                    nodes: settledNodes,
+                    epoch: mindEpoch, nodes: settledNodes,
                     artifacts: artifacts,
                     receipts: [CognitiveReceiptWrite(
                         kind: "microcycle",
@@ -95,16 +93,12 @@ extension CognitiveSubstrate {
         return workspace
     }
 
-    /// Overnight consolidation runs at most once per 20 hours on the maintenance cadence.
     static let emotionalConsolidationInterval: TimeInterval = 20 * 60 * 60
 
-    /// Pure, mutation-free deadline projection over the existing cognition owners. Continuous decay is already analytic at every read. Maintenance is due at
-    /// the existing 20-hour emotional consolidation boundary.
     public func maintenanceOpportunity() -> CognitiveMaintenanceOpportunity {
         currentMaintenanceOpportunity(at: dependencies.now())
     }
 
-    /// What a maintenance pass found: off, not yet due, another pass holding it, or done. Not due is nothing to do; busy is held.
     public enum MaintenanceRun: Sendable, Equatable { case disabled, notDue, busy, ran }
 
     @discardableResult
@@ -149,7 +143,7 @@ extension CognitiveSubstrate {
         let persistenceEnabled = configuration.persistenceEnabled
         do {
             try await persistMaintenanceTransition(
-                nodes: nodes,
+                epoch: mindEpoch, nodes: nodes,
                 artifacts: artifacts,
                 receipts: receipts,
                 at: now
@@ -204,7 +198,6 @@ extension CognitiveSubstrate {
         var timelineEvents: [CognitiveDevelopmentalTimelineEvent]
     }
 
-    /// Only enabled affect consolidates at the 20h boundary; no change means no timeline event.
     private func consolidateEmotionalArousalIfDueInMemory(
         reason: String,
         at now: Date,
@@ -254,7 +247,6 @@ extension CognitiveSubstrate {
                 "calmed": .int(Int64(counts.calmed)),
             ])
         )]
-        // Only actual consolidation earns a replay timeline event.
         var timelineEvents: [CognitiveDevelopmentalTimelineEvent] = []
         if counts.reinforced > 0 || counts.calmed > 0 {
             // Per-run dates keep equal consolidation summaries from colliding in timeline identity.

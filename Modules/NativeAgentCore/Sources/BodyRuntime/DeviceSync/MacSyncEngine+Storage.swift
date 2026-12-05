@@ -123,7 +123,6 @@ extension MacSyncEngine {
         do {
             let data = try Data(contentsOf: url)
             let stored = try JSONDecoder().decode([String].self, from: data)
-            // Preserve stored insertion order before appending markers and in-memory completions.
             var merged = stored
             for id in ids where !stored.contains(id) { merged.append(id) }
             return (merged, false, messages.isEmpty ? nil : messages.joined(separator: " "), Set(markers))
@@ -412,7 +411,6 @@ extension MacSyncEngine {
         }
     }
 
-    /// Missing is normal absence; failed reads leave file existence and outcome unknown.
     enum CoordinatedReadOutcome: Sendable {
         case data(Data)
         case missing
@@ -476,14 +474,13 @@ extension MacSyncEngine {
         return data
     }
 
-    /// Nonisolated for detached writes; nil proves success and a description retains failure.
     nonisolated static func coordinatedWriteReturningError(data: Data, to url: URL) -> String? {
         var writeError: String?
         let coordinator = NSFileCoordinator(filePresenter: nil)
         var coordError: NSError?
         coordinator.coordinate(writingItemAt: url, options: [.forReplacing], error: &coordError) { writeURL in
             do {
-                try data.write(to: writeURL, options: .atomic)
+                try SwiftNativePersistenceCore.atomicWrite(data, to: writeURL)
             } catch {
                 writeError = error.localizedDescription
             }

@@ -1,7 +1,7 @@
 import Foundation
 import MindCore
 import NativeAgentShared
-// Blueprint: | `NativeContextProjectionText.swift` | `NativeContextProjectionText`: projection text cleanup, date validation and trigger tokens |
+// Blueprint: | `NativeContextProjectionText.swift` | Normalize projection text, dates and trigger tokens |
 
 package enum NativeContextProjectionText {
     static func requiredDate(_ raw: String?, owner: String) throws -> Date {
@@ -31,7 +31,6 @@ package enum NativeContextProjectionText {
             bound: { $0 }).map { TextClipping.prefix($0, to: 64) }
     }
 
-    /// Each projection supplies its trigger-token and bound rules.
     private static func triggerTokens(
         _ texts: [String], minimumLength: Int, maximumCount: Int,
         excluding stopwords: Set<String>, tokens: (String) -> [String],

@@ -4,7 +4,6 @@ import PersistenceCore
 
 // Blueprint: | `CognitiveSubstrate+SemanticAppraisal.swift` | `SemanticAppraisal`: meaning, care stakes and grounded belief reactions |
 
-/// Read meaning synchronously so every dimension belongs to the same event transition.
 struct SemanticAppraisal: Sendable, Equatable {
     var goalRelevance = 0.0          // Relevance spans 0...1.
     var goalCongruence = 0.0         // Congruence ranges from against (−1) to with (+1) the goal.
@@ -21,14 +20,12 @@ struct SemanticAppraisal: Sendable, Equatable {
 
 extension CognitiveSubstrate {
 
-    // MARK: - Tuning knobs (the ONE semantic-appraisal surface)
 
     static let appraisalGoalRelevanceWeight = 0.22
     static let appraisalCopingWeight = 0.10
     static let appraisalAgencyWeight = 0.08
     static let appraisalRelationshipWeight = 0.14
     static let appraisalNoveltyBadWeight = 0.06
-    /// Movement away from a touched care adds to the generic valence read.
     static let appraisalWorldviewConflictWeight = 0.06
     static let appraisalWorldviewStanceCongruenceGain = 0.15
     /// Completion feeling follows outcome evidence rather than a flat reward for finishing.
@@ -39,8 +36,6 @@ extension CognitiveSubstrate {
 
     // MARK: - Derivation (pure, no suspension points)
 
-    /// Appraise `event` against the agent's current state. `post` is the affect state the event just produced (the same one being stamped). Reads only actor
-    /// state that is synchronously available. Consumes the admitted event's supplied appraisal and warmth boost.
     func semanticAppraisal(
         for event: CognitiveEvent,
         post: CognitiveAffectState,
@@ -49,7 +44,6 @@ extension CognitiveSubstrate {
         precomputedCares touchedCares: [CognitiveCare]
     ) -> SemanticAppraisal {
         let now = dependencies.now()
-        // Text-derived appraisal reads only user-authored words, never the agent's replies or tool output.
         let text = precomputedAppraisal
         let nodes = field.peekNodes()
         let recent = nodes.filter {
@@ -125,7 +119,6 @@ extension CognitiveSubstrate {
         return a
     }
 
-    /// Weight outcomes by meaning: routine completion is neutral; an effortful fix earns positive valence and unresolved failure can remain negative.
     func meaningWeightedOutcomeBase(for event: CognitiveEvent, appraisal a: SemanticAppraisal) -> Double {
         if event.isPositiveTerminalOutcome {
             return 0.25 * a.goalRelevance * max(0.25, a.resolutionEvidence)
@@ -155,7 +148,6 @@ extension CognitiveSubstrate {
             - Self.appraisalWorldviewConflictWeight * a.worldviewConflict
     }
 
-    // MARK: - Cares as appraisal substrate
 
     /// Match care meaning once before the await-free transition; seeds and grown cares obey the same relative-standing law.
     func appraisalCares(in text: String) async throws -> [CognitiveCare] {
@@ -190,8 +182,19 @@ extension CognitiveSubstrate {
 }
 
 extension CognitiveSubstrate {
-    /// A felt resolution matters only when its words touch a live care.
+    func liveCare(forConcern raw: String) -> CognitiveCare? {
+        guard raw.hasPrefix("care:"),
+              let id = UUID(uuidString: String(raw.dropFirst(5))),
+              let care = cares[id],
+              care.fadedAt == nil else { return nil }
+        return care
+    }
+
     func feltResolutionIsAtStake(_ event: CognitiveEvent, cares touchedCares: [CognitiveCare]) -> Bool {
-        event.kind != .organismResolutionFelt || !touchedCares.isEmpty
+        guard event.kind == .organismResolutionFelt else { return true }
+        return touchedCares.contains { care in
+            guard let live = cares[care.id] else { return false }
+            return live.fadedAt == nil
+        }
     }
 }

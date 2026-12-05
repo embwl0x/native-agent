@@ -71,7 +71,6 @@ public struct TrustPolicy: Sendable, Codable, Hashable {
     }
 }
 
-// MARK: - Surface blocks
 
 public struct TrustFilePolicy: Sendable, Codable, Hashable {
     public var requireBackupBeforeWrite: Bool?

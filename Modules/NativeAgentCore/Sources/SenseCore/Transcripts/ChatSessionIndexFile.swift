@@ -91,7 +91,76 @@ public enum ChatSessionIndexFile {
         try CredentialFileLock.withLock(path) {
             try SwiftNativePersistenceCore.writeDataAtomicDurable(
                 JSONValue.array(rows.map(JSONValue.object)).serializedData(pretty: true), to: path)
+            let key = path.standardizedFileURL.path
+            snapshotCache.withLock { $0.removeValue(forKey: key) }
         }
+    }
+
+    public struct Snapshot: Sendable {
+        public let stamp: SnapshotTailOpLog.FileStamp?
+        public let rows: [[String: JSONValue]]
+        public let byID: [String: [String: JSONValue]]
+        public let sessionConversation: SessionConversation
+        private let decodedSessions = DecodedSessionsMemo()
+
+        init(stamp: SnapshotTailOpLog.FileStamp?, rows: [[String: JSONValue]]) {
+            self.stamp = stamp
+            self.rows = rows
+            self.byID = Dictionary(
+                rows.compactMap { row in row["id"]?.stringValue.map { ($0, row) } },
+                uniquingKeysWith: { first, _ in first }
+            )
+            self.sessionConversation = SessionConversation(rows: rows)
+        }
+
+        public func sessions() throws -> [ChatSession] {
+            try decodedSessions.value { try rows.map(ChatSession.init(row:)) }
+        }
+    }
+
+    private final class DecodedSessionsMemo: Sendable {
+        private let cached = Mutex<[ChatSession]?>(nil)
+
+        func value(_ build: () throws -> [ChatSession]) throws -> [ChatSession] {
+            if let hit = cached.withLock({ $0 }) { return hit }
+            let built = try build()
+            cached.withLock { $0 = built }
+            return built
+        }
+    }
+
+    private static let snapshotCache = Mutex<[String: Snapshot]>([:])
+
+    public static func snapshot(at path: URL) throws -> Snapshot {
+        let key = path.standardizedFileURL.path
+        let before = SnapshotTailOpLog.fileStamp(path)
+        if before == .absent {
+            snapshotCache.withLock { $0.removeValue(forKey: key) }
+            return Snapshot(stamp: .absent, rows: [])
+        }
+        if let before, case .present = before, let hit = snapshotCache.withLock({ $0[key] }), hit.stamp == before {
+            return hit
+        }
+        let rows = try loadObjectRowsForMutation(at: path)
+        let after = SnapshotTailOpLog.fileStamp(path)
+        let certified: SnapshotTailOpLog.FileStamp?
+        if let before, case .present = before, after == before {
+            certified = before
+        } else if after == .absent, rows.isEmpty {
+            certified = .absent
+        } else {
+            certified = nil
+        }
+        let snap = Snapshot(stamp: certified, rows: rows)
+        if let certified, case .present = certified {
+            snapshotCache.withLock { entries in
+                if entries.count >= 8 && entries[key] == nil, let evicted = entries.keys.first {
+                    entries.removeValue(forKey: evicted)
+                }
+                entries[key] = snap
+            }
+        }
+        return snap
     }
 
     private static let pendingSyncs = Mutex([String: Int]())
@@ -316,7 +385,6 @@ public enum ChatSessionIndexFile {
         }
     }
 
-    /// Projection changes must preserve unrelated index fields.
     package static func recordProjectionChanges(
         sessionIDs: Set<String>, dataRoot: URL
     ) async throws {
@@ -400,7 +468,6 @@ public enum ChatSessionIndexFile {
     }
 }
 
-/// Missing or mistyped required fields cannot establish a session row.
 public struct ChatSessionRowError: Error, LocalizedError, Sendable, Equatable {
     public let field: String
     public var errorDescription: String? {

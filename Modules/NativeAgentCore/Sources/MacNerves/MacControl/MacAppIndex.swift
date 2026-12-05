@@ -9,7 +9,6 @@ import PersistenceCore
 import NativeAgentShared
 // Blueprint: | `MacAppIndex.swift` | Resident Spotlight snapshots retain row/directory gaps; initial reads await gather, failure or shutdown |
 
-/// The Mac's app index, kept live by Spotlight. No app is opened or activated.
 // The index queue owns the MDQuery handle and its observers.
 public final class MacAppIndex: @unchecked Sendable {
     public static let shared = MacAppIndex()
@@ -21,9 +20,7 @@ public final class MacAppIndex: @unchecked Sendable {
         public let name: String
         public let bundleID: String?
         public let version: String
-        /// "mac" or "ios", from the bundle's own platforms (no declaration is a Mac app).
         public let platform: String
-        /// "installed", "copy", or "unavailable" when installation evidence is missing.
         public let kind: String
         public let classificationFailures: [String]
         /// A known copy or iOS build is already outside the Mac installed projection; its missing sibling facts cannot block another app.
@@ -40,7 +37,6 @@ public final class MacAppIndex: @unchecked Sendable {
         ]) }
     }
 
-    /// One materialization: directory evidence belongs to the directory, rather than making every readable app below it unavailable.
     public struct Inventory: Sendable {
         public let apps: [App]
         public let directoryGaps: [String]
@@ -60,7 +56,7 @@ public final class MacAppIndex: @unchecked Sendable {
     static let buildFolders: Set<String> = ["DerivedData", "dist", "build", "Build", "target", "node_modules", ".build", "out", "Products", "__pycache__",
         "release-builds"]
 
-    /// Use the localized Finder name so installed-app lookup matches what the person sees.
+    /// Use the localized Finder name so installed-app lookup matches what the user sees.
     static func shownName(_ url: URL) -> String {
         let shown = FileManager.default.displayName(atPath: url.path)
         return shown.hasSuffix(".app") ? String(shown.dropLast(4)) : shown
@@ -73,7 +69,6 @@ public final class MacAppIndex: @unchecked Sendable {
     private var failure: Error?
     private var rows: [App] = []
     private var directoryGaps: [String] = []
-    /// Keep materialized rows readable without waiting on the indexing queue.
     private let snapshot = Mutex<Result<Inventory, Error>?>(nil)
     private var observers: [NSObjectProtocol] = []
     private var listeners: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -205,7 +200,6 @@ public final class MacAppIndex: @unchecked Sendable {
         return try checkedSnapshot()
     }
 
-    /// The kept rows if the first gather has finished, else nil: a lookup on a hot path never waits for Spotlight.
     public func readyApps() -> [App]? {
         snapshot.withLock { snapshot in
             if case .success(let inventory)? = snapshot { return inventory.apps }
@@ -213,7 +207,6 @@ public final class MacAppIndex: @unchecked Sendable {
         }
     }
 
-    /// A synchronous request never waits for a cold query or its materialization queue.
     public func apps() throws -> [App] {
         try checkedSnapshot().apps
     }

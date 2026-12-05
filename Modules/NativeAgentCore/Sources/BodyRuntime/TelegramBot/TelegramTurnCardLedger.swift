@@ -1,9 +1,9 @@
-import Synchronization
 import Foundation
+import Synchronization
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `TelegramTurnCardLedger.swift` | `TelegramTurnCardLedger`, `upsert`, `remove`, `TelegramTurnCardRestartRepairer`; unchanged durable card facts preserve their timestamp and write nothing |
+// Blueprint: | `TelegramTurnCardLedger.swift` | Durable Telegram turn-card state and unchanged-write detection. |
 
 struct TelegramPersistedTurnCard: Sendable, Codable, Equatable {
     let turnId: UUID
@@ -35,7 +35,6 @@ enum TelegramTurnCardLedgerError: Error, Sendable, Equatable {
     case capacityExceeded(Int)
 }
 
-/// Share bounded identity across loop replacements without retaining prompts, replies, tokens or provider content.
 actor TelegramTurnCardLedger {
     private static let owners = Mutex<[String: TelegramTurnCardLedger]>([:])
 
@@ -167,116 +166,5 @@ actor TelegramTurnCardLedger {
         let records = try load()
         loadedRecords = records
         return records
-    }
-}
-
-struct TelegramTurnCardRepairResult: Sendable, Equatable {
-    let failures: [String]
-}
-
-/// Repair interrupted cards in place as outcome-unknown; never create another card or infer completion.
-actor TelegramTurnCardRestartRepairer {
-    typealias EditCard = @Sendable (
-        _ token: String,
-        _ chatId: Int,
-        _ messageId: Int,
-        _ text: String,
-        _ replyMarkup: JSONValue?
-    ) async throws -> Void
-
-    static let interruptedText = """
-    Outcome unknown · interrupted
-    The prior process stopped before reply delivery could be confirmed.
-    """
-
-    typealias DeleteCard = @Sendable (_ token: String, _ chatId: Int, _ messageId: Int) async throws -> Void
-
-    private let ledger: TelegramTurnCardLedger
-    private var attemptedCards: Set<UUID> = []
-    private var repairTask: Task<Void, Never>?
-    private var isShuttingDown = false
-
-    init(ledger: TelegramTurnCardLedger) {
-        self.ledger = ledger
-    }
-
-    func scheduleRepair(_ operation: @escaping @Sendable () async -> Void) {
-        guard !Task.isCancelled, !isShuttingDown, repairTask == nil else { return }
-        repairTask = Task {
-            await operation()
-            repairTask = nil
-        }
-    }
-
-    func shutdown() async {
-        isShuttingDown = true
-        repairTask?.cancel()
-        await repairTask?.value
-        isShuttingDown = false
-    }
-
-    func repairOnce(
-        token: String,
-        editCard: @escaping EditCard,
-        deleteCard: @escaping DeleteCard,
-        isActive: @Sendable (UUID) async -> Bool
-    ) async -> TelegramTurnCardRepairResult {
-        let records: [TelegramPersistedTurnCard]
-        do {
-            records = try await ledger.records()
-        } catch {
-            return TelegramTurnCardRepairResult(failures: [safe(error)])
-        }
-
-        func edit(_ record: TelegramPersistedTurnCard, _ text: String) async throws {
-            do {
-                try await editCard(
-                    token,
-                    record.chatId,
-                    record.messageId,
-                    text,
-                    TelegramTurnControlCallback.clearedReplyMarkup
-                )
-            } catch let failure as TelegramAPIFailure
-                where failure.telegramDescription?
-                    .localizedCaseInsensitiveContains("message to edit not found") == true {}
-        }
-
-        var failures: [String] = []
-        attemptedCards.formIntersection(Set(records.map(\.turnId)))
-        for record in records {
-            let active = await isActive(record.turnId)
-            guard !Task.isCancelled else { break }
-            guard !active, attemptedCards.insert(record.turnId).inserted else { continue }
-            if record.phase.isTerminal {
-                do {
-                    if record.phase == .completed {
-                        do {
-                            try await deleteCard(token, record.chatId, record.messageId)
-                        } catch let failure as TelegramAPIFailure
-                            where failure.telegramDescription?
-                                .localizedCaseInsensitiveContains("message to delete not found") == true {}
-                    } else if let terminalText = record.terminalText, !terminalText.isEmpty {
-                        try await edit(record, terminalText)
-                    }
-                    try await ledger.remove(turnId: record.turnId)
-                } catch {
-                    failures.append(safe(error))
-                }
-                continue
-            }
-            do {
-                try await edit(record, Self.interruptedText)
-                try await ledger.remove(turnId: record.turnId)
-            } catch {
-                // Retain ambiguous repair identities for restart; the API's not-modified response makes repeated edits safe.
-                failures.append(safe(error))
-            }
-        }
-        return TelegramTurnCardRepairResult(failures: failures)
-    }
-
-    private func safe(_ error: Error) -> String {
-        TurnTraceRedactor.redactText(String(describing: error))
     }
 }

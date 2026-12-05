@@ -5,16 +5,13 @@ import PersistenceCore
 
 // Blueprint: | `CognitiveSubstrate+CaringEvent.swift` | `CognitiveSubstrate`: provenance-gated caring and encounter accounting |
 
-// Local provenance gates admit lived turns for semantic caring appraisal; the organism owns dosing.
 
-/// Provenance from the durable incoming transcript row, independent of affect.
 public struct AfterTurnOrigin: Sendable {
     public let sessionId: String
     public let runId: String?
     public let messageId: String
     public let occurredAt: Date?
     public let userMessage: String
-    /// Tool consequence text is evidence of what happened, read beside the exchange.
     public var took: String?
     public var careWakes: [CognitiveCareWake]?
 
@@ -65,7 +62,6 @@ extension CognitiveSubstrate {
         "sweetheart",
     ]
 
-    /// Explicit room for inner life distinguishes care from incidental warmth.
     public static let roomMadePhrases = [
         "how are you feeling",
         "how you feeling",
@@ -75,7 +71,6 @@ extension CognitiveSubstrate {
         "warmth",
     ]
 
-    /// Met vulnerability is caregiving evidence.
     public static let needMetPhrases = [
         "love you",
         "love ya",
@@ -85,7 +80,6 @@ extension CognitiveSubstrate {
         "thinking of you",
     ]
 
-    /// Only this closed emoji set qualifies as unambiguous high-tier affection.
     public static let caringEmoji = ["💜", "❤", "🥰", "😘", "💕"]
 
     /// `studioValence` shares the apology/repair class.
@@ -102,9 +96,7 @@ extension CognitiveSubstrate {
         needMetPhrases + caredForPhrases + roomMadePhrases
     }
 
-    // MARK: - The seam
 
-    /// Record refusals on the appraisal's own receipt when a writer is supplied.
     public func setCaringRefusalRecorder(_ recorder: CaringRefusalRecording?) {
         caringRefusalRecorder = recorder
     }
@@ -127,7 +119,6 @@ extension CognitiveSubstrate {
         recentCaringEncounters.removeAll(keepingCapacity: false)
     }
 
-    // MARK: - The cheap gates
 
     /// Require lived user provenance, usable scope and a direct human or bridge relay. Session and subject identify the turn so distinct event ids cannot dose
     /// it twice.
@@ -138,7 +129,6 @@ extension CognitiveSubstrate {
         let relayed: Bool
         switch (event.sourceClass, Self.relationalSource(for: event)) {
         case (.userStated, .user):
-            // The local path requires the person typing here.
             relayed = false
         case (.imported, _):
             // Attested peers and unattested relays qualify only when the model identifies the human's words.
@@ -147,7 +137,6 @@ extension CognitiveSubstrate {
             return nil
         }
         let surface = Self.caringEventSurface(in: event)
-        // Relays admit the bridge surface; all other retelling surfaces refuse.
         if relayed {
             guard OrganismCaringEvent.surfaceMayDose(surface, ignoring: ["bridge"]) else {
                 return nil
@@ -173,7 +162,6 @@ extension CognitiveSubstrate {
             userMessage: text,
             // Encounter windows use the originating turn's clock, never verdict arrival time.
             at: event.occurredAt,
-            // Caring appraisal uses recent turns from both sides to distinguish care from work talk.
             context: recentTurnsBySession[session] ?? [],
             relayed: relayed,
             // Only relays need recent encounters as evidence of whether their moment is distinct.
@@ -184,7 +172,6 @@ extension CognitiveSubstrate {
         )
     }
 
-    /// Keep clipped turns from both sides in a bounded, in-memory session ring for subsequent caring requests.
     func noteTurnForContext(_ event: CognitiveEvent) {
         let speaker: CaringAppraisalRequest.Speaker
         if event.kind == .assistantTurnCompleted {
@@ -239,7 +226,6 @@ extension CognitiveSubstrate {
         deferredTurns.removeAll { $0.event.subject == record.event.subject }
     }
 
-    /// The forgetting epochs a moment admitted now is stamped with.
     public func forgettingEpochs() -> (mind: UInt64, body: UInt64) {
         (mindEpoch, bodyEpoch)
     }
@@ -274,7 +260,6 @@ extension CognitiveSubstrate {
         /// False when a piece did not save (the moment is folded again). The agent's inner life off, or a moment from before a Clear, lands as nothing.
         public var saved: Bool
         public var reaction: [String: JSONValue]
-        /// The caring reading the body measures, when the verdict passed every gate the mind owns (refusals are written on the receipt here).
         public var caring: OrganismCaringEvent.Reading?
         public var caringWindow: TimeInterval
         public var caringWhy: String
@@ -424,7 +409,6 @@ extension CognitiveSubstrate {
         guard request.relayed else { return OrganismCaringEvent.encounterWindow }
         switch verdict.distinctness {
         case .distinct:
-            // A distinct judgment without prior encounter evidence uses six hours.
             return request.recentEncounters.isEmpty
                 ? OrganismCaringEvent.relayEncounterWindow
                 : OrganismCaringEvent.encounterWindow
@@ -439,7 +423,6 @@ extension CognitiveSubstrate {
         }
     }
 
-    /// The body's recently-dosed encounters, adopted from the body (which keeps them with its chemistry) after the opening and after each body fold.
     public func adoptRecentDoses(_ doses: [CaringAppraisalRequest.RecentEncounter]) {
         recentCaringEncounters = Array(doses.suffix(OrganismCaringEvent.recentDoseCap))
     }
@@ -465,7 +448,6 @@ extension CognitiveSubstrate {
             + " so no new moment is counted"
     }
 
-    /// Write the refusal reason on this appraisal's receipt, matching body refusals.
     private func recordCaringRefusal(
         _ request: CaringAppraisalRequest, why: String
     ) async {
@@ -473,7 +455,6 @@ extension CognitiveSubstrate {
         await recorder(request.session, request.turn, why)
     }
 
-    /// The surface a turn arrived on: the top-level key, else the out-of-band origin record's.
     static func caringEventSurface(in event: CognitiveEvent) -> String? {
         if case .string(let surface)? = event.metadata["surface"] { return surface }
         if case .object(let origin)? = event.metadata["origin"],

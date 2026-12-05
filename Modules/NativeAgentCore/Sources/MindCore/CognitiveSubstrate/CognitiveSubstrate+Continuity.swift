@@ -19,14 +19,11 @@ public struct CognitiveDreamTheme: Sendable, Equatable {
 }
 
 extension CognitiveSubstrate {
-    /// One dream line at most every three hours, whichever phrase.
     static let dreamThemeCooldown: TimeInterval = 3 * 3_600
     /// A phrase surfaces once in its diary's life (the wiring retires a diary after 60 h; this outlives it).
     static let dreamThemeRepeatWindow: TimeInterval = 72 * 3_600
-    /// "ok", "lol", "yes do it" have nothing for a dream to rhyme with.
     static let dreamThemeMinimumTerms = 2
 
-    // MARK: - B1 dream residue
 
     static func dreamThemeCadenceAllows(_ ledger: [String: Date], at now: Date) -> Bool {
         guard let last = ledger.values.max() else { return true }
@@ -72,10 +69,9 @@ extension CognitiveSubstrate {
         return line
     }
 
-    // MARK: - B2 since we last talked
 
     /// Use `UserTurnStamp` across surfaces so door switches are not gaps and wakes or peers cannot move the anchor. Clipped gap cues remain owed.
-    /// The gap is the person's waking time away: in a gap under a day, their usual quiet hours do not count toward `sessionBridgeGapHours`.
+    /// The gap is the user's waking time away: in a gap under a day, their usual quiet hours do not count toward `sessionBridgeGapHours`.
     static func sinceGapOpened(
         _ state: CognitiveCapsulePresentationState,
         previousUserTurn: Date?,

@@ -3,7 +3,6 @@ import NativeAgentShared
 import NativeAgentCore
 // Blueprint: | `ICloudIncomingTurnPort.swift` | Incoming phone turn engine port: resident chat, helper execution, presentation and control handoff |
 
-/// The port presents and delivers; record meaning and input-consumption policy stay with the interpreter.
 @MainActor
 public protocol ICloudIncomingTurnPort: Sendable {
     func residentChatClient() -> SwiftNativeChatOrchestrationClient

@@ -105,7 +105,6 @@ public final class MacAppSourceEvents: @unchecked Sendable {
         catch { source.cancel(); throw error }
     }
 
-    /// Read the subscription owner, never a caller's mirror of its health.
     public var coverage: JSONValue {
         return MacAXExecutionLane.sync {
             .object(["partial": .bool(coveragePartial), "visited": .int(Int64(coverageVisited)),
@@ -153,7 +152,6 @@ public final class MacAppSourceEvents: @unchecked Sendable {
         }
     }
 
-    /// All mutable state and every AX transaction belong to MacAXExecutionLane.
     private func install() throws {
         guard !PersonOnlyWindows.isOwnProcess(pid), let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
             throw SenseFailure(code: "source_unavailable", message: "The app is no longer running or cannot observe itself.")
@@ -265,7 +263,6 @@ public final class MacAppSourceEvents: @unchecked Sendable {
             complete = try addSubtree(AXUIElementCreateApplication(pid), reusing: previous, context: context)
         }
         guard subscriptions.values.contains(where: { $0.contains(where: { !$0.kinds.isEmpty }) }) else {
-            // With no installed notification there is no working channel. Partial traversal cannot prove that the app supports none.
             if coveragePartial {
                 throw SenseFailure(code: "source_unavailable",
                     message: "No app accessibility notification could be installed; coverage is incomplete: \(coverageGaps.joined(separator: "; ")).")

@@ -4,15 +4,13 @@ import NativeAgentCore
 import PersistenceCore
 import MindCore
 import DeskCore
+// Blueprint: | `REMProposalStore.swift` | Store, deduplicate and compact REM proposals, cards and decisions |
 
-// Blueprint: | `REMProposalStore.swift` | `REMProposalStore`. |
 
 // Use one proposal store for REM and approval decisions; derive pins from its rows.
 // Hold the sibling lock for mutations; lock-free reads must tolerate appends and atomic rewrites.
 
-// MARK: - REMProposalRow
 
-/// Stamp approvalId only after a canonical card exists so a repeated pass cannot stage the same proposal twice.
 public struct REMProposalRow: Codable, Sendable, Equatable {
     public var id: String
     public var targetDoc: String
@@ -22,11 +20,9 @@ public struct REMProposalRow: Codable, Sendable, Equatable {
     public var createdAt: String
     public var status: String
     public var approvalId: String?
-    /// Keep only verifiable passages with their source evidence.
     public var supportingPassages: [REMSupportingPassage]?
     /// Count recurrence by source-lived dates, independently of dream dates.
     public var livedDates: [String]?
-    /// Label dwelling explicitly so repeated dreams of one occasion cannot appear as independent recurrence.
     public var support: REMSupportKind?
     /// Keep circumstance out of authored GROWTH.
     public var whatChanged: String?
@@ -87,9 +83,7 @@ public typealias REMApprovalStager = @Sendable (REMProposalRow, Int?) async thro
 public enum REMProposalStoreError: Error, LocalizedError, Equatable {
     case notFound(String)
     case storeUnavailable(String)
-    /// Restrict proposals to compact GROWTH reflexes; other persona documents remain read-only.
     case unsupportedTarget(String)
-    /// Refuse transitions between distinct terminal states.
     case conflict(id: String, status: String)
 
     public var errorDescription: String? {
@@ -106,12 +100,10 @@ public enum REMProposalStoreError: Error, LocalizedError, Equatable {
     }
 }
 
-// MARK: - REMProposalStore
 
 public struct REMProposalStore: Sendable {
     public let dataRoot: URL
 
-    // Fold terminal rows into a durable base before truncating; keep mutable pending rows in the feed.
     static let compactionThreshold = 512
     /// Retain a recent tail for recency and torn-read margin.
     static let compactionKeepTail = 256
@@ -124,14 +116,11 @@ public struct REMProposalStore: Sendable {
         dataRoot.appendingPathComponent("rem_proposals.jsonl")
     }
 
-    /// Publish the base before truncation; reads union its identities with the feed.
     public var basePath: URL {
         dataRoot.appendingPathComponent("rem_proposals_base.json")
     }
 
-    // MARK: Read
 
-    /// Retain readable display evidence while naming every unreadable part.
     public func loadAllChecked() -> (rows: [REMProposalRow], unreadable: [String]) {
         let read = readChecked()
         return (Self.fold(feedRows: read.feed, baseRows: read.base), read.unreadable)
@@ -190,9 +179,7 @@ public struct REMProposalStore: Sendable {
         return order.compactMap { byID[$0] }
     }
 
-    // MARK: Append (dedupe by id)
 
-    /// Name refused target documents in append receipts so the caller can identify the rejected authority.
     public struct AppendReceipt: Sendable, Equatable, Codable {
         public let appended: Int
         public let droppedByTarget: [String: Int]
@@ -213,7 +200,6 @@ public struct REMProposalStore: Sendable {
             droppedByTarget.values.reduce(0, +) + droppedOverBound.values.reduce(0, +)
         }
 
-        /// Clean passes stay quiet; dropped rows produce one named receipt.
         public var droppedLogLine: String? {
             guard !droppedByTarget.isEmpty || !droppedOverBound.isEmpty else { return nil }
             var parts: [String] = []
@@ -223,8 +209,8 @@ public struct REMProposalStore: Sendable {
                     .map { "\($0.key)=\($0.value)" }
                     .joined(separator: " ")
                 parts.append("by target — \(detail)"
-                    + " — only GROWTH.md proposals are accepted;"
-                    + " the other persona docs are the owner's.")
+                    + " — "
+                    + "only GROWTH.md proposals are accepted.")
             }
             if !droppedOverBound.isEmpty {
                 let detail = droppedOverBound
@@ -238,7 +224,6 @@ public struct REMProposalStore: Sendable {
         }
     }
 
-    /// Name every refused target and passage bound.
     @discardableResult
     public func appendPendingWithReceipt(
         _ proposals: [REMProposalRow]
@@ -254,7 +239,6 @@ public struct REMProposalStore: Sendable {
             var droppedOverBound: [String: Int] = [:]
             for p in proposals where !seen.contains(p.id) {
                 guard Self.supportsProposalTarget(p.targetDoc) else {
-                    // Name refused targets so the person can act on the actual boundary.
                     droppedByTarget[Self.normalizedTargetDoc(p.targetDoc), default: 0] += 1
                     continue
                 }
@@ -284,7 +268,6 @@ public struct REMProposalStore: Sendable {
         }
     }
 
-    // MARK: Approval staging
 
     /// Hold one critical section across scan, stage and stamp so concurrent drivers cannot duplicate approval cards.
     @discardableResult
@@ -373,7 +356,6 @@ public struct REMProposalStore: Sendable {
         }
     }
 
-    // MARK: Decision application
 
     public struct LessonApplication: Sendable {
         public let row: REMProposalRow
@@ -439,7 +421,6 @@ public struct REMProposalStore: Sendable {
         }
     }
 
-    /// Flip under the shared lock before rebuilding pins so the next turn observes approved authority.
     @discardableResult
     public func applyApproval(proposalId: String) async throws -> REMProposalRow {
         let row = try await setStatus(
@@ -470,7 +451,6 @@ public struct REMProposalStore: Sendable {
         return row
     }
 
-    /// Make repeated identical decisions idempotent and refuse conflicting terminal transitions.
     private func setStatus(
         proposalId: String,
         to newStatus: String,
@@ -496,7 +476,6 @@ public struct REMProposalStore: Sendable {
                 row.status = newStatus
                 lines[i] = Data(try Self.encodeRow(row).utf8)
                 try Self.writeLines(lines, to: self.proposalsURL)
-                // After creating a terminal row, compact older terminal rows only when the feed crosses its bound.
                 try await self.compactIfNeededLocked()
                 return row
             }
@@ -504,7 +483,6 @@ public struct REMProposalStore: Sendable {
         }
     }
 
-    // MARK: Compaction (snapshot + tail)
 
     /// The caller must hold the feed lock.
     /// Keep mutable pending rows and a recent tail in the feed; fold only older terminal rows.
@@ -539,7 +517,6 @@ public struct REMProposalStore: Sendable {
         return Self.fold(feedRows: keepInFeed, baseRows: mergedBase)
     }
 
-    // MARK: Line helpers
 
     public static func normalizedTargetDoc(_ targetDoc: String) -> String {
         let upper = targetDoc
@@ -555,16 +532,13 @@ public struct REMProposalStore: Sendable {
         normalizedTargetDoc(targetDoc) == "GROWTH.md"
     }
 
-    // MARK: GROWTH.md passage bound
 
-    /// Bound each GROWTH passage to one line of 240 Unicode scalars.
     public static let growthPassageScalarCap = 240
 
     /// Share one bound sentence between prompts and refusals so policy wording cannot drift.
     public static let growthPassageBoundSentence =
         "one line, under \(growthPassageScalarCap) characters, a reference over a description"
 
-    /// Refuse rather than truncate invalid passages; return the reason to the producing pass.
     public static func growthPassageRefusal(_ text: String) -> String? {
         if text.contains(where: { $0.isNewline }) { return "multi-line" }
         if text.unicodeScalars.count > growthPassageScalarCap {
@@ -583,7 +557,6 @@ public struct REMProposalStore: Sendable {
         return String(decoding: try enc.encode(row), as: UTF8.self)
     }
 
-    /// Round-trip through Codable so snapshot and tail rows share the canonical encoded shape.
     static func encodeRowJSON(_ row: REMProposalRow) throws -> JSONValue {
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
@@ -600,7 +573,6 @@ public struct REMProposalStore: Sendable {
     }
 }
 
-/// Preserve first-folded order when reading terminal proposals from the base.
 struct REMProposalCompactionBase: Sendable, Equatable {
     let rows: [REMProposalRow]
 

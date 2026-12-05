@@ -28,7 +28,6 @@ public struct ChatSessionDirectiveRecord: Codable, Equatable, Sendable {
 
 public enum ChatSessionDirective {
 
-    /// Seven-day expiry ends eligibility without changing the file.
     public static let retentionSeconds: TimeInterval = 7 * 24 * 60 * 60
 
     public static func recordURL(dataRoot: URL, sessionID: String) -> URL? {
@@ -68,7 +67,6 @@ public enum ChatSessionDirective {
         return directive
     }
 
-    /// Settlement is idempotent; an unavailable stamp remains owed.
     public static func markDelivered(
         dataRoot: URL,
         sessionID: String,

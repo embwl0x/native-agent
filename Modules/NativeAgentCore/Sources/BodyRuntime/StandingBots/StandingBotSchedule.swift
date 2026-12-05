@@ -1,7 +1,6 @@
 import Foundation
 // Blueprint: | `StandingBotSchedule.swift` | `StandingBotSchedule` enum; `parse`, `words` |
 
-/// A small input language delegates validation to the cadence owner; unsupported prose cannot become guessed cron.
 public enum StandingBotSchedule {
     /// Cron numbers weekdays from Sunday at zero.
     public static let weekdays = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]

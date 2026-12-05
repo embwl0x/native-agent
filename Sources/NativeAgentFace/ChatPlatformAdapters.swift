@@ -4,7 +4,6 @@ import AppKit
 import NativeAgentShared
 // Blueprint: | `ChatPlatformAdapters.swift` | Chat platform adapters: attachment drops with mounted-page visibility |
 
-/// Accept attachments across the room with a stationary outline so Reduce Motion remains quiet.
 struct ChatAttachmentDropTarget: ViewModifier {
     var isEnabled = true
     var contentTypes = ChatAttachmentTypeResolver.attachmentTypeIdentifiers

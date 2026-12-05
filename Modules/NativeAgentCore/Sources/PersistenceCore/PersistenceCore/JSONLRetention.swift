@@ -5,7 +5,6 @@ import NativeAgentCore
 import NativeAgentShared
 // Blueprint: | `JSONLRetention.swift` | Path-owned envelope, capped append and retention cadence. |
 
-// MARK: - JSONL retention
 
 /// Process-local counters check each path on its first append so inherited over-cap files are trimmed.
 final class JSONLCapCheckCounter: Sendable {
@@ -67,6 +66,10 @@ private func selectJSONLRetention(
                   path.path, data.count)
         return (nil, nil)
     }
+    if !checkBytes, let maxLines {
+        let trailingRow = data.isEmpty || data.last == 0x0A ? 0 : 1
+        if data.count(where: { $0 == 0x0A }) + trailingRow <= maxLines { return (nil, []) }
+    }
     var lines = text.split(separator: "\n", omittingEmptySubsequences: false)
     if lines.last?.isEmpty == true { lines.removeLast() }
     let original = lines
@@ -121,7 +124,6 @@ private func selectJSONLRetention(
     return (Data(retained.utf8), original.indices.filter { !kept.contains($0) }.map { original[$0] })
 }
 
-/// Producers retain original redacted evidence; FeedPolicy owns retention and this owner enforces it.
 extension SwiftNativePersistenceCore {
     public static func activityEventsPath(dataRoot: URL) -> URL {
         dataRoot.appendingPathComponent("activity/events.jsonl")
@@ -171,7 +173,6 @@ extension SwiftNativePersistenceCore {
     let payload = try SwiftNativePersistenceCore.serializeJSONL([event])
     try await SwiftNativePersistenceCore.withFileLock(path) {
         var selection: (retained: Data?, dropped: [Substring]?)?
-        // Archive selected original rows at the same checkpoints that enforce retention.
         let fullCheckWillBeDue = JSONLCapCheckCounter.shared.isFullCheckDueOnNextAppend(path: path)
         // Soft triggers count at bounded stride checkpoints; hard byte ceilings are checked on every append.
         let shouldCheckLines = fullCheckWillBeDue || effectiveTrimTrigger == nil

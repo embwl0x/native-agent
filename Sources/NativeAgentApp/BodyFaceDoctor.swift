@@ -53,7 +53,7 @@ enum BodyFaceDoctor {
             if let issue = report.issue { face.detail += " " + NativeAppSecretRedactor.redactText(issue) }
             return face
         } catch let error where noWindowToAnswer(error) {
-            // A window with no connection shows no Inspector: that is the closed case, not a failure of something the person opened.
+            // A window with no connection shows no Inspector: that is the closed case, not a failure of something the user opened.
             return InspectorFeedHealth.check(isOpen: false, observationActive: false)
         } catch {
             let face = CheckResult(source: "FaceLink", id: "live.inspector_feed", title: "Inspector feed", status: "fail",

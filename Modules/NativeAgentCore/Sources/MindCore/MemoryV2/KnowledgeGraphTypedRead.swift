@@ -14,7 +14,6 @@ public struct KnowledgeGraphEntity: Sendable, Identifiable, Hashable {
     public var mentionCount: Int?
     public var aliases: [String]?
     public var summary: String?
-    /// The agent's contact this entity names (`peer:<id>`), derived by the indexer from the agent's contacts.
     public var contactID: String?
 }
 

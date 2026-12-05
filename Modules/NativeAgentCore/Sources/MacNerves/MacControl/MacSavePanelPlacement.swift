@@ -11,7 +11,6 @@ import CoreGraphics
 import UserNotifications
 // Blueprint: | `MacSavePanelPlacement.swift` | Event-ordered Go-to-folder sheet, focused-field delivery and native directory URL proof |
 extension SwiftNativeMacControl {
-    /// Directory and basename use separate controls; the common act loop verifies both.
     func placeInSavePanel(_ placement: MacSavePanelPlacement, target: MacAXActTarget, window: MacAXWindowRef, pid: Int32,
                                  handle: String, frontBefore: MacAXAppInfo?, turn: Turn, context: MacOperationContext) async -> MacActPerformed {
         func wherePopup() throws -> MacAXActTarget? {
@@ -189,7 +188,6 @@ private final class MacSavePanelEvents: MacAXEffectObserverSource {
 }
 
 extension SystemMacAXActSource {
-    /// A nested sheet must differ from the save name's sheet and belong to the selected window.
     fileprivate func isGoToFolderField(_ field: MacAXActTarget, original: MacAXActTarget, window: MacAXWindowRef,
                                       context: MacOperationContext) throws -> Bool {
         try MacAXExecutionLane.sync {
@@ -205,7 +203,6 @@ extension SystemMacAXActSource {
     }
 }
 
-/// Ancestor reads are checked; a missing parent proves no relationship.
 private func savePanelAncestors(of element: AXUIElement, context: MacOperationContext) throws -> [AXUIElement] {
     var ancestors: [AXUIElement] = []
     var current: AXUIElement? = element
@@ -352,7 +349,6 @@ public struct MacSavePanelPlacement: Sendable, Equatable {
         return nameFieldLabels.contains(bare)
     }
 
-    /// Only paths with a folder and final component need directory placement; bare names do not.
     public static func split(_ text: String) -> MacSavePanelPlacement? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("/") || trimmed.hasPrefix("~") else { return nil }

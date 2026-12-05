@@ -28,7 +28,6 @@ public enum ChatSessionScratch {
         return scratch
     }
 
-    /// Only the serving conversation reads this slot into its private provider input.
     @concurrent public static func workingMemory(dataRoot: URL, sessionID: String) async throws -> String? {
         let scratch = try contents(dataRoot: dataRoot, sessionID: sessionID)
         guard let value = scratch[workingMemoryKey] else { return nil }

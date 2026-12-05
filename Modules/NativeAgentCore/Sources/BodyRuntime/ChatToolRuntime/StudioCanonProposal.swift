@@ -9,12 +9,10 @@ import DeskCore
 // Blueprint: | `StudioCanonProposal.swift` | `StudioCanonProposal`: Stage independently; only a trusted live seat decides canon. |
 
 public enum StudioCanonProposal {
-    /// Use a distinct action so pending canon cards and their executor agree.
     public static let approvalAction = "studio.canon"
     public static let payloadSchema = "studio-canon-proposal.v1"
     public static let pendingProposalCap = 4
 
-    /// One proposal gets one card; staging cannot decide canon membership.
     @discardableResult
     public static func stage(
         _ draft: StudioCanonProposalDraft,
@@ -34,10 +32,8 @@ public enum StudioCanonProposal {
                 + "yourself with studio_canon_resolve. Nothing is written either way "
                 + "until you do, and denying it changes nothing about the entries."
             ),
-            // Canon cards cannot be resolved by a phone or sync peer.
             "remoteResolvable": .bool(false),
             "localOnly": .bool(true),
-            // Verbatim evidence lets the agent inspect the cited entries before deciding.
             "payloadPreview": .string(preview(draft)),
             "payload": binding(draft),
         ]), turn: nil)
@@ -191,13 +187,12 @@ public enum StudioCanonProposal {
     }
 
     public enum Outcome: Sendable, Equatable {
-        /// Approval records a landed or already-present canon row.
         case applied(workTitle: String, action: StudioCanonAction, rowWritten: Bool)
-        /// Denial and cancellation leave entries untouched.
         case declined(workTitle: String)
     }
 
-    /// Apply a resolved card only from the agent's seat; owner decisions throw for annotation. Provenance comes from `StudioCanonSeatGate` in the agent's live
+    /// Apply a resolved card only from the agent's seat; the user's decisions throw for annotation. Provenance comes from `StudioCanonSeatGate` in the agent's
+    /// live
     /// turn and cannot be reconstructed by an executor replay; `ApprovalExecution` refuses and annotates.
     public static func applyResolved(
         record: ApprovalRecord,
@@ -215,7 +210,6 @@ public enum StudioCanonProposal {
         guard record.localOnly, !record.remoteResolvable else {
             throw StudioCanonError.approvalNotFromAgentSeat(record.decidedBy ?? "remote")
         }
-        // Only the agent's seat may decide canon membership.
         guard StudioCanonSeat.isAgent(record.decidedBy) else {
             throw StudioCanonError.approvalNotFromAgentSeat(record.decidedBy ?? "unknown")
         }

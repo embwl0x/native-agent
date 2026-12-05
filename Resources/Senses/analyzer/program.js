@@ -154,15 +154,22 @@ function programIndex(source) {
             }
         }
         if (tree.body.some(node => !inert(node))) entries.add("*");
-        const evalScopes = new Set();
+        const evalScopes = new Set(), uncertainGlobals = new Set();
         const commentEnding = new Map(comments.filter(c => c.type === "Line").map(c => [c.loc.end.line, c]));
         for (const node of nodes) {
             const p = parents.get(node);
+            if ((node.type === "ThisExpression" || node.name === "globalThis" && !binding(node) && p.property !== node && p.key !== node) &&
+                p.type !== "ExpressionStatement" && p.test !== node && !["void","typeof","!","===","!=="].includes(p.operator))
+                uncertainGlobals.add(p.type === "MemberExpression" && p.object === node ? prop(p) ?? "globalThis" : "globalThis");
             if (node.type === "CallExpression" && node.callee.type === "Identifier" && node.callee.name === "eval" && !binding(node.callee))
                 for (let scope = scopes.get(node); scope; scope = scope.outer) evalScopes.add(scope);
             if (node.type === "Identifier" && !(p.type === "MemberExpression" && !p.computed && p.property === node)
-                && !(p.type === "Property" && !p.computed && p.key === node)
-                && !(p.type === "VariableDeclarator" && p.id === node)) binding(node)?.references.push(node);
+                && !(p.type === "Property" && !p.computed && !p.shorthand && p.key === node)
+                && !(p.type === "VariableDeclarator" && p.id === node)) {
+                if (["eval", "Function"].includes(node.name) && !binding(node)) uncertainGlobals.add("globalThis");
+                if (["app","host","part"].includes(node.name) && !binding(node) && p.object !== node && p.callee !== node) uncertainGlobals.add(node.name);
+                binding(node)?.references.push(node);
+            }
             if (initializing.has(node) && node.type === "AssignmentExpression") {
                 const target = node.left;
                 if (target.type === "Identifier" && !binding(target)) entries.add(target.name);
@@ -188,6 +195,23 @@ function programIndex(source) {
         const shapes = [{unknown:{}}], indices = new WeakMap();
         const secretLines = Object.create(null);
         const unknown = 0;
+        function serialized(call, ref) {
+            if (call.type !== "CallExpression" || call.arguments.some(a => a.type === "SpreadElement")) return false;
+            for (let p = call; p; p = parents.get(p)) if (p.type === "WithStatement") return false;
+            const target = chain(call.callee), at = call.arguments.indexOf(ref);
+            if (!target || uncertainGlobals.has("globalThis") || uncertainGlobals.has(target.root) || at < 0) return false;
+            const keys = target.members;
+            if (keys.length === 1 && keys[0] === "call" && ["app", "host", "part"].includes(target.root))
+                return literal(call.arguments[0]) !== null && (at === 1 || target.root === "app" && at === 2);
+            if (target.root === "app") return at <= (keys.length ? 1 : 0) && keys.every(k =>
+                k && !(k in Function.prototype) && !["prototype","log","step","expect","expect_fail","decide"].includes(k));
+            if (target.root !== "host" || at !== 0 || keys.some(k => !k || k.includes(".") || k in Object.prototype)) return false;
+            if (keys.length === 2 && ["network","program","files","apps","model","ax"].includes(keys[0]))
+                return !(keys[0] === "network" && keys[1] === "websocket");
+            return ["fetch","app.openURL","fetch.sse.open","fetch.sse.next","fetch.sse.close","network.websocket.open","network.websocket.send",
+                "network.websocket.receive","network.websocket.close","calendar.upcoming","calendar.create","calendar.modify","calendar.delete",
+                "reminders.query","reminders.create","reminders.update","reminders.delete","contacts.search","contacts.save"].includes(keys.join("."));
+        }
         function shape(node) {
             if (!node) return unknown;
             if (indices.has(node)) return indices.get(node);
@@ -212,7 +236,7 @@ function programIndex(source) {
                 for (const p of node.properties) {
                     if (p.type !== "Property" || p.computed || p.method || p.kind !== "init") return unknown;
                     const key = p.key.name ?? p.key.value;
-                    if (key === "__proto__" || typeof key === "string" && string(key) === null) return unknown;
+                    if (key === "__proto__" || key === "toJSON" || typeof key === "string" && string(key) === null) return unknown;
                     fields[key] = shape(p.value);
                 }
                 return {object:{_0:fields}};
@@ -220,13 +244,14 @@ function programIndex(source) {
             if (node.type === "Identifier") {
                 const b = binding(node);
                 if (!b?.init || b.changed || b.init.end > node.start) return unknown;
+                if (b.globalProperty && (uncertainGlobals.has("globalThis") || uncertainGlobals.has(node.name))) return unknown;
                 if (evalScopes.has(scopes.get(b.init))) return unknown;
                 if (b.stable !== undefined) return b.stable ? shape(b.init) : unknown;
                 b.stable = false;
                 const reference = ["ObjectExpression","ArrayExpression","Identifier"].includes(b.init.type);
                 for (const ref of b.references) {
                     const p = parents.get(ref);
-                    if (reference && !(p.type === "CallExpression" && p.arguments.includes(ref) && chain(p.callee)?.root === "app")) return unknown;
+                    if (reference && !serialized(p, ref)) return unknown;
                     if (p.type === "UpdateExpression" || p.type === "AssignmentExpression" && p.left === ref
                         || ["ObjectPattern","ArrayPattern","RestElement","ForOfStatement","ForInStatement","AssignmentPattern"].includes(p.type)
                         || p.type === "Property" && parents.get(p)?.type === "ObjectPattern") return unknown;

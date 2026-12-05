@@ -1,13 +1,10 @@
+import CoreGraphics
 import SwiftUI
 import Foundation
-#if os(macOS)
-import AppKit
-import Combine
-import CoreGraphics
-#elseif os(iOS)
+#if os(iOS)
 import UIKit
 #endif
-// Blueprint: | `FaceRowView.swift` | Quiet native rows, inline control groups, drawn-call submission and row-local pending, failure and undo |
+// Blueprint: | `FaceRowView.swift` | Native row drawing, inline controls and local action settlement |
 
 struct FaceRowView: View {
     let row: PartFace.Row
@@ -19,9 +16,7 @@ struct FaceRowView: View {
     let sectionStyle: PartFace.Style
     let waiting: Bool
     let connectsTimeline: Bool
-    /// The section's inline-group columns (one child per word), so every row's group lines up under every other.
     var columns: [PartFace.Row] = []
-    /// Set when this row is one control of its parent's inline group: the parent's title, drawn as the word and its control alone.
     var cellOf: String? = nil
     var leading: CGFloat = 0
     @Environment(\.faceContainerWidth) private var containerWidth
@@ -42,6 +37,7 @@ struct FaceRowView: View {
     @Environment(\.faceStyle) private var style
     @Environment(\.faceListWidth) private var listWidth
     @Environment(\.faceListCompact) private var listCompact
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var inList: Bool { listWidth != nil }
     @State private var confirmationSource = UUID()
     @State private var hovering = false
@@ -50,7 +46,7 @@ struct FaceRowView: View {
     private var width: CGFloat { max(0, (listWidth?.width ?? containerWidth) - leading) }
 
     private var actions: [PartFace.Action] { row.actions ?? [] }
-    private var operation: FacePageSession.Operation? { session.operation(for: item.row) }
+    private var operation: FacePageSession.Operation? { session.operation(for: item.stateKey) }
     private var pendingOperation: FacePageSession.Operation? { operation?.outcome == nil || operation?.checking == true ? operation : nil }
     private var sent: String? { operation?.outcome == nil ? operation?.submission.value : nil }
     private var compact: Bool {
@@ -78,13 +74,10 @@ struct FaceRowView: View {
         let primaries = actions.filter { $0.role == .primary }
         return primaries.count == 1 ? primaries.first : actions.count == 1 ? actions.first : nil
     }
-    /// A page's commands, a row that is only its one action, and what asks for the person stay drawn; the rest come on hover or focus. A row
-    /// that already says its state (a value such as "Granted") is not only its action, so it stays one line.
     private var keepsActions: Bool {
         sectionStyle == .flow || row.tone == .attention || actions.contains { $0.role == .primary }
             || (row.open == nil && row.control == nil && actions.count == 1 && (row.value ?? "").isEmpty)
     }
-    /// A row with an inline group or disclosure draws as a line, including in a flow.
     private var pill: Bool {
         sectionStyle == .flow && !inList && !discloses && row.control == nil && row.group.isEmpty && (row.open != nil || actions.count <= 1)
     }
@@ -96,7 +89,7 @@ struct FaceRowView: View {
     private var groupWords: String? {
         guard !row.group.isEmpty else { return nil }
         return row.group.map { child in
-            let operation = session.operation(for: child.id)
+            let operation = session.operation(for: childItem(child).stateKey)
             let sent = operation?.outcome == nil ? operation?.submission.value : nil
             guard let on = child.control?.on else { return child.title }
             return child.title + ((sent.map { $0 == "on" } ?? on) ? " on" : " off")
@@ -127,7 +120,10 @@ struct FaceRowView: View {
         #if !os(macOS)
         .modifier(FaceConfirmationDialog(pending: $pendingConfirmation))
         #endif
-        .onDisappear { dismissConfirmation(.row(confirmationSource)) }
+        .onDisappear {
+            hovering = false
+            dismissConfirmation(.row(confirmationSource))
+        }
         .layoutValue(key: FaceFlowLine.self, value: cellOf == nil && sectionStyle == .flow && !inList && !pill)
     }
 
@@ -156,7 +152,7 @@ struct FaceRowView: View {
                 guard handlesRowKeys, discloses else { return .ignored }
                 let expand = press.key == .rightArrow
                 guard disclosed != expand else { return .ignored }
-                withAnimation(.snappy) {
+                withAnimation(Animation.respecting(.snappy, reduceMotion: reduceMotion)) {
                     session[open: .row(item)] = expand
                 }
                 return .handled
@@ -201,7 +197,6 @@ struct FaceRowView: View {
     @ViewBuilder private var surface: some View {
         if pill {
             HStack(spacing: 8) {
-                // A command that can't run now still reads as one of the page's commands, greyed.
                 Button { _ = activate() } label: {
                     Text(row.title).font(.callout).lineLimit(1)
                         .foregroundStyle(row.tone == .failed ? FaceTone.color(.failed) : .primary)
@@ -221,7 +216,10 @@ struct FaceRowView: View {
             rowBody
                 .frame(maxWidth: .infinity, minHeight: max(0, style.minimumHeight - style.insets.top - style.insets.bottom), alignment: .leading)
                 .padding(rowInsets)
-                .background(hovering || focused ? style.elevation : .clear)
+                .background {
+                    (hovering || focused ? style.elevation : Color.clear)
+                        .animation(Animation.respecting(.easeOut(duration: 0.12), reduceMotion: reduceMotion), value: hovering || focused)
+                }
                 .overlay(alignment: compact && measuresControl ? .topTrailing : .trailing) {
                     #if os(macOS)
                     if row.group.isEmpty {
@@ -239,7 +237,6 @@ struct FaceRowView: View {
     #if os(macOS)
     @ViewBuilder private var floatingActions: some View {
         if let pendingOperation {
-            // A pending act moves nothing on the page, however quick it turns out to be.
             HStack(spacing: 8) {
                 ProgressView().controlSize(.mini)
                 cancelButton(pendingOperation)
@@ -269,7 +266,6 @@ struct FaceRowView: View {
     private var rowFields: some View {
         VStack(alignment: .leading, spacing: 4) {
             if !row.group.isEmpty {
-                // The group is placed by what fits, not by a width threshold: beside the title when both fit, beneath it otherwise.
                 FaceBesideOrBeneath(spacing: 12, lineSpacing: 4) {
                     titleAndDetail
                         #if os(macOS)
@@ -294,11 +290,11 @@ struct FaceRowView: View {
         }
         .background(alignment: .topLeading) {
             if connectsTimeline && !inList {
-                GeometryReader { geometry in
-                    Rectangle().fill(.quaternary)
-                        .frame(width: 1, height: max(0, geometry.size.height + rowInsets.top + rowInsets.bottom - 7))
-                        .offset(x: 3 - leading, y: 13)
-                }
+                Rectangle().fill(.quaternary)
+                    .frame(width: 1)
+                    .padding(.top, 13)
+                    .padding(.bottom, -(rowInsets.top + rowInsets.bottom + 6))
+                    .offset(x: 3 - leading)
             }
         }
     }
@@ -329,7 +325,7 @@ struct FaceRowView: View {
             }
             if discloses {
                 Button {
-                    withAnimation(.snappy) {
+                    withAnimation(Animation.respecting(.snappy, reduceMotion: reduceMotion)) {
                         session[open: .row(item)].toggle()
                     }
                 } label: {
@@ -366,7 +362,7 @@ struct FaceRowView: View {
         }
     }
 
-    /// What asks for the person reads whole, wherever it is drawn: its full title, every line of its detail (what a secret is for, what it
+    /// What asks for the user reads whole, wherever it is drawn: its full title, every line of its detail (what a secret is for, what it
     /// grants, for how long, what Not now costs) and every answer it offers.
     private var whole: Bool { row.tone == .attention }
 
@@ -392,12 +388,10 @@ struct FaceRowView: View {
         }
     }
 
-    /// A row is one line. What asks for the person or went wrong keeps its second line, and so does a narrow door.
     private var stacksDetail: Bool {
         compact || waiting || sectionStyle == .waiting || row.tone == .attention || row.tone == .failed
     }
 
-    /// The detail sits beside the title when real room is left for it; otherwise the title has the line and the detail is its tooltip.
     private var detailFitsBeside: Bool {
         let room = width - rowInsets.leading - rowInsets.trailing - trailingWidth - 24
         return room - CGFloat(row.title.count) * 7.5 > 120
@@ -448,8 +442,6 @@ struct FaceRowView: View {
         }
     }
 
-    /// The row's inline group: each child's word then its control, in the section's columns, so a missing child leaves its column empty.
-    /// Side by side when the cells fit the width they are given; stacked one under another, each with its word, when they do not.
     private var group: some View {
         FaceGroupCells(spacing: style.insets.trailing, lineSpacing: 4) {
             ForEach(columns.isEmpty ? row.group : columns) { column in
@@ -540,18 +532,12 @@ struct FaceRowView: View {
         set(String(value), control)
     }
 
-    /// What the strip draws as buttons: the answer first, then the other answers as they came. Housekeeping (`aside`) stands behind the
-    /// "…" menu, unless the row has nothing else to answer with.
     private var answers: [PartFace.Action] {
         let drawn = actions.contains { $0.aside != true } ? actions.filter { $0.aside != true } : actions
         guard let lead = primary, drawn.contains(where: { $0.id == lead.id }) else { return drawn }
         return [lead] + drawn.filter { $0.id != lead.id }
     }
 
-    /// A row's actions are buttons with a shape. The one answer leads, filled; it wears the door's accent only when the row waits on the
-    /// person, because the accent means only that. The rest are quiet. No action is coloured by its role: a destructive one asks before it
-    /// runs, and its confirmation names it.
-    /// A row that asks keeps every answer as a button, wrapping onto further lines; only housekeeping goes behind "…".
     @ViewBuilder private var actionStrip: some View {
         if whole {
             FaceFlow(spacing: 8) {
@@ -589,7 +575,6 @@ struct FaceRowView: View {
         return actionButton(action).buttonStyle(FaceActionButtonStyle(fill: leads ? style.answer ?? .accentColor : nil))
     }
 
-    /// The row's other actions behind one quiet "…" button, read aloud as "More actions".
     private func moreMenu(_ rest: [PartFace.Action]) -> some View {
         Menu { ForEach(rest) { action in actionButton(action) } } label: { Image(systemName: "ellipsis") }
             .menuStyle(.button).buttonStyle(FaceActionButtonStyle(fill: nil)).menuIndicator(.hidden).fixedSize()
@@ -622,7 +607,6 @@ struct FaceRowView: View {
         Button("Copy") { copy() }
     }
 
-    /// A pending inline child is cancelled from its parent's menu, named by its word.
     @ViewBuilder private var groupCancels: some View {
         ForEach(row.group.filter { session.held(childItem($0)) }) { child in
             Button(door.cancellationLabel + " — " + child.title) { session.cancel(childItem(child)) }
@@ -670,15 +654,14 @@ struct FaceRowView: View {
     @ViewBuilder private var outcomeView: some View {
         if pill, let reason = primary?.unavailable { Text(reason).font(style.detail).foregroundStyle(.secondary) }
         outcome(row, item, word: nil)
-        // An inline child's refusal, failure and undo are its own, drawn beneath the line it sits on and named by its word.
         ForEach(row.group) { child in outcome(child, childItem(child), word: child.title) }
     }
 
     @ViewBuilder private func outcome(_ row: PartFace.Row, _ item: FaceItemID, word: String?) -> some View {
         let named = word.map { $0 + ": " } ?? ""
         let name = word.map { self.row.title + " · " + $0 } ?? row.title
-        if let refusal = session[row: item.row]?.refusal { Text(named + refusal.localizedDescription).foregroundStyle(.red).textSelection(.enabled) }
-        if let operation = session.operation(for: item.row) {
+        if let refusal = session[row: item.stateKey]?.refusal { Text(named + refusal.localizedDescription).foregroundStyle(.red).textSelection(.enabled) }
+        if let operation = session.operation(for: item.stateKey) {
             if let outcome = operation.outcome, !operation.checking {
                 if let failure = outcome.failure {
                     Text(named + failure.localizedDescription).foregroundStyle(.red).textSelection(.enabled)
@@ -715,302 +698,9 @@ struct FaceRowView: View {
 
     private func copy() {
         #if os(macOS)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        MacClipboard.copy(text)
         #elseif os(iOS)
         UIPasteboard.general.string = text
         #endif
-    }
-}
-
-#if os(macOS)
-private struct SelectableFaceRowText: View {
-    let row: PartFace.Row
-    let copyText: String
-    let session: FacePageSession
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var textScale = BoardGeometry.macTextScale
-
-    var body: some View {
-        InlineFaceText(title: row.title, value: row.value, tone: row.tone, copyText: copyText, session: session, textScale: textScale)
-            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.AccessibilityDisplayOptionsDidChangeMessage.name)) { _ in
-                textScale = BoardGeometry.macTextScale
-            }
-            .onChange(of: dynamicTypeSize, initial: true) { _, _ in textScale = BoardGeometry.macTextScale }
-    }
-}
-
-private struct InlineFaceText: NSViewRepresentable {
-    let title: String
-    let value: String?
-    let tone: PartFace.Tone?
-    let copyText: String
-    let session: FacePageSession
-    let textScale: CGFloat
-
-    func makeNSView(context: Context) -> ReadingView {
-        let view = ReadingView(usingTextLayoutManager: false)
-        view.session = session
-        view.delegate = view
-        view.isEditable = false
-        view.isSelectable = true
-        view.drawsBackground = false
-        view.textContainerInset = .zero
-        view.textContainer?.lineFragmentPadding = 0
-        view.textContainer?.widthTracksTextView = true
-        return view
-    }
-
-    func updateNSView(_ view: ReadingView, context: Context) {
-        let words = NSMutableAttributedString(string: title, attributes: [
-            .font: NSFont.systemFont(ofSize: (NSFont.systemFontSize * textScale).rounded(), weight: .medium),
-            .foregroundColor: tone == .failed ? NSColor.systemRed : NSColor.secondaryLabelColor
-        ])
-        if let value, !value.isEmpty {
-            words.append(NSAttributedString(string: "  " + value, attributes: [
-                .font: NSFont.systemFont(ofSize: (NSFont.smallSystemFontSize * textScale).rounded()),
-                .foregroundColor: NSColor(FaceTone.color(tone))
-            ]))
-        }
-        view.pending = (words, copyText)
-        view.refresh()
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ReadingView, context: Context) -> CGSize? {
-        guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
-        let rect = nsView.attributedString().boundingRect(with: CGSize(width: width, height: .greatestFiniteMagnitude),
-                                                         options: [.usesLineFragmentOrigin, .usesFontLeading])
-        return CGSize(width: width, height: ceil(rect.height))
-    }
-
-    static func dismantleNSView(_ view: ReadingView, coordinator: ()) {
-        view.clearFocus()
-        view.session?.textSelections.remove(view.id)
-        view.session?.copyMenus.remove(view.id)
-        view.session = nil
-    }
-
-    final class ReadingView: NSTextView, NSTextViewDelegate, NSMenuDelegate {
-        let id = UUID()
-        weak var session: FacePageSession?
-        var pending: (words: NSAttributedString, copyText: String)?
-        private var copyText = ""
-
-        func refresh() {
-            guard selectedRange().length == 0, session?.copyMenus.contains(id) != true, let pending else { return }
-            self.pending = nil
-            copyText = pending.copyText
-            if attributedString() != pending.words { textStorage?.setAttributedString(pending.words) }
-        }
-
-        func textViewDidChangeSelection(_ notification: Notification) {
-            if selectedRange().length > 0 { session?.textSelections.insert(id) }
-            else {
-                session?.textSelections.remove(id)
-                refresh()
-            }
-        }
-
-        override func becomeFirstResponder() -> Bool {
-            guard super.becomeFirstResponder() else { return false }
-            session?.focusedTextView = id
-            return true
-        }
-
-        override func resignFirstResponder() -> Bool {
-            guard super.resignFirstResponder() else { return false }
-            clearFocus()
-            setSelectedRange(NSRange(location: 0, length: 0))
-            session?.textSelections.remove(id)
-            refresh()
-            return true
-        }
-
-        func clearFocus() {
-            if session?.focusedTextView == id { session?.focusedTextView = nil }
-        }
-
-        override func menu(for event: NSEvent) -> NSMenu? {
-            let menu = NSMenu()
-            menu.delegate = self
-            menu.autoenablesItems = false
-            let item = menu.addItem(withTitle: "Copy", action: #selector(copyFromMenu(_:)), keyEquivalent: "")
-            item.target = self
-            let range = selectedRange()
-            item.representedObject = range.length > 0 ? attributedString().attributedSubstring(from: range).string : copyText
-            return menu
-        }
-
-        func menuWillOpen(_ menu: NSMenu) { session?.copyMenus.insert(id) }
-        func menuDidClose(_ menu: NSMenu) {
-            session?.copyMenus.remove(id)
-            refresh()
-        }
-
-        @objc private func copyFromMenu(_ item: NSMenuItem) {
-            guard let words = item.representedObject as? String else { return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(words, forType: .string)
-        }
-    }
-}
-#endif
-
-/// One line, cut by the system at its tail. A plain Text is measured once and cached, so a title as long as a whole prompt costs the
-/// same as a short one however deeply its row is nested; only the part a line could ever show is handed over. A `whole` title (a row that
-/// asks for the person) wraps instead, every word of it.
-private struct FaceWordTitle: View {
-    let title: String
-    var whole = false
-
-    var body: some View {
-        if whole {
-            Text(title).fixedSize(horizontal: false, vertical: true)
-        } else {
-            Text(title.prefix(400)).lineLimit(1).truncationMode(.tail)
-                .accessibilityLabel(Text(title))
-        }
-    }
-}
-
-/// A row's length as a bar: its share of the whole, set where it begins. The value's words say the amount; the bar is not read aloud.
-struct FaceMeterBar: View {
-    let meter: PartFace.Row.Meter
-    let color: Color
-
-    var body: some View {
-        GeometryReader { geometry in
-            let whole = meter.max > 0 ? meter.max : 1
-            let start = min(max((meter.start ?? 0) / whole, 0), 1)
-            let length = min(max(meter.value / whole, 0), 1 - start)
-            let barWidth = min(geometry.size.width, max(2, geometry.size.width * length))
-            let offset = min(max(0, geometry.size.width - barWidth), geometry.size.width * start)
-            ZStack(alignment: .leading) {
-                Capsule().fill(.quaternary)
-                Capsule().fill(color).frame(width: barWidth).offset(x: offset)
-            }
-        }
-        .frame(width: 72, height: 6)
-        .accessibilityHidden(true)
-    }
-}
-
-/// A row action's shape, drawn by SwiftUI itself: the filled answer, or a quiet button on the row's ground. The press stays a SwiftUI
-/// press, as the plain buttons' was; the AppKit-backed `.bordered` and `.borderedProminent` buttons inside a row never ran their action.
-struct FaceActionButtonStyle: ButtonStyle {
-    let fill: Color?
-
-    func makeBody(configuration: Configuration) -> some View {
-        FaceActionButtonBody(configuration: configuration, fill: fill)
-    }
-}
-
-private struct FaceActionButtonBody: View {
-    let configuration: ButtonStyleConfiguration
-    let fill: Color?
-    @Environment(\.isEnabled) private var isEnabled
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
-        configuration.label
-            .font(.callout)
-            .lineLimit(1)
-            .foregroundStyle(fill == nil ? AnyShapeStyle(.primary) : AnyShapeStyle(Color.white))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background { if let fill { shape.fill(fill) } else { shape.fill(.quaternary) } }
-            .contentShape(shape)
-            .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.45)
-    }
-}
-
-/// Marks a cell drawn unseen only to hold its column's width; a stacked group leaves it out.
-private struct FaceUnseenCell: LayoutValueKey {
-    static let defaultValue = false
-}
-
-/// A row's title and its inline group, placed by what fits: the group beside the title at the trailing edge when both fit the width
-/// offered, beneath the title otherwise. One set of views is measured and placed (where `ViewThatFits` would keep a live copy of every
-/// switch per arrangement, each with its own confirmation and the same focus value), so every control keeps one identity and one state.
-private struct FaceBesideOrBeneath: Layout {
-    let spacing: CGFloat
-    let lineSpacing: CGFloat
-
-    private func beside(_ width: CGFloat?, _ subviews: Subviews) -> Bool {
-        guard subviews.count == 2, let width else { return true }
-        return subviews[0].sizeThatFits(.unspecified).width + spacing + subviews[1].sizeThatFits(.unspecified).width <= width + 0.5
-    }
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard subviews.count == 2 else { return subviews.first?.sizeThatFits(proposal) ?? .zero }
-        let lead = subviews[0], trail = subviews[1]
-        if beside(proposal.width, subviews) {
-            let trailSize = trail.sizeThatFits(.unspecified)
-            let leadSize = lead.sizeThatFits(ProposedViewSize(width: proposal.width.map { max(0, $0 - spacing - trailSize.width) }, height: nil))
-            return CGSize(width: proposal.width ?? leadSize.width + spacing + trailSize.width, height: max(leadSize.height, trailSize.height))
-        }
-        let column = ProposedViewSize(width: proposal.width, height: nil)
-        let leadSize = lead.sizeThatFits(column), trailSize = trail.sizeThatFits(column)
-        return CGSize(width: proposal.width ?? max(leadSize.width, trailSize.width), height: leadSize.height + lineSpacing + trailSize.height)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard subviews.count == 2 else {
-            subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
-            return
-        }
-        let lead = subviews[0], trail = subviews[1]
-        if beside(bounds.width, subviews) {
-            let trailSize = trail.sizeThatFits(.unspecified)
-            lead.place(at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading,
-                       proposal: ProposedViewSize(width: max(0, bounds.width - spacing - trailSize.width), height: bounds.height))
-            trail.place(at: CGPoint(x: bounds.maxX, y: bounds.midY), anchor: .trailing, proposal: ProposedViewSize(trailSize))
-        } else {
-            let column = ProposedViewSize(width: bounds.width, height: nil)
-            let leadSize = lead.sizeThatFits(column)
-            lead.place(at: bounds.origin, proposal: column)
-            trail.place(at: CGPoint(x: bounds.minX, y: bounds.minY + leadSize.height + lineSpacing), proposal: column)
-        }
-    }
-}
-
-/// An inline group's cells: side by side when they fit the width offered, otherwise stacked one under another, each cell still its
-/// word then its control. A cell drawn unseen to hold a column takes no line when the cells stack.
-private struct FaceGroupCells: Layout {
-    let spacing: CGFloat
-    let lineSpacing: CGFloat
-
-    private func across(_ sizes: [CGSize]) -> CGFloat {
-        sizes.map(\.width).reduce(0, +) + spacing * CGFloat(max(0, sizes.count - 1))
-    }
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
-        let wide = across(sizes)
-        if proposal.width.map({ wide <= $0 + 0.5 }) ?? true { return CGSize(width: wide, height: sizes.map(\.height).max() ?? 0) }
-        let seen = zip(subviews, sizes).filter { !$0.0[FaceUnseenCell.self] }.map(\.1)
-        return CGSize(width: seen.map(\.width).max() ?? 0,
-                      height: seen.map(\.height).reduce(0, +) + lineSpacing * CGFloat(max(0, seen.count - 1)))
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
-        if across(sizes) <= bounds.width + 0.5 {
-            var x = bounds.minX
-            for (subview, size) in zip(subviews, sizes) {
-                subview.place(at: CGPoint(x: x, y: bounds.midY), anchor: .leading, proposal: ProposedViewSize(size))
-                x += size.width + spacing
-            }
-        } else {
-            var y = bounds.minY
-            for (subview, size) in zip(subviews, sizes) {
-                if subview[FaceUnseenCell.self] {
-                    subview.place(at: bounds.origin, proposal: .zero)
-                    continue
-                }
-                subview.place(at: CGPoint(x: bounds.minX, y: y), proposal: ProposedViewSize(size))
-                y += size.height + lineSpacing
-            }
-        }
     }
 }

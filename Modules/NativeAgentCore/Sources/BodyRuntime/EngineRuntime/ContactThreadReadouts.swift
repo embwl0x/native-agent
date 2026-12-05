@@ -54,7 +54,6 @@ public final class ContactThreadReadouts {
         self.contactOwner = contacts
     }
 
-    /// Both shells share this engine’s projection and watches.
     public func start() {
         if contactsWatch == nil { restartContacts() }
     }
@@ -104,7 +103,6 @@ public final class ContactThreadReadouts {
     public private(set) var helperRuns: [UUID: Result<AgentContactThreads.HelperResults, WireFailure>] = [:]
     /// False until the first read lands, so an empty list isn't claimed early.
     public private(set) var loaded = false
-    /// Each checked source retains its own failure until that source reads successfully.
     public private(set) var contactRefreshError: String?
     public private(set) var running: Set<UUID> = []
     public private(set) var helpersLoaded = false
@@ -118,7 +116,6 @@ public final class ContactThreadReadouts {
             .map { root.appendingPathComponent($0) }
     }
 
-    /// The helper owner reads its sources at launch and their changes; a face only reads this published memory.
     func startHelpers(engine: NativeAgentEngine) {
         guard helpersWatch == nil else { return }
         helperEngine = engine
@@ -141,11 +138,26 @@ public final class ContactThreadReadouts {
                 }
                 var unattended: Bool?
                 var records = try await engine.botsShelfRead { unattended = $0 }
+                var checkedModels: [[String?]: Result<String, Error>] = [:]
                 for index in records.indices {
-                    do {
-                        let choice = try await BotChatContract.choice(for: records[index].definition, dataRoot: root)
-                        records[index].followingModel = choice.model
-                    } catch { records[index].modelChoiceIssue = String(describing: error) }
+                    let bot = records[index].definition
+                    if let problem = bot.modelChoiceProblem {
+                        records[index].modelChoiceIssue = problem
+                        continue
+                    }
+                    let key: [String?] = bot.modelPinned == true ? [bot.provider, bot.model, bot.reasoningEffort] : []
+                    let result: Result<String, Error>
+                    if let checked = checkedModels[key] {
+                        result = checked
+                    } else {
+                        do { result = .success(try await BotChatContract.choice(for: bot, dataRoot: root).model) }
+                        catch { result = .failure(error) }
+                        checkedModels[key] = result
+                    }
+                    switch result {
+                    case .success(let model): records[index].followingModel = model
+                    case .failure(let error): records[index].modelChoiceIssue = String(describing: error)
+                    }
                 }
                 return Result<([BotsShelfRecord], Bool?), Error>.success((records, unattended))
             } catch { return .failure(error) }

@@ -63,7 +63,6 @@ public actor CountsFeedProjection {
     }
 }
 
-/// Capture existing owner values briefly; counting and comparing belong to the projection actor.
 @MainActor
 final class CountSources {
     private weak var engine: NativeAgentEngine?

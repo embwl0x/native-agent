@@ -10,7 +10,6 @@ enum SettingsMacHealthPresentation {
         version.components(separatedBy: "-dev.").first ?? version
     }
 
-    /// Doctor's rollup word in a person's words; a missing or unmeasured reading is "Not checked yet".
     static func healthText(_ doctorStatus: String?) -> String {
         switch doctorStatus {
         case "ok": "OK"
@@ -58,7 +57,7 @@ struct SettingsViewFull: View {
     @State private var store = SettingsStore()
     private let turnActivity = PhoneTurnActivity.shared
     @State private var showRePairSheet = false
-    @State private var pushedFace: FaceDestination?
+    @State private var pushedFace: MobileFaceDestination?
     // The wrappers invalidate the projection when either device preference changes.
     @AppStorage(NativeAgentAppearance.storageKey) private var appearanceRawValue = NativeAgentAppearance.system.rawValue
     @AppStorage(HazeColor.key) private var hazeRawValue = HazeColor.defaultValue.rawValue
@@ -189,7 +188,7 @@ struct SettingsViewFull: View {
 
     private var localDoor: ClosureFaceDoor {
         ClosureFaceDoor(open: { link in
-            if let destination = FaceDestination(link) { pushedFace = destination }
+            if let destination = MobileFaceDestination(link) { pushedFace = destination }
             else if link.hasPrefix("url:"), let url = URL(string: String(link.dropFirst(4))) { UIApplication.shared.open(url) }
         }, waitingOn: "this iPhone's settings or the Mac connection") { submission in
             do {

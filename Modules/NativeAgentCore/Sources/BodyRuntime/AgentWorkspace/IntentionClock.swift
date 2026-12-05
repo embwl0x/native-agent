@@ -6,7 +6,6 @@ import PersistenceCore
 // Blueprint: | `IntentionClock.swift` | `IntentionClock`: a MY QUEUE rhythm's occurrences from its own anchors, grace and end |
 // Apply rhythm grace and until bounds; intervals start from filing or clockStart, and imported anchors retain full civil precision.
 
-/// Read occurrences from rhythm and anchors without another state ledger.
 public enum IntentionClock {
     /// A two-hour grace keeps missed sleeping-Mac occurrences due without accumulating a backlog.
     public static let grace: TimeInterval = 2 * 3_600
@@ -34,9 +33,9 @@ public enum IntentionClock {
         return latest
     }
 
-    public static func next(_ step: DeskStep, after date: Date) -> Date? {
+    public static func next(_ step: DeskStep, after date: Date, zone: TimeZone = .current) -> Date? {
         guard let rhythm = step.rhythm, let filed = filed(step) else { return nil }
-        let first = firstOccurrence(step, rhythm: rhythm)
+        let first = firstOccurrence(step, rhythm: rhythm, zone: zone)
         guard step.clockStart == nil || first != nil else { return nil }
         let next: Date?
         if let first, date < first { next = first }
@@ -44,7 +43,7 @@ public enum IntentionClock {
             let anchor = first ?? filed
             next = anchor.addingTimeInterval((max(0, date.timeIntervalSince(anchor)) / interval).rounded(.down) * interval + interval)
         } else {
-            next = SchedulerJobNormalizer.nextOccurrence(rhythm, after: max(first ?? filed, date))
+            next = SchedulerJobNormalizer.nextOccurrence(rhythm, after: max(first ?? filed, date), zone: zone)
         }
         guard let next, MyQueue.Until(step.until).endsAt.map({ next < $0 }) ?? true else { return nil }
         return next
@@ -53,7 +52,7 @@ public enum IntentionClock {
     static func filed(_ step: DeskStep) -> Date? { step.filedAt.flatMap(DeskClock.parseISO) }
 
     /// Resolve civil time in the current zone, preserving the subminute part. The scheduler still owns minute-based occurrence identity through moves.
-    private static func firstOccurrence(_ step: DeskStep, rhythm: JSONValue) -> Date? {
+    private static func firstOccurrence(_ step: DeskStep, rhythm: JSONValue, zone: TimeZone = .current) -> Date? {
         guard let start = step.clockStart else { return nil }
         if SchedulerJobNormalizer.rhythmInterval(rhythm) != nil { return DeskClock.parseISO(start) }
         // Parse whole seconds separately: Foundation's ISO formatter can lose submillisecond digits. Add the stored fraction only after resolving.
@@ -70,7 +69,7 @@ public enum IntentionClock {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = utc
         let components = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: civil)
-        calendar.timeZone = .autoupdatingCurrent
+        calendar.timeZone = zone
         return calendar.date(from: components)?.addingTimeInterval(fraction)
     }
 }

@@ -1,9 +1,9 @@
+import Foundation
 import SwiftUI
 import NativeAgentShared
 
 // Blueprint: | `MacChatTurnCard.swift` | `MacChatTurnCard`: main/detached display of the shared turn face |
 
-/// Main and detached windows draw the same finished turn face.
 
 enum MacChatTurnCardMetrics {
     /// Reserve room for two rows, 16pt vertical padding and a 6pt overlay inset (~67pt), plus headroom for accessible text and locale metrics.
@@ -11,6 +11,12 @@ enum MacChatTurnCardMetrics {
 }
 
 struct MacChatTurnCard: View {
+    struct Preview: Equatable {
+        let caption: String
+        let imageError: String?
+        let isShowable: Bool
+    }
+
     let model: MacChatTurnCardModel
     var onStop: (() -> Void)?
 
@@ -24,9 +30,8 @@ struct MacChatTurnCard: View {
     private static let thumbnailHeight: CGFloat = 28
     private static let thumbnailWidth: CGFloat = 44.8
 
-    var preview: TurnFace.Preview? = nil
+    var preview: Preview? = nil
     var onOpenScreen: (() -> Void)? = nil
-    /// This turn's last finished steps, oldest first, at most three.
     var done: [TurnFace.Step] = []
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -47,7 +52,6 @@ struct MacChatTurnCard: View {
             HStack(alignment: .center, spacing: NativeAgentSpacing.md) {
             MacChatTurnStepAge(since: model.clock.stepStartedAt) { long in
             VStack(alignment: .leading, spacing: 3) {
-                // Her last finished steps sit above the one she is on, newest at the bottom; older ones are not shown.
                 if !done.isEmpty, !model.isTerminal, !model.cancellationPending, model.approval?.isActionable != true {
                     ForEach(done) { step in
                         HStack(alignment: .firstTextBaseline, spacing: NativeAgentSpacing.sm) {
@@ -178,8 +182,10 @@ struct MacChatTurnCard: View {
             }
             }
 
-            if showsPreviewPane, onOpenScreen == nil, let preview, let image = preview.imageData {
-                thumbnail(preview, image: image)
+            if showsPreviewPane, onOpenScreen == nil, let preview {
+                MacChatTurnPreviewReader(identity: model.identity) { image in
+                    if let image { thumbnail(caption: preview.caption, image: image) }
+                }
             }
             }
         }
@@ -208,9 +214,9 @@ struct MacChatTurnCard: View {
         !model.isTerminal && preview?.isShowable == true
     }
 
-    private func thumbnail(_ preview: TurnFace.Preview, image: Data) -> some View {
+    private func thumbnail(caption: String, image: Data) -> some View {
         Button { isShowingPreviewSheet = true } label: {
-            TurnPreviewImage(data: image, caption: preview.caption)
+            TurnPreviewImage(data: image, caption: caption)
                 .aspectRatio(16.0 / 10.0, contentMode: .fill)
                 .frame(width: Self.thumbnailWidth, height: Self.thumbnailHeight)
                 .clipped()
@@ -223,7 +229,7 @@ struct MacChatTurnCard: View {
         .buttonStyle(.plain)
         .focusable()
         .help("See a larger view of what the agent is looking at")
-        .accessibilityLabel("What the agent is looking at: \(preview.caption)")
+        .accessibilityLabel("What the agent is looking at: \(caption)")
         .accessibilityIdentifier("chat.turn.preview")
         .accessibilityHint("Opens a larger view")
         .fixedSize()
@@ -234,19 +240,21 @@ struct MacChatTurnCard: View {
     @ViewBuilder
     private var previewSheet: some View {
         VStack(alignment: .leading, spacing: NativeAgentSpacing.md) {
-            if let preview, let image = preview.imageData {
-                Text(preview.caption)
-                    .font(NativeAgentFont.label)
-                TurnPreviewImage(data: image, caption: preview.caption)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: 880, maxHeight: 560)
-                    .clipShape(RoundedRectangle(cornerRadius: NativeAgentRadius.card, style: .continuous))
-                Text("The live view while the agent works. Secure fields are painted out, and this picture is not saved.")
-                    .font(NativeAgentFont.tag)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("The agent has stopped looking at the screen.")
-                    .font(NativeAgentFont.label)
+            MacChatTurnPreviewReader(identity: model.identity) { image in
+                if let preview, let image {
+                    Text(preview.caption)
+                        .font(NativeAgentFont.label)
+                    TurnPreviewImage(data: image, caption: preview.caption)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(maxWidth: 880, maxHeight: 560)
+                        .clipShape(RoundedRectangle(cornerRadius: NativeAgentRadius.card, style: .continuous))
+                    Text("The live view while the agent works. Secure fields are painted out, and this picture is not saved.")
+                        .font(NativeAgentFont.tag)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("The agent has stopped looking at the screen.")
+                        .font(NativeAgentFont.label)
+                }
             }
             HStack {
                 Spacer()
@@ -327,22 +335,20 @@ struct MacChatTurnStepAge<Content: View>: View {
     var body: some View {
         // One branch whether or not a step runs, so the box keeps its identity (its Stop button, its dot) across every step's start and end.
         let long = since?.addingTimeInterval(TurnFace.longStepAfter)
-        // A periodic schedule from the step's start lands exactly on the long mark; the clock is also read at draw, so any redraw past the mark shows it.
-        // With no step running there is nothing to mark, so the schedule is a year apart and the card is not redrawn.
-        TimelineView(.periodic(from: since ?? .distantPast, by: since == nil ? 31_536_000 : TurnFace.longStepAfter)) { context in
+        let schedule = since.map { [min($0, Date()), $0.addingTimeInterval(TurnFace.longStepAfter)] } ?? [.distantPast]
+        TimelineView(.explicit(schedule)) { context in
             content(long.map { max(context.date, Date()) >= $0 } ?? false)
         }
     }
 }
 
-/// A thin accent line that keeps moving through a long step; under Reduce Motion it holds still.
 struct MacChatTurnLongStepLine: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.chatPageIsVisible) private var chatPageIsVisible
 
     var body: some View {
         Capsule()
-            .fill(Color.accentColor.opacity(reduceMotion ? 0.6 : 0.2))
+            .fill(NativeAgentShell.secondary.opacity(reduceMotion ? 0.6 : 0.2))
             .frame(height: 2)
             .overlay(alignment: .leading) {
                 if !reduceMotion, chatPageIsVisible {
@@ -352,7 +358,7 @@ struct MacChatTurnLongStepLine: View {
                             let band = max(24, geometry.size.width * 0.3)
                             let phase = NativeAgentMotion.loopPhase(at: context.date, period: 1.6)
                             Capsule()
-                                .fill(Color.accentColor)
+                                .fill(NativeAgentShell.secondary)
                                 .frame(width: band)
                                 .offset(x: -band + phase * (geometry.size.width + band))
                         }
@@ -403,8 +409,26 @@ struct MacChatTurnThinkingTitle: View {
     }
 }
 
-/// Observe only this conversation's finished card and preview.
+private struct MacChatTurnPreviewReader<Content: View>: View {
+    @Environment(AppModel.self) private var appModel
+    let identity: MacChatTurnIdentity
+    @ViewBuilder let content: (Data?) -> Content
+
+    var body: some View {
+        let turn = appModel.turnFace(for: identity.sessionId)
+        content(turn?.card?.identity == identity ? turn?.preview?.imageData : nil)
+    }
+}
+
 struct MacChatTurnCardHost: View {
+    private struct Projection: Equatable {
+        let turnID: String?
+        let card: MacChatTurnCardModel
+        let done: [TurnFace.Step]
+        let preview: MacChatTurnCard.Preview?
+        let approvalStatus: String?
+    }
+
     @Environment(AppModel.self) private var appModel
     let sessionId: String
     var onStop: (() -> Void)?
@@ -413,14 +437,31 @@ struct MacChatTurnCardHost: View {
     var coveredStepIDs: Set<String> = []
 
     var body: some View {
-        let face = appModel.turnFace(for: sessionId)
-        if let model = face?.card {
-            let covered = face?.turnID == coveredTurnID ? coveredStepIDs : []
-            let done = (face?.steps ?? []).filter { !$0.isRunning && $0.text != model.detail }.prefix(3)
+        let projection = appModel.turnPart("turnCardHost", for: sessionId) { face -> Projection? in
+            guard let face, let model = face.card else { return nil }
+            let done = Array(face.steps.filter { !$0.isRunning && $0.text != model.detail }.prefix(3))
+            let preview = face.preview.map { item in
+                MacChatTurnCard.Preview(
+                    caption: item.caption,
+                    imageError: item.imageError,
+                    isShowable: item.isShowable
+                )
+            }
+            return Projection(
+                turnID: face.turnID,
+                card: model,
+                done: done,
+                preview: preview,
+                approvalStatus: face.approvalStatus
+            )
+        }
+        if let projection {
+            let covered = projection.turnID == coveredTurnID ? coveredStepIDs : []
             VStack(alignment: .leading, spacing: 3) {
-                MacChatTurnCard(model: model, onStop: onStop, preview: face?.preview, onOpenScreen: onOpenScreen,
-                                done: Array(done.filter { !covered.contains($0.id) }.reversed()))
-                if let status = face?.approvalStatus {
+                MacChatTurnCard(model: projection.card, onStop: onStop, preview: projection.preview,
+                                onOpenScreen: onOpenScreen,
+                                done: Array(projection.done.filter { !covered.contains($0.id) }.reversed()))
+                if let status = projection.approvalStatus {
                     Text(status).font(NativeAgentFont.tag).foregroundStyle(.secondary)
                 }
             }

@@ -4,7 +4,8 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `AbilityStore.swift` | `AbilityStore.Signalled`, `wakes`, `recordRounds`, `replayed`, `tape_replay`; sealed lifecycle, state and notebooks |
+// Blueprint: | `AbilityStore.swift` | Sealed ability files, lifecycle, selection and state publication |
+
 /// Catalog files and separate accounting/notebooks share backup with credential exclusions; phone sync carries eligible metadata only.
 public struct AbilityStore: Sendable {
     public static func fileReachAllows(_ path: URL, write: Bool = false, turn: Turn?) -> Bool {
@@ -24,11 +25,28 @@ public struct AbilityStore: Sendable {
         private let result = AtomicLazyReference<Box>()
         private let creation = Mutex(())
 
+        func peek() -> Value? {
+            result.load()?.value
+        }
+
         func read(_ make: () throws -> Value) rethrows -> Value {
             if let box = result.load() { return box.value }
             return try creation.withLock { _ in
                 if let box = result.load() { return box.value }
                 return result.storeIfNil(Box(try make())).value
+            }
+        }
+    }
+    final class LookupCache<Key: Hashable & Sendable, Value: Sendable>: Sendable {
+        private let values = Mutex<[Key: Value]>([:])
+
+        func read(_ key: Key, make: () throws -> Value) rethrows -> Value {
+            if let known = values.withLock({ $0[key] }) { return known }
+            let built = try make()
+            return values.withLock { values in
+                if let known = values[key] { return known }
+                values[key] = built
+                return built
             }
         }
     }
@@ -95,17 +113,59 @@ public struct AbilityStore: Sendable {
         "validation_evidence", "candidate_validation_evidence", "keepReview"]
     static let pending: Set<String> = ["candidateDigest", "candidatePrior", "candidateSelection", "candidateValidation", "candidateOrigin", "validationErrors"]
     public init(dataRoot: URL) { self.dataRoot = dataRoot.standardizedFileURL }
-    /// Catalog identity includes external edits and replacements, but not run accounting.
     public func revision() throws -> [String] {
         try folderRevision().map { try $0.key() }
     }
-    struct EntryStamp: Equatable, Sendable {
+    struct FileIdentity: Equatable, Hashable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let mode: mode_t
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+
+        init(_ info: stat) {
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            mode = info.st_mode
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanoseconds = info.st_mtimespec.tv_nsec
+            changedSeconds = info.st_ctimespec.tv_sec
+            changedNanoseconds = info.st_ctimespec.tv_nsec
+        }
+
+        var revision: String {
+            "\(device):\(inode):\(size):\(mode):"
+                + "\(modifiedSeconds):\(modifiedNanoseconds):\(changedSeconds):\(changedNanoseconds)"
+        }
+    }
+    enum EntryState: Equatable, Hashable, Sendable {
+        case present(FileIdentity)
+        case missing
+        case failed(Int)
+    }
+    struct EntryStamp: Equatable, Hashable, Sendable {
         let name: String
-        let stamp: String
-        let error: Int?
+        let state: EntryState
+
+        var error: Int? {
+            if case .failed(let code) = state { return code }
+            return nil
+        }
+
+        var stamp: String {
+            switch state {
+            case .present(let identity): identity.revision
+            case .missing: "missing"
+            case .failed: ""
+            }
+        }
 
         func key() throws -> String {
-            if let error { throw NSError(domain: NSPOSIXErrorDomain, code: error) }
+            if case .failed(let code) = state { throw NSError(domain: NSPOSIXErrorDomain, code: code) }
             return name + ":" + stamp
         }
     }
@@ -122,7 +182,7 @@ public struct AbilityStore: Sendable {
             var before = stat()
             guard unsafe fstat(fd, &before) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
             let entries = Result { try Self.directoryEntries(fd) }
-            if try Self.fileRevision(root) == Self.fileRevision(before) { return try entries.get() }
+            if let after = try Self.fileStatus(root), FileIdentity(after) == FileIdentity(before) { return try entries.get() }
         }
     }
     private static func directoryEntries(_ fd: Int32) throws -> [EntryStamp] {
@@ -172,9 +232,9 @@ public struct AbilityStore: Sendable {
         guard let name = unsafe String(bytes: bytes[start..<(end - 1)], encoding: .utf8) else { throw POSIXError(.EILSEQ) }
         if name == "state.json" { return nil }
         fixedEnd = start
-        if error == UInt32(ENOENT) { return EntryStamp(name: name, stamp: "missing", error: nil) }
-        if error != 0 { return EntryStamp(name: name, stamp: "", error: Int(error)) }
-        let unsupported = EntryStamp(name: name, stamp: "", error: Int(ENOTSUP))
+        if error == UInt32(ENOENT) { return EntryStamp(name: name, state: .missing) }
+        if error != 0 { return EntryStamp(name: name, state: .failed(Int(error))) }
+        let unsupported = EntryStamp(name: name, state: .failed(Int(ENOTSUP)))
         guard returned.commonattr & common == common else { return unsupported }
         var info = stat()
         info.st_dev = try read(dev_t.self)
@@ -209,7 +269,7 @@ public struct AbilityStore: Sendable {
                   returned.dirattr & UInt32(ATTR_DIR_DATALENGTH) != 0 else { return unsupported }
         } else if returned.fileattr & UInt32(ATTR_FILE_DATALENGTH) == 0 { return unsupported }
         info.st_size = try read(off_t.self)
-        return EntryStamp(name: name, stamp: fileRevision(info), error: nil)
+        return EntryStamp(name: name, state: .present(FileIdentity(info)))
     }
     public static func fileRevision(_ url: URL) throws -> String {
         try fileStatus(url).map { fileRevision($0) } ?? "missing"
@@ -221,8 +281,7 @@ public struct AbilityStore: Sendable {
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
     }
     static func fileRevision(_ info: stat) -> String {
-        "\(info.st_dev):\(info.st_ino):\(info.st_size):\(info.st_mode):"
-            + "\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec):\(info.st_ctimespec.tv_sec):\(info.st_ctimespec.tv_nsec)"
+        FileIdentity(info).revision
     }
     /// Change notifications only announce completed source work; they never run parts.
     public func signal(_ name: String, part: String? = nil, _ payload: [String: JSONValue] = [:], origin: WakeOrigin = .signal) {
@@ -263,8 +322,6 @@ public struct AbilityStore: Sendable {
         let suffix = slot == .current ? "" : slot == .previous ? ".prev" : ".next"
         return id + suffix + "." + pathExtension
     }
-    /// The parts that are pages of the agent's own, by part id: each active part whose face is `{projection:true, page:"<id>"}` with an id
-    /// no app page, alias, room or tab has (a part whose page is an app page is placed there, never that page), with its page.
     public func pageParts() throws -> [(part: String, page: String)] {
         try files(kind: .part, includeProposals: false).sorted { $0.id < $1.id }.compactMap { file in
             guard file.record["status"] == .string("active"), let face = file.part["face"]?.objectValue, face["projection"] == .bool(true),
@@ -344,7 +401,6 @@ public struct AbilityStore: Sendable {
                 try write(file, turn: turn)
                 return nil
             }
-            // The owner also checks a seed's candidate and seal here: changed authored bytes never become replaceable seeds.
             let same = try samePart(current)
             guard Self.isSeed(current) || same, !Self.isSeed(current) || Self.seedIdentity(current) != Self.seedIdentity(file) else { return nil }
             try CapabilityLifecycle.requireWrite(turn: turn)
@@ -398,7 +454,7 @@ public struct AbilityStore: Sendable {
             try Self.checkPath(notebook)
             for slot in Slot.allCases { try remove(id: id, slot: slot, turn: turn) }
             var stats = try readState(); stats.removeValue(forKey: id)
-            try writeState(stats)
+            try writeState(stats, changedIDs: [id])
             if FileManager.default.fileExists(atPath: notebook.path) { try FileManager.default.removeItem(at: notebook) }
         }
     }
@@ -434,7 +490,6 @@ public struct AbilityStore: Sendable {
             Self.DidChange(path: root.appendingPathComponent(id).path).post()
         }
     }
-    /// Accounting and readers share the selected-version identity.
     public func identity(_ file: File) -> String? {
         if file.kind == .turn { return file.bodyDigest }
         return file.metadata["candidate"]?.objectValue?["program"]?.objectValue?["version"]?.stringValue
@@ -481,12 +536,37 @@ public struct AbilityStore: Sendable {
             return archive
         }
     }
-    func writeState(_ state: [String: JSONValue]) throws {
-        try Self.validateCounters(state)
-        let bytes = try JSONValue.object(state).serializedData(pretty: true)
+    func writeState(_ state: [String: JSONValue], changedIDs: Set<String>? = nil) throws {
         let url = root.appendingPathComponent("state.json")
-        if let known = held.accounting, known.revision != "missing", try known.revision == stateRevision(), known.value.rows == state { return }
+        let previous = held.accounting
+        let previousCurrent: Accounting? = if let known = previous, known.revision != "missing", try known.revision == stateRevision() {
+            known.value
+        } else { nil }
+        if let previousCurrent, previousCurrent.rows == state { return }
+        if let previousCurrent, let changedIDs, Self.onlyKeysChanged(changedIDs, from: previousCurrent.rows, to: state) {
+            for id in changedIDs {
+                if let value = state[id] { try Self.validateCounterRow(id: id, value: value) }
+            }
+        } else {
+            try Self.validateCounters(state)
+        }
+        let bytes = try JSONValue.object(state).serializedData(pretty: true)
         try SwiftNativePersistenceCore.writeDataAtomicDurable(bytes, to: url)
+        let revision = try stateRevision()
+        if let walk = Self.walk, revision != "missing" {
+            var current = held
+            current.accounting = Stamped(revision: revision, value: Accounting(rows: state, previous: previousCurrent))
+            walk.changed[root.path] = current
+        }
+    }
+    private static func onlyKeysChanged(_ changedIDs: Set<String>, from before: [String: JSONValue], to after: [String: JSONValue]) -> Bool {
+        for (id, value) in after where !changedIDs.contains(id) {
+            guard before[id] == value else { return false }
+        }
+        for id in before.keys where !changedIDs.contains(id) {
+            guard after[id] != nil else { return false }
+        }
+        return true
     }
     static func failure(_ detail: String) -> NSError {
         NSError(domain: "AbilityStore", code: 1, userInfo: [NSLocalizedDescriptionKey: detail])
@@ -504,10 +584,9 @@ public struct AbilityStore: Sendable {
                 shape:
                 "It is an AbilityStore source that failed with: \(detail) Repair it with its directly referenced retained sources. "
                 + "Preserve all current, previous and candidate versions, bodies, identities, digests and authority fields. "
-                + "Do not invent disabledBy, change an owner off-switch, grant peer authority, enable a part, select another version "
+                + "Do not invent disabledBy, change the user's off-switch, grant peer authority, enable a part, select another version "
                 + "or delete retained material; if missing content or authority cannot be established, preserve it and name the missing evidence."))
     }
-    /// Authoring recovery uses retained source; reserved turns expose reads only.
     public func repairCall(_ file: File) throws -> String {
         let record = file.record
         var args = file.part
@@ -535,243 +614,4 @@ public struct AbilityStore: Sendable {
         }
         return ToolFailureError.call("app", ["action": .string(action), "args": .object(args)])
     }
-    /// A part wrote its notebook (object: the part id); a page drawn from that notebook reads it again.
-    public struct NotebookDidChange: NotificationCenter.AsyncMessage {
-        public typealias Subject = NSString
-        public let part: String
-    }
-    /// Notebook mutations share the deletion lock; backup includes notebooks except news/ledger, while export/sharing/sync exclude them.
-    package static let notebookValueBytes = 262_144
-    private static let notebookTotalBytes = 2_097_152
-    private static let notebookMaxKeys = 256
-
-    enum NotebookCall: Sendable {
-        case get(String)
-        case set(String, JSONValue, ttl: Int64?, legacy: Bool)
-        case delete(String)
-        case list(String)
-        case cas(String, expected: JSONValue, value: JSONValue, ttl: Int64?)
-        case page
-
-        var writes: Bool { writeKey != nil }
-
-        var keyedWrite: Bool {
-            if case .set(_, _, _, let legacy) = self { return !legacy }
-            return writes
-        }
-
-        var writeKey: String? {
-            switch self {
-            case .set(let key, _, _, _), .delete(let key), .cas(let key, _, _, _): key
-            case .get, .list, .page: nil
-            }
-        }
-
-        func checkedWriteValue() throws -> Data? {
-            let value: JSONValue
-            switch self {
-            case .set(_, let next, _, _), .cas(_, _, let next, _): value = next
-            default: return nil
-            }
-            let data = try value.serializedData(pretty: false)
-            let text = String(decoding: data, as: UTF8.self)
-            guard NativeAgentSecretRedactor.secretPath(value) == nil,
-                  Keyring.names(in: value).isEmpty, !text.contains("{{secret:"),
-                  !NativeAgentSecretRedactor.containsAuditSecret(text) else { throw AbilityStore.notebookSecretFailure }
-            return data
-        }
-
-        init(_ operation: String, _ args: [JSONValue], legacy: Bool = true) throws(SenseFailure) {
-            let bad = SenseFailure(code: "bad_state", message: """
-                Use get(key), set(key, value, options?), delete(key), list(prefix?), or cas(key, expected, value, options?). \
-                Keys are 1–256 UTF-8 bytes and ttl_seconds is an integer from 1 through 31536000.
-                """)
-            if operation == "list" {
-                if args.isEmpty { self = .list(""); return }
-                guard args.count == 1 else { throw bad }
-                if args[0] == .null { self = .list(""); return }
-                guard case .string(let prefix) = args[0], prefix.utf8.count <= SenseWire.stateKeyBytes else { throw bad }
-                self = .list(prefix)
-                return
-            }
-            if legacy, operation == "get", args.isEmpty { self = .get("part"); return }
-            if legacy, operation == "set", args.count == 1 { self = .set("part", args[0], ttl: nil, legacy: true); return }
-            guard case .string(let key)? = args.first, SenseWire.validStateKey(key) else { throw bad }
-            func ttl(at index: Int) throws(SenseFailure) -> Int64? {
-                guard args.count > index else { return nil }
-                guard args.count == index + 1 else { throw bad }
-                if args[index] == .null { return nil }
-                guard case .object(let options) = args[index] else { throw bad }
-                if options.isEmpty { return nil }
-                guard options.count == 1, case .int(let seconds)? = options["ttl_seconds"],
-                      (1...31_536_000).contains(seconds) else { throw bad }
-                return seconds
-            }
-            switch operation {
-            case "get" where args.count == 1: self = .get(key)
-            case "set" where args.count >= 2: self = .set(key, args[1], ttl: try ttl(at: 2), legacy: false)
-            case "delete" where args.count == 1: self = .delete(key)
-            case "cas" where args.count >= 3: self = .cas(key, expected: args[1], value: args[2], ttl: try ttl(at: 3))
-            default: throw bad
-            }
-        }
-
-        func writtenValue(reply: JSONValue?) -> JSONValue? {
-            switch self {
-            case .set(_, let value, _, _): value
-            case .delete: .null
-            case .cas(_, _, let value, _) where reply?.objectValue?["swapped"] == .bool(true): value
-            default: nil
-            }
-        }
-    }
-
-    private struct NotebookMetadata: Codable {
-        let updated_at: Date
-        let expires_at: Date?
-        let rev: Int64
-    }
-
-    package static var notebookSecretFailure: SenseFailure {
-        SenseFailure(code: "secret_in_state_forbidden", message: "The notebook cannot hold credential values or secret references.")
-    }
-
-    package static func notebookPath(dataRoot: URL, id: String) -> URL {
-        dataRoot.appendingPathComponent("senses/\(id)/state.json")
-    }
-    static func notebook(dataRoot: URL, id: String, call: NotebookCall, expectedVersion: String? = nil,
-                         writing: () -> Void = {}, writeUncertain: () -> Void = {},
-                         listChange: ((JSONValue) -> Void)? = nil) throws -> JSONValue {
-        guard !id.isEmpty, id != ".", id != "..", !id.contains("/"), !id.contains("\\") else {
-            throw SenseFailure(code: "bad_state", message: "Part notebook id is invalid.")
-        }
-        var changed = false
-        let result = try withLock {
-            if let expectedVersion {
-                guard let part = try AbilityStore(dataRoot: dataRoot).selectedPart(id), part.file != nil,
-                      part.row["status"] == .string("active"), part.row["codeFingerprint"] == .string(expectedVersion) else {
-                    throw SenseFailure(code: "state_changed", message: "The notebook's ability was stopped or replaced.")
-                }
-            }
-            return try notebook(notebookPath(dataRoot: dataRoot, id: id), call: call,
-                writing: { changed = true; writing() }, writeUncertain: writeUncertain, listChange: listChange)
-        }
-        if changed { NotificationCenter.default.post(NotebookDidChange(part: id), subject: id as NSString) }
-        return result
-    }
-    static func notebook(_ notebook: URL, call: NotebookCall,
-                         writing: () -> Void = {}, writeUncertain: () -> Void = {},
-                         listChange: ((JSONValue) -> Void)? = nil) throws -> JSONValue {
-        try withLock {
-            try Task.checkCancellation()
-            guard notebook.resolvingSymlinksInPath().path == notebook.standardizedFileURL.path else {
-                throw SenseFailure(code: "bad_state", message: "Sense notebook cannot be a symbolic link.")
-            }
-            try checkItem(notebook.deletingLastPathComponent())
-            try checkItem(notebook)
-            var state: [String: JSONValue] = [:]
-            do {
-                let attrs = try FileManager.default.attributesOfItem(atPath: notebook.path)
-                guard attrs[.type] as? FileAttributeType == .typeRegular,
-                      ((attrs[.size] as? NSNumber)?.intValue ?? Int.max) <= notebookTotalBytes,
-                      let saved = try? JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: notebook)) else {
-                    throw SenseFailure(code: "bad_state", message: "Sense notebook is malformed or too large.")
-                }
-                state = saved
-            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {}
-
-            let savedMetadata = state.removeValue(forKey: "")
-            var metadata: [String: NotebookMetadata] = [:]
-            if let savedMetadata {
-                guard let decoded = try? JSONDecoder().decode([String: NotebookMetadata].self, from: savedMetadata.serializedData(pretty: false)),
-                      decoded.allSatisfy({ state[$0.key] != nil && $0.value.rev > 0 }) else {
-                    throw SenseFailure(code: "bad_state", message: "Sense notebook metadata is malformed.")
-                }
-                metadata = decoded
-            }
-            let now = Date()
-            let expired = metadata.compactMap { key, entry in
-                entry.expires_at.map { $0 <= now } == true ? key : nil
-            }
-            for key in expired { state.removeValue(forKey: key); metadata.removeValue(forKey: key) }
-            let keyLimit = max(notebookMaxKeys, state.count)
-            func encoded() throws -> Data {
-                var envelope = state
-                if !metadata.isEmpty { envelope[""] = try .fromEncodable(metadata) }
-                return try JSONEncoder().encode(envelope)
-            }
-            func listRow(_ key: String) throws -> JSONValue? {
-                guard let value = state[key] else { return nil }
-                let entry = metadata[key]
-                return .object(["key": .string(key), "bytes": .int(Int64(try JSONEncoder().encode(value).count)),
-                                "rev": .int(entry?.rev ?? 0), "updated_at": entry.map { .string($0.updated_at.formatted(.iso8601)) } ?? .null,
-                                "expires_at": entry?.expires_at.map { .string($0.formatted(.iso8601)) } ?? .null])
-            }
-            let before: (key: String, row: JSONValue, bytes: Int)? = if listChange != nil, let key = call.writeKey {
-                (key, try listRow(key) ?? .null, try encoded().count)
-            } else { nil }
-            var changed = !expired.isEmpty
-            func set(_ key: String, _ value: JSONValue, ttl: Int64?, legacy: Bool) throws -> Int64 {
-                let previous = metadata[key]
-                if legacy, state[key] == value, previous?.expires_at == nil { return previous?.rev ?? 0 }
-                guard try JSONEncoder().encode(value).count <= SenseWire.stateValueBytes else {
-                    throw SenseFailure(code: "state_limit", message: "Notebook values must be at most 256 KiB.")
-                }
-                let (rev, overflow) = (previous?.rev ?? 0).addingReportingOverflow(1)
-                guard !overflow else { throw SenseFailure(code: "state_limit", message: "Notebook key exhausted its revisions.") }
-                state[key] = value
-                metadata[key] = NotebookMetadata(updated_at: now, expires_at: ttl.map { now.addingTimeInterval(Double($0)) }, rev: rev)
-                changed = true
-                return rev
-            }
-            let result: JSONValue
-            switch call {
-            case .get(let key): return state[key] ?? .null
-            case .list(let prefix):
-                let keys = try state.keys.sorted().filter { $0.hasPrefix(prefix) }.compactMap { try listRow($0) }
-                return .object(["keys": .array(keys), "total_bytes": .int(Int64(try encoded().count)), "limit_bytes": .int(Int64(notebookTotalBytes))])
-            case .page:
-                let packet = state.removeValue(forKey: "part") ?? .null
-                guard packet == .null || packet.objectValue != nil else {
-                    throw SenseFailure(code: "bad_notebook", message: "The part's notebook page packet must be an object.")
-                }
-                var facts = packet.objectValue ?? [:]
-                if !state.isEmpty { facts["notebook"] = .object(state) }
-                return .object(facts)
-            case .set(let key, let value, let ttl, let legacy):
-                _ = try set(key, value, ttl: ttl, legacy: legacy)
-                result = .null
-            case .delete(let key):
-                if state.removeValue(forKey: key) != nil { changed = true }
-                metadata.removeValue(forKey: key)
-                result = .null
-            case .cas(let key, let expected, let value, let ttl):
-                guard (state[key] ?? .null) == expected else {
-                    return .object(["swapped": .bool(false), "current_rev": state[key].map { _ in .int(metadata[key]?.rev ?? 0) } ?? .null])
-                }
-                result = .object(["swapped": .bool(true), "rev": .int(try set(key, value, ttl: ttl, legacy: false))])
-            }
-            guard changed else { return result }
-            let data = try encoded()
-            guard data.count <= notebookTotalBytes, state.count <= keyLimit else {
-                throw SenseFailure(code: "state_limit", message: "Notebook is limited to 2 MiB and 256 keys.")
-            }
-            let delta: JSONValue? = if let before {
-                .object(["key": .string(before.key), "before": before.row, "after": try listRow(before.key) ?? .null,
-                         "bytes": .int(Int64(data.count - before.bytes))])
-            } else { nil }
-            do { try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: notebook) }
-            catch {
-                // The durable write can fail after rename.
-                writeUncertain()
-                throw error
-            }
-            writing()
-            if let delta { listChange?(delta) }
-            return result
-        }
-    }
-}
-extension JSONValue {
-    var integer: Int64? { if case .int = self { integerValue } else { nil } }
 }

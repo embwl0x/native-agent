@@ -3,7 +3,6 @@ import Foundation
 // Blueprint: | `MemoryCandidateQuality.swift` | `MemoryCandidateQuality`: source-independent shape gates |
 
 public enum MemoryCandidateQuality {
-    /// Apply empty, transient-state and tool-noise rejection in that order for every source.
     public static func rejectionReason(text: String) -> String? {
         let normalized = normalize(text)
         guard !normalized.isEmpty else { return "empty memory candidate" }

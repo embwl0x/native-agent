@@ -7,8 +7,6 @@ import PersistenceCore
 import os
 // Blueprint: | `AgentHostDirectory.swift` | `AgentHostDirectory`, `bridgeDiscoveryDirectory`, `peerDescriptorDirectory`, `installation.evidence`, `executables`, `discoveryWords`, `searchPaths`, `messagingPermissionsPath`, `messagingPermissionSyntax` |
 
-/// Host recipes own configuration and discovery data; the shipped Resources/agent-hosts.json only seeds them. Select writers by format, never host ID, and
-/// refuse unsupported configuration shapes rather than guessing.
 public struct AgentHostRow: Sendable, Equatable, Codable {
     public enum Format: String, Sendable, Equatable, Codable, CaseIterable {
         case jsonMCPServers
@@ -19,7 +17,6 @@ public struct AgentHostRow: Sendable, Equatable, Codable {
         case codexTOML
         /// Reply tools supplied to session/new; no settings file is edited.
         case sessionMCP
-        /// NativeAgent-owned credentials sourced by an inbound command-line contact.
         case shellEnvironment
 
         var containerKey: String {
@@ -37,11 +34,9 @@ public struct AgentHostRow: Sendable, Equatable, Codable {
     public let displayName: String
     public let description: String
     public let aliases: [String]
-    /// Program or application paths, never profile directories.
     public let installMarkers: [String]
     public var configPath: String
     public let format: Format
-    /// Disclose required restart steps without claiming they prove connection.
     public let restartRequired: Bool
     public let restartNote: String
     public let documentation: String
@@ -50,13 +45,11 @@ public struct AgentHostRow: Sendable, Equatable, Codable {
     public var declaredRoute: Route? = nil
     public var outboundRoute: String { route == .dotIPC ? "chatgpt-dot-ipc" : route == .desktopChat ? "desktop-chat" : route == .grokBot
         ? "grok-webhook" : route == .localChat ? "local-chat" : acp == nil ? (commandLine == nil ? "none" : "command") : "acp" }
-    /// A settings host whose messages go out live (its command line, or its local chat server) rather than waiting for its next check-in.
     public var reachedLive: Bool { commandLine != nil || localChat != nil }
     /// Launch Services finds applications outside the usual Applications folders too.
     public var bundleIDs: [String] = []
     /// Only documented listening ports belong in seeds; contacts retain their card’s own port.
     public var a2aPorts: [Int] = []
-    /// Settings-file presence proves setup only; discovery must not read the file here.
     public var configPaths: [String]? = nil
     /// An absent command route cannot be replaced by a guessed window route.
     public var commandLine: AgentHostCommandLine? = nil
@@ -64,10 +57,8 @@ public struct AgentHostRow: Sendable, Equatable, Codable {
     public var a2a: A2A? = nil
     public var localChat: LocalChat? = nil
     public var searchPaths: [String] = []
-    /// Additional program names used as installation evidence, never launched.
     public var executables: [String]? = nil
     public var discoveryWords: [String]? = nil
-    /// Messaging allowances must scope only this connection’s two tools.
     public var messagingPermissionsPath: String? = nil
     public var messagingPermissionSyntax: MessagingPermissionSyntax? = nil
     public enum MessagingPermissionSyntax: String, Sendable, Equatable, Codable, CaseIterable {
@@ -156,7 +147,6 @@ public struct AgentHostRow: Sendable, Equatable, Codable {
         }
     }
 
-    /// One binding for discovery, connection and launch, until its installation changes.
     public var installation: Installation {
         Self.installations.withLock { cache in
             if let (row, binding, _) = cache[id], row == self { return binding }
@@ -285,17 +275,13 @@ public struct AgentHostRow: Sendable, Equatable, Codable {
     /// A chat server the host runs on this Mac (OpenAI's chat completions wire). It keeps no conversation, so each message carries the
     /// conversation's history, and it answers with a model the host already has loaded: it is never started, nor a model loaded, from here.
     public struct LocalChat: Codable, Sendable, Equatable {
-        /// The server's loopback root, e.g. http://localhost:1234.
         public var server: String
         /// Lists the models, each with its loaded instances (`models[].loaded_instances[].id`).
         public var models: String
-        /// The chat completions path under `server`.
         public var chat: String
-        /// The person's words for turning the server on.
         public var start: String
     }
 
-    /// Credentials stay references; sends enforce saved card evidence and only dry runs learn changes.
     public struct A2A: Codable, Sendable, Equatable {
         public var card: String
         public var credential: String?
@@ -346,14 +332,12 @@ public enum AgentHostDirectory {
         peerDescriptorDirectory(dataRoot: dataRoot).appendingPathComponent("bridge.json").path
     }
 
-    /// Disclose exactly the tools this entry serves.
     public static let accessSummary =
         "three tools over this Mac's loopback interface only: agent_message and agent_reply, and agent_desk, which reads my Desk only once you "
         + "bring this agent to my table. "
         + "These are tools to message and read me, not restrictions on what the other program can do itself. "
         + "This app applies its own permission settings when it handles a request."
 
-    /// Seed only card location and local scan port; read its offers later.
     static func seed(_ peer: AgentPeerContact) -> AgentHostRow {
         var row = AgentHostRow(id: peer.id, displayName: peer.name, description: "An agent reached over A2A at its card.",
             aliases: [], installMarkers: [], configPath: "", format: .sessionMCP,
@@ -364,7 +348,6 @@ public enum AgentHostDirectory {
         return row
     }
 
-    /// A contact’s A2A recipe cannot double as a host connected by name.
     public static var rows: [AgentHostRow] { AgentRecipeStore.rows.filter { $0.route != .a2a } }
 
     /// Only an inbound request with this connection’s key and one-time nonce proves the setup round trip. The fixed probe asks for no reads, changes or
@@ -389,9 +372,8 @@ public enum AgentHostDirectory {
 
     public static var knownNames: [String] { rows.map(\.displayName) }
 
-    // MARK: - The entry, per format
 
-    /// Author JSON entry order explicitly so the person’s settings stay stable and readable.
+    /// Author JSON entry order explicitly so the user’s settings stay stable and readable.
     public static func jsonEntry(command: String, peerID: String, secret: String,
                                  descriptorPath: String, format: AgentHostRow.Format = .jsonMCPServers) -> String {
         let entry = """
@@ -434,7 +416,6 @@ public enum AgentHostDirectory {
         """
     }
 
-    /// Describe exact changes without disclosing secret values.
     public static func changesLine(row: AgentHostRow, command: String) -> String {
         let what = "One connection named \"\(entryName)\""
         return "\(what) in \(row.expandedConfigPath), running \(command) mcp. "
@@ -446,7 +427,6 @@ public enum AgentHostDirectory {
             + "and its backup are made readable by you alone."
     }
 
-    // MARK: - Paths
 
     package static func shellQuoted(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
@@ -464,7 +444,6 @@ public enum AgentHostDirectory {
             .replacingOccurrences(of: " ", with: "-")
     }
 
-    /// Refuse absent installed link commands instead of writing entries that point nowhere.
     public static func linkCommandPath() -> String? {
         guard let executable = Bundle.main.executableURL?.deletingLastPathComponent() else { return nil }
         let candidate = executable.appendingPathComponent("nativeagent-link").path

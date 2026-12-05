@@ -47,7 +47,6 @@ public enum TurnSecretRedactor {
         return Array(patterns.prefix(2)) + credentialPatterns.filter { $0.0 != "BEARER_TOKEN" } + Array(patterns.suffix(4))
     }()
 
-    /// Receipt and display boundaries share token recognition; callers own replacement policy.
     public static let credentialPatterns: [(String, NSRegularExpression)] = {
         let specs: [(String, String, NSRegularExpression.Options)] = [
             (
@@ -59,6 +58,7 @@ public enum TurnSecretRedactor {
             ("PGP_BLOCK", #"-----BEGIN PGP (?:MESSAGE|PRIVATE KEY BLOCK)-----.*?-----END PGP (?:MESSAGE|PRIVATE KEY BLOCK)-----"#,
                 [.dotMatchesLineSeparators]),
             ("AWS_ACCESS_KEY", #"\bAKIA[A-Z0-9]{16}\b"#, []),
+            ("AWS_BEDROCK_API_KEY", #"\b(?:ABSK[A-Za-z0-9+/]{20,}={0,2}|bedrock-api-key-[A-Za-z0-9+/=%]{20,})"#, []),
             // Base64 proves itself by a digit, +, /, = or a lower-to-upper turn; "Basic training" is prose.
             ("BASIC_AUTH", #"\bBasic\s+(?=[A-Za-z0-9+/]*(?:[0-9+/=]|(?-i:[a-z][A-Z])))[A-Za-z0-9+/]{8,}={0,2}"#, []),
             ("AUTHENTICATED_URL", #"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@[^\s/]+"#, []),
@@ -127,11 +127,9 @@ public enum TurnSecretRedactor {
         let hasLetter = value.contains(where: \.isLetter)
         let hasUpper = value.contains(where: { $0.isUppercase })
         let hasLower = value.contains(where: { $0.isLowercase })
-        // Either digits mixed into letters, or mixed case in a long run — both of which a sentence fragment that got this far will not have.
         return (hasDigit && hasLetter) || (hasUpper && hasLower && value.count >= 24)
     }
 
-    /// Keep labels visible; redact only demonstrated secrets.
     public static func redactDisplayText(_ value: String) -> String {
         var text = redactText(value, patterns: credentialPatterns) { kind, _ in "[REDACTED_\(kind)]" }
         let nsText = text as NSString
@@ -150,25 +148,11 @@ public enum TurnSecretRedactor {
         return text
     }
 
-    public static func redactText(_ value: String) -> String {
-        if let known = Redacted.memo.withLock({ $0.texts[value] }) { return known }
-        let redacted = redactText(value, patterns: secretPatterns) { kind, _ in "[REDACTED_\(kind)]" }
-        Redacted.memo.withLock { $0.keep(value, redacted) }
-        return redacted
-    }
+    private static let memo = TextMemo<String>(byteBound: 48 << 20)
 
-    /// The patterns are fixed, so a text's redaction is a fact of the text itself: display passes that re-project unchanged transcripts (phone sync,
-    /// faces, traces) pay the regexes once per distinct text. Bounded by bytes; past the bound it starts over.
-    private struct Redacted: Sendable {
-        static let memo = Mutex(Redacted())
-        static let byteBound = 48 << 20
-        var texts: [String: String] = [:]
-        var bytes = 0
-        mutating func keep(_ text: String, _ redacted: String) {
-            let size = text.utf8.count + redacted.utf8.count
-            guard size <= Self.byteBound / 8 else { return }
-            if bytes + size > Self.byteBound { texts.removeAll(keepingCapacity: true); bytes = 0 }
-            if texts.updateValue(redacted, forKey: text) == nil { bytes += size }
+    public static func redactText(_ value: String) -> String {
+        memo.value(for: value) { text in
+            redactText(text, patterns: secretPatterns) { kind, _ in "[REDACTED_\(kind)]" }
         }
     }
 
@@ -176,7 +160,6 @@ public enum TurnSecretRedactor {
         redactText(value, patterns: secretPatterns, replacement: replacement)
     }
 
-    /// Boundaries supply additional patterns and their replacement format.
     public static func redactText(_ value: String, patterns: [(String, NSRegularExpression)],
                                   replacement: (String, String) -> String) -> String {
         var text = value
@@ -216,4 +199,44 @@ public enum TurnSecretRedactor {
         }
         return text
     }
+}
+
+/// A pure function's results by their text, keyed on the text's exact UTF-8 bytes (canonically equivalent spellings can differ). Bounded by
+/// bytes; past the bound it starts over.
+public final class TextMemo<Value: Sendable>: Sendable {
+    private struct State: Sendable {
+        var values: [Data: Value] = [:]
+        var bytes = 0
+    }
+
+    private let state = Mutex(State())
+    private let byteBound: Int
+    private let size: @Sendable (Value) -> Int
+
+    public init(byteBound: Int, size: @escaping @Sendable (Value) -> Int) {
+        self.byteBound = byteBound
+        self.size = size
+    }
+
+    public func value(for text: String, compute: (String) -> Value) -> Value {
+        let key = Data(text.utf8)
+        if let known = state.withLock({ $0.values[key] }) { return known }
+
+        let result = compute(text)
+        let cost = key.count + size(result)
+        guard cost <= byteBound / 8 else { return result }
+
+        state.withLock { state in
+            if state.bytes + cost > byteBound {
+                state.values.removeAll(keepingCapacity: true)
+                state.bytes = 0
+            }
+            if state.values.updateValue(result, forKey: key) == nil { state.bytes += cost }
+        }
+        return result
+    }
+}
+
+extension TextMemo where Value == String {
+    public convenience init(byteBound: Int) { self.init(byteBound: byteBound) { $0.utf8.count } }
 }

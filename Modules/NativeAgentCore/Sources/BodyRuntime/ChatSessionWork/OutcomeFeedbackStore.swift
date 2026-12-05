@@ -25,7 +25,6 @@ public struct OutcomeReactionEvidenceKey: Sendable, Hashable {
     }
 }
 
-/// Payload-free feedback is a detail of the transcript's anchored turn, never a second outcome owner.
 /// The feedback.reaction kind stays private: no backup, export or phone sync.
 public struct OutcomeFeedbackStore: Sendable {
     public static let schema = "response.feedback.v2"
@@ -174,7 +173,6 @@ public struct OutcomeFeedbackStore: Sendable {
         return false
     }
 
-    /// Ignore feedback without transcript-bound outcome identity; never invent an anchor.
     public func reactionEvidenceKeys() async throws -> Set<OutcomeReactionEvidenceKey> {
         let existing = try await readExistingFeedback()
         return Set(existing.compactMap { row in

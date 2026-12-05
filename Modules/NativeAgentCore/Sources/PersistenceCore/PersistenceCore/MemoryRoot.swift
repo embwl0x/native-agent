@@ -10,7 +10,6 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
     public enum How: String, Sendable, Codable, CaseIterable {
         case told, noticed, inferred, verified, remembered, kept
 
-        /// The ways a writer may state.
         public static let stated: [How] = [.told, .noticed, .inferred, .verified, .remembered]
     }
 
@@ -26,11 +25,9 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
             self.since = since
         }
 
-        /// Remembered, or dated before the write: the agent's own past carried here.
         public var restatesOwnPast: Bool { how == .remembered || since != nil }
     }
 
-    /// A stored root that cannot be read; the item it belongs to reports it.
     public struct Unreadable: Error, LocalizedError, Sendable {
         public let reason: String
         public init(_ reason: String) { self.reason = reason }
@@ -44,12 +41,10 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
 
     public let how: How
     public let by: String?
-    /// ISO-8601: when the agent came to know it, as stated.
     public let at: String
     /// ISO-8601: when the store wrote this root. The stem stamps it, never an argument; a root that steers reads at it, so a telling is never
     /// dated before it was told.
     public let written: String
-    /// Principals, sorted and unique; empty is a clean attestation.
     public let through: [String]
     package let teller: String?
 
@@ -77,7 +72,7 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
         return allowed ? name : nil
     }
 
-    /// Gregorian and POSIX in the person's zone: dates and month names never follow the host locale.
+    /// Gregorian and POSIX in the user's zone: dates and month names never follow the host locale.
     public static func calendar(in timeZone: TimeZone) -> Calendar {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
@@ -85,7 +80,6 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
         return calendar
     }
 
-    // MARK: Codec
 
     private enum CodingKeys: String, CodingKey { case how, by, at, written, through, teller }
 
@@ -167,7 +161,6 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
         return try values.map(decode)
     }
 
-    /// Metadata holding exactly these roots, whatever it held under the key before.
     public static func setting(_ roots: [MemoryRoot], in metadata: JSONValue?) -> JSONValue {
         var fields: [String: JSONValue] = [:]
         if case .object(let current)? = metadata { fields = current }
@@ -187,7 +180,6 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
         }
     }
 
-    // MARK: Identity and union
 
     public func day(in calendar: Calendar) -> String {
         guard let date else { return at }
@@ -217,10 +209,8 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
         }.map(\.element)
     }
 
-    /// When the agent first knew it: the earliest root's time.
     public static func firstKnown(_ roots: [MemoryRoot]) -> MemoryRoot? { ordered(roots).first }
 
-    // MARK: Words, in the agent's voice
 
     /// The quotes keep a name's commas distinct from the comma before a remembered root's date phrase.
     private var byInLine: String? {
@@ -239,7 +229,6 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
         }
     }
 
-    /// The short form a context lead and a recall hit carry.
     public func lead(calendar: Calendar) -> String {
         let date = day(in: calendar)
         switch how {
@@ -252,7 +241,6 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
         }
     }
 
-    /// One to three roots in full; past three, the earliest, the latest and how many more.
     public static func lead(of roots: [MemoryRoot], calendar: Calendar) -> String? {
         let sorted = ordered(roots)
         guard let first = sorted.first, let last = sorted.last else { return nil }

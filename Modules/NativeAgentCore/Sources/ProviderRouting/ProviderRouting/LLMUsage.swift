@@ -5,7 +5,6 @@ import os
 import SenseCore
 // Blueprint: | `LLMUsage.swift` | Provider usage parsing, counter semantics, streaming accumulation and saturating logical input totals |
 
-// MARK: - LLMUsage
 // Field names are Anthropic-canonical; the OpenAI parsers map equivalents:   - Responses API: input_tokens / output_tokens /
 // input_tokens_details.cached_tokens → cacheReadInputTokens   - Chat Completions: prompt_tokens / completion_tokens /
 // prompt_tokens_details.cached_tokens → cacheReadInputTokens OpenAI write counters are subsets of input, distinct from Anthropic's additive creation count.

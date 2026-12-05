@@ -6,9 +6,28 @@ import DeskCore
 
 // Blueprint: | `PeerTrust.swift` | `PeerTrust` |
 
-/// Authority follows an attested door id and the person's grant on that door.
 public enum PeerTrust {
-    private static let unnamedSources: Set<String> = ["another agent", "a remote peer", PeerDataTaint.unrecorded]
+    private static let unnamedSources: Set<String> = [
+        "another agent",
+        "a remote peer",
+        "an agent",
+        "unknown",
+        "unrecorded",
+        PeerDataTaint.unrecorded.lowercased(),
+    ]
+
+    static func isUnnamed(_ source: String) -> Bool {
+        var key = source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if key.isEmpty || unnamedSources.contains(key) { return true }
+        if key.hasPrefix("peer:") {
+            key = String(key.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if key.hasSuffix("-bridge") {
+            key = String(key.dropLast("-bridge".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return key.isEmpty || unnamedSources.contains(key)
+    }
+
     public static func install() {
         _ = binding
     }
@@ -21,7 +40,7 @@ public enum PeerTrust {
             { turn.flatMap { PeerDataTaint.abilityWriteFailure(turn: $0) } }
         }
         PeerDataTaint.sourceName = { dataRoot, source in
-            guard !unnamedSources.contains(source) else { return nil }
+            guard !isUnnamed(source) else { return nil }
             guard let peers = try? AgentPeerStore(dataRoot: dataRoot).list() else { return nil }
             return sourceName(source, peers: peers)
         }
@@ -129,20 +148,30 @@ public enum PeerTrust {
         return PeerDataTaint.TrustRead(principals: principals, trusted: trusted, names: names, doorNames: doorNames)
     }
 
+    private static let helperGrants = StampedMemo<URL, Bool>(capacity: 64)
+
     private static func helperGrant(_ id: UUID, dataRoot: URL) throws -> Bool {
-        let data = try Data(contentsOf: dataRoot.appendingPathComponent("bots/definitions/\(id.uuidString).json"))
-        guard let document = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let definition = document["definition"] as? [String: Any] else {
-            throw ToolFailureError("Helper definition could not be decoded.", effects: .none)
+        let url = dataRoot.appendingPathComponent("bots/definitions/\(id.uuidString).json").standardizedFileURL
+        return try helperGrants.value(for: url, stamps: { [SnapshotTailOpLog.fileStamp(url)] }) {
+            let data = try Data(contentsOf: url)
+            guard let document = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let definition = document["definition"] as? [String: Any] else {
+                throw ToolFailureError("Helper definition could not be decoded.", effects: .none)
+            }
+            return definition["deleted"] as? Bool != true
         }
-        return definition["deleted"] as? Bool != true
     }
 
     private static func sourceName(_ source: String, peers: [AgentPeerContact]) -> String? {
-        guard !unnamedSources.contains(source) else { return nil }
-        var key = source.lowercased()
-        if key.hasPrefix("peer:") { key = String(key.dropFirst(5)) }
-        if ConversationSurfaceProfile(key).isAgentBridge, key.hasSuffix("-bridge") { key = String(key.dropLast("-bridge".count)) }
+        guard !isUnnamed(source) else { return nil }
+        var key = source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if key.hasPrefix("peer:") {
+            key = String(key.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if ConversationSurfaceProfile(key).isAgentBridge, key.hasSuffix("-bridge") {
+            key = String(key.dropLast("-bridge".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !key.isEmpty, !unnamedSources.contains(key) else { return nil }
         guard let door = contact(forLane: key, among: peers) ?? peers.first(where: { $0.id == key || $0.name.lowercased() == key }) else { return nil }
         return peers.first { $0.id == door.who }?.name ?? door.name
     }
@@ -152,11 +181,14 @@ public enum PeerTrust {
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         var key = trimmed.lowercased()
         guard !key.isEmpty, !key.hasPrefix("peer:"),
-              !["another agent", "a remote peer", PeerDataTaint.unrecorded].contains(key),
+              !isUnnamed(trimmed),
               let peers = peers ?? (try? AgentPeerStore(dataRoot: dataRoot).list()) else { return trimmed }
         if ConversationSurfaceProfile(key).isAgentBridge {
-            if key.hasSuffix("-bridge") { key = String(key.dropLast("-bridge".count)) }
+            if key.hasSuffix("-bridge") {
+                key = String(key.dropLast("-bridge".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
         }
+        guard !key.isEmpty, !unnamedSources.contains(key) else { return trimmed }
         if let door = contact(forLane: key, among: peers) { return "peer:" + door.id }
         let named = peers.filter { $0.id == key || $0.name.lowercased() == key }
         return named.count == 1 ? "peer:" + named[0].id : trimmed
@@ -168,6 +200,7 @@ public enum PeerTrust {
         // The agent and install-local helpers need no contact-store read at the effect-time door.
         if trimmed == "self" { return true }
         let value = trimmed.lowercased()
+        guard !isUnnamed(trimmed) else { return false }
         if let id = BotDefinition.id(forSession: value.hasPrefix("bot:") ? "bot-" + value.dropFirst(4) : value) {
             do { return try helperGrant(id, dataRoot: dataRoot) }
             catch {

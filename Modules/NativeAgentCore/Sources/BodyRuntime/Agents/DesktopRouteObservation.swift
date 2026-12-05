@@ -16,7 +16,6 @@ final class DesktopRouteObservation: Sendable {
         case unavailable
         case expired
     }
-    /// Seconds one observed desktop step (launch, activation, a control appearing, a panel closing) may wait before it ends its operation.
     static let stepPatience: Double = 20
 
     /// Opening an app is an observed step like any other: it gets the step's patience, capped by the operation's deadline (the declared TaskWaitDeadline
@@ -28,7 +27,6 @@ final class DesktopRouteObservation: Sendable {
             _ = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
         }
     }
-    /// The step's patience ran out before its condition came true.
     struct Expired: Error, LocalizedError, Sendable {
         let seconds: Int
         var errorDescription: String? {
@@ -38,7 +36,6 @@ final class DesktopRouteObservation: Sendable {
     private let stream: AsyncThrowingStream<Wake, Error>
     private let signal: AsyncThrowingStream<Wake, Error>.Continuation
     private let source: MacAppSourceEvents?
-    /// The watch of the call this observation serves: the observed app is attached to it, and each accessibility event from the app is life.
     private let life: TurnDeadline?
     private struct State: Sendable {
         var sourceFailure: Error?
@@ -69,7 +66,6 @@ final class DesktopRouteObservation: Sendable {
             }
         })
         state = Mutex(State(sourceFailure: initialFailure))
-        // What the call waits on is the app itself: alive while it answers, dead once it has quit or stops answering.
         if let life, let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
             let id = life.attach(AppleScriptExecution.appLife(pid: app.processIdentifier, name: app.localizedName ?? bundleID))
             state.withLock { $0.lifeID = id }

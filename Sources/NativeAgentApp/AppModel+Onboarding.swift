@@ -44,12 +44,11 @@ extension AppModel: FirstRunWelcomePort {
         return outcome
     }
 
-    /// Match persona-write receipts against the engine-owned section title.
     var firstConversationReceiptTitle: String? {
         engine.transcripts.firstConversationReceiptTitle
     }
 
-    /// Read the exact section title from persona documents so the write matches the person's own name.
+    /// Read the exact section title from persona documents so the write matches the user's own name.
     var firstConversationPersonName: String {
         get throws { try engine.transcripts.firstConversationPersonName }
     }

@@ -84,7 +84,6 @@ public enum ChatSlashCommandRouting {
         return supportsDispatch ? .dispatch(body) : .unsupportedHere(name)
     }
 
-    /// Name a supported surface so refusal also offers a way to run the command.
     public static func unsupportedMessage(command: String) -> String {
         "/\(command) only works in the main chat window."
     }

@@ -3,7 +3,6 @@ import Accessibility
 import Foundation
 // Blueprint: | `FaceView.swift` | Shared page renderer, adaptive sections and keyboard row navigation |
 
-/// Draws a shared face and native levers; its door owns navigation and action execution.
 public struct FaceView: View {
     public let face: PartFace
     public let levers: [PartFace.Section]
@@ -17,7 +16,6 @@ public struct FaceView: View {
     private let retainedSession: FacePageSession?
     private var session: FacePageSession { retainedSession ?? localSession }
     @State private var viewer = UUID()
-    /// Rows, controls and action buttons share the page's focus reconciliation and scroll owner.
     @FocusState private var focus: FaceFocus?
     @Environment(\.faceListWidth) private var listWidth
     private var inList: Bool { listWidth != nil }
@@ -69,7 +67,7 @@ public struct FaceView: View {
         (levers + keyed + face.sections).filter { $0.more != nil }
     }
 
-    private var itemDemands: [FaceReadRequest] {
+    private func itemDemands(in sections: [PartFace.Section]) -> [FaceReadRequest] {
         sections.flatMap { section in
             session.visibleRows(section).compactMap { entry in
                 let row = entry.row
@@ -86,19 +84,19 @@ public struct FaceView: View {
         return adapter
     }
 
-    private var controls: [FaceItemID] {
+    private func controls(in sections: [PartFace.Section]) -> [FaceItemID] {
         sections.filter { $0.block == nil }.flatMap { section in
             session.visibleRows(section).map(\.row).filter { $0.control != nil }.map { FaceItemID(section: section.id, row: $0.id) }
         }
     }
 
-    private var documents: [PartFace.Block] {
+    private func documents(in sections: [PartFace.Section]) -> [PartFace.Block] {
         sections.filter { $0.folded != true || session[open: .section($0.id)] }.compactMap(\.block)
             .filter { $0.kind == "document" && $0.text == nil }
             .map { PartFace.Block(key: $0.key, read: $0.read, revision: $0.revision) }
     }
 
-    private var visibleRows: [FaceItemID] {
+    private func visibleRows(in sections: [PartFace.Section]) -> [FaceItemID] {
         sections.flatMap { section in
             if section.block != nil { return [FaceItemID]() }
             if section.folded == true && !session[open: .section(section.id)] { return [FaceItemID]() }
@@ -140,38 +138,49 @@ public struct FaceView: View {
     }
 
     private var pageContent: some View {
-        Group {
-            if inList { contents }
-            else {
-                VStack(alignment: .leading, spacing: NativeAgentSpacing.section) { contents }
+        let shownLevers = shown(levers, scope: "levers")
+        let shownKeyed = shown(keyed, scope: "keyed")
+        let shownFace = shown(face.sections, scope: "face")
+        let allSections = shownLevers + shownKeyed + shownFace
+        let sources = collectionSources
+        let currentVisibleRows = visibleRows(in: allSections)
+        let currentItemDemands = itemDemands(in: allSections)
+        let currentDocuments = holdsDocuments ? documents(in: allSections) : []
+        let currentControls = controls(in: allSections)
+        return Group {
+            if inList {
+                contents(levers: shownLevers, keyed: shownKeyed, face: shownFace, sources: sources)
+            } else {
+                VStack(alignment: .leading, spacing: NativeAgentSpacing.section) {
+                    contents(levers: shownLevers, keyed: shownKeyed, face: shownFace, sources: sources)
+                }
                     .modifier(FaceWidth())
                     .modifier(FaceDialogs())
             }
         }
-        .onChange(of: visibleRows) { old, new in reconcile(old: old, new: new) }
+        .onChange(of: currentVisibleRows) { old, _ in reconcile(old: old) }
         .onAppear {
             session.attach(viewer)
-            session.documents.hold(holdsDocuments ? documents : [], by: viewer, door: adapter)
             holdDemands()
+            holdDocuments()
         }
-        .onChange(of: collectionSources) { _, _ in
-            holdDemands()
-        }
-        .onChange(of: itemDemands) { _, _ in
-            holdDemands()
-        }
+        .onChange(of: sources) { _, _ in holdDemands() }
+        .onChange(of: currentItemDemands) { _, _ in holdDemands() }
         .onChange(of: holdsDocuments) { _, _ in holdDemands() }
-        .onChange(of: holdsDocuments ? documents : []) { _, demands in
-            session.documents.hold(demands, by: viewer, door: adapter)
-        }
+        .onChange(of: currentDocuments) { _, _ in holdDocuments() }
         .onDisappear {
             if inline { session.inlineFocused = false }
             session.documents.release(viewer)
             session.collections.release(viewer)
             session.detach(viewer)
         }
-        .onChange(of: controls) { _, new in
-            if case .control(let item)? = focus, !new.contains(item), visibleRows.contains(item) { focus = .row(item) }
+        .onChange(of: currentControls) { _, _ in
+            if case .control(let item)? = focus {
+                let liveSections = sections
+                if !controls(in: liveSections).contains(item), visibleRows(in: liveSections).contains(item) {
+                    focus = .row(item)
+                }
+            }
         }
         .onChange(of: focus) { _, next in
             if inline { session.inlineFocused = next != nil }
@@ -189,11 +198,16 @@ public struct FaceView: View {
     }
 
     private func holdDemands() {
-        session.collections.hold(holdsDocuments ? collectionSources : [], items: holdsDocuments ? itemDemands : [],
+        session.collections.hold(holdsDocuments ? collectionSources : [], items: holdsDocuments ? itemDemands(in: sections) : [],
                                  by: viewer, door: adapter, anchor: session.scrollAnchor?.row, itemDoor: itemDoor)
     }
 
-    @ViewBuilder private var contents: some View {
+    private func holdDocuments() {
+        session.documents.hold(holdsDocuments ? documents(in: sections) : [], by: viewer, door: adapter)
+    }
+
+    @ViewBuilder private func contents(levers: [PartFace.Section], keyed: [PartFace.Section],
+                                       face shownFace: [PartFace.Section], sources: [PartFace.Section]) -> some View {
         if face.title?.isEmpty == false || face.line?.isEmpty == false {
             VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
                 if let title = face.title, !title.isEmpty {
@@ -211,42 +225,43 @@ public struct FaceView: View {
                 .onKeyPress(.escape) { session.showsFilter = false; session.filter = ""; return .handled }
                 .modifier(FaceListEdge())
         }
-        sectionViews(shown(levers, scope: "levers"))
+        sectionViews(levers, sources: sources)
         if let words, !words.isEmpty { Text(words).foregroundStyle(.secondary).textSelection(.enabled).modifier(FaceListEdge()) }
-        sectionViews(shown(keyed, scope: "keyed"))
-        sectionViews(shown(face.sections, scope: "face"))
+        sectionViews(keyed, sources: sources)
+        sectionViews(shownFace, sources: sources)
     }
 
-    /// A list draws its sections one under another; anywhere else, consecutive sections that share `beside` stand side by side.
-    @ViewBuilder private func sectionViews(_ sections: [PartFace.Section]) -> some View {
+    @ViewBuilder private func sectionViews(_ sections: [PartFace.Section], sources: [PartFace.Section]) -> some View {
         if inList {
-            ForEach(sections) { sectionView($0) }
+            ForEach(sections) { sectionView($0, sources: sources) }
         } else {
             ForEach(FaceColumnRun.runs(sections)) { run in
                 if run.sections.count > 1 {
-                    FaceColumns(spacing: NativeAgentSpacing.section) { ForEach(run.sections) { sectionView($0).modifier(FaceWidth()) } }
+                    FaceColumns(spacing: NativeAgentSpacing.section) { ForEach(run.sections) { sectionView($0, sources: sources).modifier(FaceWidth()) } }
                 } else {
-                    ForEach(run.sections) { sectionView($0) }
+                    ForEach(run.sections) { sectionView($0, sources: sources) }
                 }
             }
         }
     }
 
-    private func sectionView(_ section: PartFace.Section) -> some View {
+    private func sectionView(_ section: PartFace.Section, sources: [PartFace.Section]) -> some View {
         FaceSectionView(section: filtered(section), door: adapter, session: session, focus: $focus, move: move, leaf: leaf,
-                        collection: collectionSources.first { section.id == "face:" + $0.id
+                        collection: sources.first { section.id == "face:" + $0.id
                             || section.id == "keyed:" + $0.id || section.id == "levers:" + $0.id })
     }
 
     private func move(_ item: FaceItemID, _ direction: Int) {
-        let rows = visibleRows
+        let rows = visibleRows(in: sections)
         guard !rows.isEmpty else { return }
         let index = rows.firstIndex(of: item)
         let next = index.map { min(max($0 + direction, 0), rows.count - 1) } ?? 0
         if let item = rows.dropFirst(next).first { focus = .row(item) }
     }
 
-    private func reconcile(old: [FaceItemID], new: [FaceItemID]) {
+    private func reconcile(old: [FaceItemID]) {
+        let sections = self.sections
+        let new = visibleRows(in: sections)
         guard let selected = session.selection, !new.contains(selected) else { return }
         let index = old.firstIndex(of: selected) ?? 0
         let next = old.dropFirst(index + 1).first { new.contains($0) } ?? new.first
@@ -284,7 +299,6 @@ enum FaceTime {
     }
 }
 
-/// Sections drawn together: one alone, or consecutive sections that name the same `beside`.
 struct FaceColumnRun: Identifiable {
     let id: String
     let sections: [PartFace.Section]
@@ -301,8 +315,6 @@ struct FaceColumnRun: Identifiable {
     }
 }
 
-/// Columns of equal width, as many to a line as stay readable: all of them in one row on a wide page, one under another where the width
-/// holds fewer than two.
 struct FaceColumns: Layout {
     var spacing: CGFloat
     /// The narrowest a column reads well at: a row's title with its detail beside it.
@@ -310,7 +322,6 @@ struct FaceColumns: Layout {
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         guard let width = proposal.width, width.isFinite else {
-            // Asked for its ideal size, the run is as wide as its widest column and as tall as its columns stacked.
             let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
             let gaps = spacing * CGFloat(max(0, sizes.count - 1))
             return CGSize(width: sizes.map(\.width).max() ?? 0, height: sizes.map(\.height).reduce(0, +) + gaps)
@@ -369,7 +380,6 @@ struct FaceFlowLine: LayoutValueKey {
     static let defaultValue = false
 }
 
-/// Pills wrap without exceeding their proposed width.
 struct FaceFlow: Layout {
     var spacing: CGFloat
 

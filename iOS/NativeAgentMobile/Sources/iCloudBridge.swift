@@ -1,45 +1,12 @@
-
 import Foundation
 import Observation
 import OSLog
 import NativeAgentShared
 import UIKit
 import CloudKit
-// Blueprint: | `iCloudBridge.swift` | Authenticated admission, consumer dispatch and durable receive settlement; unresolved delivery stays open |
+// Blueprint: | `iCloudBridge.swift` | Authenticated receive admission, consumer dispatch and durable settlement |
 
 typealias KVSKey = NativeAgentICloudBridgeConstants.KVSKey
-
-struct ICloudUnverifiedRecord: Codable, Identifiable, Equatable, Sendable {
-    let id: String
-    let kind: String
-    let sender: String
-    let timestamp: Date
-    let reason: String
-    let pairingVersion: Int64
-    let keyDigest: String
-}
-
-struct ICloudBridgeRejectedMessage: Sendable {
-    let messageID: String
-    let correlationID: String?
-    let reason: String
-
-    /// Signed unread expiry proves nothing ran; only the user may authorize a fresh send.
-    var isExpiredRequest: Bool { reason == "request_expired" }
-
-    var userMessage: String {
-        if isExpiredRequest {
-            return "Your Mac received this after its request window expired. It wasn't started."
-        }
-        if reason == "clock_ahead" {
-            return "Mac reply rejected: its timestamp is in the future. Check both devices' clocks and try again."
-        }
-        if reason == "stale timestamp" {
-            return "Mac reply rejected: stale timestamp. Check both devices' clocks and try again."
-        }
-        return "Mac reply rejected: \(reason). Re-pair this iPhone with the current Mac app."
-    }
-}
 
 @MainActor
 @Observable
@@ -65,11 +32,9 @@ final class iCloudBridge {
         /// Read again for a failing record newer than the key's publication, so such a record is judged against the newest key.
         var rechecked = false
 
-        /// This phone holds the key the Mac publishes now.
         func isCurrent(_ held: Data?) -> Bool { failure == nil && recordKey != nil && recordKey == phoneKey && phoneKey == held }
     }
     var macPairingKey: MacPairingKeyReading?
-    /// Whether iCloud holds this phone's wake subscriptions, as last registered; nil until registration ran.
     var pushSubscriptionsReady: Bool?
 
     func clearMacConfirmationForConnectionRepair() {
@@ -101,13 +66,15 @@ final class iCloudBridge {
     @ObservationIgnored var deviceDrainQueued = false
     @ObservationIgnored var foregroundReceiveTask: Task<Void, Never>?
     @ObservationIgnored var foregroundPresenceTask: Task<Void, Never>?
+    @ObservationIgnored var foregroundReceiveID: UUID?
+    @ObservationIgnored var foregroundPresenceID: UUID?
     @ObservationIgnored var foregroundCatchUpTask: Task<Void, Never>?
-    @ObservationIgnored private var unacceptedDeliveries: [String: String] = [:]
+    @ObservationIgnored var unacceptedDeliveries: [String: String] = [:]
     @ObservationIgnored private var deliveryPairingKey: String?
     private static let missingPairingRefusal = "this phone has no pairing key"
     static let signatureRefusal = "its signature does not match this phone's pairing"
-    private static let consumerRefusal = "nothing on this phone is listening for it yet"
-    private static let chatConsumerRefusal = "the chat is not listening yet"
+    static let consumerRefusal = "nothing on this phone is listening for it yet"
+    static let chatConsumerRefusal = "the chat is not listening yet"
     private static let refusedRecordsKept = 200
 
     func deliveryPairingMatches(_ secret: Data) -> Bool {
@@ -133,7 +100,7 @@ final class iCloudBridge {
         }
     }
 
-    private func persistUnacceptedDeliveries() {
+    func persistUnacceptedDeliveries() {
         guard let deliveryPairingKey else { return }
         if userDefaults.dictionary(forKey: deliveryPairingKey) as? [String: String] != unacceptedDeliveries {
             userDefaults.set(unacceptedDeliveries, forKey: deliveryPairingKey)
@@ -181,8 +148,6 @@ final class iCloudBridge {
               ISO8601DateFormatter().string(from: msg.timestamp), version, reason)
     }
 
-    /// Once this phone holds the Mac's current key, a record that failed verification was signed with another key, whichever key this phone
-    /// held then: the list is let go, and so are deliveries owed under earlier keys.
     func settleUnverifiedRecords(currentKey: Data) async {
         let current = "mobile.icloud.unaccepted.\(SHA256Hex.of(currentKey))"
         for key in userDefaults.dictionaryRepresentation().keys where key.hasPrefix("mobile.icloud.unaccepted.") && key != current {
@@ -207,17 +172,14 @@ final class iCloudBridge {
                 """
         }
     }
-    @ObservationIgnored private var messageHandlers: [UUID: (BridgeMessage) -> Void] = [:]
-    @ObservationIgnored private var rejectionHandlers: [UUID: (ICloudBridgeRejectedMessage) -> Void] = [:]
+    @ObservationIgnored var messageHandlers: [UUID: (BridgeMessage) -> Void] = [:]
+    @ObservationIgnored var rejectionHandlers: [UUID: (ICloudBridgeRejectedMessage) -> Void] = [:]
     // Unsigned signature_invalid_resync hints authorize pairing refresh only.
-    @ObservationIgnored private var resyncHintHandlers: [UUID: (BridgeMessage) -> Void] = [:]
+    @ObservationIgnored var resyncHintHandlers: [UUID: (BridgeMessage) -> Void] = [:]
     /// Durable handled records are retained for the transport's retention window.
     @ObservationIgnored private var seenMacRecords: [String: Date] = [:]
-    /// A drain saves what it handled once, when it ends; nothing is written per record.
     @ObservationIgnored private var seenMacRecordsDirty = false
-    /// Unresolved admission failures retain their exact message and cause.
     private(set) var failingMacRecords: [String: FailingMacRecord] = [:]
-    /// Why the record being admitted was refused this time.
     @ObservationIgnored private var refusal: String?
     private nonisolated static let failingMacRecordsURL = URL.applicationSupportDirectory.appending(path: "failing-mac-records.json")
     @ObservationIgnored private var receiveLedgersLoaded = false
@@ -339,138 +301,7 @@ final class iCloudBridge {
         syncStatus = "CloudKit unavailable: no transport was constructed. Install the current signed iPhone app with its iCloud entitlement."
     }
 
-    func sendChatMessage(
-        id: String = UUID().uuidString,
-        text: String,
-        sessionID: String? = nil,
-        correlationID: String? = nil,
-        metadata: [String: String]? = nil,
-        attachments: [MultimodalAttachment] = [],
-        preparedMessage: BridgeMessage? = nil,
-        expectedPairing: String? = nil,
-        onPrepared: ((BridgeMessage) async throws -> Void)? = nil
-    ) async throws -> BridgeMessage {
-        let unsigned = BridgeMessage.make(
-            id: id,
-            sender: "ios",
-            text: text,
-            sessionID: sessionID,
-            correlationID: correlationID,
-            metadata: metadata,
-            attachments: attachments.isEmpty ? nil : attachments
-        )
-        guard let secret = pairingStore?.iCloudPairingSecret else {
-            throw BridgeError.missingPairingSecret
-        }
-        if let expectedPairing, AgentNameCache.fingerprint(secret) != expectedPairing {
-            throw SyncError.sendFailed("This saved message belongs to another pairing. Submit a new message to send it here.")
-        }
-        guard pairingStore?.isRepairingConnection != true else {
-            throw SyncError.busy("Connection repair is in progress.")
-        }
-        let generation = setupGeneration
-        let msg = try await Task.detached(priority: .userInitiated) {
-        if let preparedMessage {
-            if preparedMessage.verifySignature(secret: secret) {
-                return preparedMessage
-            }
-            throw SyncError.sendFailed("The retained message does not verify for this pairing. Submit a new message to send it here.")
-        } else {
-            return try unsigned.signed(with: secret)
-        }
-        }.value
-        guard generation == setupGeneration, secret == pairingStore?.iCloudPairingSecret else {
-            throw BridgeError.missingPairingSecret
-        }
-        try await onPrepared?(msg)
-        guard generation == setupGeneration, secret == pairingStore?.iCloudPairingSecret else {
-            throw BridgeError.missingPairingSecret
-        }
-
-        // Keep signed envelopes intact inline or in encrypted CKAsset when audio/size exceeds the inline budget.
-        if let ck = deviceTransport {
-            deliveryPairingDidChange()
-            guard deliveryPairingMatches(secret) else {
-                throw SyncError.persistence("Pending Mac deliveries could not be restored for this pairing.")
-            }
-            let recordName = msg.metadata?[NAChatMessageCodec.recordIDMetadataKey] ?? msg.id
-            unacceptedDeliveries[recordName] = msg.metadata?["actionId"] ?? msg.id
-            persistUnacceptedDeliveries()
-            do {
-                try await ck.send(msg)
-            } catch {
-                if !(error is DeviceSyncSendOutcomeUnknown) {
-                    unacceptedDeliveries.removeValue(forKey: recordName)
-                    persistUnacceptedDeliveries()
-                }
-                if case .account(let failure) = error as? DeviceSyncError { recordAccountFailure(failure) }
-                throw error
-            }
-            lastSyncAt = Date()
-            syncStatus = "Sending via CloudKit"
-            onTransportSucceeded?()
-            return msg
-        }
-
-        throw BridgeError.containerUnavailable
-    }
-
-    func sendActionEnvelope(_ data: Data, actionID: String) async throws {
-        guard deviceTransport != nil,
-              let text = String(data: data, encoding: .utf8) else {
-            throw BridgeError.containerUnavailable
-        }
-        _ = try await sendChatMessage(
-            text: text,
-            metadata: [
-                "kind": "icloud_action",
-                "actionId": actionID,
-            ]
-        )
-    }
-
     var pairingSecretForPhoneRequests: Data? { pairingStore?.iCloudPairingSecret }
-
-    @discardableResult
-    func observeIncomingMessages(onMessage: @escaping (BridgeMessage) -> Void) -> UUID {
-        let id = UUID()
-        messageHandlers[id] = onMessage
-        Task {
-            await dispatchLatestKVSChatProgress(key: KVSKey.chatProgressLatest)
-            await dispatchLatestKVSChatProgress(key: KVSKey.chatNoticeLatest)
-        }
-        // Consumer registration must drain messages retained while that consumer was absent.
-        if let ck = deviceTransport {
-            Task {
-                await reconsiderRefusedMacRecords(repairedReasons: [Self.consumerRefusal, Self.chatConsumerRefusal])
-                await ck.drainIncoming()
-            }
-        }
-        return id
-    }
-
-    @discardableResult
-    func observeRejectedMessages(onReject: @escaping (ICloudBridgeRejectedMessage) -> Void) -> UUID {
-        let id = UUID()
-        rejectionHandlers[id] = onReject
-        // Deliver retained rejections when their consumer registers.
-        if let ck = deviceTransport { Task { await ck.drainIncoming() } }
-        return id
-    }
-
-    func removeIncomingObserver(_ id: UUID?) {
-        guard let id else { return }
-        messageHandlers.removeValue(forKey: id)
-    }
-
-    @discardableResult
-    func observeResyncHints(onResync: @escaping (BridgeMessage) -> Void) -> UUID {
-        let id = UUID()
-        resyncHintHandlers[id] = onResync
-        // Deliver retained resync hints when their consumer registers.
-        if let ck = deviceTransport { Task { await ck.drainIncoming() } }
-        return id
-    }
 
     @discardableResult
     func pollIncomingNow(recovery: DeviceSyncRecovery = .init()) async -> Bool {
@@ -556,8 +387,6 @@ final class iCloudBridge {
                 guard generation == setupGeneration else { return false }
                 if installed { return await admitIncoming(msg) }
             }
-            // Under the key the Mac publishes now, a record that does not verify was signed with another key (an earlier pairing, an earlier
-            // install). It can never verify: it is dropped as handled, never kept, retried or left pinning the drain.
             if macPairingKey?.isCurrent(pairingStore?.iCloudPairingSecret) == true {
                 NSLog("[iCloudBridge] dropped Mac record %@ signed with another key (written %@)", msg.id,
                       NativeTimestampFormat.fractionalZulu(msg.timestamp))
@@ -667,12 +496,11 @@ final class iCloudBridge {
             if noticeChanged {
                 await self.dispatchLatestKVSChatProgress(key: KVSKey.chatNoticeLatest)
             }
-            // CloudKit durable-send nudge.
             if deliveryChanged { await self.drainDeviceTransport() }
         }
     }
 
-    private func dispatchLatestKVSChatProgress(key: String) async {
+    func dispatchLatestKVSChatProgress(key: String) async {
         guard let secret = pairingStore?.iCloudPairingSecret else { return }
         let generation = setupGeneration
         guard let data = kvs.data(forKey: key) else { return }
@@ -777,7 +605,6 @@ final class iCloudBridge {
             guard generation == setupGeneration else { return }
             await reconsiderRefusedMacRecord(id)
         }
-        // One write for the whole pass: per record, a pass over thousands of refusals rewrote both ledgers thousands of times.
         guard generation == setupGeneration, !repaired.isEmpty else { return }
         _ = await saveReceiveLedgers()
     }
@@ -798,7 +625,6 @@ final class iCloudBridge {
         return await saveSeenMacRecords()
     }
 
-    /// Writes the memory, forgetting records CloudKit no longer keeps.
     func saveSeenMacRecords() async -> Bool {
         guard seenMacRecordsDirty else { return true }
         return await saveReceiveLedgers()
@@ -833,11 +659,4 @@ final class iCloudBridge {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
     }
-}
-
-/// An unresolved Mac record and its admission failure.
-struct FailingMacRecord: Codable, Sendable {
-    var message: BridgeMessage
-    var reason: String
-    var firstRefusedAt: Date
 }

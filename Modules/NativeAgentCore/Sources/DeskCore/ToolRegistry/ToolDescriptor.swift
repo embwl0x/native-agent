@@ -5,7 +5,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `ToolDescriptor.swift` | `ToolDescriptor`, `AppActionBinding`: one call/effect declaration |
 
-// MARK: - Tool descriptors
 
 /// Register categories beside dispatcher names so a new built-in cannot silently become an unreviewed presentation catch-all.
 public enum ChatToolCatalogBucket: String, CaseIterable, Sendable {
@@ -48,7 +47,6 @@ public enum ChatToolCatalogBucket: String, CaseIterable, Sendable {
     }
 }
 
-/// Schema bytes and presentation category share one descriptor; Trust remains keyed on the canonical name and gains no authority here.
 public struct ToolDescriptor: Sendable {
     public let schema: LLMToolSchema
     public let bucket: ChatToolCatalogBucket
@@ -74,7 +72,6 @@ public struct AppActionBinding: Sendable {
         public let asks: Bool
         /// Arguments under which the call is the agent's own: it only narrows what the agent has.
         public let freely: [String: JSONValue]
-        /// The act in the person's words, as its declaration names it (Trust's card and refusals read it).
         public let name: String
         public init(why: String, asks: Bool, freely: [String: JSONValue] = [:], name: String = "") {
             self.why = why; self.asks = asks; self.freely = freely; self.name = name
@@ -92,7 +89,6 @@ public struct AppActionBinding: Sendable {
     /// Evidence binds through the execution owner's argument contract before applying content redaction.
     public let boundArguments: @Sendable ([String: JSONValue]) throws -> [String: JSONValue]
     public let lifecycle: CapabilityLifecycle.Action?
-    /// Read predicates refine when the declared effect class applies.
     public let toolClass: ToolClass
     public let reach: ToolReach
     public let capabilities: CapabilitySet
@@ -100,9 +96,8 @@ public struct AppActionBinding: Sendable {
     public let subject: [String]
     /// The page the action lives on, as the door names it; "*" when every page shares it.
     public let page: String
-    /// The argument names the action declares, as the door spells them; the door's one reading of a call takes a declared name for the action.
     public let declaredArguments: Set<String>
-    /// The agent's own words to its own person (`chat.post`): no act on anyone's world and no send to a third party, so no posture and no
+    /// The agent's own words to the user (`chat.post`): no act on anyone's world and no send to a third party, so no posture and no
     /// steering of the turn holds it on a card.
     public let voice: Bool
 
@@ -134,10 +129,6 @@ public struct AppActionBinding: Sendable {
         return ([action] + subject).joined(separator: ":")
     }
 
-    /// Where one call puts the agent's attention, as a face link: the page the action lives on and the thing its declared subject names
-    /// there (`page:desk/<handle>`), the page alone when the subject is not given. A shared action, and a page read, name their page in
-    /// their own page argument (`page.show`, `app {page, item}`). An action that declares no subject names no place. A batch or a
-    /// script names none of its own: each step it runs is a call of its own and names its own place.
     public static func faceLink(_ tool: String, input: JSONValue) -> String? {
         guard case .object(let given) = input else { return nil }
         if tool == "app", given["action"] == nil {
@@ -257,7 +248,8 @@ public struct AppActionBinding: Sendable {
         if let saved = try declarations.actions.get()[key] { return saved }
         if let catalog { return catalog[key] }
         guard let read = turn?[Parts.self] ?? parts else {
-            throw ToolFailureError("This call has no action catalog for its data root.", effects: .none, owner: "action catalog")
+            throw ToolFailureError("This call has no action catalog for its data root.", effects: .none, owner: "action catalog",
+                instruction: "Make this call from a turn with its originating action catalog.", recovery: .correctArguments)
         }
         return try read(key, turn)
     }

@@ -156,14 +156,13 @@ import Accessibility
                 if collections[source.id]?.request == request { collections[source.id]?.task = nil }
             }
             guard collections[source.id]?.source == source else { return }
-            collections[source.id]?.leases.append((request, door))
-            let retired = Set(previous.leases.map { $0.request.id })
-            var published = false
+            var toRelease: [(request: FaceReadRequest, door: any FaceDoor)] = []
             do {
                 _ = try await previous.latest.read({ () async throws -> (PartFace.Section, [String: String], Bool) in
                     var face: PartFace
                     var completed = request
                     var replacing = starting != nil
+                    toRelease.append((request, door))
                     do { face = try await door.readFace(request) }
                     catch let error as PartCallError where error.code == "collection_changed" && request.cursor != nil {
                         try Task.checkCancellation()
@@ -173,10 +172,10 @@ import Accessibility
                         replacing = true
                         completed = .init(id: UUID(), key: source.id, expectedCall: request.expectedCall,
                                           anchor: request.anchor, query: request.query)
-                        collections[source.id]?.leases.append((completed, door))
+                        toRelease.append((completed, door))
                         face = try await door.readFace(completed)
                     }
-                    var accumulated = starting
+                    var accumulated = completed.cursor == nil ? nil : starting
                     var scopes: [String: String] = [:]
                     let restoring = minimumRows ?? (completed.cursor == nil && request.cursor != nil ? current.rows.count : 0)
                     while true {
@@ -212,18 +211,21 @@ import Accessibility
                         }
                         completed = .init(id: UUID(), key: source.id, expectedCall: more.read, revision: revision,
                                           cursor: more.next, anchor: anchor)
-                        collections[source.id]?.leases.append((completed, door))
+                        toRelease.append((completed, door))
                         face = try await door.readFace(completed)
                     }
                 }, publish: { next, scopes, replacing in
-                    guard collections[source.id]?.request == request else { return }
-                    collections[source.id]?.rowScopes = scopes
-                    collections[source.id]?.section = next
+                    guard var held = collections[source.id], held.request == request, held.source == source else { return }
+                    let visibleScopes = Set(scopes.values)
+                    let retained = toRelease.filter { visibleScopes.contains($0.request.scope) }
+                    toRelease.removeAll { visibleScopes.contains($0.request.scope) }
                     if replacing {
-                        collections[source.id]?.leases.removeAll { retired.contains($0.request.id) }
-                        release(previous)
-                    }
-                    published = true
+                        toRelease.append(contentsOf: held.leases)
+                        held.leases = retained
+                    } else { held.leases.append(contentsOf: retained) }
+                    held.rowScopes = scopes
+                    held.section = next
+                    collections[source.id] = held
                 })
             } catch {
                 if collections[source.id]?.request == request, collections[source.id]?.source == source {
@@ -231,10 +233,10 @@ import Accessibility
                     else { collections[source.id]?.failure = error.localizedDescription }
                 }
             }
-            if !published, !Task.isCancelled, collections[source.id]?.request == request {
-                let discarded = collections[source.id]?.leases.filter { !retired.contains($0.request.id) } ?? []
-                collections[source.id]?.leases.removeAll { !retired.contains($0.request.id) }
-                for lease in discarded { await lease.door.releaseFace(lease.request) }
+            if !toRelease.isEmpty {
+                Task { [toRelease] in
+                    for lease in toRelease { await lease.door.releaseFace(lease.request) }
+                }
             }
         }
         collections[source.id]?.task = task
@@ -248,7 +250,6 @@ import Accessibility
     }
 }
 
-/// The selected item is held above its drawing, through its own page door.
 public struct FaceItemView: View {
     private let item: String
     private let readCall: PartFace.Call?
@@ -256,12 +257,16 @@ public struct FaceItemView: View {
     private let reader: any FaceDoor
     private let session: FacePageSession
     private let leaf: ((PartFace.Block) -> AnyView)?
+    private let observation: UUID?
+    private let onRead: ((String?) -> Void)?
     @State private var viewer = UUID()
     @Environment(\.faceHoldsDocuments) private var holdsDemands
     public init(item: String, readCall: PartFace.Call? = nil, revision: String? = nil, door: any FaceDoor,
-                reader: (any FaceDoor)? = nil, session: FacePageSession, leaf: ((PartFace.Block) -> AnyView)? = nil) {
+                reader: (any FaceDoor)? = nil, session: FacePageSession, leaf: ((PartFace.Block) -> AnyView)? = nil,
+                observation: UUID? = nil, onRead: ((String?) -> Void)? = nil) {
         self.item = item; self.readCall = readCall; self.revision = revision; self.reader = reader ?? door
         self.session = session; self.leaf = leaf
+        self.observation = observation; self.onRead = onRead
     }
     private var request: FaceReadRequest { .init(id: viewer, key: item, expectedCall: readCall, revision: revision) }
     public var body: some View {
@@ -276,12 +281,22 @@ public struct FaceItemView: View {
         .onAppear { hold() }
         .onChange(of: request) { _, _ in hold() }
         .onChange(of: holdsDemands) { _, _ in hold() }
+        .onChange(of: completedRead, initial: true) { _, _ in reportRead() }
+        .onChange(of: observation) { _, _ in reportRead() }
         .onDisappear { session.collections.release(viewer) }
     }
     private func hold() { session.collections.hold([], items: holdsDemands ? [request] : [], by: viewer, door: reader) }
+    private var completedRead: UUID? {
+        guard holdsDemands, let held = session.collections.items[item], held.identity == request,
+              held.face != nil || held.failure != nil || held.cancelled else { return nil }
+        return held.request.id
+    }
+    private func reportRead() {
+        guard completedRead != nil, let held = session.collections.items[item] else { return }
+        onRead?(held.face != nil ? nil : held.failure ?? "The mounted item read was cancelled.")
+    }
 }
 
-/// Selection is unfinished reading in the window, independent of a posted page's values.
 public struct FaceSelectionView: View {
     private let face: PartFace
     private let page: String?

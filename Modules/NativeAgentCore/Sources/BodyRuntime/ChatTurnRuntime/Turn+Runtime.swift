@@ -23,7 +23,6 @@ private enum AdmissionTokenPart: NativeAgentCore.TurnPart { static let unset: UU
 /// call stack. A nested/private execution explicitly replaces the owners it
 /// does not share. None of these values is a turn identity or a global scope.
 public struct ChatTurnWork: Sendable {
-    /// The invocation owns the ceilings; work reads and refines that same chain.
     package var deadlines: OperationDeadlines {
         get { toolInvocation.deadlines }
         set { toolInvocation.deadlines = newValue }
@@ -41,6 +40,7 @@ public struct ChatTurnWork: Sendable {
     var imageSink: LocalToolImage.Sink?
     var handsBack = false
     var admissionOnly = false
+    var rehearsingContext = false
     /// The invocation carries the authored primitive, so a chain built once per turn sees each call's own body.
     var authoredCall: (tool: String, perform: @Sendable () async throws -> JSONValue)? {
         get { toolInvocation.authoredCall }
@@ -115,22 +115,18 @@ extension Turn {
             reasoningEffort: reasoningEffort ?? admission?.reasoningEffort,
             serviceTier: serviceTier ?? admission?.serviceTier))
     }
-    /// The checkpoint this turn resumes: its run, session and continuation.
     public var resumingCheckpoint: TurnCheckpoint? {
         get { self[ResumingCheckpointPart.self] }
         set { self[ResumingCheckpointPart.self] = newValue }
     }
-    /// The tool invocation running now; its started/terminal cognition events carry it.
     public var invocationID: String? {
         get { self[InvocationIDPart.self] }
         set { self[InvocationIDPart.self] = newValue }
     }
-    /// The standing helper this turn runs as.
     public var standingBot: BotDefinition? {
         get { self[StandingBotPart.self] }
         set { self[StandingBotPart.self] = newValue }
     }
-    /// The session helper's resolved model, persona and budget contract.
     public var botContract: BotChatContract? {
         get { self[BotContractPart.self] }
         set { self[BotContractPart.self] = newValue }
@@ -140,7 +136,6 @@ extension Turn {
         get { self[LineInstructionsPart.self] }
         set { self[LineInstructionsPart.self] = newValue }
     }
-    /// Partial prose and tool evidence kept across throws for the reply's settlement.
     var observation: ToolLoopTraceObservation? {
         get { self[ObservationPart.self] }
         set { self[ObservationPart.self] = newValue }
@@ -150,7 +145,6 @@ extension Turn {
         get { self[QueryUserMessagePart.self] }
         set { self[QueryUserMessagePart.self] = newValue }
     }
-    /// The admitted turn's serialization and steering ownership token.
     public var admissionToken: UUID? {
         get { self[AdmissionTokenPart.self] }
         set { self[AdmissionTokenPart.self] = newValue }

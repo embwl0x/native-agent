@@ -25,18 +25,15 @@ public extension BridgeHTTPServer {
     }
 }
 
-/// Keep listener, token and connection state with each bridge; shared framing owns no instance state.
 public enum BridgeCore {
     /// Cap headers before and after the terminator to bound pre-auth memory. 64 KB comfortably exceeds legitimate request headers.
     public static let headerByteCap = 65_536
     /// Complete encoded MCP JSON-RPC envelope, including both result projections and held messages.
     public static let mcpResponseByteCap = 1_048_576
-    /// SSE framing around that same JSON envelope.
     public static let mcpResponseFrameByteCap = mcpResponseByteCap + 32
     /// Room for worst-case escaping in both projections and the held-message budget.
     public static let mcpArtifactChunkByteCap = 65_536
 
-    // MARK: - Endpoint
 
     /// Non-hostPort endpoints count as loopback; loopback-required listeners otherwise expose hostPort peers.
     public static func endpointIsLoopback(_ endpoint: NWEndpoint) -> Bool {
@@ -49,7 +46,6 @@ public enum BridgeCore {
             || value.hasPrefix("::1%")
     }
 
-    // MARK: - Token
 
     /// 24 cryptographically-random bytes, base64url with no padding. Returns nil only when the OS RNG fails; callers treat that as a failed startup.
     public static func generateToken() -> String? {
@@ -60,10 +56,7 @@ public enum BridgeCore {
         return Data(bytes).base64URLEncodedString()
     }
 
-    // MARK: - Auth
 
-    /// Constant-time bearer-token compare. XOR-OR every byte and return at the end — a length mismatch sets `diff` non-zero up front and STILL walks the loop
-    /// so wall-clock timing can't be used to recover the token byte-by-byte or leak its length via a short-circuit return.
     public static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
         let aBytes = Array(a.utf8)
         let bBytes = Array(b.utf8)
@@ -86,7 +79,6 @@ public enum BridgeCore {
         return constantTimeEquals(auth, "Bearer \(liveToken)") ? .authorized : .unauthorized
     }
 
-    // MARK: - HTTP request reading
 
     /// Parse an already-delimited header block; transport limits stay with the reader.
     public static func parseRequestHead(_ data: Data) -> (method: String, path: String, headers: [String: String])? {
@@ -147,7 +139,6 @@ public enum BridgeCore {
                 return
             }
 
-            // A terminated oversized header must obey the same cap as an incomplete one.
             guard headerEnd.lowerBound <= headerByteCap else { conn.cancel(); return }
 
             let headerData = buf.subdata(in: 0..<headerEnd.lowerBound)
@@ -197,7 +188,6 @@ public enum BridgeCore {
         }
     }
 
-    // MARK: - HTTP response
 
     public static func statusText(for status: Int) -> String {
         switch status {

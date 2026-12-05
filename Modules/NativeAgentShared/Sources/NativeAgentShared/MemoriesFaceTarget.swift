@@ -1,7 +1,6 @@
 import Foundation
 // Blueprint: | `MemoriesFaceTarget.swift` | `MemoriesFaceTarget`: the exact places a Memories row leads (graph, upkeep, a memory, a rejected proposal) |
 
-/// A face carries references only; each destination re-reads its canonical record.
 public enum MemoriesFaceTarget: Equatable, Sendable {
     case graph, upkeep
     case memory(String), rejected(String)

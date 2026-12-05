@@ -1,3 +1,4 @@
+import CoreFoundation
 import BodyRuntime
 import Foundation
 import AppKit
@@ -13,17 +14,9 @@ import NativeAgentShared
 import Photos
 import PersistenceCore
 import UserNotifications
-
 // Blueprint: | `SystemPermissionPreflight.swift` | Shared consent; scoped failures, activation and Bluetooth event waits, checked cleanup |
 
 extension SystemPermissionPreflight {
-    /// The one walk through macOS grants, for the permission card's Allow and Continue, the person's return to the agent's window, and Trust's
-    /// "Ask for every prompt not yet answered" (which files or continues the same card). First, every grant macOS can still ask in place is
-    /// asked, in walk order (Notifications, Calendar, Reminders, Contacts, Microphone, Speech, Automation by an Apple Event to that app); a
-    /// request that fails is said in the result and the walk goes on. Then the first grant still off that is not in `passed` (a pane the
-    /// person already came back from) is registered where macOS has a request for it and its exact pane opens: Device Control, Screen
-    /// Recording, Input Monitoring, Full Disk Access, or one the person declined. The walk stops there and goes on when the person comes back
-    /// to the window (`InlineInteractionCoordinator.observeGrants`). Returns what it waits on and what failed; empty when nothing is left to show.
     @MainActor
     static func requestMacOSAccess(
         _ ids: [String], mode: InlineInteraction.AccessMode? = nil, passed: Set<String> = []
@@ -31,7 +24,7 @@ extension SystemPermissionPreflight {
         let order = frictionOrder(ids)
         var lines: [String] = []
         var checked = false
-        // The person is checked once, before the first ask: after a macOS prompt closes, the app is not yet back in front.
+        // The user is checked once, before the first ask: after a macOS prompt closes, the app is not yet back in front.
         func absent() -> String? {
             guard !Task.isCancelled else { return "The macOS permission request was interrupted." }
             guard !checked else { return nil }
@@ -49,14 +42,13 @@ extension SystemPermissionPreflight {
             guard let gate = cardSettingsCapability(id), let waiting = await cardBlockReason([id], mode: mode) else { continue }
             if let problem = absent() { return lines + [problem] }
             register(gate)
-            // The pane opens and the walk waits for the person's return; it posts no change of its own, so only their return goes on.
+            // The pane opens and the walk waits for the user's return; it posts no change of its own, so only their return goes on.
             return lines + [waiting] + ((await openSettings(gate, registered: true)).map { [$0] } ?? [])
         }
         NotificationCenter.default.post(MacIntegrationPermissionStore.DidChange.preflightCompleted)
         return lines
     }
 
-    /// Whether macOS would ask for this grant in place now: it has never been answered. A grant kept in System Settings never asks in place.
     @MainActor
     private static func asksInPlace(_ id: String, gate: SystemPermissionCapability) async -> Bool {
         if let bundleID = AppleScriptExecution.automationTarget(id) {
@@ -69,7 +61,6 @@ extension SystemPermissionPreflight {
         return status(gate) == .notDetermined
     }
 
-    /// Ask macOS for one grant in place.
     @MainActor
     private static func askInPlace(_ id: String, gate: SystemPermissionCapability, mode: InlineInteraction.AccessMode?) async throws {
         if let bundleID = AppleScriptExecution.automationTarget(id) {
@@ -110,9 +101,6 @@ extension SystemPermissionPreflight {
         }
     }
 
-    /// The person is present when this app is in front. The agent's window is its face, a process of its own inside this bundle; this
-    /// process has no window and macOS never makes it the active app, so waiting to become active waited forever and no request was made.
-    /// macOS shows its own permission requests whichever process asks.
     @MainActor
     private static func activationProblem() -> String? {
         guard !NSApp.isActive else { return nil }
@@ -126,7 +114,7 @@ extension SystemPermissionPreflight {
             + "Bring NativeAgent to the front and allow again."
     }
 
-    /// The Accessibility list shows only apps that asked, so asking first gives the person NativeAgent's switch in the pane.
+    /// The Accessibility list shows only apps that asked, so asking first gives the user NativeAgent's switch in the pane.
     @MainActor
     private static func registerForAccessibility() {
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)

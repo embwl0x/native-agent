@@ -50,7 +50,6 @@ public struct PhoneSenseEvent: Codable, Sendable, Identifiable {
     public let setup: Setup?
     public let confidence: String?
     public let activityStartedAt: Date?
-    /// Bounded summary only: song title/artist or a count's phone-local day/scope.
     public let summary: String?
 
     public init(id: String = UUID().uuidString, source: Source, value: String, timestamp: Date = Date(), localNight: Bool? = nil,

@@ -45,7 +45,6 @@ package struct SessionReplaySpec: Codable, Sendable {
     // Only replay inputs persist; the live request holds the already-read snapshot for fitting.
     package var historySnapshot: SessionHistoryTail? = nil
     package var historyReceipts: (@Sendable (Set<String>) -> (text: String, historyIdentities: Set<String>)?)? = nil
-    /// One transcript/query snapshot selects leads against the bodies each composed request actually holds.
     package var historyLeads: (@Sendable (Set<String>) -> String?)? = nil
     private enum CodingKeys: String, CodingKey { case historyLimit, excludedRunID, replacementUserMessageID }
     package init(historyLimit: Int, excludedRunID: String?, replacementUserMessageID: String?) {
@@ -105,7 +104,7 @@ package struct SessionContextPlan: Codable, Sendable {
     }
     package var encoded: Data { get throws { try JSONEncoder().encode(self) } }
     package func build(_ rows: [JSONValue], dataRoot: URL,
-                       windowTokens: Int, outputTokens: Int, charactersPerToken: Double) throws -> SessionContextRequest {
+                       windowTokens: Int, outputTokens: Int, charactersPerToken: Double) async throws -> SessionContextRequest {
         guard systemAndToolsCharacters >= 0, additionalCharacters >= 0, !currentRunID.isEmpty,
               let row = rows.last(where: {
                   guard let fields = $0.objectValue else { return false }
@@ -116,11 +115,10 @@ package struct SessionContextPlan: Codable, Sendable {
             throw ProviderRoutingError.configurationFailed(
                 "The admitted request's exact user context is unavailable. Repair its saved user-row delivery before measuring this conversation.")
         }
-        // Size the next replay including the producing turn's answer and tool receipts; user words replay from their row.
         let nextReplay = SessionReplaySpec(historyLimit: replay.historyLimit,
             excludedRunID: nil, replacementUserMessageID: nil)
         let messages = try nextReplay.messages(rows, dataRoot: dataRoot)
-        let admission = try SessionHistoryMessages.admission(messages: messages, historyLimit: replay.historyLimit,
+        let admission = try await SessionHistoryMessages.admission(messages: messages, dataRoot: dataRoot, historyLimit: replay.historyLimit,
             budget: ContextBudgetPolicy.resolve(windowTokens: windowTokens))
         let (fixedCharacters, overflow) = systemAndToolsCharacters.addingReportingOverflow(additionalCharacters)
         guard !overflow else { throw ProviderRoutingError.configurationFailed("The admitted request size is not representable.") }

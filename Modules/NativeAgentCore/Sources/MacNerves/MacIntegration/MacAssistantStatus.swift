@@ -2,11 +2,9 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MacAssistantStatus.swift` | `Resources/abilities/mac-watch-catalog.js`: Checked readiness verdicts beside the catalog part's words; never creates jobs |
+// Blueprint: | `MacAssistantStatus.swift` | MacAssistantStatusClient readiness composition, access and watch readouts from the Mac watch catalog |
 
-// Status rendering reads readiness evidence and never creates watch jobs.
 
-// MARK: - Result types
 
 public struct MacAssistantAccessItem: Sendable, Equatable, Identifiable {
     public let id: String
@@ -63,7 +61,6 @@ public struct MacAssistantAccessItem: Sendable, Equatable, Identifiable {
     }
 }
 
-/// Editable catalog data. Access status and job creation stay native.
 public struct MacAssistantWatchRecipe: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let title: String
@@ -76,21 +73,18 @@ public struct MacAssistantWatchRecipe: Codable, Sendable, Equatable, Identifiabl
     public let displaySummary: String
 }
 
-/// The catalog part's words for one access row; the row's status, route and ids stay native.
 public struct MacAssistantAccessWords: Codable, Sendable, Equatable {
     public let title: String
     public let detail: String
     public let nextStep: String?
 }
 
-/// What the catalog part returns: inactive recipes, each access row's words and the status summary.
 public struct MacAssistantWatchCatalog: Codable, Sendable, Equatable {
     public let recipes: [MacAssistantWatchRecipe]
     public let access: [String: MacAssistantAccessWords]
     public let summary: String
 }
 
-/// A row the catalog part gives no words for is a part to repair, never a row drawn without them.
 public struct MacAssistantMissingWords: LocalizedError {
     public let id: String
     public var errorDescription: String? {
@@ -231,7 +225,6 @@ public struct MacAssistantStatusResult: Sendable, Equatable {
     }
 }
 
-// MARK: - Client protocol
 
 public protocol MacAssistantStatusClient: Sendable {
     func macAssistantStatus(lightweight: Bool) async throws -> MacAssistantStatusResult

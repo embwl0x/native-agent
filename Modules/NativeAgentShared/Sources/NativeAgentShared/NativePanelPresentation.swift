@@ -37,7 +37,7 @@ import Foundation
 
 @MainActor public enum FaceNativePanel {
     public static func choose(_ panel: NSSavePanel) async throws -> NSApplication.ModalResponse {
-        // A question never holds Quit: the person can always quit the app while it is open.
+        // A question never holds Quit: the user can always quit the app while it is open.
         panel.preventsApplicationTerminationWhenModal = false
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()

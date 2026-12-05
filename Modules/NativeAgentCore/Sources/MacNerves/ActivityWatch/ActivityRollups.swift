@@ -2,7 +2,6 @@ import Foundation
 
 // Blueprint: | `ActivityRollups.swift` | `ActivityRollups`: timezone-relative buckets, top apps and exemplars; span overlap is clipped to the requested range |
 
-// MARK: - Rollup shapes
 
 /// Epoch-second bounds avoid persisting timezone-dependent day strings.
 public struct ActivityBucket: Sendable, Equatable {
@@ -69,7 +68,6 @@ public struct ActivityAppTotal: Sendable, Equatable {
     }
 }
 
-/// Cap the combined answer to fit the context window.
 public struct ActivityAnswerBundle: Sendable, Equatable {
     public let from: Double
     public let to: Double
@@ -97,9 +95,7 @@ public struct ActivityAnswerBundle: Sendable, Equatable {
     }
 }
 
-// MARK: - The rollup tier
 
-/// Compute buckets at query time in the asking timezone, without inference or materialized tables.
 /// Stored offsets are provenance only; calendar boundaries preserve 23- and 25-hour DST days.
 public struct ActivityRollups: Sendable {
     public enum RollupError: Error, LocalizedError, Equatable {
@@ -126,7 +122,6 @@ public struct ActivityRollups: Sendable {
         var component: Calendar.Component { self == .hourly ? .hour : .day }
     }
 
-    /// Keep a single answer within roughly 50 rows of context.
     public static let answerRowCap = 50
     public static let sourceSpanLimit = 20_000
 
@@ -138,9 +133,7 @@ public struct ActivityRollups: Sendable {
         self.policy = policy
     }
 
-    // MARK: Bucketing
 
-    /// Bound hourly queries over long ranges without implying full coverage.
     public static let maxBuckets = 24 * 400
 
     /// Carry the actual coverage bound so a bucket cap cannot silently omit the requested years.
@@ -196,7 +189,6 @@ public struct ActivityRollups: Sendable {
                 cursor += 1
             }
 
-            // Carry the most recent app name for each stable bundle id.
             var seconds: [String: Double] = [:]
             var names: [String: String] = [:]
             var counts: [String: Int] = [:]
@@ -209,7 +201,6 @@ public struct ActivityRollups: Sendable {
                 let overlap = overlapEnd - overlapStart
                 guard overlap > 0 else { continue }
                 let total = max(spanEnd - span.startedAt, 0)
-                // Prorate overlap; zero-length spans contribute undivided events to their containing bucket.
                 let share = total > 0 ? overlap / total : 1
                 seconds[span.bundleId, default: 0] += overlap
                 names[span.bundleId] = span.appName
@@ -235,7 +226,6 @@ public struct ActivityRollups: Sendable {
         return out
     }
 
-    // MARK: Top-N
 
     public static func topApps(
         spans: [ActivitySpan], from: Double, to: Double, limit: Int
@@ -281,7 +271,6 @@ public struct ActivityRollups: Sendable {
         )
     }
 
-    // MARK: Exemplars
 
     public static func exemplars(
         spans: [ActivitySpan], limit: Int
@@ -339,9 +328,7 @@ public struct ActivityRollups: Sendable {
         return count
     }
 
-    // MARK: The single answer
 
-    /// Spend the cap on top apps, then buckets, then exemplars; name every section that loses rows.
     @concurrent public func answerBundle(
         from: Double,
         to: Double,
@@ -369,7 +356,6 @@ public struct ActivityRollups: Sendable {
 
         let top = try Self.topApps(spans: spans, from: from, to: to, limit: topLimit)
 
-        // Detect the generation cap first so the answer names incomplete coverage.
         let coverage = Self.boundedBuckets(
             from: from, to: to, grain: chosenGrain, timezone: timezone
         )

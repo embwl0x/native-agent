@@ -1,6 +1,5 @@
 // SwiftUI hides drag completion, so AppKit must distinguish desktop drops from cancellation.
 // Finder rejects the custom UTI for both; only a released button outside app windows detaches.
-// Pass clicks through and monitor drags locally so the SwiftUI row keeps its normal interactions.
 // pressedMouseButtons is a global sample; a mistimed read may miss detachment or open a stray panel.
 
 import SwiftUI
@@ -146,7 +145,6 @@ final class SessionDragSourceNSView: NSView, NSDraggingSource {
         return image
     }
 
-    // MARK: NSDraggingSource
 
     func draggingSession(_ session: NSDraggingSession,
                          sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {

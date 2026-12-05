@@ -1,10 +1,8 @@
 import Foundation
 import NativeAgentShared
 
-// Blueprint: | `TurnPresentation.swift` | `TurnPresentationReducer`: bounded lifecycle evidence without payloads; only their acts are steps, each one identity from start to end |
+// Blueprint: | `TurnPresentation.swift` | `TurnPresentationReducer`: bounded lifecycle evidence without payloads; only the agent's acts are steps, each one identity from start to end |
 
-/// Explicit lifecycle evidence supplied by a surface or turn orchestrator. Associated strings are redacted, normalized, and bounded before entering
-/// ``TurnPresentationState``.
 public enum TurnPresentationLifecycleEvent: Sendable, Equatable {
     case acknowledged
     case working(action: String?)
@@ -18,21 +16,18 @@ public enum TurnPresentationLifecycleEvent: Sendable, Equatable {
     case failed(reason: String?)
     case canceled(reason: String?)
     case outcomeUnknown(reason: String?)
-    /// The turn ended waiting on the person; the action is what it waits on.
     case waitingOnPerson(action: String?)
 }
 
 /// One step of the turn, from its start to its end: one identity, its words now, and how it ended. It intentionally contains no tool arguments,
 /// provider payload, model output or hidden reasoning.
 public struct TurnPresentationActivity: Sendable, Equatable {
-    /// How a tool step ended, read from its own result. Nil for a step that is not a settled tool result.
     public enum Outcome: Sendable, Equatable {
         case ok
         case refused
         case failed
     }
 
-    /// The step's number in its turn, given when it starts and kept until it ends.
     public let id: Int
     public let phase: TurnPresentationPhase
     public internal(set) var detail: String?
@@ -41,7 +36,6 @@ public struct TurnPresentationActivity: Sendable, Equatable {
     public internal(set) var disposition: TurnFace.Step.Disposition?
     public let unstartedID: String?
     public let occurredAt: Date
-    /// The call this step is running, until its result ends it.
     public internal(set) var runningCall: String?
 
     init(
@@ -77,7 +71,6 @@ public struct TurnCallWriting: Sendable, Equatable {
         self.bytes = bytes
     }
 
-    /// Every door shows a writing call in these words.
     public var line: String {
         "Writing \(call) · \(ByteCountFormatter.string(fromByteCount: Int64(max(0, bytes)), countStyle: .file))"
     }
@@ -91,22 +84,18 @@ public struct TurnPresentationState: Sendable, Equatable {
     public internal(set) var endedAt: Date?
     public internal(set) var currentAction: String?
     public internal(set) var delegateName: String?
-    /// The turn's steps, oldest first, bounded to the newest few.
     public internal(set) var activities: [TurnPresentationActivity]
-    /// How many steps this turn has started; the next step takes the next number.
     public internal(set) var stepCount = 0
 
     // Accumulated model text never enters presentation state. Its length is enough to coalesce duplicate streaming snapshots while observing real movement.
     public internal(set) var streamedTextLength: Int
     public internal(set) var firstReplyAt: Date? = nil
-    /// The call being written now; the next lifecycle step ends it.
     public internal(set) var writing: TurnCallWriting? = nil
     /// The last call's name is evidence that this turn has begun acting, even between rounds.
     public internal(set) var lastCallName: String? = nil
 
     public var isTerminal: Bool { phase.isTerminal }
 
-    /// The newest step still running in a turn still running: while one runs, that step is what she is doing.
     public var runningStep: TurnPresentationActivity? {
         isTerminal ? nil : activities.last { $0.runningCall != nil }
     }
@@ -232,7 +221,6 @@ public enum TurnPresentationReducer {
         guard !state.isTerminal else { return state }
         var next = state
         next.lastMovementAt = max(instant, state.lastMovementAt)
-        // A streamed byte is the first evidence of work.
         if next.phase == .acknowledged { next.phase = .working }
         next.writing = writing.flatMap { call in
             sanitized(call.call, additionalRedactor: additionalRedactor).map { TurnCallWriting(call: $0, bytes: call.bytes) }
@@ -306,7 +294,6 @@ public enum TurnPresentationReducer {
         resetStreamLength: Bool = false,
         additionalRedactor: AdditionalRedactor? = nil
     ) -> TurnPresentationState {
-        // A call always has words: its own, else its name read as an act.
         let safeAction = sanitized(action ?? callName.map { ToolActivityPresentation.progress($0) }, additionalRedactor: additionalRedactor)
         let safeDelegate = sanitized(delegate, additionalRedactor: additionalRedactor)
         let safeCall = sanitized(callName, additionalRedactor: additionalRedactor)

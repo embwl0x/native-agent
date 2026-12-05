@@ -52,7 +52,6 @@ public struct TranscriptRowStamp: Sendable, Equatable {
                   byPerson: metadata["byPerson"] == .bool(true), unattested: metadata["unattested"] == .bool(true), untrusted: untrusted)
     }
 
-    /// Keep the speaker stamp beside the index preview it attests.
     public var json: JSONValue {
         .object(["source": source.map(JSONValue.string) ?? .null, "steered_by": .array(steeredBy.map(JSONValue.string)), "contact": .bool(contact)])
     }

@@ -25,7 +25,6 @@ private enum CommittedIDPart: ToolInvocationPart {
     static let unset: (@Sendable (String, String) -> Void)? = nil
 }
 
-/// An owner's state on one tool operation, distinct from state on its turn.
 package protocol ToolInvocationPart {
     associatedtype Value: Sendable
     static var unset: Value { get }

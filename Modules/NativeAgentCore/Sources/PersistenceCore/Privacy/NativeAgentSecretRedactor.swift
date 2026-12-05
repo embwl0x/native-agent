@@ -10,7 +10,6 @@ public enum NativeAgentSecretRedactor {
         return TurnSecretRedactor.redactText(value, patterns: TurnSecretRedactor.credentialPatterns, replacement: digestReplacement)
     }
 
-    /// Boundaries may retain their replacement text while sharing recognition.
     public static func redactText(_ value: String, replacement: (String, String) -> String) -> String {
         guard TurnSecretRedactor.mayContainCredential(value) else { return value }
         return TurnSecretRedactor.redactText(value, patterns: TurnSecretRedactor.credentialPatterns, replacement: replacement)
@@ -24,15 +23,25 @@ public enum NativeAgentSecretRedactor {
 
     /// Exact input names and the deliberately broader audit/card name matches.
     public enum NameUse { case scriptInput, audit, approval }
+    private static let scriptInputSecretNames: Set<String> = [
+        "api_key", "apikey", "token", "password", "secret", "private_key", "authorization", "cookie", "credential",
+        "access_token", "refresh_token", "passphrase", "client_secret", "credentials", "bearer"
+    ]
+    private static let auditSecretNames = [
+        "api_key", "apikey", "token", "password", "secret", "private_key", "authorization", "cookie", "credential",
+        "passphrase", "auth", "jwt", "bearer"
+    ]
+    private static let approvalSecretNames = [
+        "api_key", "apikey", "token", "password", "secret", "private_key", "authorization", "cookie", "credential",
+        "passwd", "auth"
+    ]
     public static func isSecretName(_ name: String, use: NameUse) -> Bool {
         let key = name.lowercased()
-        let common = ["api_key", "apikey", "token", "password", "secret", "private_key", "authorization", "cookie", "credential"]
-        let extra: [String] = switch use {
-        case .scriptInput: ["access_token", "refresh_token", "passphrase", "client_secret", "credentials", "bearer"]
-        case .audit: ["passphrase", "auth", "jwt", "bearer"]
-        case .approval: ["passwd", "auth"]
+        switch use {
+        case .scriptInput: return scriptInputSecretNames.contains(key)
+        case .audit: return auditSecretNames.contains { key.contains($0) }
+        case .approval: return approvalSecretNames.contains { key.contains($0) }
         }
-        return (common + extra).contains { use == .scriptInput ? key == $0 : key.contains($0) }
     }
 
     public static func secretPath(_ value: JSONValue, at path: String = "input") -> String? {
@@ -48,7 +57,14 @@ public enum NativeAgentSecretRedactor {
         }
     }
 
+    private static let auditSecrets = TextMemo<Bool>(byteBound: 16 << 20) { _ in 1 }
+
+    /// A fact of the text: faces mask the same inputs on every draw, so each distinct text is inspected once.
     public static func containsAuditSecret(_ value: String) -> Bool {
+        auditSecrets.value(for: value, compute: inspectsAsAuditSecret)
+    }
+
+    private static func inspectsAsAuditSecret(_ value: String) -> Bool {
         guard TurnSecretRedactor.mayContainCredential(value) else { return false }
         let range = NSRange(location: 0, length: (value as NSString).length)
         if TurnSecretRedactor.credentialPatterns.contains(where: { $0.1.firstMatch(in: value, range: range) != nil }) { return true }
@@ -103,28 +119,90 @@ public enum NativeAgentSecretRedactor {
     }
 
     /// The part face producer. Reuse requires exact raw content equality, including at each subtree; there is no expiry or event-based
-    /// invalidation that could reuse a mask after a secret changed. Retain only the latest input per part, for at most 64 parts.
+    /// invalidation that could reuse a mask after a secret changed. Retain the latest four inputs per part, for at most 64 parts.
     public actor FaceInputs {
-        private var kept: [String: (raw: JSONValue, safe: FaceInput)] = [:]
-        private var order: [String] = []
+        private struct Entry {
+            let raw: JSONValue
+            let safe: FaceInput
+            let bytes: Int
+            var stamp: UInt64
+        }
+        private static let maximumBytes = 16 * 1024 * 1024
+        private static let maximumEntryBytes = 4 * 1024 * 1024
+        private static let maximumParts = 64
+        private static let maximumSlotsPerPart = 4
+        private var kept: [String: [Entry]] = [:]
+        private var totalBytes = 0
+        private var clock: UInt64 = 0
         public init() {}
 
         public func prepare(id: String, input: JSONValue) throws -> FaceInput {
             try Task.checkCancellation()
-            let previous = kept[id]
-            if let previous, previous.raw == input { return previous.safe }
-            let safe = mask(input, previous: previous?.raw, safe: previous?.safe.value)
-            guard case .object = safe, try safe.serializedData(pretty: false).count <= 4 * 1024 * 1024 else {
-                throw PartFaceInputError()
+            if var list = kept[id], let hit = list.firstIndex(where: { $0.raw == input }) {
+                clock &+= 1
+                var entry = list.remove(at: hit)
+                entry.stamp = clock
+                list.append(entry)
+                kept[id] = list
+                return entry.safe
             }
+            let previous = kept[id]?.last
+            let safe = mask(input, previous: previous?.raw, safe: previous?.safe.value)
+            guard case .object = safe else { throw PartFaceInputError() }
+            let byteCount = try safe.serializedData(pretty: false).count
+            guard byteCount <= Self.maximumEntryBytes else { throw PartFaceInputError() }
             try Task.checkCancellation()
             let result = FaceInput(safe)
-            if previous == nil {
-                if order.count == 64 { kept.removeValue(forKey: order.removeFirst()) }
-                order.append(id)
-            }
-            kept[id] = (input, result)
+            retain(id: id, raw: input, safe: result, bytes: byteCount)
             return result
+        }
+
+        private func retain(id: String, raw: JSONValue, safe: FaceInput, bytes: Int) {
+            guard bytes <= Self.maximumBytes / 4 else { return }
+            clock &+= 1
+            if kept[id] == nil {
+                while kept.count >= Self.maximumParts {
+                    guard evictOldestPart() else { break }
+                }
+            }
+            var list = kept[id] ?? []
+            if list.count >= Self.maximumSlotsPerPart {
+                let removed = list.removeFirst()
+                totalBytes -= removed.bytes
+            }
+            if list.isEmpty { kept.removeValue(forKey: id) } else { kept[id] = list }
+            while totalBytes + bytes > Self.maximumBytes {
+                guard evictOldestEntry() else { break }
+            }
+            var updated = kept[id] ?? []
+            updated.append(Entry(raw: raw, safe: safe, bytes: bytes, stamp: clock))
+            kept[id] = updated
+            totalBytes += bytes
+        }
+
+        private func evictOldestPart() -> Bool {
+            guard let victim = kept.min(by: { ($0.value.last?.stamp ?? 0) < ($1.value.last?.stamp ?? 0) })?.key,
+                  let removed = kept.removeValue(forKey: victim) else { return false }
+            for entry in removed { totalBytes -= entry.bytes }
+            return true
+        }
+
+        private func evictOldestEntry() -> Bool {
+            var oldestKey: String?
+            var oldestIndex = 0
+            var oldestStamp = UInt64.max
+            for (key, list) in kept {
+                for (index, entry) in list.enumerated() where entry.stamp < oldestStamp {
+                    oldestStamp = entry.stamp
+                    oldestKey = key
+                    oldestIndex = index
+                }
+            }
+            guard let key = oldestKey, var list = kept[key] else { return false }
+            let removed = list.remove(at: oldestIndex)
+            totalBytes -= removed.bytes
+            if list.isEmpty { kept.removeValue(forKey: key) } else { kept[key] = list }
+            return true
         }
 
         private func mask(_ value: JSONValue, previous: JSONValue?, safe: JSONValue?) -> JSONValue {

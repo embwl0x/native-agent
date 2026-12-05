@@ -12,7 +12,7 @@ var read = (() => {
             const id = X.attr(ref, "idref"), item = manifest.get(id);
             if (!item) K.fail("EPUB spine item is missing: " + id);
             if (X.attr(item, "media-type") !== "application/xhtml+xml") K.fail("Unsupported EPUB spine media: " + X.attr(item, "media-type"));
-            const part = X.resolve(opfPath, X.attr(item, "href")), doc = X.parse(zip.text(part));
+            const part = X.resolve(opfPath, X.attr(item, "href")), doc = X.parse(zip.text(part), "xhtml");
             const body = X.all(doc, "body")[0];
             if (!body) K.fail("EPUB chapter has no body: " + part);
             const at = K.address(base, "chapter", id);

@@ -34,7 +34,6 @@ public struct EmbeddingDownloadStatus: FaceValue {
     public var total: Int64 = 0
     public var running = false
     public var available = false
-    /// Set by the installation commit, independently of staging cleanup.
     public var installedRelease: String?
     public var cleanupFailure: String?
 

@@ -30,7 +30,6 @@ struct MobileTranscriptRow: TranscriptRow, Hashable {
         isLocal = false
     }
 
-    /// A row only the phone has: its attachments carry their kinds so the builder places them.
     init(_ message: ChatMessage) {
         id = message.id.uuidString
         role = message.role.rawValue
@@ -51,7 +50,6 @@ struct MobileTranscriptRow: TranscriptRow, Hashable {
         isLocal = true
     }
 
-    /// The key the phone keeps a Mac row's message by.
     static func key(_ recordID: String) -> String {
         (UUID(uuidString: recordID) ?? TranscriptMessageID.derived(recordID)).uuidString
     }
@@ -87,31 +85,21 @@ struct MobileTranscriptRow: TranscriptRow, Hashable {
     }
 }
 
-/// What the conversation shows, as the thread reads it from the store and the sync engine.
 struct MobileTranscriptInput: Sendable, Equatable {
-    /// The conversation the document belongs to; a new one opens at its end.
     var sessionKey: String
-    /// The store's messages: what a row's menu, attachments and live words read.
     var messages: [ChatMessage]
-    /// Raw synced records; merging and grouping belong to the press's input drain.
     var records: [ChatMessageRecord]
-    /// The reply the running turn streams into; nil when nothing streams here.
     var liveMessageID: UUID?
-    /// What the live reply says before its first word.
     var waitingLine: String
     var approvals: [ApprovalRequest]
-    /// The owner supplies the finished Inbox face; the press seats its rows beside their conversation matters.
     var inboxFace: PartFaceSnapshot?
     var exchanges: [OtherRoomExchange]
     /// Cards draw only while the transcript reads cleanly.
     var cardsAvailable: Bool
     var canLoadOlder: Bool
     var isLoadingHistory: Bool
-    /// Replies whose request expired unread: "Send now" starts it again.
     var expired: Set<UUID>
-    /// A failed queued send by the placeholder row it fills: "Retry send" sends that queued id now.
     var retries: [UUID: UUID]
-    /// Sending and switching hold every send button.
     var sendsEnabled: Bool
 
     var isEmpty: Bool {
@@ -128,8 +116,6 @@ enum MobileTranscriptPreparation {
         var lastAssistantID: String?
     }
 
-    /// The whole conversation through the shared builder, with the phone's physics: earlier history first, each row's send buttons after
-    /// it, the decisions still owed after everything, and the live reply's waiting line.
     @concurrent nonisolated
     static func prepare(_ input: MobileTranscriptInput, width: Double, scale: Double, category: String,
                         viewport: Set<String>, openingParagraphs: Int) async -> Prepared {
@@ -143,7 +129,6 @@ enum MobileTranscriptPreparation {
             .filter { !asked.values.contains($0) }
         for matter in owedMatters { asked[matter] = matter }
         var inbox: [String: PartFace.Row] = [:]
-        // What the Inbox still owes the person (its Waiting for you and Went wrong); nil until the Inbox has been read.
         var waiting: Set<String>?
         if let face = input.inboxFace?.drawnFace {
             for row in face.sections.flatMap(\.rows) { inbox[row.id] = row }
@@ -211,7 +196,6 @@ enum MobileTranscriptPreparation {
                         lastAssistantID: input.messages.last { $0.role == .assistant }?.id.uuidString)
     }
 
-    /// A row's button as one quiet paragraph of action words; without a link it reads as the button disabled.
     static func actionBlock(id: String, messageID: String, label: String, link: TranscriptLink?) -> TranscriptBlock {
         do {
             return TranscriptBlock(id: id, messageID: messageID, role: "system",
@@ -226,7 +210,6 @@ enum MobileTranscriptPreparation {
     }
 }
 
-/// Every phone document uses the Shared press; its feed is applied on the phone's display rhythm.
 @MainActor
 final class MobileTranscriptPress {
     static let shared = MobileTranscriptPress()

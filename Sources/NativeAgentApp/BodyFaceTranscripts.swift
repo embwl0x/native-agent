@@ -61,7 +61,6 @@ final class BodyFaceTranscripts {
             let reader = Reader(request: request)
             readers[id] = reader
             do {
-                // Every transcript reads the contact readout: a contact's room for its lines, any other for the exchanges had in other rooms.
                 engine.contactThreads.start()
                 if Self.contact(request) == nil { try await readOpeningTranscript(request.session, minimumRows: request.openingParagraphCount) }
                 try Task.checkCancellation()

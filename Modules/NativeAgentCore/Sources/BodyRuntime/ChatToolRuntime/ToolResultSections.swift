@@ -1,27 +1,38 @@
 import Foundation
 import PersistenceCore
-// Blueprint: | `ToolResultSections.swift` | `ToolResultSections`, `pages`; lossless paging; small fields before bulk; long strings in ordered pieces |
+// Blueprint: | `ToolResultSections.swift` | Structured result sections, head and tail previews, and search. Oversized locations point to raw recovery. |
 
-/// Complete values, lines and ordered pieces of long strings for reading; the retained byte stream remains available separately for exact reconstruction.
 package enum ToolResultSections {
-    /// Three full pages join in one answer under `ProviderToolResultPage.defaultMaxUTF8Bytes`, with its envelope.
     package static let pageBudget = 12_000
     /// The largest single value a page shows whole. It is not tied to the page size: a long line takes a page of its own, and a
     /// string past this is read in ordered pieces.
     package static let largestValue = 24_000
 
-    package static func projection(content: String, value: JSONValue?, budget: Int) throws -> [(value: JSONValue, text: String, bytes: Int)] {
-        var sections: [(value: JSONValue, text: String, bytes: Int)] = []
+    package static func projection(content: String, value: JSONValue?, budget: Int) throws -> (sections: [Search.Section], textPreviews: [JSONValue]) {
+        var sections: [Search.Section] = []
+        var textPreviews: [JSONValue] = []
+        var previewRoom = budget - 2
+        let wholeValueBudget = max(budget, largestValue) - 1_024
+        func preview(_ text: String, path: [JSONValue], encodedBytes: Int) throws {
+            guard encodedBytes > wholeValueBudget, previewRoom > 0 else { return }
+            let headBudget = budget / 8, tailBudget = budget / 2
+            let head = edge(Array(text.unicodeScalars.prefix(headBudget)), tail: false, budget: headBudget)
+            let tail = edge(Array(text.unicodeScalars.suffix(tailBudget)), tail: true, budget: tailBudget)
+            let row: JSONValue = .object(["path": .array(path), "head": .string(head), "tail": .string(tail)])
+            let bytes = try row.serialize(pretty: false).utf8.count + 2
+            guard bytes <= previewRoom else { return }
+            textPreviews.append(row)
+            previewRoom -= bytes
+        }
         func append(_ value: JSONValue, path: [JSONValue], line: Int? = nil) throws {
             let encoded = try value.serialize(pretty: false)
-            // A large structured section has named children. Page those children instead of making the reader reconstruct raw JSON.
             if (value.objectValue != nil || value.arrayValue != nil),
-               encoded.utf8.count > max(budget, largestValue) - 1_024 {
+               encoded.utf8.count > wholeValueBudget {
                 try visit(value, path: path)
                 return
             }
-            // A long string is read as ordered pieces at its own path, cut between scalars at their serialized cost, so they join back to it exactly.
-            if case .string(let text) = value, encoded.utf8.count > max(budget, largestValue) - 1_024 {
+            if case .string(let text) = value, encoded.utf8.count > wholeValueBudget {
+                if line == nil { try preview(text, path: path, encodedBytes: encoded.utf8.count) }
                 var piece = "", bytes = 2
                 for scalar in text.unicodeScalars {
                     let cost = ProviderToolResultRecoveryStore.jsonEscapedByteCount(scalar.value)
@@ -59,6 +70,7 @@ package enum ToolResultSections {
         func visit(_ value: JSONValue, path: [JSONValue]) throws {
             switch value {
             case .string(let text):
+                try preview(text, path: path, encodedBytes: value.serialize(pretty: false).utf8.count)
                 // Keep record separators, so joining restores the source text.
                 var start = text.startIndex
                 var line = 1
@@ -80,9 +92,8 @@ package enum ToolResultSections {
                 }
             case .object(let fields):
                 if fields.isEmpty { try append(value, path: path) }
-                // Small fields lead, so a source's own state and continuation precede its bulk instead of trailing it as if they were content;
-                // then search ranking, verdict fields, and the shortest remaining fields keep other bulk off the first page.
-                let priority = ["results", "hits", "matches", "text", "content", "items", "checks", "traces", "receipts", "rows", "events",
+                let priority = ["pending_ids", "results", "hits", "matches", "text", "content", "items", "checks", "traces", "receipts", "rows",
+                                "events",
                                 "status", "reason", "error", "detail", "message", "result"]
                 let rank = Dictionary(uniqueKeysWithValues: try fields.map { key, value in
                     let bytes = try value.serialize(pretty: false).utf8.count
@@ -94,20 +105,16 @@ package enum ToolResultSections {
             }
         }
         try visit(value ?? .string(content), path: [])
-        return sections
+        return (sections, textPreviews)
     }
 
-    /// A query's terms are its whitespace-separated words. A query with none reads every section whole.
     package static func queryTerms(_ query: String) -> [String] { query.split(whereSeparator: \.isWhitespace).map(String.init) }
 
-    /// The most a match's own text costs serialized: a line within it is shown whole, a longer one as a window of it around the match.
     static let matchWindow = 400
-    /// The most each adjacent line costs serialized; the part nearest the match is kept.
     static let contextWindow = 200
     /// The reader adds raw_first_page and raw_last_page to a raw-bytes pointer after paging; two such fields fit in this.
     static let pointerFields = 96
 
-    /// A reading without query: every section whole in order, so the pages join back to the result exactly.
     package static func pages(sections projection: [(value: JSONValue, text: String, bytes: Int)], budget: Int) -> [[JSONValue]] {
         var pages: [[JSONValue]] = [[]]
         var bytes = 2
@@ -121,34 +128,19 @@ package enum ToolResultSections {
         return pages
     }
 
-    /// A search inside a kept result returns where its terms are, not everything around them. It reads sections in order only as far as
-    /// the page asked for, and stops once that page is full; a line gives at most one row, its first match, and the rest of the line is
-    /// passed by its location alone. So the work of one read follows the bytes it reads, never matches times pieces.
-    ///
-    /// A query is first the phrase as written, trimmed and with case aside: a section matches when it holds the phrase. Only when the
-    /// phrase is nowhere in the result is a query of several words read again from the start as its separate words, and then a section
-    /// matches when it holds every word (the AND rule); `reading` says which it did. A term cut by the seam between two pieces of one long
-    /// string counts in both. Its row: `path`; `line`, 1-based within the string at that path, where the section is a line; `offset`, in
-    /// Unicode scalars from the start of the line (or of the value, where it has no lines) to where `text` starts, unless `text` is the
-    /// whole line; `text`, the line, or a window of it around the match cut between scalars; `before` and `after`, the adjacent lines, each
-    /// cut to the part nearest the match; and `section_page`, the page of a reading without query that shows the whole section.
     package struct Search: Sendable {
         package typealias Section = (value: JSONValue, text: String, bytes: Int)
-        /// How the query was read: the phrase as written, or its separate words because the phrase is nowhere in the result.
         package enum Reading: String, Sendable { case phrase, words }
         package let query: String
         package private(set) var reading = Reading.phrase
         private let words: [String]
         private var terms: [String]
         private let budget: Int
-        /// Pages found so far; the last may still be filling.
         package private(set) var pages: [[JSONValue]] = [[]]
-        /// How many sections the search has read, and whether it has read them all.
         package private(set) var searched = 0
         package private(set) var complete = false
         private var bytes = 2
         private var lastRow: JSONValue?
-        // The packing of a reading without query, followed section by section as the search passes them.
         private var wholePage = 0, wholeBytes = 2, wholeHeld = 0
 
         package init(query: String, budget: Int) {
@@ -170,7 +162,6 @@ package enum ToolResultSections {
             while !complete, pages.count - 1 <= page { step(projection) }
         }
 
-        /// Read one unit: the pieces of one string that share its path and line (one line, or one string where it has no lines).
         private mutating func step(_ projection: [Section]) {
             guard searched < projection.count else { complete = true; return }
             let start = searched
@@ -196,14 +187,12 @@ package enum ToolResultSections {
 
     private static func field(_ index: Int, _ key: String, in projection: [Search.Section]) -> JSONValue? { projection[index].value.objectValue?[key] }
 
-    /// Whether a section is the next piece of the string before it: both strings, at one path, with one line (or none).
     private static func continues(_ index: Int, _ projection: [Search.Section]) -> Bool {
         guard index > 0, let path = field(index, "path", in: projection), path == field(index - 1, "path", in: projection),
               field(index, "value", in: projection)?.stringValue != nil, field(index - 1, "value", in: projection)?.stringValue != nil else { return false }
         return field(index, "line", in: projection) == field(index - 1, "line", in: projection)
     }
 
-    /// The row for a unit's first matching piece, reading the pieces before it and at most the one after; none when no piece matches.
     private static func firstMatch(in unit: Range<Int>, _ projection: [Search.Section], terms: [String], sectionPages: [Int],
                                    budget: Int) -> (value: JSONValue, bytes: Int)? {
         func seam(_ left: Int, _ term: String) -> Bool {
@@ -213,14 +202,12 @@ package enum ToolResultSections {
             let joined = String(projection[left].text.suffix(term.count - 1)) + String(projection[left + 1].text.prefix(term.count - 1))
             return joined.localizedCaseInsensitiveContains(term)
         }
-        // Scalars of the unit before the piece being read, and of the piece before it.
         var lineOffset = 0, previous = 0
         for index in unit {
             let text = projection[index].text, count = text.unicodeScalars.count
             defer { previous = count; lineOffset += count }
             guard terms.allSatisfy({ text.localizedCaseInsensitiveContains($0) || seam(index - 1, $0) || seam(index, $0) }) else { continue }
             guard let path = field(index, "path", in: projection) else {
-                // A section too large to show with its location is already a pointer to the raw pages; it stays one.
                 return (value: projection[index].value, bytes: size(projection[index].value.objectValue ?? [:], budget) + pointerFields)
             }
             let line = field(index, "line", in: projection)
@@ -228,7 +215,6 @@ package enum ToolResultSections {
             let lower = index > unit.lowerBound ? index - 1 : index, upper = min(unit.upperBound - 1, index + 1)
             var scalars: [Unicode.Scalar] = []
             for piece in lower...upper { scalars.append(contentsOf: projection[piece].text.unicodeScalars) }
-            // A line is shown without its own line break.
             if line != nil { while let end = scalars.last, CharacterSet.newlines.contains(end) { scalars.removeLast() } }
             let base = lineOffset - (lower < index ? previous : 0)
             let pieceStart = lower < index ? previous : 0
@@ -248,11 +234,11 @@ package enum ToolResultSections {
                 if before >= 0, field(before, "path", in: projection) == path, field(before, "line", in: projection) == .int(number - 1) {
                     // The previous line's last two pieces hold more than its tail shows, however short its last piece is.
                     let head = before > 0 && continues(before, projection) ? before - 1 : before
-                    row["before"] = .string(edge(lines(head...before, projection), tail: true))
+                    row["before"] = .string(edge(lines(head...before, projection), tail: true, budget: contextWindow))
                 }
                 let after = unit.upperBound
                 if after < projection.count, field(after, "path", in: projection) == path, field(after, "line", in: projection) == .int(number + 1) {
-                    row["after"] = .string(edge(lines(after...after, projection), tail: false))
+                    row["after"] = .string(edge(lines(after...after, projection), tail: false, budget: contextWindow))
                 }
             }
             // Every row fits a page: context goes first, then a path too large to show, which section_page still reaches.
@@ -271,7 +257,6 @@ package enum ToolResultSections {
         return nil
     }
 
-    /// The earliest match of any term that overlaps `piece`, searching from `from`; a term stops at its first such match, or past the piece.
     private static func earliest(of terms: [String], in scalars: [Unicode.Scalar], from: Int, overlapping piece: Range<Int>) -> Range<Int>? {
         let text = string(scalars[max(0, from)...])
         var best: Range<Int>?
@@ -292,7 +277,6 @@ package enum ToolResultSections {
         return best
     }
 
-    /// The scalars of consecutive line pieces, without the line break.
     private static func lines(_ pieces: ClosedRange<Int>, _ projection: [Search.Section]) -> [Unicode.Scalar] {
         var scalars: [Unicode.Scalar] = []
         for piece in pieces { scalars.append(contentsOf: projection[piece].text.unicodeScalars) }
@@ -316,7 +300,6 @@ package enum ToolResultSections {
         ((try? JSONValue.object(row).serialize(pretty: false))?.utf8.count ?? budget) + 2
     }
 
-    /// The match first, then a scalar at a time on each side while the window's serialized cost allows.
     private static func around(_ match: Range<Int>, in scalars: [Unicode.Scalar]) -> Range<Int> {
         var lower = match.lowerBound, upper = match.lowerBound, spent = 0
         func take(_ index: Int) -> Bool {
@@ -335,12 +318,11 @@ package enum ToolResultSections {
         return lower..<upper
     }
 
-    /// An adjacent line cut to the part nearest the match: its end before it, its start after it.
-    private static func edge(_ scalars: [Unicode.Scalar], tail: Bool) -> String {
+    private static func edge(_ scalars: [Unicode.Scalar], tail: Bool, budget: Int) -> String {
         var kept = 0, spent = 0
         while kept < scalars.count {
             let next = spent + cost(scalars[tail ? scalars.count - 1 - kept : kept])
-            guard next <= contextWindow else { break }
+            guard next <= budget else { break }
             spent = next; kept += 1
         }
         return string(tail ? scalars.suffix(kept) : scalars.prefix(kept))

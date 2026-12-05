@@ -58,7 +58,7 @@ enum MacVolumeControlPresentation {
     static let currentVolumeDisclosure = "Pick a volume target to send to your Mac. This field doesn’t track later changes on the Mac."
 
     static func isValid(percent: Int) -> Bool {
-        (0...100).contains(percent)
+        MacVolumeRequest.percentRange.contains(percent)
     }
 
     static func acknowledgement(percent: Int) -> String {

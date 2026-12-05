@@ -5,7 +5,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `BodyQueue.swift` | `BodyQueue`, `BodyFinding`, `file`, `resolve`: stable finding identities |
 
-/// Each finding keeps its Desk identity and the person who can tend it.
 public struct BodyFinding: Sendable, Equatable {
     public enum Owner: String, Sendable { case agent, builder, owner }
     public enum Source: String, Sendable { case doctor, loop, bridge, agent }
@@ -24,11 +23,10 @@ public struct BodyFinding: Sendable, Equatable {
     }
 }
 
-/// File one Desk item per system finding; close it only when the finding reads ok.
 public enum BodyQueue {
     public static let project = "body"
 
-    /// Preserve Doctor closure and person ownership across repeat findings.
+    /// Preserve Doctor closure and user ownership across repeat findings.
     @discardableResult
     public static func file(_ finding: BodyFinding, dataRoot: URL, refreshRefs: Bool = false) async throws -> DeskItem {
         let store = SwiftNativeDeskStore(dataRoot: dataRoot)
@@ -55,7 +53,6 @@ public enum BodyQueue {
         return try await settle(dataRoot: dataRoot) { $0 == key ? note : nil }
     }
 
-    /// Close matching finding-key prefixes in one pass, retaining each prefix's note.
     public static func resolve(keyPrefixes notes: [String: String], dataRoot: URL) async throws {
         try await settle(dataRoot: dataRoot) { key in notes.first { key.hasPrefix($0.key) }?.value }
     }

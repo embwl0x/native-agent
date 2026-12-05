@@ -82,7 +82,7 @@ targets:
     sources:
       - path: Extensions/NativeAgentWidget
       - path: Modules/NativeAgentCore/Sources/BodyRuntime/EngineRuntime/NativeAgentWidgetSnapshot.swift
-      - path: Sources/NativeAgentApp/NativeAgentDesignTokens.swift
+      - path: Sources/NativeAgentFace/NativeAgentDesignTokens.swift
     dependencies:
       - package: NativeAgentShared
     settings:

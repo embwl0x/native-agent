@@ -54,7 +54,6 @@ package actor BuilderWorktreeAllocator {
         }
     }
 
-    /// The one branch and checkout name every allocation uses.
     static func branch(_ token: String) -> String { "nativeagent/job-\(token)" }
     static func checkoutSuffix(_ token: String) -> String { "-wt-job-\(token)" }
 
@@ -119,7 +118,6 @@ package actor BuilderWorktreeAllocator {
                     detail: Self.detail(topLevel)
                 )
             }
-            // A directory with no Git evidence gets no worktree.
             return .unchanged
         }
         let repoRoot = URL(fileURLWithPath: topLevel.stdout.trimmingCharacters(
@@ -235,7 +233,6 @@ package actor BuilderWorktreeAllocator {
     package enum DiscardResult: Sendable, Equatable {
         /// `note` names a pointer that could not be removed; the checkout and branch are gone either way.
         case discarded(worktree: Bool, branch: Bool, note: String?)
-        /// `worktreeRemoved` says whether the checkout was already gone when the branch step failed.
         case failed(reason: String, detail: String, worktreeRemoved: Bool)
     }
 
@@ -251,7 +248,6 @@ package actor BuilderWorktreeAllocator {
         let repoRoot = URL(fileURLWithPath: resolved(topLevel.trimmed), isDirectory: true)
         let common = await Self.git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd: repoRoot)
         guard common.status == 0 else { return failed("builder_worktree_git_failed", common) }
-        // The same derivation as resolve: the token, branch and checkout path follow from the repository and the identity alone.
         let commonDirectory = common.trimmed
         let token = stableToken("\(commonDirectory)\u{0}\(identity)")
         let branch = Self.branch(token)
@@ -437,14 +433,12 @@ package actor BuilderWorktreeAllocator {
         }.joined()
     }
 
-    /// Git's own words for a result: stderr when it said anything there, else stdout, bounded.
     package nonisolated static func detail(_ result: GitResult) -> String {
         let raw = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         let stdout = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         return String((raw.isEmpty ? stdout : raw).suffix(2_000))
     }
 
-    /// Git runs until process settlement or explicit cancellation; launch failures retain their cause.
     package nonisolated static func git(_ arguments: [String], cwd: URL, environment additions: [String: String] = [:]) async -> GitResult {
         var environment = ManagedProcess.agentEnvironment().merging(additions) { _, value in value }
         environment["GIT_TERMINAL_PROMPT"] = "0"

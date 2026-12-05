@@ -27,9 +27,8 @@ extension CognitiveSubstrate {
         return changed.isEmpty ? nil : "My feeling has shifted: \(changed.joined(separator: ", "))."
     }
 
-    // MARK: - W4/P7 — the session bridge ("since we last talked")
 
-    /// The user's verified turns define gaps across doors. Only events inside a gap may speak, once after `sessionBridgeGapHours` of the person's waking time.
+    /// The user's verified turns define gaps across doors. Only events inside a gap may speak, once after `sessionBridgeGapHours` of the user's waking time.
     func feltSessionBridgeLine(
         from read: CognitiveFrozenRead,
         presentationState: inout CognitiveCapsulePresentationState,
@@ -42,7 +41,6 @@ extension CognitiveSubstrate {
         let now = read.fixedAt
         let dyn = read.personalityDynamics
         let opened = Self.sinceGapOpened(presentationState, previousUserTurn: previousUserTurn, usualQuiet: usualQuiet, dynamics: dyn, at: now)
-        // A user turn with nothing to bridge closes any owed gap.
         presentationState.owedSinceGap = nil
         guard let opened, let all = gapItems, !all.isEmpty else { return nil }
         let shown = all.prefix(3).joined(separator: "; ")
@@ -54,7 +52,6 @@ extension CognitiveSubstrate {
         guard line.hasPrefix("- Since:") else { return nil }
         // Keyed to the GAP (when it opened), not to this turn: the next gap opens at this very turn, so it always qualifies.
         presentationState.lastSessionBridgeAt = opened
-        // Owed until it is shown: if it loses the slot, the commit keeps this and restores the bridge key (`keepUnshownCuesOwed`).
         presentationState.owedSinceGap = opened
         return line
     }

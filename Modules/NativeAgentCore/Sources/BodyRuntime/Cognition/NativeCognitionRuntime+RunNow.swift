@@ -7,14 +7,11 @@ import PersistenceCore
 
 // Blueprint: | `NativeCognitionRuntime+RunNow.swift` | `MindClockVerb`, `MindClockResult`. |
 
-/// Return the owner's actual branch decision, including unavailable evidence; keep no second state copy.
 public struct MindClockResult: Sendable {
     public var outcome: String
     public var why: String
     public var fields: [String: JSONValue]
-    /// What the pass produced, when the owner counts it: a pass that produced nothing beats `nothing`.
     public var yield: Int?
-    /// The owner held only until its own time comes (a refractory, quiet wait, cooldown or timing gate it re-arms for): an automatic pass writes no beat.
     public var waits = false
     public var ok: Bool { !["failed", "error", "unavailable", "unweighed", "not_kept", "pending", "preview_refused"].contains(outcome) }
 
@@ -33,7 +30,6 @@ public struct MindClockResult: Sendable {
         .init("held", OrganPulse.offPrefix + reason)
     }
 
-    /// The beat this decision is to its organ; nil for an answer still pending or a preview, which decide nothing.
     public var pulseOutcome: OrganPulse.Outcome? {
         guard outcome != "pending", fields["preview"] != .bool(true) else { return nil }
         switch outcome {
@@ -60,7 +56,7 @@ public enum MindClockVerb: String, Sendable {
 }
 
 extension NativeCognitionRuntime {
-    /// Satisfy only the selected scheduling wait; evidence, expiry, readiness and person-facing policy use actual time.
+    /// Satisfy only the selected scheduling wait; evidence, expiry, readiness and user-facing policy use actual time.
     public func runClockNow(verb: MindClockVerb, input: [String: JSONValue], parent: Turn) async -> MindClockResult {
         if input["preview"] == .bool(true) {
             // Refuse preview before bootstrap, flight claims or deadlines because these owners interleave admission with durable effects.
@@ -68,7 +64,7 @@ extension NativeCognitionRuntime {
             switch verb {
             case .canon: why = "Canon tending stages approval proposals inside its decision pass and records its audit."
             case .horizon: why = "Horizon composition updates source deadlines and refresh settles felt resolutions into the live organism."
-            case .rhythm: why = "The person's day refresh saves awake history before admitting and consuming pending care-felt breaks."
+            case .rhythm: why = "The user's day refresh saves awake history before admitting and consuming pending care-felt breaks."
             case .maintenance: why = "Maintenance consolidates the live substrate and checkpoints it as one transition."
             case .residualRepair: why = "Residual repair runs with live field admission and a continuity write."
             }
@@ -102,7 +98,9 @@ extension NativeCognitionRuntime {
                     considerRhythm(runNow: true, reply: reply)
                 }
             case .maintenance:
-                result = Self.clockResult(await runMaintenance(reason: "mind.maintenance", runNow: true))
+                let outcome = await runMaintenance(reason: "mind.maintenance", runNow: true)
+                await reportLoopOutcome(loopId: "cognition_maintenance", outcome: outcome)
+                result = Self.clockResult(outcome)
             case .residualRepair:
                 let session = input["__session_id"]?.stringValue
                 if liveTurnInFlight(besides: session) {
@@ -167,7 +165,6 @@ extension NativeCognitionRuntime {
         }
     }
 
-    /// The run trace is the reply's record; the owner beats the same decision as asked, except a switched-off owner, whose off words stay as they are.
     public nonisolated static func recordClockRun(_ verb: String, _ result: MindClockResult,
                                                  runID: String = UUID().uuidString.lowercased()) -> MindClockResult {
         if let organ = MindClockVerb(rawValue: verb)?.organ, let outcome = result.pulseOutcome {
@@ -183,7 +180,6 @@ extension NativeCognitionRuntime {
     }
 }
 
-/// One reply rendezvous; the owner publishes its terminal result even if its caller withdrew.
 private actor MindClockReplyGate {
     private var continuation: CheckedContinuation<MindClockResult, Never>?
     private var result: MindClockResult?

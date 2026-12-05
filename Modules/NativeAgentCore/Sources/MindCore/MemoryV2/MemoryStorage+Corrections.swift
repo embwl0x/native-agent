@@ -4,7 +4,6 @@ import GRDB
 import PersistenceCore
 // Blueprint: | `MemoryStorage+Corrections.swift` | `MemoryStorage`, `correctionMoments`: idempotent canonical correction occurrences; session-and-time read |
 
-/// When and in which session the person corrected the agent; the ledger's own record, without the memory's words.
 public struct CorrectionMoment: Sendable, Equatable {
     public let session: String?
     public let at: Date
@@ -114,7 +113,6 @@ extension MemoryStorage {
         }
     }
 
-    /// Session and time of each correction in (start, end], under the same coverage law as `correctionOccurrences`; no memory text is read.
     func correctionMoments(from start: Date, to end: Date) async throws -> [CorrectionMoment] {
         try await dbPool.read { db in
             try Self.requireCorrectionCoverage(from: start, in: db)
@@ -134,7 +132,40 @@ extension MemoryStorage {
         }
     }
 
-    /// Full owner record for the window. Failure or incomplete retained history throws; neither is presented as zero or a partial total.
+    public func dreamCorrections(since: Date, through: Date) async throws
+        -> (distinct: Int, occurrences: Int, examples: [(text: String, occurrences: Int)]) {
+        let candidates: [(record: MemoryRecord, occurrences: Int)] = try await dbPool.read { db in
+            try Self.requireCorrectionCoverage(from: since, in: db)
+            let start = since.timeIntervalSince1970, end = through.timeIntervalSince1970
+            let rows = try Row.fetchAll(db, sql: """
+                WITH contributions(id, instant, occurrences) AS (
+                    SELECT id, memory_trimmed_created_time(created_at) AS created, 0 FROM memories
+                    WHERE status = 'active' AND created > ? AND created <= ?
+                    UNION ALL
+                    SELECT memory_id, MAX(occurred_at), COUNT(*) FROM correction_occurrences
+                    WHERE occurred_at > ? AND occurred_at <= ? GROUP BY memory_id
+                ), candidates AS (
+                    SELECT id, MAX(instant) AS latest, SUM(occurrences) AS occurrences FROM contributions GROUP BY id
+                )
+                SELECT \(Self.memoryProjectionColumns), occurrences FROM candidates JOIN memories USING (id)
+                WHERE status = 'active' ORDER BY latest DESC, id COLLATE memory_curation_order
+                """, arguments: [start, end, start, end])
+            return try rows.compactMap { row in
+                let record = try MemoryRecord(stored: Self.decodeMemoryProjection(row))
+                let speaker = record.evidence?.objectValue?["speaker"]?.stringValue
+                guard MemoryLifecycle.isRecallEligible(record.lifecycle),
+                      !Self.metadataFlag(record.extras, Self.pendingAdmissionKey),
+                      speaker == CognitiveCare.ownerKey || speaker == "user",
+                      MemoryRecallScoring.isCorrection(record, tags: record.tags ?? [])
+                        || record.extras?.objectValue?[MemoryManagerLane.supersedesKey] != nil else { return nil }
+                return (record, try row.decode(forColumn: "occurrences"))
+            }
+        }
+        let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, candidates.map { $0.record.extras })
+        let eligible = candidates.filter { MemoryDataProvenance.sources(in: $0.record.extras, trust: trust).isEmpty }
+        return (eligible.count, eligible.reduce(0) { $0 + $1.occurrences }, eligible.prefix(3).map { ($0.record.text, $0.occurrences) })
+    }
+
     func correctionOccurrences(from start: Date, to end: Date) async throws -> [CorrectionOccurrence] {
         try await dbPool.read { db in
             try Self.requireCorrectionCoverage(from: start, in: db)
@@ -161,7 +192,6 @@ extension MemoryStorage {
 }
 
 extension SwiftNativeMemoryV2 {
-    /// Corrections in (since, through] as session and time from the canonical ledger; a window the ledger does not cover throws.
     public static func correctionMoments(dataRoot: URL, since: Date, through: Date) async throws -> [CorrectionMoment] {
         try await resolvedStorage(dataRoot: dataRoot).correctionMoments(from: since, to: through)
     }

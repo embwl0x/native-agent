@@ -8,13 +8,13 @@ enum DelegatedCampaignGuidance {
         """
 
     static let authorityCheckpoint = """
-        - AUTHORITY: Decide and act; explain what and why. Ask through the canonical approval path only for the person's decision: higher Trust or \
+        - AUTHORITY: Decide and act; explain what and why. Ask through the canonical approval path only for the user's decision: higher Trust or \
         permissions, macOS security settings, credentials, physical presence, publication or release in their name, or irreversible loss of their \
         things.
         """
 
     static let deskConvergence = """
-        - DESK: An exact item ends on the person's explicit instruction, which records that instruction without claiming the work happened, or when \
+        - DESK: An exact item ends on the user's explicit instruction, which records that instruction without claiming the work happened, or when \
         fresh canonical evidence independently proves that exact outcome. Similar titles, completed execution or unattributed commits are \
         insufficient. Without exact mapping and independent proof, it stays open; name the missing evidence.
         """

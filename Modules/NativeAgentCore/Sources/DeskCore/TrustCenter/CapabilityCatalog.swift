@@ -4,11 +4,9 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `CapabilityCatalog.swift` | Read-only checked sources/roots. |
 
-// MARK: - Capability catalog persistence
 // Saved sources and roots are checked authority: reads neither rewrite them nor create signing identity. Storage exclusions do not remove hidden retained files
 // from privacy inventory.
 
-// MARK: - File-private helpers
 
 public enum CapabilityCatalogPersistenceError: Error, LocalizedError {
     case unreadable(path: String, detail: String)
@@ -34,7 +32,7 @@ public enum CapabilityCatalogPersistenceError: Error, LocalizedError {
                 effects: .none, owner: path,
                 tap: "Finder > Go > Go to Folder > \(file.deletingLastPathComponent().path) > \(file.lastPathComponent) > Get Info > Sharing & Permissions",
                 code: "capability_catalog_unreadable",
-                instruction: "Ask the owner to repair access to this file, preserving its original bytes and saved authority.")
+                instruction: "Ask the user to repair access to this file, preserving its original bytes and saved authority.")
         case .malformed(let path, let detail):
             let file = URL(fileURLWithPath: path)
             return ToolFailureError("Capability catalog has invalid records at \(path): \(detail)",

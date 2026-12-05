@@ -143,7 +143,6 @@ public final class FileChangeEvents: Sendable {
         return isArmed
     }
 
-    /// False after failed initial arming, re-arming failure, or cancellation.
     public var isArmed: Bool {
         let watcher = state.withLock { !$0.stopped && stream.pending.isArmed ? $0.watcher : nil }
         // Readiness may wait for re-arming; cancellation keeps its own lock free.

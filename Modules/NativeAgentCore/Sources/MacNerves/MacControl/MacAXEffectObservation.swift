@@ -8,7 +8,6 @@ import ApplicationServices
 
 // Blueprint: | `MacAXEffectObservation.swift` | `MacAXEffectObserverSource`: Payload-free signals; bounded waits and lane-owned cleanup |
 
-// MARK: - The effect-observer seam
 
 /// Keep notifications payload-free: userInfo can contain passwords and the signal crosses traces, operation storage and device sync.
 public struct MacAXEffectNotification: Sendable, Equatable {
@@ -107,7 +106,6 @@ public final class MacAXEffectCollector: Sendable {
         live?.finish()
     }
 
-    /// Drain wake evidence without losing the first notification or lifetime counts and kinds.
     func drain() -> [MacAXEffectNotification] {
         state.withLock { state in
             let result = Array(state.batch.values).sorted { $0.at < $1.at }
@@ -125,7 +123,6 @@ public final class MacAXEffectCollector: Sendable {
     }
 }
 
-// MARK: - The live observer
 
 
 /// The registration retains the callback refcon until stop releases it exactly once.
@@ -136,7 +133,6 @@ private final class MacAXEffectObserverBox {
     }
 }
 
-// The AX observer and element are CF handles with a retained callback context.
 @safe private final class SystemMacAXEffectObservation: MacAXEffectObservation, @unchecked Sendable {
     private let stopped = Atomic(false)
     private let observer: AXObserver
@@ -170,7 +166,6 @@ private final class MacAXEffectObserverBox {
     deinit { stop() }
 }
 
-/// AX creation, delivery and removal share MacAXExecutionLane's run loop.
 public struct SystemMacAXEffectObserverSource: MacAXEffectObserverSource {
     public init() {}
 

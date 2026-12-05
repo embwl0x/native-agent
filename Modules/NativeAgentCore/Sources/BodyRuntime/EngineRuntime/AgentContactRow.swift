@@ -10,17 +10,17 @@ public struct AgentContactRow: Identifiable, Sendable {
     /// Associated doors retain their own grants.
     public var primary = true
     public var lastExchange: String?
-    /// Share home health vocabulary so every surface agrees.
     public var health: AgentLocalHealth?
-    /// Derived from the listing's call-scoped credential reads.
     public var credentialAvailable = true
     public var credentialFailure: ToolFailureError?
     public var elevationFailure: ToolFailureError?
     public var state: AgentPeerContactState?
 
-    public var repliesOnly: Bool {
-        let hostID = contact.flatMap { AgentPeerStore.hostRowID($0.endpoint) } ?? id
-        return AgentHostDirectory.row(named: hostID)?.format == .shellEnvironment
+    public var repliesOnly: Bool { repliesOnly(recipes: AgentRecipeStore.snapshot()) }
+
+    func repliesOnly(recipes: AgentRecipeStore.Snapshot) -> Bool {
+        let hostID = contact.flatMap { AgentPeerStore.hostRowID($0.endpoint, recipes: recipes) } ?? id
+        return recipes.host(named: hostID)?.format == .shellEnvironment
     }
 
     public var displayName: String { name }
@@ -31,10 +31,11 @@ public struct AgentContactRow: Identifiable, Sendable {
                 + "\nProgram: \(contact.approvedExecutablePath ?? "Not approved")"
                 + "\n\(contact.canStartTurn ? "Can start a turn now" : "Cannot start a turn now · Connect again to approve the program")"
         }
-        let hostID = contact.flatMap { AgentPeerStore.hostRowID($0.endpoint) } ?? id
-        let host = AgentHostDirectory.rows.first { $0.id == hostID }
+        let recipes = AgentRecipeStore.snapshot()
+        let hostID = contact.flatMap { AgentPeerStore.hostRowID($0.endpoint, recipes: recipes) } ?? id
+        let host = recipes.hostsByID[hostID]
         if let host {
-            if repliesOnly { return host.description }
+            if repliesOnly(recipes: recipes) { return host.description }
             if host.route == .grokBot {
                 return host.description + " Messages start a routine; its local reply returns here. Grok Bot may ask you to approve each reply command."
             }
@@ -62,26 +63,30 @@ public struct AgentContactRow: Identifiable, Sendable {
     }
 
     public static func rows(peers: [AgentPeerContact], candidates: [AgentDiscoveryCandidate]) -> [Self] {
+        rows(peers: peers, candidates: candidates, recipes: AgentRecipeStore.snapshot())
+    }
+
+    private static func rows(peers: [AgentPeerContact], candidates: [AgentDiscoveryCandidate], recipes: AgentRecipeStore.Snapshot) -> [Self] {
         let hosts = candidates.filter(\.connectable).compactMap { candidate in
-            candidate.hostID.flatMap { id in AgentHostDirectory.rows.first { $0.id == id } }
+            candidate.hostID.flatMap { recipes.hostsByID[$0] }
         }
         let discovered = candidates.filter { candidate in
             (candidate.cardURL != nil || candidate.draft != nil) && !peers.contains { $0.endpoint == candidate.cardURL || $0.endpoint == candidate.endpoint }
         }.map { Self(id: $0.id, name: $0.name, contact: nil, candidate: $0) }
-        let contacts = (rows(peers: peers, installed: hosts) + discovered).map { row in
+        let contacts = (rows(peers: peers, installed: hosts, recipes: recipes) + discovered).map { row in
             var row = row
-            let hostID = row.contact.flatMap { AgentPeerStore.hostRowID($0.endpoint) } ?? row.id
+            let hostID = row.contact.flatMap { AgentPeerStore.hostRowID($0.endpoint, recipes: recipes) } ?? row.id
             row.candidate = row.candidate ?? candidates.first { $0.hostID == hostID }
             return row
         }
         return contacts
     }
 
-    /// Reuse canonical identities without merging door grants.
     public static func rows(peers: [AgentPeerContact], candidates: [AgentDiscoveryCandidate], dataRoot: URL) throws -> [Self] {
+        let recipes = AgentRecipeStore.snapshot()
         let identity = try AgentContactIdentity(dataRoot: dataRoot, peers: peers)
-        let health = try AgentContactHealth.read(dataRoot: dataRoot)
-        let all = rows(peers: peers, candidates: candidates).map { row in
+        let health = try AgentContactHealth.read(dataRoot: dataRoot, peers: peers, recipes: recipes)
+        let all = rows(peers: peers, candidates: candidates, recipes: recipes).map { row in
             var row = row
             row.health = health[row.key]
             return (identity.canonical(row.key), row)
@@ -102,12 +107,15 @@ public struct AgentContactRow: Identifiable, Sendable {
         }
     }
 
-    /// Share home and health-file identity: a transport name or `peer:` id.
     public var key: String { id }
 
     /// Group doors by contact without merging their Trust grants.
     public static func rows(peers: [AgentPeerContact], installed: [AgentHostRow]) -> [Self] {
-        let configured = Set(peers.compactMap { AgentPeerStore.hostRowID($0.endpoint) })
+        rows(peers: peers, installed: installed, recipes: AgentRecipeStore.snapshot())
+    }
+
+    private static func rows(peers: [AgentPeerContact], installed: [AgentHostRow], recipes: AgentRecipeStore.Snapshot) -> [Self] {
+        let configured = Set(peers.compactMap { AgentPeerStore.hostRowID($0.endpoint, recipes: recipes) })
         let credentials = AgentPeerCredentials.credentialReads(peers)
         return peers.map { peer in
             let availability = AgentPeerCredentials.availability(peer, reads: credentials)
@@ -155,7 +163,8 @@ public struct AgentContactRow: Identifiable, Sendable {
         if credentialAvailable, state != .unavailable, contact?.unavailableAt == nil,
            let said = health?.problem ?? (unproven ? health?.detail : nil) { return said }
         guard let contact else { return "On this Mac · Not set up" }
-        if repliesOnly {
+        let recipes = AgentRecipeStore.snapshot()
+        if repliesOnly(recipes: recipes) {
             return !credentialAvailable ? AgentPeerCredentials.unavailableDetail
                 : contact.provenInboundAt == nil ? "Replies only · No inbound message checked yet"
                 : "Replies only · An inbound message has arrived"
@@ -190,8 +199,8 @@ public struct AgentContactRow: Identifiable, Sendable {
         if contact.unavailableAt != nil { return unavailable + "No proven round trip" }
         if contact.provenInboundAt != nil { return "It can reach me · No proven outbound round trip" }
         if contact.transport == .mcpHost,
-           let host = AgentPeerStore.hostRowID(contact.endpoint),
-           AgentHostDirectory.rows.first(where: { $0.id == host })?.reachedLive != true {
+           let host = AgentPeerStore.hostRowID(contact.endpoint, recipes: recipes),
+           recipes.hostsByID[host]?.reachedLive != true {
             return "It can message me; I cannot start a conversation with it yet."
         }
         switch contact.state {
@@ -211,7 +220,7 @@ public struct AgentContactRow: Identifiable, Sendable {
         case .connect:
             if let contact { return "Reconnect the existing \(name) contact using agent.connect with name peer:\(contact.id). Keep its conversations. Do not resend an earlier message." }
             return "Connect to \(name)."
-        // The contact the person picked, by its id: two contacts may share a display name.
+        // The contact the user picked, by its id: two contacts may share a display name.
         case .disconnect:
             if let contact { return "Disconnect the \(name) agent contact (peer:\(contact.id))." }
             return "Disconnect the \(name) agent contact."

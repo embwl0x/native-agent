@@ -3,7 +3,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `Parts.swift` | `storedRows`, `rows`; One part reader; display projections never write back; row-local name damage |
 
-/// Store-adjacent shared readers let projections and execution use one catalog.
 public struct Parts: Sendable {
     public typealias Outcome = (ok: Bool, text: String, fields: [String: JSONValue])
     public let root: URL

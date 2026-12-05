@@ -46,7 +46,6 @@ public struct DreamEntryProvenance: Sendable, Codable, Equatable {
     private static let prefix = "<!-- claim-sources "
     private static let peersPrefix = "<!-- dream-peers "
 
-    /// A day's peer provenance is the union of its sections and unknown if any section is unknown.
     static func peerIds(in content: String) -> [String]? {
         let lines = content.components(separatedBy: "\n").filter { $0.hasPrefix(peersPrefix) }
         // A dream without a peer marker leaves the whole day's peer provenance unknown.
@@ -64,7 +63,7 @@ public struct DreamEntryProvenance: Sendable, Codable, Equatable {
     static func transcriptCause(_ row: [String: JSONValue]) -> CognitiveReflectionCause? {
         guard case .string(let role)? = row["role"] else { return nil }
         guard ["user", "assistant"].contains(role), case .string(let content)? = row["content"] else { return nil }
-        // A row she cites is from a conversation she was in: it names no outside source. Who said it stays on the row itself.
+        // The agent cites rows from conversations it took part in. Each cited row names no outside source and records who spoke.
         return CognitiveReflectionCause(text: "\(role):\n\(content)", sourcePeerIds: [])
     }
 
@@ -101,7 +100,6 @@ public struct DreamEntryProvenance: Sendable, Codable, Equatable {
         reference.lastIndex(of: "@").map { String(reference[..<$0]) } ?? reference
     }
 
-    /// Normalize quote typography and whitespace without changing words.
     static func plain(_ text: String) -> String {
         let straight = text.map { char -> Character in
             switch char {
@@ -136,7 +134,6 @@ public struct DreamEntryProvenance: Sendable, Codable, Equatable {
             let claim = original.provenance
             let quote = "claims[\(index)] \"" + String(DreamPart.redact(claim.quote).prefix(80)) + "\""
             guard !claim.quote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { dropped.append("claims[\(index)] has an empty quote"); continue }
-            // Quote matching tolerates typography and spacing without changing words.
             guard prose.contains(plain(claim.quote)) else { dropped.append(quote + " is not in the dream's prose"); continue }
             let unbound = claim.sourceRefs.filter { canonical[undated($0)] == nil }
             guard unbound.isEmpty else {
@@ -152,13 +149,14 @@ public struct DreamEntryProvenance: Sendable, Codable, Equatable {
     }
 
     /// Absent claim blocks are unknown; damaged current blocks are named gaps.
-    static func readClaims<Claim: Decodable & Sendable>(in content: String, as: Claim.Type) -> [DreamClaimSection<Claim>] {
+    static func readClaims(in content: String) -> [DreamClaimSection<DreamClaim>] {
+        let decoder = JSONDecoder()
         let lines = content.components(separatedBy: "\n")
         let starts = [0] + lines.indices.filter { $0 > 0 && lines[$0].hasPrefix(DreamNight.againHeading) }
         return starts.enumerated().map { sectionIndex, start in
             let end = sectionIndex + 1 < starts.count ? starts[sectionIndex + 1] : lines.count
             let body = lines[start..<end].filter { !$0.hasPrefix(DreamPendingWork.identityPrefix) }.joined(separator: "\n")
-            var claims: [Claim] = []
+            var claims: [DreamClaim] = []
             var unavailable: String?
             var blockStarted = false
             for index in start..<end {
@@ -170,9 +168,7 @@ public struct DreamEntryProvenance: Sendable, Codable, Equatable {
                             throw PersistenceCoreError.ioFailure("malformed claim-sources delimiter")
                         }
                         let data = Data(line.dropFirst(prefix.count).dropLast(4).utf8)
-                        // Validate the whole claim even when the caller requests only lineage.
-                        _ = try JSONDecoder().decode(DreamClaim.self, from: data)
-                        claims.append(try JSONDecoder().decode(Claim.self, from: data))
+                        claims.append(try decoder.decode(DreamClaim.self, from: data))
                     } catch {
                         unavailable = "section \(sectionIndex + 1) (starts at line \(start + 1)), claim line \(index + 1): \(error)"
                         break

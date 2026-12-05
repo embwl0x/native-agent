@@ -34,8 +34,10 @@ import DeskCore
 
     var activeChatSessionId: String { face == nil ? appModel.activeChatSessionId : face?.scene?.selectedSession ?? "" }
     func pageRead(_ page: QuietToolPage, turn: Turn) async -> [JSONValue] {
-        // Use the presentation port's immutable catalog value so the tool host keeps no second page truth.
         await QuietSelfAdminRender.pageRead(for: QuietPage(value: page), appModel: appModel, turn: turn, face: face)
+    }
+    func readDocument(_ subject: DocumentSubject, surface: String) async throws -> String {
+        try await appModel.engine.readDocument(subject: subject, surface: surface)
     }
     func pageBody(page: String, item: String, offset: Int, turn: Turn) async throws -> String? {
         let pages = appModel.engine.pages
@@ -136,13 +138,11 @@ import DeskCore
         }
     }
 
-    /// The upkeep verbs whose lookups are this host's own, in one switch: the backup, grants or grant a verb names (read now) throw their
-    /// owner's refusal, or the verb's effect comes back to run. Nil for another owner's verb.
     private func prepareUpkeep(verb: String, input: [String: JSONValue], turn: Turn) async throws
         -> (@MainActor () async -> (ok: Bool, detail: String, fields: [String: JSONValue]))? {
         let retry = " Read \(AppToolExecutor.doorDoctor) to see what is wrong, then try again."
         switch verb {
-        // The person's own act needs no decided row; only the agent's change under Full Mac (no person act on its turn) leaves one.
+        // The user's own act needs no decided row; only the agent's change under Full Mac (no person act on its turn) leaves one.
         case "backup_restore":
             let backup: BackupRecord
             switch await AppToolExecutor.quietBackupRestoreTarget(input, dataRoot: appModel.engine.trust.dataRoot) {
@@ -178,7 +178,6 @@ import DeskCore
         default: return nil
         }
     }
-    /// Share each page button's own call so tool and UI mutations have one owner.
     func runUpkeep(verb: String, input: [String: JSONValue], turn: Turn) async -> (ok: Bool, detail: String, fields: [String: JSONValue]) {
         let retry = " Read \(AppToolExecutor.doorDoctor) to see what is wrong, then try again."
         do {
@@ -247,14 +246,12 @@ import DeskCore
             return (true, "Deleted all recorded activity (\(removed) spans). Recording settings are kept, "
                 + "so if capture is on it keeps going.", ["removed_rows": .int(Int64(removed))])
         default:
-            // Trust's and Settings' Mac buttons first, then the agent's pages' rows; each owner answers its own.
             if let trust = await runTrustSettingsUpkeep(verb: verb, input: input) { return trust }
             return await appModel.engine.pageVerb(verb, input: input, surface: turn.envelope?.surface)
         }
     }
 }
 
-// MARK: - inbox
 
 extension AppQuietToolHost: QuietInboxHost {
     var inboxDataRoot: URL { appModel.engine.inbox.dataRoot }
@@ -265,7 +262,7 @@ extension AppQuietToolHost: QuietInboxHost {
     }
     func readInbox() async throws -> [InboxItemRecord] { try await appModel.engine.inbox.list() }
     func inboxPresentation(_ item: InboxItemRecord) -> (hidden: Bool, linkedApproval: Bool, actions: [InboxActionRecord]) {
-        (item.isHiddenFromDefaultInbox, item.hasLinkedApproval, item.actions)
+        (item.isHiddenFromDefaultInbox, item.hasLinkedApproval, item.isHiddenFromDefaultInbox ? [] : item.actions)
     }
     func performInboxAction(_ id: String, action: String, quiet: Bool, dataRootOverride: URL?, turn: Turn) async throws {
         if let face {
@@ -286,7 +283,7 @@ extension AppQuietToolHost: QuietInboxHost {
         _ = try await ApprovalExecution.app()
             .resolveApproval(id: id, decision: "cancel", provenance: .local(decidedBy: decidedBy), turn: turn)
     }
-    /// The shared transaction retains the invoking turn and its checked tap or person-message provenance.
+    /// The shared transaction retains the invoking turn and its checked tap or `ApprovalResolutionProvenance.userMessage` provenance.
     func resolveApproval(id: String, decision: String, provenance: ApprovalResolutionProvenance) async throws -> ApprovalRecord {
         guard let turn = inboxTurn else {
             throw ToolFailureError("The approval has no invoking turn. Nothing was answered.", effects: .none,
@@ -332,9 +329,9 @@ extension AppQuietToolHost: QuietInboxHost {
             }
         }
         switch InboxCardActions.resolvePrimaryAction(for: item) {
-        case .openApprovals: return "Marked the note read; its approvals wait on the Approvals page. The person's screen was not moved."
-        case .chatDraft: return "Marked the note read. Its action only drafts a chat message for the person, so nothing was put in their composer."
-        case .chatSpoken: return "Posted the note into chat as your message and marked it read. The person's screen was not moved."
+        case .openApprovals: return "Marked the note read; its approvals wait on the Approvals page. The user's screen was not moved."
+        case .chatDraft: return "Marked the note read. Its action only drafts a chat message for the user, so nothing was put in their composer."
+        case .chatSpoken: return "Posted the note into chat as your message and marked it read. The user's screen was not moved."
         case .diskCleanup: return "Moved the disk offenders to the Trash; the note now shows the result."
         case .unresolved(let reason): return reason
         }
@@ -350,7 +347,6 @@ extension AppQuietToolHost {
         return await effect()
     }
 
-    /// The provider verb's one switch, on the Providers page's own owners: its lookups, then its effect.
     private func prepareProvider(verb: String, input: [String: JSONValue], turn: Turn) async throws -> @MainActor () async -> JSONValue {
         let appModel = self.appModel
         return try await ProvidersFacade.prepareQuietProvider(

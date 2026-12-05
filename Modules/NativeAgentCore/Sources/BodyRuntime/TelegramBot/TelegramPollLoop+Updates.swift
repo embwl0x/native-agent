@@ -6,28 +6,20 @@ import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
 import MindCore
-
 // Blueprint: | `TelegramPollLoop+Updates.swift` | `TelegramPollLoop`: one claimed update's stages from durable claim to settlement: `processUpdate` (claim, offset, processing, completion), `routeUpdate` (card buttons, then the message), `readIncomingMessage` (sender, mention and attachment admission), `routeCommand`, `startChatTurn` (pinned session, Stop, tracked turn) |
 
 extension TelegramPollLoop {
-    /// A tick stage's signal: `proceed` hands its value to the tick; `end` ends the tick with that outcome.
     enum TickStep<Value> {
         case proceed(Value)
         case end(LoopTickOutcome)
     }
 
-    /// Where routing one update in processing came to rest.
     enum UpdateRouting {
-        /// Routing is done; `completeClaim` false leaves the claim to the owner that took it (a detached command, an approval, a turn).
         case rested(completeClaim: Bool)
-        /// On to the next update with nothing more for this one.
         case nextUpdate
-        /// The tick ends with this outcome.
         case end(LoopTickOutcome)
     }
 
-    /// One update: claim it durably, pass what is settled or owned, advance the offset, enter processing, route, then settle the claim.
-    /// nil goes on to the next update; an outcome ends the tick.
     func processUpdate(_ candidateUpdate: TelegramUpdate, updateInbox: TelegramUpdateInbox, cursor: TelegramOffsetCursor,
                        persistedOffset: inout Int) async -> LoopTickOutcome? {
         let claim: TelegramUpdateClaim
@@ -45,7 +37,6 @@ extension TelegramPollLoop {
         case .awaitingSpeechPermission:
             return nil
         case .processing:
-            // Recovery leaves claims owned by live in-process turns in .processing.
             if await turnCoordinator.isUpdateProcessing(claim.updateId) {
                 return nil
             }
@@ -123,7 +114,6 @@ extension TelegramPollLoop {
         }
     }
 
-    /// Route one update in processing: card buttons first, then the message: its words, a command, a handoff, or a chat turn.
     private func routeUpdate(_ update: TelegramUpdate, claim: TelegramUpdateClaim,
                              updateInbox: TelegramUpdateInbox) async -> UpdateRouting {
         if let callback = update.callbackQuery,
@@ -138,7 +128,6 @@ extension TelegramPollLoop {
            await handleApprovalCallback(update: update, callback: callback) {
             return .rested(completeClaim: false)
         }
-        // A button no handler reads any more (one sent before its card changed shape) is answered in words, never left spinning.
         if let id = update.callbackQuery?.objectValue?["id"]?.stringValue {
             await answerRecordedCallback(id, text: "This button no longer does anything; answer the card in the Inbox on the Mac or the phone.",
                 context: "unread_callback_answer", update: update)
@@ -181,10 +170,8 @@ extension TelegramPollLoop {
 
     private struct BotIdentityUnavailable: Error {}
 
-    /// Admit readable words and attachments from an allowlisted sender, after verifying any required group mention.
     private func readIncomingMessage(update: TelegramUpdate, msg: TelegramMessage) async throws(BotIdentityUnavailable)
         -> IncomingMessage? {
-        // Media-only prompts live in caption; prefer explicit text when the message carries both.
         let captionText = Self.caption(from: msg)
         let textFromMessage = (msg.text?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
             $0.isEmpty ? nil : $0
@@ -276,7 +263,6 @@ extension TelegramPollLoop {
         return (textFromMessage, voiceAttachment, mediaAttachment, unsupportedAttachmentKind, text)
     }
 
-    /// A slash command for this bot runs detached and owns its reply and claim; nil when the text is no command.
     private func routeCommand(update: TelegramUpdate, msg: TelegramMessage, text: String,
                               updateInbox: TelegramUpdateInbox) async -> UpdateRouting? {
         if text.hasPrefix("/"), msg.chatId < 0 || TelegramCommandRegistry.parse(text: text) != nil {
@@ -295,7 +281,6 @@ extension TelegramPollLoop {
                     return .rested(completeClaim: true)
                 }
             }
-            // The tracked command task owns its reply and claim settlement, leaving polling free.
             await runCommandDetached(update: update, message: msg, text: text)
             return .rested(completeClaim: false)
         }
@@ -323,7 +308,6 @@ extension TelegramPollLoop {
         return .rested(completeClaim: false)
     }
 
-    /// Pin the session, register Stop and start the tracked turn; from here the turn's own work owns the claim.
     private func startChatTurn(update: TelegramUpdate, claim: TelegramUpdateClaim, msg: TelegramMessage, textFromMessage: String?,
                                voiceAttachment: TelegramMediaAttachment?, mediaAttachment: TelegramMediaAttachment?,
                                unsupportedAttachmentKind: String?, text: String, handoffText: String,
@@ -359,7 +343,7 @@ extension TelegramPollLoop {
         let traceTurnId = TurnTraceContext.mintTurnId()
         let runStop = TelegramRunStop(ChatCancelFlag.accept(dataRoot: dataRoot, sessionId: turnSessionId,
                                                             runId: queuedTurnId.uuidString, turnId: traceTurnId))
-        // Capture the person's conversation before queueing a takeover.
+        // Capture the user's conversation before queueing a takeover.
         let takeover = await MacWorkContinuation.admit(handoffText)
         var takenOver = telegramTurn(message: msg, session: turnSessionId, run: queuedTurnId.uuidString,
             id: traceTurnId).with(\.macContinuation, takeover)
@@ -370,7 +354,7 @@ extension TelegramPollLoop {
             var arrived: [String: JSONValue] = ["text": .string(text), "chat_id": .int(Int64(msg.chatId)),
                 "user_id": msg.fromUserId.map { .int(Int64($0)) } ?? .null,
                 "session_id": .string(turnSessionId), "turn_id": .string(turnId)]
-            // A sender the owner did not allowlist by user speaks as a stranger.
+            // A sender without an explicitly allowlisted user ID speaks as a stranger.
             if msg.fromUserId.map({ !allowedUserIds.contains(Int64($0)) }) ?? true {
                 arrived["agent"] = .string("telegram:" + (msg.fromUserId.map(String.init) ?? "unknown"))
             }
@@ -398,7 +382,7 @@ extension TelegramPollLoop {
                         && (voiceAttachment != nil || mediaAttachment != nil)
                     let stopReadFailure = runStop.readFailure
                     await settle {
-                        // The notice is the one message the person gets; the card goes with it once it is sent.
+                        // The notice is the one message the user gets; the card goes with it once it is sent.
                         var noticeSent = false
                         if !canceled {
                             let notice = voiceAttachment != nil ? Self.voiceTranscriptionNotice(for: error) : Self.attachmentDroppedNotice(for: error)

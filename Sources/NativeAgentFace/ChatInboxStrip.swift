@@ -4,7 +4,6 @@ import NativeAgentShared
 // Blueprint: | `ChatInboxStrip.swift` | `InboxStripContainer`: Inbox projection; reads do not resolve |
 
 struct InboxStripContainer<Header: View>: View {
-    /// Let the host place unread notes; every ask's card draws in the person's conversation as its matter's row, never here.
     @ViewBuilder let header: (InboxNotesCapsule) -> Header
     @Environment(AppModel.self) private var appModel
     @Environment(\.scenePhase) private var scenePhase

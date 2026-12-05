@@ -6,9 +6,8 @@ import DeskCore
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `NativeAgentChatApprovalFiler.swift` | `NativeAgentChatApprovalFiler` actor; `fileApprovalRequest`, `peerRequesterName` |
+// Blueprint: | `NativeAgentChatApprovalFiler.swift` | File chat approval requests and retain exact peer attribution. |
 
-/// Return without waiting for the person; the inbox owns authority and ApprovalExecution alone executes decisions.
 public actor NativeAgentChatApprovalFiler: NonBlockingApprovalFiler {
     private let dataRoot: URL
 
@@ -27,7 +26,6 @@ public actor NativeAgentChatApprovalFiler: NonBlockingApprovalFiler {
                               reason: reason, turn: turn).id
     }
 
-    // The durable request owns redaction and authenticated identity on every surface.
     nonisolated static func requestPayload(toolName: String, surface: String, payload: JSONValue,
                                            turn: Turn, telegram: JSONValue? = nil) -> JSONValue {
         let payload = MacInjectionArgRedaction.redactedPayload(tool: toolName, payload: payload, turn: turn)
@@ -67,7 +65,6 @@ public actor NativeAgentChatApprovalFiler: NonBlockingApprovalFiler {
               case .string(let toolName)? = request["toolName"],
               case .string(let surface)? = request["surface"],
               case .object? = request["origin"] else { preconditionFailure("Invalid chat approval request") }
-        // The card says the call in words, never its envelope.
         let words = ApprovalWords.call(tool: toolName, input: request["input"])
         let inbox = SwiftNativeApprovalInbox(root: dataRoot)
         // Matching and touching are one locked operation, retaining the first request's attribution.
@@ -116,7 +113,6 @@ public actor NativeAgentChatApprovalFiler: NonBlockingApprovalFiler {
         return who.isEmpty ? nil : who
     }
 
-    /// Tool, surface, arguments and reply route define identity so matching calls in different chats retain separate approvals.
     private static func attributionFree(_ origin: JSONValue?) -> JSONValue? {
         guard case .object(var fields)? = origin else { return origin }
         fields["answerExperienceID"] = nil
@@ -159,9 +155,4 @@ public actor NativeAgentChatApprovalFiler: NonBlockingApprovalFiler {
     private static func nonEmptyStringValue(_ raw: String?) -> JSONValue {
         raw.trimmedNonEmpty.map(JSONValue.string) ?? .null
     }
-}
-
-extension ICloudChatFileAccessPolicy.Ceiling {
-    /// The filed approval carries the complete ceiling; the shared transport type stays free of Core's JSON model.
-    var jsonValue: JSONValue { .object(["modes": .array(modes.map(JSONValue.string))]) }
 }

@@ -1,6 +1,8 @@
+import Foundation
 import SwiftUI
 import UIKit
 import NativeAgentShared
+// Blueprint: | `ChatStore+SnapshotMerge.swift` | Reconciliation of local chat with Mac-published rows |
 
 extension ChatStore {
     func pendingUserMessage(for pendingId: String) -> ChatMessage? {

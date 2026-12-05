@@ -27,10 +27,9 @@ public struct GrokInboundReply: Sendable {
         let answered = try store.claimReply(reply, peer: principal.id)
         let peer = AgentBridgePrincipal(id: principal.id, peerID: principal.id, elevated: contact.elevationAllowed, displayName: contact.name)
         try reconcile(answered, dataRoot: dataRoot)
-        // A correlated reply proves the original outbound message reached this run.
         AgentPeerStore(dataRoot: dataRoot).recordProof(peerID: answered.peerID, inbound: true)
         AgentPeerStore(dataRoot: dataRoot).recordRoundTrip(peerID: answered.peerID, workspace: "Grok Bot conversation")
-        // Person-requested replies settle in their thread without an agent turn.
+        // User-requested replies settle in their thread without an agent turn.
         if answered.handOver == "pending" { handOver(answered, text: reply.text, peer: peer, dataRoot: dataRoot, continuation: continuation) }
     }
 
@@ -38,7 +37,6 @@ public struct GrokInboundReply: Sendable {
     /// An exchange that already holds its answer is settled: nothing is written.
     private func reconcile(_ answered: GrokPendingRequest, dataRoot: URL) throws {
         guard let text = answered.reply else { throw GrokLinkCredential.Failure.invalid }
-        // The journal binds the protocol message to its internal operation UUID.
         let conversations = AgentConversationStore(dataRoot: dataRoot)
         let rows = try conversations.records().filter { $0.agent == "peer:" + answered.peerID }
         func owed(_ exchange: AgentConversationExchange) -> Bool { exchange.reply == nil && GrokBotRoute.messageID(for: exchange) == answered.messageID }
@@ -48,11 +46,10 @@ public struct GrokInboundReply: Sendable {
                 if owes($0) { AgentConversationSession.absorb(GrokBotRoute.projection(answered), into: &$0) }
             }
         } else if let row = rows.first(where: { $0.exchanges?.contains(where: owed) == true }), let exchange = row.exchanges?.first(where: owed) {
-            _ = try conversations.settleExchange(id: row.id, exchange: exchange.id, reply: text)
+            _ = try conversations.settleExchange(id: row.id, exchange: exchange.id, reply: text, receipt: GrokBotRoute.projection(answered))
         }
     }
 
-    /// After session admission, only a pending, unconsumed answer becomes a turn. The saved `handOver` durably records its outcome.
     private func handOver(_ pending: GrokPendingRequest, text: String, peer: AgentBridgePrincipal, dataRoot: URL,
                           continuation: AgentConversationContinuation) {
         running.start(pending.messageID) {
@@ -63,11 +60,10 @@ public struct GrokInboundReply: Sendable {
                     throw AgentConversationContinuation.NotStarted()
                 }
                 try Task.checkCancellation()
-                // Use the asking door retained with the request.
                 guard let route = pending.route else {
                     throw AgentConversationStore.Failure(message: """
                         this request was sent before its asking door was kept with it, so the answer has no way back. It is saved here; tell the \
-                        person in the conversation it was asked from.
+                        user in the conversation it was asked from.
                         """)
                 }
                 let digest = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -238,7 +234,6 @@ public struct GrokInboundReply: Sendable {
         }
     }
 
-    /// Run the answer in its asking conversation and return through that conversation’s door.
     private func request(_ pending: GrokPendingRequest, text: String, peer: AgentBridgePrincipal, route: AgentBridgeCompletionRoute,
                          runID: String, binding: CodexCompletionTranscriptBinding, dataRoot: URL) throws -> TurnRequest {
         let contacts = try AgentPeerStore(dataRoot: dataRoot).list()

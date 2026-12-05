@@ -3,11 +3,9 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `MacIntegrationPermissions.swift` | Integration identity, consent values and mutation provenance; persisted integration IDs are stable |
 
-// MARK: - Mac Integration permissions
 // Explicit OFF fences Full Mac; supported reads default on, writes off except notifications and scheduler. The permission store owns authority; PersistenceCore
 // serializes atomic writes with a cross-process flock.
 
-// MARK: - Public types
 
 public struct MacIntegrationPermission: Sendable, Codable, Equatable {
     public var read: Bool
@@ -48,7 +46,6 @@ public struct MacIntegrationPermissionMutationProvenance: Sendable, Equatable {
         Self(kind: "signed_ios", decidedBy: decidedBy, clientID: clientID)
     }
 
-    /// An agent decision names its exact card, independently of operator decisions.
     public static func agent(interactionID: String) -> Self {
         Self(kind: "agent", decidedBy: "agent_interaction_act", clientID: interactionID)
     }
@@ -98,7 +95,6 @@ public enum MacIntegrationPermissionStoreError: Error, Sendable, Equatable, Loca
     }
 }
 
-// MARK: - Stable identifiers
 
 /// UI, dispatch and stored authority share these ids; renaming one requires rewriting its stored key.
 public enum MacIntegrationID {
@@ -114,7 +110,6 @@ public enum MacIntegrationID {
     public static let spotlight     = "spotlight"
     public static let scheduler     = "scheduler"
 
-    /// Integration ownership applies equally to tools and physical input.
     public static func appBundleIDs(for id: String) -> [String] {
         switch id {
         case mail: ["com.apple.mail"]
@@ -137,7 +132,6 @@ public enum MacIntegrationID {
         notifyMac, notifyMobile, spotlight, scheduler,
     ]
 
-    // MARK: - UI strings
 
     public static func displayName(for id: String) -> String {
         switch id {
@@ -156,9 +150,7 @@ public enum MacIntegrationID {
         }
     }
 
-    // MARK: - Axis support
 
-    /// Send-only integrations have no read axis to grant.
     public static func supportsRead(_ id: String) -> Bool {
         switch id {
         case notifyMac, notifyMobile, scheduler:
@@ -168,7 +160,6 @@ public enum MacIntegrationID {
         }
     }
 
-    /// Search-only Spotlight has no write axis to grant.
     public static func supportsWrite(_ id: String) -> Bool {
         switch id {
         case spotlight:
@@ -178,9 +169,7 @@ public enum MacIntegrationID {
         }
     }
 
-    // MARK: - Defaults
 
-    /// Shipped defaults are the user’s choice: supported reads on, sensitive writes off, notification and scheduler writes on. Unsupported axes remain false.
     public static func defaultPermission(for id: String) -> MacIntegrationPermission {
         let read = supportsRead(id)
         let write: Bool
@@ -190,7 +179,6 @@ public enum MacIntegrationID {
         default:
             write = false
         }
-        // Clamp unsupported writes independently of the switch default.
         let writeClamped = supportsWrite(id) ? write : false
         return MacIntegrationPermission(read: read, write: writeClamped)
     }

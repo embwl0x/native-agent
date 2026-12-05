@@ -44,7 +44,7 @@ struct ChatRenameStateMachine: Equatable {
     }
 }
 
-/// Submit, focus loss and cancellation share one settlement for the person's edit.
+/// Submit, focus loss and cancellation share one settlement for the user's edit.
 struct SessionRenameRow: View {
     let sessionID: String
     let title: String

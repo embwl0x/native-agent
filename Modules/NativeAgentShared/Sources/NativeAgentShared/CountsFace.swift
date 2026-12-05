@@ -1,7 +1,6 @@
 import Foundation
 // Blueprint: | `CountsFace.swift` | `CountsFace`, `CountReading`, `InboxCountsFace`: finished attention, availability and status values for the Mac face |
 
-/// A retained count carries its source's availability; an unread source has no count.
 public struct CountReading: FaceValue {
     public var value: Int?
     public var issue: String?
@@ -27,7 +26,6 @@ public struct InboxCountsFace: FaceValue {
     }
 }
 
-/// Feed data is presentation, never approval, delivery or freshness authority.
 public struct CountsFace: FaceValue {
     public var inbox = InboxCountsFace()
     public var approvals = ApprovalsFace()

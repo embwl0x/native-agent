@@ -8,7 +8,7 @@ import PersistenceCore
 // Blueprint: | `PersonalityFace.swift` | Personality's packet for `native-personality` and its page levers (minds, reset) |
 
 extension NativeAgentEngine {
-    /// What the Personality page is drawn from: the facts `native-personality` reads, the keys its rows may carry, and the person's page
+    /// What the Personality page is drawn from: the facts `native-personality` reads, the keys its rows may carry, and the user's page
     /// levers — the Memory-and-mind model and Reset identity when there is an identity to reset — which no face can hide. Every read that
     /// fails is a named unavailable fact; only cancellation throws.
     @concurrent func personalityPacket() async throws -> PartFaces.Packet {
@@ -57,7 +57,6 @@ extension NativeAgentEngine {
         return PartFaces.Packet(facts: .object(facts), epoch: epoch, levers: levers)
     }
 
-    /// The self-reading as cognition holds it: not running, failed with its issue, none yet, or its trait and story lines and when it was written.
     private func personalityBecoming() async -> JSONValue {
         guard let runtime = cognitionView.runtime else { return .object(["state": .string("not_running")]) }
         let reading = await runtime.innerStateReading(windowHours: 6, detail: .compact)
@@ -67,7 +66,6 @@ extension NativeAgentEngine {
             "traits": .array(knowledge.traits.map { JSONValue.string($0.line) }), "story": .array(knowledge.story.map { JSONValue.string($0.line) })])
     }
 
-    /// A lever the stem could not read names what failed in the stem's words.
     func personalityIssue(_ id: String, title: String, error: Error) -> PartFace.Section {
         .init(id: id, title: title, style: .note, rows: [
             .init(id: id + "-unavailable", title: title + " could not be read.", detail: error.localizedDescription, tone: .failed)

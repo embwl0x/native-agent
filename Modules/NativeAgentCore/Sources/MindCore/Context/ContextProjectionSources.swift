@@ -4,7 +4,6 @@ import NativeAgentCore
 
 // Blueprint: | `ContextProjectionSources.swift` | `ContextCompiledProjectionProvider`: derived sources, exclusions and checked publication |
 
-/// Drop unverifiable atoms with degraded-source receipts.
 public struct ContextTurnExclusion: Sendable {
     public var atomIDs: Set<ContextAtomID>
     public var unverified: [ContextDegradedSourceNotice]
@@ -71,12 +70,9 @@ public struct ContextCompiledProjectionResult: Sendable, Equatable {
     }
 }
 
-/// Providers discover and validate derived inputs without mutating canonical sources or publishing Context generations.
 public protocol ContextCompiledProjectionProvider: Sendable {
-    /// Process-local identity coalesces derived work only; canonical authority stays with source stores.
     var projectionIdentifier: String { get }
 
-    /// Each provider explicitly declares which canonical invalidations require rebuilding.
     var invalidationNamespaces: Set<String> { get }
 
     /// Exact canonical file whose changes this projection consumes. A staged candidate under another root is not a mutation of the live source. Nil explicitly
@@ -97,7 +93,6 @@ public protocol ContextCompiledProjectionProvider: Sendable {
         previousSources: ContextCompiledSources, touchedMemoryIDs: Set<String>?
     ) async throws -> ContextCompiledProjectionResult
 
-    /// Accept the generation synchronously only after arena publication.
     func didPublish(generation: ContextStoredGeneration, replacedSourceIDs: Set<ContextSourceID>?, previous: ContextStoredGeneration?)
 }
 

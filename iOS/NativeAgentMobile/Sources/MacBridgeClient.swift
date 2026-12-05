@@ -83,7 +83,6 @@ final class MacBridgeClient {
         return .init(.holds, "Paired with your Mac")
     }
 
-    /// Derive connection facts only from this phone's pairing, transport and Mac evidence.
     var connection: NAPhoneConnection {
         var transport = NAPhoneConnection.Fact(.holds, "iCloud is carrying our messages")
         var exchange = NAPhoneConnection.Fact(.waiting, "Not heard from your Mac yet")
@@ -155,7 +154,6 @@ final class MacBridgeClient {
         refreshConnection()
     }
 
-    // MARK: - Chat
 
     func sendMessage(
         _ text: String,
@@ -219,7 +217,6 @@ final class MacBridgeClient {
         return metadata
     }
 
-    /// Stop names exact runs so a subsequent send cannot be cancelled in place of the work the user stopped.
     func steerChat(sessionID: String, runID: String, text: String) async throws -> Bool {
         try await iCloudSyncEngine.shared.steerChat(sessionId: sessionID, runId: runID, text: text)
     }
@@ -293,7 +290,6 @@ final class MacBridgeClient {
         }
     }
 
-    // MARK: - Chat history refresh (iCloud snapshot read)
 
     /// Preserve the distinction between an unpublished session and an explicitly empty transcript.
     func readChatTranscript(sessionID: String?) async -> MacTranscriptRead {

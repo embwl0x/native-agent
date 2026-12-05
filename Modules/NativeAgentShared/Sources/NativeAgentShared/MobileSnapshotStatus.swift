@@ -11,7 +11,6 @@ public enum NAMobileSnapshotGroup: String, CaseIterable, Codable, Sendable {
     case activity
     case advanced
     case work
-    /// Every page's face (`faces.json`: page id → PartFaceSnapshot), named as its own publication group.
     case faces
 
     public var statusKey: String {
@@ -35,7 +34,6 @@ public enum NAMobileSnapshotGroup: String, CaseIterable, Codable, Sendable {
                 "providers.json",
                 "model_preferences.json",
                 "approvals.json",
-                // How the surfaces are laid out (ui/layout.json); the phone's More reads its blocks under the layout's phone profile.
                 "ui_layout.json",
                 // Which groups the Mac could NOT rebuild this pass. Rides in .core because it describes every other group, including the heavyweight ones
                 // the phone may not refresh for hours.

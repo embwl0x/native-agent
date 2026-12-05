@@ -6,7 +6,6 @@ import NativeAgentShared
 import AppKit
 import SwiftUI
 
-// MARK: - The colour setting
 
 extension HazeColor {
     var base: Color { swatch }
@@ -35,7 +34,6 @@ extension HazeColor {
     }
 }
 
-// MARK: - Controls wear the haze
 
 extension View {
     func hazeTinted() -> some View { modifier(HazeControlTint()) }
@@ -109,7 +107,6 @@ private struct SegmentBezelTint: NSViewRepresentable {
     }
 }
 
-// MARK: - The window's haze
 
 /// Respect Reduce Transparency by drawing nothing and Reduce Motion by holding still.
 struct WindowHaze: View {

@@ -1,9 +1,7 @@
 import Foundation
 import PersistenceCore
-
 // Blueprint: | `ChatToolCatalog.swift` | `ChatToolCatalogSnapshot`: typed schema and execution policy |
 
-// MARK: - The catalog as the Tools page reads it
 
 /// Core declarations and the app's current Security decision share one row so schema presence cannot imply authority.
 public struct ChatCatalogTool: Identifiable, Codable, Hashable, Sendable {
@@ -45,8 +43,14 @@ public struct ChatCatalogTool: Identifiable, Codable, Hashable, Sendable {
 }
 /// Full manifest membership stays distinct from Trust's current execution authority.
 public struct ChatToolCatalogSnapshot: Codable, Hashable, Sendable {
+    package func displayBucket(for tool: ChatCatalogTool) -> ChatToolCatalogBucket {
+        guard let raw = tool.catalogBucket, let bucket = ChatToolCatalogBucket(rawValue: raw) else {
+            return .unclassified
+        }
+        return bucket == .core && alwaysOnTools.contains(tool.name) ? .alwaysOn : bucket
+    }
+
     public var tools: [ChatCatalogTool]
-    /// Always-on schemas must also exist in this catalog.
     public var alwaysOnTools: Set<String>
     public var builderPolicyLocked: [String]
     public var macAppPolicyLocked: [String]

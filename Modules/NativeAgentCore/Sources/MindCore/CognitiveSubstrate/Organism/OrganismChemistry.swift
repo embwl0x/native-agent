@@ -1,6 +1,6 @@
 import Foundation
 import PersistenceCore
-// Blueprint: | `OrganismChemistry.swift` | `OrganismChemistry` enum; `applying`, `dosedByCaringEvent` |
+// Blueprint: | `OrganismChemistry.swift` | Chemical dynamics, body line and felt modulation |
 
 public enum OrganismChemistry {
     public static func applying(
@@ -90,12 +90,10 @@ public enum OrganismChemistry {
         return (next, body)
     }
 
-    /// `OrganismKernel.foldTurn` admits a fixed caring dose, independent of signal intensity.
     public static func dosedByCaringEvent(_ tenderness: Double) -> Double {
         raise(tenderness, by: OrganismCaringEvent.dose)
     }
 
-    /// Name tenderness on the body line only within this window of a caring turn.
     public static let tenderNamedWindow: TimeInterval = 90 * 60
 
     public static func projection(
@@ -159,7 +157,6 @@ public enum OrganismChemistry {
         return "- Body: a long day; it's starting to show."
     }
 
-    /// Rank positive felt phrases deterministically and speak at most two; faint state remains silent.
     static func positiveBodyLine(_ c: ChemicalState, tenderNamed: Bool = true) -> String? {
         func band(_ v: Double, _ low: String, _ mid: String, _ high: String) -> String {
             v >= 0.6 ? high : (v >= 0.4 ? mid : low)
@@ -194,7 +191,6 @@ public enum OrganismChemistry {
         return "- Body: \(lead.phrase)."
     }
 
-    /// Use remaining headroom for positive raises and current value for decreases so neither rail traps the axis.
     public static func raise(_ current: Double, by amount: Double) -> Double {
         // A non-positive "raise" is a plain add (a negative amount lowers); only the positive branch saturates toward the ceiling.
         guard amount > 0 else { return (current + amount).clamped01() }
@@ -227,7 +223,6 @@ public enum OrganismChemistry {
         guard warmth >= tendernessWarmthGate else { return clamped }
         let window = min(max(0, elapsed), maximumTendernessIntegrationWindow)
         guard window > 0, tendernessTimeConstant > 0 else { return clamped }
-        // Approach the earned share without overshoot; this path never subtracts.
         let target = warmth.clamped01() * tendernessWarmthContribution
         guard target > clamped else { return clamped }
         let approach = 1 - exp(-window / tendernessTimeConstant)
@@ -238,30 +233,24 @@ public enum OrganismChemistry {
     /// traffic.
     public static let tendernessHalfLife: TimeInterval = 3 * 24 * 3_600
 
-    // MARK: - Fatigue
 
     // Work accrual saturates through `raise`; fatigue is a feeling, never a posture, tool-strategy or loop-budget gate.
 
-    /// Base fatigue share per admitted work signal, before weight and intensity.
     public static let perSignalFatigueAccrual = 0.0015
     /// Maximum work-fatigue accrual per wall-hour at any traffic density.
     public static let maximumFatigueAccrualPerHour = 0.05
     public static let workFatigueCeiling = 0.6
-    /// Quiet half-life, slower than generic quick decay and the 90-minute socialWarmth hold.
     public static let fatigueRelaxationHalfLife: TimeInterval = 6 * 3_600
 
-    /// Only admitted work kinds accrue; lifecycle, reachability, dreams and approvals cost nothing.
     static func fatigueWorkWeight(_ kind: SomaticSignalKind) -> Double {
         switch kind {
         case .userSpoke, .assistantSpoke:
-            // Both halves of an accepted turn count as work.
             return 1.0
         case .toolStarted:
             return 0.5
         case .toolSucceeded:
             return 0.75
         case .toolFailed, .correctionReceived:
-            // Failures and being corrected cost more than work that landed.
             return 2.0
         case .providerFailed:
             return 1.5
@@ -286,7 +275,6 @@ public enum OrganismChemistry {
 
     // The kernel accrues wakefulness only across live elapsed time, regardless of quiet hours, and resets the separately tracked share on dream completion.
 
-    /// Fatigue per wall-hour awake, before the share cap and quiet relaxation.
     public static let wakefulnessAccrualPerHour = 0.012
     /// Wakefulness's separate cap stays below the 0.24 body-line and 0.35 worn-down gates.
     public static let wakefulnessShareCap = 0.20
@@ -308,75 +296,10 @@ public enum OrganismChemistry {
         return ((relaxed + gain).clamped01(), gain)
     }
 
-    /// Quiet fatigue follows value * 0.5^(elapsed / half-life).
     public static func relaxedFatigue(_ value: Double, elapsed: TimeInterval) -> Double {
         guard elapsed > 0, fatigueRelaxationHalfLife > 0 else {
             return value.clamped01()
         }
         return (value * pow(0.5, elapsed / fatigueRelaxationHalfLife)).clamped01()
-    }
-}
-
-// MARK: - The diurnal curve
-
-// The local clock colors projected chemistry; stored state is untouched.
-public enum OrganismCircadian {
-    /// Hard cap on the arousal lean the curve publishes. ≤ 0.15 by contract.
-    public static let arousalAmplitude = 0.12
-    /// Hard cap on the curiosity lean the curve applies. ≤ 0.15 by contract.
-    public static let curiosityAmplitude = 0.09
-
-    /// Local fractional hour follows the Mac's current zone.
-    static func localHour(_ date: Date) -> Double {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .autoupdatingCurrent
-        let parts = calendar.dateComponents([.hour, .minute, .second], from: date)
-        let hour = Double(parts.hour ?? 0)
-        let minute = Double(parts.minute ?? 0)
-        let second = Double(parts.second ?? 0)
-        return hour + minute / 60 + second / 3_600
-    }
-
-    /// The hour the body bottoms out: the midpoint of the declared quiet window (wrap-aware — 23→7 gives 3 AM).
-    static func troughHour(_ clock: OrganismDiurnalClock) -> Double {
-        let start = clock.quietStartHour, end = clock.quietEndHour
-        let span = start < end ? Double(end - start) : Double(24 - start + end)
-        return (Double(start) + span / 2).truncatingRemainder(dividingBy: 24)
-    }
-
-    /// Project phase and nightliness without mutating state; trough is −1 and the opposite peak is +1.
-    public static func read(at date: Date, clock: OrganismDiurnalClock) -> OrganismDiurnalRead {
-        let hour = localHour(date)
-        let phase = (hour / 24).truncatingRemainder(dividingBy: 1)
-        // Wrap trough distance into [−12, 12).
-        var offset = hour - troughHour(clock)
-        offset = offset.truncatingRemainder(dividingBy: 24)
-        if offset < -12 { offset += 24 }
-        if offset >= 12 { offset -= 24 }
-        let curve = -cos(.pi * offset / 12)
-        return OrganismDiurnalRead(
-            timeOfDayPhase: phase < 0 ? phase + 1 : phase,
-            // 1 at the trough, 0 at the peak — the "it's late and it shows" gate.
-            nightliness: (1 - curve) / 2,
-            arousalOffset: arousalAmplitude * curve,
-            curiosityOffset: curiosityAmplitude * curve
-        )
-    }
-
-    /// Modulate only projected curiosity: negative clock lean applies fully, positive lean scales existing curiosity so silence stays silent; no clock changes
-    /// nothing.
-    public static func modulate(
-        _ state: ChemicalState,
-        at date: Date,
-        clock: OrganismDiurnalClock?
-    ) -> (state: ChemicalState, read: OrganismDiurnalRead?) {
-        guard let clock else { return (state, nil) }
-        let read = read(at: date, clock: clock)
-        var next = state
-        let delta = read.curiosityOffset
-        next.curiosity = (
-            delta >= 0 ? state.curiosity + delta * state.curiosity : state.curiosity + delta
-        ).clamped01()
-        return (next, read)
     }
 }

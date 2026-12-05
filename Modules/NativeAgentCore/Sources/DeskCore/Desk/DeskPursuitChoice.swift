@@ -7,18 +7,17 @@ import NativeAgentShared
 public struct PursuitChoiceScore: Sendable, Equatable {
     public let handle: String
     public let alias: String
-    public let evidenceStrength: Double   // dossier breadth × source diversity
-    public let momentum: Double           // completed work over the pursuit's life
-    public let closureProximity: Double   // how near its doneLooksLike budget
-    public let noProgressPenalty: Double  // reserved-but-never-completed drag
-    public let recentAttentionPenalty: Double // worked very recently → yield, spread
+    public let evidenceStrength: Double
+    public let momentum: Double
+    public let closureProximity: Double
+    public let noProgressPenalty: Double
+    public let recentAttentionPenalty: Double
     public var total: Double {
         evidenceStrength + momentum + closureProximity - noProgressPenalty - recentAttentionPenalty
     }
 }
 
 public enum DeskPursuitChoice {
-    /// Nil for an item that is not a pursuit.
     public static func score(for item: DeskItem, now: Date = Date()) -> PursuitChoiceScore? {
         guard item.isPursuit, let p = item.pursuit else { return nil }
         let reservations = item.workAttempts.filter { $0.lane == .pursuit }
@@ -35,7 +34,6 @@ public enum DeskPursuitChoice {
         // Completed work outranks reservations so active pursuits lead stalled ones.
         let momentum = min(Double(completed), 4) / 4.0
 
-        // Proximity to closure; the denominator is clamped to one.
         let budget = max(p.maxSessions, 1)
         let closureProximity = min(Double(completed) / Double(budget), 1.0)
 
@@ -64,7 +62,6 @@ public enum DeskPursuitChoice {
         "\(DeskClock.dayStamp(date))-b\(Int(date.timeIntervalSince(deskDayStart(date)) / 7200))"
     }
 
-    /// The end of the two-hour window holding `date`, by the same day start and width as `windowKey`.
     public static func windowEnd(_ date: Date) -> Date {
         let start = deskDayStart(date)
         return start.addingTimeInterval(Double(Int(date.timeIntervalSince(start) / 7200) + 1) * 7200)

@@ -52,7 +52,6 @@ extension iCloudBridge {
         }
     }
 
-    /// Installs the Mac's published key when it differs, then records what was read against the key this phone now holds.
     private func takeMacPairingKey(_ secret: Data, publishedAt: Date?, rechecked: Bool = false) -> Bool {
         guard secret.count == 32 else {
             NSLog("[iCloudBridge] Rejected malformed CloudKit pairing material (%d bytes)", secret.count)
@@ -132,17 +131,14 @@ extension iCloudBridge {
             }
             await iCloudSyncEngine.shared.enableCloudKitSnapshotCache()
             guard setupGeneration == generation else { return }
+            await readMacPairingKey()
+            guard setupGeneration == generation else { return }
             let subscribed = await transport.observeIncoming { [weak self = self] msg in
                 guard await self?.setupGeneration == generation else { return false }
                 return await self?.handleIncomingFromTransport(msg) ?? false
             }
             guard setupGeneration == generation else { return }
             pushSubscriptionsReady = subscribed
-            guard setupGeneration == generation else { return }
-            // The Mac's current key is read before the first drain: it decides which records can verify, and the cursor starts at its
-            // publication instead of reading days of records signed with earlier keys.
-            await readMacPairingKey()
-            guard setupGeneration == generation else { return }
             let drainStartedAt = Date()
             _ = await transport.drainIncoming()
             guard setupGeneration == generation else { return }
@@ -168,8 +164,8 @@ extension iCloudBridge {
                 transport.observeStatus(
                     key: group.statusKey,
                     pairingSecret: { [weak self] in await self?.pairingSecretForPhoneRequests },
-                    onApply: { value, writtenAt, originatingPairing, recovery in
-                        guard await self.setupGeneration == generation else { return false }
+                    onApply: { [weak self] value, writtenAt, originatingPairing, recovery in
+                        guard await self?.setupGeneration == generation else { return false }
                         return await iCloudSyncEngine.shared.applyCloudKitSnapshotStatus(
                             value,
                             group: group,
@@ -212,8 +208,10 @@ extension iCloudBridge {
     func stopForegroundReceiving() {
         foregroundReceiveTask?.cancel()
         foregroundReceiveTask = nil
+        foregroundReceiveID = nil
         foregroundPresenceTask?.cancel()
         foregroundPresenceTask = nil
+        foregroundPresenceID = nil
         foregroundCatchUpTask?.cancel()
     }
 
@@ -223,7 +221,15 @@ extension iCloudBridge {
               let transport = deviceTransport else { return }
         let generation = setupGeneration
         if foregroundReceiveTask == nil {
+            let id = UUID()
+            foregroundReceiveID = id
             foregroundReceiveTask = Task { [weak self] in
+                defer {
+                    if self?.foregroundReceiveID == id {
+                        self?.foregroundReceiveTask = nil
+                        self?.foregroundReceiveID = nil
+                    }
+                }
                 while !Task.isCancelled, let self, self.setupGeneration == generation,
                       UIApplication.shared.applicationState == .active || TalkModeController.shared.isActive {
                     let accountGeneration = self.accountFailureGeneration
@@ -242,7 +248,15 @@ extension iCloudBridge {
             }
         }
         if foregroundPresenceTask == nil {
+            let id = UUID()
+            foregroundPresenceID = id
             foregroundPresenceTask = Task { [weak self] in
+                defer {
+                    if self?.foregroundPresenceID == id {
+                        self?.foregroundPresenceTask = nil
+                        self?.foregroundPresenceID = nil
+                    }
+                }
                 while !Task.isCancelled, let self, self.setupGeneration == generation,
                       UIApplication.shared.applicationState == .active || TalkModeController.shared.isActive {
                     await self.readMacPresence()
@@ -356,7 +370,6 @@ extension iCloudBridge {
             let pairing = pairingStore?.iCloudPairingSecret
             let result = await ck.drainIncoming(queueIfBusy: !onlyIfCatchUpOwed, recovery: recovery)
             guard generation == setupGeneration else { return .skipped(0) }
-            // Records settled during the drain are written once, here.
             _ = await saveSeenMacRecords()
             guard pairing == pairingStore?.iCloudPairingSecret else { return .skipped(0) }
             if case .failure(.account(let failure), _) = result {

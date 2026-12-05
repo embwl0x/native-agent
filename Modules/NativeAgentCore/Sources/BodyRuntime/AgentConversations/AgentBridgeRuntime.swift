@@ -8,9 +8,7 @@ import NativeAgentShared
 import CryptoKit
 // Blueprint: | `AgentBridgeRuntime.swift` | `AgentBridgeRuntime` |
 
-/// Helper discovery and execution grant no authority; a subprocess result alone cannot verify work.
 public enum AgentBridgeRuntime {
-    /// Unreadable helpers remain absent; the caller names `expectedHelperPath` in its refusal.
     public static func helperURL(
         named name: String,
         dataRoot: URL,
@@ -43,7 +41,6 @@ public enum AgentBridgeRuntime {
         return bundledHelper(named: name, resourceRoot: bundleResourceRoot).standardizedFileURL
     }
 
-    /// An absent or incomplete saved identity cannot name a send.
     public static func configuredNames(dataRoot: URL) throws -> (agent: String, user: String) {
         do { return try PersonaCompiler.configuredNames(dataRoot: dataRoot) }
         catch {

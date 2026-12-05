@@ -1,11 +1,10 @@
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `TurnTraceWindowReader.swift` | Measurement-window policy and coverage through canonical TurnTrace framing |
+// Blueprint: | `TurnTraceWindowReader.swift` | Read framed trace events and report window coverage |
 
-// MARK: - Bounded reader for trace details
-// Explicit off-turn checks share a time-bounded record query. Empty input remains unmeasured; unreadable rows are named coverage gaps.
 
 /// Preserve coverage evidence so callers cannot imply they measured unreadable or absent input.
 struct TurnTraceScanSummary: Sendable {
@@ -18,8 +17,7 @@ struct TurnTraceScanSummary: Sendable {
     var isEmptyFeed: Bool { eventsRead == 0 && unreadableRows == 0 }
 
     var windowCovered: String {
-        let formatter = ISO8601DateFormatter()
-        return "record queried from \(formatter.string(from: from)) through \(formatter.string(from: through))"
+        "record queried from \(NativeTimestampFormat.plainZulu(from)) through \(NativeTimestampFormat.plainZulu(through))"
             + "; \(eventsRead) event(s) read over \(observedDays) day(s) with matching events"
     }
 
@@ -33,29 +31,6 @@ struct TurnTraceScanSummary: Sendable {
 
     var coverageDetail: String {
         "; " + ([windowCovered] + coverageParts).joined(separator: "; ")
-    }
-}
-
-// MARK: - DoctorMeasurementWindow
-// The running build is measured from its first launch, across its relaunches; a replaced build's rows describe another build.
-
-struct DoctorMeasurementWindow: Sendable {
-    let floor: Date
-    let describedAs: String
-}
-
-enum DoctorWindowFloor {
-    /// Nil when the launch stamp does not name the running build, so no window can be certified for it.
-    static func resolve(root: URL, now: Date) -> DoctorMeasurementWindow? {
-        let identity = NativeAgentBuildIdentity.current
-        guard let data = try? Data(contentsOf: root.appendingPathComponent(NativeAgentBuildIdentity.launchStampFilename)),
-              let stamp = try? JSONSerialization.jsonObject(with: data) as? [String: Any], identity.sameBuild(as: stamp),
-              let first = (stamp["firstLaunchedAt"] ?? stamp["writtenAt"]) as? String,
-              let launched = TurnTraceEvent.parseISO8601(first), launched <= now else { return nil }
-        let floor = max(launched, now.addingTimeInterval(-ExperienceStore.detailHorizon))
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return DoctorMeasurementWindow(floor: floor, describedAs: "since this build first launched at \(formatter.string(from: floor))")
     }
 }
 
@@ -79,33 +54,11 @@ enum TurnTraceWindowReader {
     }
 }
 
-// MARK: - JSONValue numeric accessors
 // Token counts are ints and ratios doubles; accepting just one numeric shape would silently drop valid data.
 
 extension JSONValue {
     var intValue: Int? {
         if case .double(let number) = self { return Int(exactly: number.rounded()) }
         return integerValue.flatMap(Int.init(exactly:))
-    }
-}
-
-// MARK: - DoctorScanCache
-// Memoize off-turn readings across renders so opening Doctor does not repeatedly read the feed. A short lifetime permits fresh manual readings; cached rows
-// retain their actual measurement age.
-actor DoctorScanCache {
-    private var cached: (result: CheckResult, at: Date)?
-    private let ttl: TimeInterval
-
-    init(ttl: TimeInterval = 60) {
-        self.ttl = ttl
-    }
-
-    func fresh(now: Date) -> CheckResult? {
-        guard let cached, now.timeIntervalSince(cached.at) < ttl else { return nil }
-        return cached.result
-    }
-
-    func store(_ result: CheckResult, at moment: Date) {
-        cached = (result, moment)
     }
 }

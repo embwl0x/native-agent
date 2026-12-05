@@ -4,14 +4,12 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `AgentPeerHTTP.swift` | `AgentPeerHTTP` enum; `send` owns the bounded live-update channel and forwarder for either binding; `get` |
 
-/// One bounded exchange. This layer never retries a potentially accepted send.
 public enum AgentPeerHTTP {
     public typealias LiveUpdateSink = @Sendable (AgentA2AStream.LiveUpdate) async -> Void
     package static let maximumOutputBytes = 16_000_000
     public static let maximumResponseBytes = 32 * 1_024 * 1_024
     public struct Response: Sendable, Equatable {
         public let statusCode: Int
-        /// Nil for an empty or non-JSON response; raw bodies are never errors.
         public let json: JSONValue?
         public var receipt: AgentA2AStream.Receipt?
         public var interrupted = false

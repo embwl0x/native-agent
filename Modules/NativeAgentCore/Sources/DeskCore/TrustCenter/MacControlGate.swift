@@ -5,14 +5,12 @@ import PersistenceCore
 
 // Blueprint: | `MacControlGate.swift` | `MacControlGate`; Origin-aware Full Mac and resolved-path policy. |
 
-// MARK: - Policy input shapes
 
 public struct MacControlPolicy: Sendable, Equatable {
     /// Call-scoped origin admission, projected only by the checked Full Mac owner. Never serialized as a saved policy field.
     public var fullMacAdmitted = false
     public var enabled: Bool
     public var remoteFromIOSAllowed: Bool
-    /// Per-category allow flags (e.g. `shell_allowed`); missing keys deny.
     public var categoryAllowed: [String: Bool]
     /// Without retained file policy this gate is inactive; effect owners still enforce their boundaries.
     public var trustPolicy: [String: JSONValue]?
@@ -41,13 +39,11 @@ public struct MacControlPolicy: Sendable, Equatable {
     }()
 }
 
-// MARK: - Category → policy key map
 
 public func categoryPolicyKey(_ category: String) -> String {
     category == "system" ? "system_control_allowed" : "\(category)_allowed"
 }
 
-// MARK: - Gate decision
 
 public struct MacControlGateDecision: Sendable, Equatable {
     public let allowed: Bool
@@ -94,9 +90,7 @@ public enum MacControlGate {
         return effective
     }
 
-    // MARK: master / remote / per-category
 
-    /// Master, remote and category gates retain their order and name the saved field and the person's matching control.
     public static func gate(
         _ policy: MacControlPolicy,
         category: String,
@@ -125,7 +119,7 @@ public enum MacControlGate {
             let tap = "Trust > Mac > Advanced Mac control > \(control); then Mac control > Save"
             return MacControlGateDecision(allowed: false,
                 reason: "mac_control_policy_disabled: \(owner)=false blocks this action. Only the owner can enable it at \(tap).",
-                remedy: Repair.why(owner: owner, tap: tap, instruction: "Only the owner can enable this Mac control switch."))
+                remedy: Repair.why(owner: owner, tap: tap, instruction: "Only the user can enable this Mac control switch."))
         }
         return MacControlGateDecision(allowed: false,
             reason: "mac_control_category_denied: \(owner)=false blocks category '\(category)'. This category has no matching switch.",
@@ -134,7 +128,6 @@ public enum MacControlGate {
                 "next_call": .object(["tool": .string("app"), "input": .object(["find": .string("mac")])])]))
     }
 
-    // MARK: file policy
 
     /// Use execution's resolved paths for containment; nil trust leaves this gate inactive.
     public static func fileReason(
@@ -159,7 +152,6 @@ public enum MacControlGate {
         return nil
     }
 
-    // MARK: - helpers
 
     /// Policy and execution share file spelling and macOS firmlink identity.
     public static func resolvedPath(_ raw: String) -> String {

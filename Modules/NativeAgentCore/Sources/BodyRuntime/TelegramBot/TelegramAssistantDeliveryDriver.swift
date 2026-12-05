@@ -211,7 +211,6 @@ actor TelegramAssistantDeliveryDriver {
         // Claim the final before the wire: reentrant finalize/abort cannot send it again while Telegram is accepting a chunk.
         terminal = true
         await finishRichDrafts()
-        // A recovery containing only live prose is not a completed model reply.
         if savedDelivery?.previewPending == true { return .held }
         let safeReply = savedDelivery?.reply ?? TelegramRichMessageRenderer.sanitize(
             TelegramRichMessageRenderer.stripBoldMarkers(reply)
@@ -357,7 +356,6 @@ actor TelegramAssistantDeliveryDriver {
         TelegramAPIFailure.isKnownNotDelivered(error)
     }
 
-    /// Person-facing: this lands on the work card, so no raw Swift/NSError text.
     private static func safeReason(_ error: Error) -> String {
         let dropped: Set<Int> = [
             NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet,

@@ -3,7 +3,7 @@
  "reach": {"capabilities": ["computer_files"], "readPaths": ["~/Library/Application Support/Google/Chrome/Default/History"]},
  "record": {"description": "Read Chrome's Default profile history from a private snapshot: recent pages, title/URL search, or the most visited domains since a time.", "actions": []},
  "answers": {
- "chrome.history": {"summary": "Read visited sites and browsing history in Chrome (the whole Default profile, every tab and window, not just the agent's own tab): most visited domains, title/URL search or recent pages", "description": "Read visited sites and browsing history in Chrome (the whole Default profile, every tab and window, not just the agent's own tab): most visited domains, title/URL search or recent pages", "warn": "mode: recent (default when omitted), top_domains (since required) or search (query required, since optional). since: inclusive ISO 8601 with timezone. limit: default 15, max 50. Chrome Default profile only, independent of extension/tab group; local ISO 8601 times. Domain counts: visits since since; page counts: lifetime visits. Requires Full Mac and file-read permission; no card.", "class": "read", "irreversible": false, "screen": false, "args": {"type": "object", "properties": {"mode": {"type": "string"}, "query": {"type": "string"}, "since": {"type": "string"}, "limit": {"type": "integer"}}, "required": []}}
+ "chrome.history": {"summary": "Read visited sites and browsing history in Chrome (the whole Default profile, every tab and window, not just the agent's own tab): most visited domains, title/URL search or recent pages", "description": "Read visited sites and browsing history in Chrome (the whole Default profile, every tab and window, not just the agent's own tab): most visited domains, title/URL search or recent pages", "warn": "mode: recent (default when omitted), top_domains (since required) or search (query required, since optional). since: inclusive ISO 8601 with timezone. limit: default 15, max 50. Chrome Default profile only, independent of extension/tab group; local ISO 8601 times. Domain counts: visits since since; page counts: lifetime visits. Requires Full Mac and file-read permission; no card.", "class": "read", "irreversible": false, "screen": false, "args": {"type": "object", "properties": {"mode": {"type": "string"}, "query": {"type": "string"}, "since": {"type": "string", "format": "date-time"}, "limit": {"type": "integer"}}, "required": []}}
  }}
 */
 const HISTORY = "~/Library/Application Support/Google/Chrome/Default/History";
@@ -90,7 +90,7 @@ function run(input) {
     if (input.since !== undefined) {
         const valid = typeof input.since === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/i.test(input.since);
         const at = valid ? Date.parse(input.since) : NaN;
-        if (Number.isNaN(at)) return failed("invalid_since", "since must be an ISO 8601 timestamp with a timezone.");
+        if (Number.isNaN(at)) return failed("invalid_since", "since must be a local date word or an ISO 8601 timestamp with a timezone.");
         start = (at / 1000 + EPOCH_GAP_SECONDS) * 1000000;
     }
     if (mode === "top_domains" && input.since === undefined)
@@ -103,7 +103,6 @@ function run(input) {
     catch (error) {
         if (error.name !== "AppError" || error.stopped || error.reason === "cancelled") throw error;
         if (error.reason === "not_found") return {status:"absent", detail:"Chrome's Default profile History is absent on this Mac.", source:"sqlite_snapshot"};
-        if (error.reason === "deadline") return failed("deadline", "Chrome history query exceeded its 2-second deadline; narrow since or query.");
         return error.receipt;
     }
     return {status:"ok", mode, rows, count:rows.length, limit, at_limit:rows.length === limit, source:"sqlite_snapshot", coverage:COVERAGE};

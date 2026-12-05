@@ -84,9 +84,7 @@ public enum JSONByteScanner {
     /// Text that opens with one JSON object, read lexically: strings and their escapes are content, never structure. Offsets are UTF-16, as
     /// marker text is measured.
     public enum ObjectRead: Equatable {
-        /// Still being written: nothing but whitespace yet, or a string or container left open where the text ends.
         case open
-        /// The object ends at `objectEnd`; `closer` is the first of the given closers written right after it, past whitespace, if one is.
         case closed(objectEnd: Int, closer: Range<Int>?)
     }
 

@@ -296,7 +296,6 @@ extension TelegramPollLoop {
         return URLSession(configuration: configuration)
     }()
 
-    /// Validate the destination before serializing its request body.
     static func _tgPostJSON<Result: Decodable & Sendable>(
         token: String,
         method: String,
@@ -444,7 +443,6 @@ extension TelegramPollLoop {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
         for lineSub in lines {
             var line = String(lineSub)
-            // Hard-split any single line that alone exceeds the budget, walking Characters so graphemes are never torn.
             while line.utf16.count > limit {
                 var head = ""
                 var units = 0
@@ -478,7 +476,6 @@ extension TelegramPollLoop {
         return chunks.isEmpty ? [text] : chunks
     }
 
-    /// Cache the bot username for commands that explicitly name a bot.
     public static let defaultFetchBotUsername: @Sendable (String) async throws -> String = { token in
         try await _tgSendInChatLane {
             let result = try await _tgPostJSON(token: token, method: "getMe",
@@ -574,7 +571,6 @@ actor TelegramChatSendLane {
     ) async throws -> T {
         try await acquire(chatId)
         defer { release(chatId) }
-        // Check cancellation after lane handoff; cooldown cancellation must propagate.
         try Task.checkCancellation()
         if let wait = try cooldownNanoseconds(chatId) {
             try await sleep(wait)
@@ -590,7 +586,6 @@ actor TelegramChatSendLane {
         }
     }
 
-    /// Cancellation removes queued waiters; lane owners release through run's defer.
     private func acquire(_ chatId: Int) async throws {
         guard busy.contains(chatId) else {
             busy.insert(chatId)

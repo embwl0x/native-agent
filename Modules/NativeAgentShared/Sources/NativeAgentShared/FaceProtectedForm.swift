@@ -235,11 +235,11 @@ public struct FaceProtectedForm: View {
             }
             .onAppear { entry.mounted = true }
             .onDisappear {
-                for block in face.sections.compactMap(\.block) { session.cancel(.init(section: "face:" + block.key, row: block.key)) }
+                for block in face.sections.compactMap(\.block) { session.cancel(.init(section: "face:" + block.key, row: block.key, block: true)) }
                 entry.mounted = false; entry.clear()
             }
             .onChange(of: face.sections.compactMap { $0.block?.key }) { old, _ in
-                for key in old { session.cancel(.init(section: "face:" + key, row: key)) }
+                for key in old { session.cancel(.init(section: "face:" + key, row: key, block: true)) }
                 entry.clear()
             }
             .onChange(of: face.sections.flatMap { ($0.block?.fields ?? []).filter { $0.kind == "secret" }.map(\.id) }) { entry.clear() }

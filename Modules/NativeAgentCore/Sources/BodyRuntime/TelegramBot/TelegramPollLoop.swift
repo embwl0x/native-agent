@@ -9,7 +9,6 @@ import MindCore
 
 // Blueprint: | `TelegramPollLoop.swift` | Durable admission; complete media preparation; admitted generation never replays from missing output; `tickOutcome` reconciles and processes durable claims before polling and processing new updates |
 
-// MARK: - TelegramPollLoop
 
 /// Keep the inter-tick gap short: each long poll already waits up to about 25 seconds for incoming work.
 public struct TelegramPollLoop: LoopRunner {
@@ -97,7 +96,6 @@ public struct TelegramPollLoop: LoopRunner {
         func setSent(_ value: Bool) { sent = value }
     }
     private let voicePermissionNotice = VoicePermissionNotice()
-    /// Signal only missing TCC grants on the Mac, by capability name; nil disables the signal.
     let onCapabilityDenied: (@Sendable (String) async -> Void)?
     let voiceMaxBytes: Int
     let photoMaxBytes: Int
@@ -161,7 +159,6 @@ public struct TelegramPollLoop: LoopRunner {
         self.commandMenuBackoff = TelegramExponentialBackoff(baseDelay: 5, maxDelay: 300)
     }
 
-    /// Only the transcriber's authorization denial signals a missing TCC grant.
     static func isSpeechPermissionDenial(_ error: Error) -> Bool {
         if case TelegramVoiceTranscriptionError.speechPermissionDenied = error { return true }
         return false
@@ -242,6 +239,14 @@ public struct TelegramPollLoop: LoopRunner {
         return try await recoverReply(claim)
     }
 
+    func replyMessageID(run: String, session: String?, destination: TelegramDestination) throws -> Int? {
+        let claim = try TelegramUpdateInbox(offsetURL: offsetURL, dataRoot: dataRoot)
+            .claim(updateId: TelegramUpdateInbox.replyUpdateID(runId: run))
+        guard claim.assistantRunId == run, claim.assistantSessionId == session, claim.update.message?.destination == destination,
+              let delivery = claim.assistantDelivery, delivery.isDelivered else { return nil }
+        return delivery.confirmedMessageIds.first
+    }
+
     private func recoverReply(_ original: TelegramUpdateClaim) async throws -> String {
         let inbox = TelegramUpdateInbox(offsetURL: offsetURL, dataRoot: dataRoot)
         guard !(await turnCoordinator.isUpdateProcessing(original.updateId)) else { return "owed" }
@@ -301,7 +306,6 @@ public struct TelegramPollLoop: LoopRunner {
         }
     }
 
-    /// A stopped or failed turn's saved words go out once, closed by the words this door already uses for a stop or a failure.
     static func replyText(_ response: ChatResponse) -> String {
         let ending: String
         switch response.terminalState {
@@ -386,7 +390,6 @@ public struct TelegramPollLoop: LoopRunner {
 
         var updatesById: [Int: TelegramUpdate] = [:]
         for update in result.updates { updatesById[update.updateId] = update }
-        // Already processed from the durable bytes, even if a claim is still pending.
         for claim in pending { updatesById.removeValue(forKey: claim.updateId) }
         let updates = updatesById.values.sorted { $0.updateId < $1.updateId }
 
@@ -406,7 +409,6 @@ public struct TelegramPollLoop: LoopRunner {
         return .completed(result: "Telegram poll processed \(pending.count + updates.count) update(s)")
     }
 
-    /// Reconcile the durable inbox: a live owner keeps its processing claim; an orphaned one becomes outcome-unknown, reported once.
     private func reconcileRecoveredClaims(updateInbox: TelegramUpdateInbox) async -> TickStep<[TelegramUpdateClaim]> {
         let recoveredClaims: [TelegramUpdateClaim]
         do {
@@ -471,7 +473,6 @@ public struct TelegramPollLoop: LoopRunner {
         return .proceed(recoveredClaims)
     }
 
-    /// One upstream poll after durable recovery, gated by transport backoff.
     private func pollForUpdates(offset: Int) async -> TickStep<TelegramPollResult> {
         let result: TelegramPollResult
         guard await pollBackoff.shouldAttempt() else {

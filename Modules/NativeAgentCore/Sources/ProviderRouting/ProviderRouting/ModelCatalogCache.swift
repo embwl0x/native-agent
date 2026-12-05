@@ -7,20 +7,15 @@ import NativeAgentShared
 import SenseCore
 // Blueprint: | `ModelCatalogCache.swift` | Credential-bound catalog reads, route-supplied credentials and explicitly refreshed, ordered publication |
 
-/// Catalog freshness records where the rows came from and whether the response is complete.
 public enum ModelCatalogFreshness: String, Sendable, Equatable {
-    /// Only a complete live envelope establishes the whole catalog.
     case live
     /// A live partial response is cached and stamped but cannot prune omitted rows.
     case liveIncomplete = "live_incomplete"
-    /// Cached rows carry no claim that the network was reached.
     case cached
     /// Aggregate readers retain refresh-failure provenance; stale rows are never selectable here.
     case staleAfterFailedRefresh = "stale"
-    /// No cached provider rows are available; the picker stays empty and names the cause.
     case unavailable
 
-    /// Only a complete live response can authorize pruning omitted rows.
     public var isLive: Bool { self == .live }
 }
 
@@ -44,9 +39,9 @@ final class ModelCatalogDecodeCache: Sendable {
 
     func read(
         url: URL,
-        decode: (Data) throws -> DecodedModelCatalog
+        malformed: @autoclosure () -> any Error,
+        decode: (Data) throws -> DecodedModelCatalog?
     ) throws -> DecodedModelCatalog? {
-        // Stat and read the same target when the catalog path is a symlink.
         let url = url.resolvingSymlinksInPath()
         let key = url.path
         let modifiedAt: Date
@@ -56,7 +51,7 @@ final class ModelCatalogDecodeCache: Sendable {
             return nil
         }
         if let cached = entries.withLock({ $0[key] }), cached.modifiedAt == modifiedAt { return cached.catalog }
-        let decoded = try decode(Data(contentsOf: url))
+        guard let decoded = try decode(Data(contentsOf: url)) else { throw malformed() }
         guard try modificationDate(url) == modifiedAt else {
             throw ProviderRoutingError.configurationFailed("The model catalog changed while it was being read. Read it again in Providers.")
         }
@@ -77,16 +72,13 @@ final class ModelCatalogDecodeCache: Sendable {
     }
 }
 
-/// Rows travel with their provenance.
 public struct ModelCatalogRead: Sendable {
     public let models: [ProviderModelInfo]
     public let freshness: ModelCatalogFreshness
     public var failure: String? = nil
     public var fetchedAt: Date? = nil
-    /// What would make the list available, when refreshing would not.
     public var remedy: String? = nil
 
-    /// The picker must name why rows are not the provider's current answer.
     public var note: String? {
         switch freshness {
         case .unavailable:
@@ -100,7 +92,6 @@ public struct ModelCatalogRead: Sendable {
     }
 }
 
-/// Live rows must carry an explicit completeness verdict.
 public struct ModelCatalogFetch: Sendable {
     public let models: [ProviderModelInfo]
     /// Completeness depends only on the response envelope, never the cached row count.
@@ -129,9 +120,7 @@ struct DecodedModelCatalog: Sendable {
 struct ModelCatalogCredential: Sendable {
     /// The credential file whose lock orders saves against list binding and commit.
     var file: @Sendable (URL) -> URL
-    /// The binding's kind as written in the cache: `api_key` or `sign_in`.
     var kind: String
-    /// What a list is bound to, read under the file lock: the key itself, or a sign-in's account identity. Nil when nothing is saved.
     var current: @Sendable (URL) throws -> String?
     /// The secret the list request sends, made ready first; never called while a credential lock is held.
     var prepare: @Sendable (URL) async throws -> String?
@@ -146,20 +135,16 @@ struct ModelCatalogCredential: Sendable {
     }
 }
 
-/// Credential locks, decoding and durable catalog commits never occupy the UI actor.
 @globalActor private actor ModelCatalogRefreshActor {
     static let shared = ModelCatalogRefreshActor()
 }
 
 struct ModelCatalogCache: Sendable {
     var route: String
-    /// The cache path scopes refresh ownership and its latest failure.
     var cachePath: @Sendable (URL) -> URL
     var endpoint: URL?
-    /// Decode rows and authority stamps from the same bytes.
     var readCache: @Sendable (URL) throws -> DecodedModelCatalog?
     var credential: ModelCatalogCredential
-    /// Fetch failures must stay visible to the cache owner.
     var fetchLive: @Sendable (String?, URLSession) async throws -> ModelCatalogFetch
 
     private static let lastFailedByPath = Mutex<[String: String]>([:])
@@ -171,7 +156,6 @@ struct ModelCatalogCache: Sendable {
         func publish(_ fetched: ModelCatalogFetch, cache: ModelCatalogCache,
                      credential: String, dataRoot: URL) -> Result<ModelCatalogFetch, FetchFailure> {
             let result = cache.commit(.success(fetched), credential: credential, dataRoot: dataRoot)
-            // Only a committed write advances the publication boundary.
             if case .success = result { reads.write {} }
             return result
         }
@@ -185,7 +169,6 @@ struct ModelCatalogCache: Sendable {
                 let before = try cache.savedCredential(dataRoot: dataRoot)
                 do { token = try await cache.credential.prepare(dataRoot) }
                 catch {
-                    // A renewal that failed is a failed refresh of this credential's list, and is kept as one.
                     return cache.commit(.failure(FetchFailure(error.localizedDescription)), credential: before, dataRoot: dataRoot)
                 }
                 credential = try cache.savedCredential(dataRoot: dataRoot)
@@ -208,7 +191,6 @@ struct ModelCatalogCache: Sendable {
                     let current = try cache.savedCredential(dataRoot: dataRoot)
                     guard current == credential else { return .failure(FetchFailure.supersededRefresh) }
                 } catch { return .failure(FetchFailure(ProviderFailure.diagnosticDescription(error))) }
-                // Superseded readers still return their own fetched result.
                 return committed ?? fetched
             }
             flights[fingerprint] = flight
@@ -234,7 +216,6 @@ struct ModelCatalogCache: Sendable {
         saved.map { "\(credential.kind):" + LLMProviderStatusFeed.fingerprint($0) } ?? "unauthenticated"
     }
 
-    /// What the saved credential binds a list to now, read under its lock. Nil means nothing is saved.
     func savedCredential(dataRoot: URL) throws -> String? {
         try CredentialFileLock.withLock(configPath(dataRoot)) { try credential.current(dataRoot) }
     }
@@ -279,7 +260,6 @@ struct ModelCatalogCache: Sendable {
         return Self.lastFailedByPath.withLock { $0[key] }
     }
 
-    /// Unavailable rows retain the failure reason rather than becoming an empty successful catalog.
     func modelsWithFreshness(
         dataRoot: URL,
         session: URLSession,
@@ -304,7 +284,6 @@ struct ModelCatalogCache: Sendable {
         }
         switch await Self.refreshOwner(key: ownerKey(dataRoot)).refresh(self, dataRoot: dataRoot, session: session) {
         case .success(let live):
-            // Only complete live responses grant authority to prune.
             return ModelCatalogRead(
                 models: live.models,
                 freshness: live.isComplete ? .live : .liveIncomplete)
@@ -338,7 +317,6 @@ struct ModelCatalogCache: Sendable {
     private func commit(_ result: Result<ModelCatalogFetch, FetchFailure>, credential: String?, dataRoot: URL) -> Result<ModelCatalogFetch, FetchFailure> {
         let key = ownerKey(dataRoot)
         do {
-            // LatestRead orders publication; the credential lock binds it to the selected key.
             return try CredentialFileLock.withLock(configPath(dataRoot)) {
                 try Self.lastFailedByPath.withLock { failures in
                     let current = try self.credential.current(dataRoot)

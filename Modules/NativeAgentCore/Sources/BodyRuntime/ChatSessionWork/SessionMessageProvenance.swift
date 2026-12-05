@@ -1,8 +1,7 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `SessionMessageProvenance.swift` | `SessionMessageProvenance` |
+// Blueprint: | `SessionMessageProvenance.swift` | Preserve session-message identity, location and provenance |
 
-/// Interpret only recorded ingress; unknown origins remain automated.
 public enum SessionMessageProvenance: Sendable, Equatable {
     case telegram, slack, iPhone, scheduled, automated
 
@@ -13,13 +12,12 @@ public enum SessionMessageProvenance: Sendable, Equatable {
         }
     }
 
-    /// Use the persisted transport envelope, not reconstructed routing state.
     public static func make(role: String, source: String?, hasEnvelope: Bool, surface: String?, agent: String?) -> SessionMessageProvenance? {
         guard role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "user" else {
             return nil
         }
         // The envelope records the ingress surface; a row without one names only its transcript source, which crosses to its surface here.
-        // An unreadable envelope stays unattributed. Only an unsaved local bubble is treated as the person until persistence replaces it.
+        // An unreadable envelope stays unattributed. Only an unsaved local bubble is treated as the user until persistence replaces it.
         let recorded: String
         if hasEnvelope {
             recorded = normalized(surface) ?? "unreadable"
@@ -30,7 +28,7 @@ public enum SessionMessageProvenance: Sendable, Equatable {
 
         switch recorded {
         case "chat":
-            // A local window belongs to the person unless its envelope names an agent route.
+            // A local window belongs to the user unless its envelope names an agent route.
             return normalized(agent) == nil ? nil : .automated
         case "telegram":
             guard humanTransportHasNoAgent(hasEnvelope: hasEnvelope, agent: agent) else { return .automated }
@@ -49,7 +47,7 @@ public enum SessionMessageProvenance: Sendable, Equatable {
         }
     }
 
-    /// Human labels require a recorded person-facing envelope without a contradictory machine-agent claim.
+    /// Human labels require a recorded user-facing envelope without a contradictory machine-agent claim.
     private static func humanTransportHasNoAgent(
         hasEnvelope: Bool, agent: String?
     ) -> Bool {

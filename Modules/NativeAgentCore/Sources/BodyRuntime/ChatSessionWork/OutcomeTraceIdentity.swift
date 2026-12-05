@@ -1,7 +1,6 @@
 import Foundation
 // Blueprint: | `OutcomeTraceIdentity.swift` | `OutcomeTraceIdentity` enum; `normalized` |
 
-/// Reject whitespace, paths, prose and unbounded identifiers from the persisted opaque correlation token.
 package enum OutcomeTraceIdentity {
     private static let allowed = CharacterSet.alphanumerics.union(
         CharacterSet(charactersIn: "-._:")

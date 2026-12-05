@@ -6,7 +6,7 @@ import PersistenceCore
 
 /// Claude Code takes a job headless: `claude -p` reading and writing stream-json, its permission prompts sent to this host over stdio
 /// (`--permission-prompts host --permission-prompt-tool stdio`) and answered by the agent's broker against the envelope. `--restricted` confines its file
-/// tools to the job's folder, drops the tools that run code or fetch, and ignores the person's own Claude settings; `--strict-mcp-config` gives it no MCP
+/// tools to the job's folder, drops the tools that run code or fetch, and ignores the user's own Claude settings; `--strict-mcp-config` gives it no MCP
 /// servers.
 struct ClaudeCodeJobDoor: JobRunner {
     let dataRoot: URL
@@ -33,34 +33,14 @@ struct ClaudeCodeJobDoor: JobRunner {
     }
 
     private func open(_ job: JobStart, resuming: String?) async throws -> AsyncThrowingStream<JobEvent, Error> {
-        let name = job.contact.name
-        let record = try JobDoors.Record.read(job, dataRoot: dataRoot)
-        let approved = try JobDoors.approved(job.contact)
-        let (host, row) = try JobDoors.recipe(job.contact)
-        let environment: [String: String]
-        do { environment = try row.installation.launchEnvironment() }
-        catch { throw JobRefusal("\(name)'s installation could not be read: \(error.localizedDescription). Nothing ran.") }
-        let folder = try await JobDoors.folder(job, host: host, dataRoot: dataRoot)
-        let process: AgentLineProcess
-        do {
-            process = try AgentLineProcess(executable: approved.path, arguments: Self.arguments(job.envelope, resuming: resuming), directory: folder,
-                                           environment: environment, approved: approved)
-        } catch AgentACPClient.Failure.executableChanged {
-            throw JobRefusal("\(name)'s program changed or is missing since it was approved. Reconnect it (agent.connect) to approve it. Nothing ran.")
-        } catch { throw JobRefusal("\(name) could not start: \(error.localizedDescription). Nothing ran.") }
-        let (stream, continuation) = AsyncThrowingStream<JobEvent, Error>.makeStream()
-        let out = JobDoorOut(continuation, contact: job.contact)
-        let run = JobDoorRun()
-        run.drive { await drive(job, resuming: resuming, process: process, folder: folder, record: record, out: out, run: run) }
-        continuation.onTermination = { _ in run.cancel() }
-        return stream
+        try await JobDoors.openProcess(job, resuming: resuming, dataRoot: dataRoot,
+            arguments: { Self.arguments(job.envelope, resuming: resuming) }, startFailure: " could not start", drive: drive)
     }
 
     private func drive(_ job: JobStart, resuming: String?, process: AgentLineProcess, folder: URL, record: JobDoors.Record, out: JobDoorOut,
                        run: JobDoorRun) async {
         let name = job.contact.name
-        var asks: [String: Task<Void, Never>] = [:]
-        var session: String?, model: String?
+        var session: String?, terminalSession: String?, model: String?
         var outcome: JobOutcome?, report: String?
         do {
             try await process.send(.object(["type": .string("control_request"), "request_id": .string("init-" + UUID().uuidString.lowercased()),
@@ -90,16 +70,13 @@ struct ClaudeCodeJobDoor: JobRunner {
                 case "control_request"?:
                     guard let id = fields["request_id"]?.stringValue else { continue }
                     let request = fields["request"]?.objectValue ?? [:]
-                    asks[id] = Task {
+                    try run.startAsk(.string(id)) {
                         await answer(id: id, request: request, process: process, job: job, record: record, folder: folder, out: out)
                     }
                 case "control_cancel_request"?:
-                    if let id = fields["request_id"]?.stringValue { asks.removeValue(forKey: id)?.cancel() }
+                    if let id = fields["request_id"]?.stringValue { run.withdrawAsk(.string(id)) }
                 case "result"?:
-                    if let id = fields["session_id"]?.stringValue, session == nil {
-                        session = id
-                        out.send(.started(session: id))
-                    }
+                    if session == nil, let id = fields["session_id"]?.stringValue, !id.isEmpty { terminalSession = id }
                     let text = fields["result"]?.stringValue
                     if fields["is_error"]?.boolValue == true || fields["subtype"]?.stringValue != "success" {
                         let errors = (fields["errors"]?.arrayValue ?? []).compactMap(\.stringValue).joined(separator: "; ")
@@ -120,41 +97,22 @@ struct ClaudeCodeJobDoor: JobRunner {
         } catch {
             outcome = .failed("\(name)'s stream: \(error.localizedDescription)")
         }
-        for ask in asks.values { ask.cancel() }
+        await run.cancelAndJoinAsks()
         guard !Task.isCancelled else {
-            // The agent's stop: the organ is interrupted on its own terms, then its program ends; its session stays resumable on its side.
             do {
-                try await process.send(.object(["type": .string("control_request"), "request_id": .string("stop-" + UUID().uuidString.lowercased()),
+                try await process.interrupt(.object(["type": .string("control_request"), "request_id": .string("stop-" + UUID().uuidString.lowercased()),
                                                 "request": .object(["subtype": .string("interrupt")])]))
             } catch {
                 RepairOwed.owe(dataRoot, id: job.job + ":interrupt", kind: .message, operation: "agent.job:" + job.job + ":interrupt",
-                    owner: name, words: "Job \(job.job)'s interrupt was not delivered: \(error.localizedDescription)",
+                    owner: name, words: "Job \(job.job)'s interrupt is unconfirmed: \(error.localizedDescription)",
                     lever: "Inspect its remote session before resuming work.")
             }
-            let unconfirmed = await Task.detached { await process.stop() }.value
-            if let unconfirmed {
-                RepairOwed.owe(dataRoot, id: job.job + ":stop", kind: .message, operation: "agent.job:" + job.job + ":stop",
-                    owner: name, words: "Job \(job.job)'s process termination is unconfirmed: \(unconfirmed)",
-                    lever: "Inspect the retained process before starting more work through this contact.")
-            }
-            if let session { await live.release(Self.door + ":" + session, run) }
-            return out.stopped("its job was stopped")
+            return await JobDoors.stopCancelledProcess(process, job: job, dataRoot: dataRoot, live: live,
+                                                       key: session.map { Self.door + ":" + $0 }, run: run, out: out)
         }
-        let unconfirmed = await process.stop()
-        if let session { await live.release(Self.door + ":" + session, run) }
-        if let unconfirmed { return out.fail(JobDoorFailure("Its program termination is unconfirmed: " + unconfirmed)) }
-        var ending = outcome ?? .failed("\(name) exited before it reported a result")
-        if ending == .finished {
-            do {
-                let made = try await JobDoorArtifacts.deliverable(job, since: record.startedAt, report: report, model: model)
-                out.send(.deliverable(made))
-                if let failure = made.inventoryFailure { ending = .failed(failure) }
-            } catch {
-                out.send(.deliverable(JobDeliverable(artifacts: [], report: report, model: model)))
-                ending = .failed("Its deliverable could not be inventoried: \(error.localizedDescription)")
-            }
-        }
-        out.send(.ended(ending))
+        await JobDoors.finishProcess(process, job: job, since: record.startedAt, outcome: outcome ?? .failed("\(name) exited before it reported a result"),
+                                     report: report, model: model, live: live, key: session.map { Self.door + ":" + $0 }, run: run, out: out,
+                                     terminalSession: terminalSession)
     }
 
     static func note(_ tool: String, _ input: [String: JSONValue]) -> String {
@@ -162,7 +120,7 @@ struct ClaudeCodeJobDoor: JobRunner {
         return tool + (target.map { ": " + String($0.prefix(160)) } ?? "")
     }
 
-    /// A tool the CLI asks about, as the broker reads it. Unknown tools are the person's to decide.
+    /// A tool the CLI asks about, as the broker reads it. Unknown tools are the user's to decide.
     static func ask(_ tool: String, _ input: [String: JSONValue], request: JSONValue) -> JobAsk {
         let target = ["file_path", "notebook_path"].lazy.compactMap { input[$0]?.stringValue }.first
         switch tool {
@@ -203,6 +161,7 @@ struct ClaudeCodeJobDoor: JobRunner {
         }
         guard !Task.isCancelled else { return }
         do { try await process.send(.object(["type": .string("control_response"), "response": response])) }
+        catch is CancellationError where Task.isCancelled { return }
         catch { out.fail(JobDoorFailure("Its permission request \(id) could not be answered: \(error.localizedDescription).")) }
     }
 }

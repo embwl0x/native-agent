@@ -67,6 +67,7 @@ function playbackRead() {
     try { raw = script(nowScript()); }
     catch (error) {
         // Process absence is observed by the native owner, not inferred from a failed property.
+        if (error.name !== "AppError" || error.stopped || error.reason === "cancelled" || !error.receipt) throw error;
         if (error.reason === "not_running") return {status:"completed", isPlaying:false, playerState:"stopped", track:null, reason:"Music isn't open."};
         throw error;
     }
@@ -125,8 +126,10 @@ function run(input) {
     const operation = operations[input.verb];
     try {
         if (operation === "now_playing") return nowPlaying();
-        const offset = input.offset === undefined ? 0 : input.offset, limit = input.limit === undefined ? (operation === "search" ? 20 : 50) : input.limit;
-        if (!Number.isInteger(offset) || offset < 0 || offset > 1000000 || !Number.isInteger(limit) || limit < 1 || limit > 100) return failed("invalid_pagination");
+        const offset = input.offset === undefined ? 0 : input.offset;
+        const limit = input.limit === undefined ? (operation === "search" ? 20 : 50) : Math.min(input.limit, 100);
+        if (!Number.isInteger(offset) || offset < 0 || offset > 1000000 || !Number.isInteger(limit) || limit < 1)
+            return failed("invalid_pagination: offset is a whole number from 0, limit a whole number from 1 to 100");
         if (operation === "search") {
             const query = input.query, kind = input.kind === undefined ? "track" : input.kind;
             if (typeof query !== "string" || !query) return failed("missing_query");
@@ -139,7 +142,7 @@ function run(input) {
         return page(script(playlistsScript(offset, limit)), operation, offset, limit);
     } catch (error) {
         if (error.name === "MusicReadError") return Object.assign(failed("malformed_music_response"), {detail:error.message});
-        if (error.name !== "AppError" || error.reason === "cancelled") throw error;
+        if (error.name !== "AppError" || error.stopped || error.reason === "cancelled" || !error.receipt) throw error;
         if (error.reason === "not_running") return {status:"unavailable", reason:"Music isn't open; music.control play opens it.", effects:"none"};
         return error.receipt;
     }

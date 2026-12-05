@@ -4,9 +4,7 @@ import NativeAgentShared
 
 /// Inject Sparkle comparison so persisted notices and host update availability agree.
 public enum SoftwareUpdateState {
-    /// Why a manual update check cannot run. `nil` == updates are really available.
     public enum Unavailability: Equatable, Sendable {
-        /// No published appcast means no available update feed.
         case feedNotPublished
         /// The bundle carries no usable Sparkle configuration at all (dev builds).
         case notConfigured

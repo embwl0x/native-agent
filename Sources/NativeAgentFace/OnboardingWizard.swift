@@ -3,7 +3,6 @@ import SwiftUI
 import NativeAgentShared
 // Blueprint: | `OnboardingWizard.swift` | Shared onboarding pages with native identity commands, recovery and OAuth leaves |
 
-// MARK: - Models
 
 
 struct OnboardingWizard: View {
@@ -79,7 +78,6 @@ struct OnboardingWizard: View {
         }
     }
 
-    // MARK: - Logic
 
     func setupModel() -> AppModel? {
         guard let appModel else {
@@ -128,7 +126,6 @@ struct OnboardingWizard: View {
 
 }
 
-// MARK: - Step Views
 
 private struct IdentityAndAbilitiesStep: View {
     @Bindable var state: OnboardingWizardState
@@ -159,15 +156,15 @@ private struct IdentityAndAbilitiesStep: View {
     }
 }
 
-/// OAuth and protection remain native leaves beside the stem's provider page.
 private struct ProviderConnectStep: View {
     @Bindable var state: OnboardingWizardState
     let onContinue: () async -> Void
     @Environment(AppModel.self) private var appModel
     @State private var configureSheet: String?
     private var modelRow: PartFace.Row? {
-        appModel.face.slot(.page("providers")).value(as: PartFaceSnapshot.self)?.drawnFace?.allRows
-            .first { $0.id == "providers.chat_model" }
+        appModel.face.slot(.page("providers")).select("providers.chat_model", as: PartFaceSnapshot.self) {
+            $0?.drawnFace?.allRows.first { $0.id == "providers.chat_model" }
+        }
     }
     private var accounts: [PartFace.Row] {
         state.providers.filter { $0.auth_modes.contains("api_key") }.map { provider in
@@ -180,23 +177,22 @@ private struct ProviderConnectStep: View {
             .init(id: "onboarding.accounts", title: "Or use an API key", rows: accounts, folded: true)
         ]
         if state.providerConnected {
-            let options = state.providers.filter { $0.auth_status.eligible }.flatMap { provider in
-                provider.offeredModels.filter { $0.supported_reasoning_efforts != nil }.map {
-                    PartFace.Control.Option(id: provider.provider_id + "::" + $0.id, label: provider.display_name + " · " + $0.name)
-                }
-            }
-            // A connected account that offers nothing yet says its own sentence; its choices appear here when its provider's list arrives.
+            let options = state.modelOptions
             let waiting = state.providers.filter { $0.auth_status.eligible && $0.offeredModels.isEmpty }.compactMap(\.models_note)
-            if options.isEmpty, !waiting.isEmpty {
+            if options.isEmpty {
                 sections.append(.init(id: "onboarding.model.waiting", rows: [
                     .init(id: "onboarding.model.waiting", title: "No models to choose yet",
-                          detail: waiting.joined(separator: " ") + " Read accounts again to ask.", tone: .attention)
+                          detail: (waiting + ["Read accounts again to ask."]).joined(separator: " "), tone: .attention)
                 ]))
             }
-            sections.append(.init(id: "onboarding.model", rows: [], block: .init(kind: "form", key: "onboarding.model", fields: [
-                .init(id: "model", label: "Chat model", kind: "choice",
-                    value: .string(appModel.displayedChatProvider + "::" + appModel.displayedChatModel), required: true, options: options)
-            ], submit: [.init(id: "model", label: "Use this model", call: modelRow?.control?.call)])))
+            if !options.isEmpty || state.savingModel {
+                let folded = state.chatModelReady && !state.savingModel
+                sections.append(.init(id: "onboarding.model", title: folded ? "Change Chat model" : nil, rows: [], folded: folded, block: .init(
+                    kind: "form", key: "onboarding.model", fields: [
+                        .init(id: "model", label: "Chat model", kind: "choice",
+                            value: .string(appModel.displayedChatProvider + "::" + appModel.displayedChatModel), required: true, options: options)
+                    ], submit: [.init(id: "model", label: "Use this model", call: modelRow?.control?.call)])))
+            }
         }
         sections.append(.init(id: "onboarding.navigation", rows: [
             .init(id: "onboarding.navigation", title: state.providerConnected ? "Ready to finish" : "You can connect later in Providers",
@@ -214,10 +210,8 @@ private struct ProviderConnectStep: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 FaceView(face: PartFace(title: face.title, line: face.line, sections: []), door: ReadOnlyFaceDoor(), session: state.forms)
-                OAuthSignInButton(provider: .chatgpt)
-                OAuthSignInButton(provider: .anthropic)
-                AnthropicSetupTokenInput()
-                OAuthSignInButton(provider: .xai)
+                OAuthSignInButton.accountButtons()
+                DisclosureGroup("More sign-in options") { AnthropicSetupTokenInput() }
                 FaceView(face: PartFace(sections: face.sections).stampingPageRevision(modelRow?.pageRevision),
                          door: door, session: state.forms)
             }
@@ -252,8 +246,6 @@ private struct ProviderConnectStep: View {
                     guard outcome.accepted, !outcome.unresolved else { return outcome }
                     return .init(words: "Chat model saved.", effects: .known, accepted: true, committed: [.init(id: "model", value: .string(model))])
                 case "back": state.goBack()
-                // Reading the accounts again asks: the providers panel refresh act reaches the body's settings owner, which starts asking each
-                // connected provider with no complete list and reads at once ("Asking…", then the list or the plain sentence).
                 case "read": await state.reloadProviders(refresh: { await appModel.loadProvidersForChat() })
                 case "continue":
                     guard state.canContinue else {

@@ -234,6 +234,7 @@ extension FaceLinkLog {
 
     nonisolated public static func reply(_ reply: FaceActReply) -> String {
         switch reply {
+        case .cancelled: return "cancelled effects=none"
         case .failed(let error), .refused(let error): return name(reply) + " " + failure(error)
         case .committed(let result):
             return "committed" + (result.publicationFailure.map { " publicationFailure " + failure($0) } ?? "")

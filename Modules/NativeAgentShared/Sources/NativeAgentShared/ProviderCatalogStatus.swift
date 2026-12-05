@@ -29,7 +29,6 @@ public struct NAProviderCatalogProvider: Codable, Equatable, Sendable {
     public var providerID: String
     public var displayName: String
     public var authState: String
-    /// ProviderRouting's published eligibility.
     public var eligible: Bool
     public var authModes: [String]
     public var models: [NAProviderCatalogModel]

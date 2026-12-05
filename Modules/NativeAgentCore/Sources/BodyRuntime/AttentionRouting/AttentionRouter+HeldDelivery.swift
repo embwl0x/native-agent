@@ -7,7 +7,6 @@ import SenseCore
 // Blueprint: | `AttentionRouter+HeldDelivery.swift` | Release ForPerson's owed deliveries; retain failed observation results |
 
 extension AttentionRouter {
-    /// The delivery part's wake: any change to what is for the person sends what is owed, so an owner below the router only tells ForPerson with its doors.
     public func watch() async {
         for await _ in await ForPerson.at(dataRoot).changes() {
             guard !stopped else { return }
@@ -27,7 +26,7 @@ extension AttentionRouter {
         try await !ForPerson.at(dataRoot).owed().isEmpty
     }
 
-    /// Every matter with a door still owed goes now, unless the person's quiet hours still hold it; `retrying` adds doors that refused, for a wake on what
+    /// Every matter with a door still owed goes now, unless the user's quiet hours still hold it; `retrying` adds doors that refused, for a wake on what
     /// they depend on (launch, network up, a door configured).
     public static func release(dataRoot: URL, router: AttentionRouter, retrying: Bool = false) async throws -> Int {
         var seen = Set<String>(), released = 0, failures: [String] = []

@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import ImageIO
 import Synchronization
 import UniformTypeIdentifiers
@@ -10,87 +11,11 @@ import PersistenceCore
 import DeskCore
 import SenseCore
 import ProviderRouting
-// Blueprint: | `ICloudIncomingTurnForwarder.swift` | `ICloudConflatedSender`, `surface.replyDeliveryStarted`; Signed phone turns and retained delivery. |
-
-/// Conflate unsent optional values; join admitted sends at close so late progress cannot reopen a resolved correlation.
-final class ICloudConflatedSender: Sendable {
-    private typealias Send = @Sendable () async -> Void
-    private final class Mailbox: Sendable {
-        let state = Mutex((closed: false, pending: [String: Send]()))
-    }
-    private let mailbox = Mailbox()
-    private let signal: AsyncStream<Void>.Continuation
-    private let worker: Task<Void, Never>
-
-    init() {
-        let (signals, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        self.signal = signal
-        let mailbox = mailbox
-        worker = Task {
-            for await _ in signals {
-                let pending = mailbox.state.withLock { state in
-                    let pending = state.pending
-                    state.pending.removeAll()
-                    return pending
-                }
-                for key in pending.keys.sorted() {
-                    guard !mailbox.state.withLock({ $0.closed }) else { return }
-                    await pending[key]?()
-                }
-            }
-        }
-    }
-
-    func submit(key: String, send: @escaping @Sendable () async -> Void) {
-        let queued = mailbox.state.withLock { state in
-            guard !state.closed else { return false }
-            state.pending[key] = send
-            return true
-        }
-        if queued { signal.yield(()) }
-    }
-
-    func close() {
-        mailbox.state.withLock { state in state.closed = true; state.pending.removeAll() }
-        signal.finish()
-    }
-
-    func finish() async {
-        close()
-        await worker.value
-    }
-
-    deinit { signal.finish() }
-}
-
-struct ICloudChatReplacementIntent: Equatable, Sendable {
-    let assistantMessageID: String
-
-    static func decode(_ metadata: [String: String]) -> ICloudChatReplacementIntent? {
-        guard metadata["suppressUserAppend"] == "true",
-              let raw = metadata["replacementAssistantMessageId"]?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-              let id = UUID(uuidString: raw) else { return nil }
-        return ICloudChatReplacementIntent(assistantMessageID: id.uuidString)
-    }
-}
-
-/// One signed phone message: the message, its admitted route, and the reply target every answer to it names.
-final class ICloudPhoneCall: Sendable {
-    let msg: BridgeMessage
-    let route: ICloudPhoneRoute
-    let routeKey: String
-
-    init(msg: BridgeMessage, route: ICloudPhoneRoute, routeKey: String) {
-        self.msg = msg
-        self.route = route
-        self.routeKey = routeKey
-    }
-}
+// Blueprint: | `ICloudIncomingTurnForwarder.swift` | Signed phone turn admission, handoff control, session and attachment preparation. |
 
 public struct ICloudIncomingTurnForwarder: Sendable {
-    private let sync: DeviceSync
-    private let port: any ICloudIncomingTurnPort
+    let sync: DeviceSync
+    let port: any ICloudIncomingTurnPort
 
     public init(sync: DeviceSync, port: any ICloudIncomingTurnPort) {
         self.sync = sync
@@ -133,7 +58,6 @@ public struct ICloudIncomingTurnForwarder: Sendable {
         let remoteMetadata = msg.metadata ?? [:]
         let routeKey = route.routeKey
         let phone = ICloudPhoneCall(msg: msg, route: route, routeKey: routeKey)
-        // Resolve one session id before execution so transcripts and every reply identify the same conversation.
         let trimmedSessionID = msg.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedSessionID: String
         if let trimmedSessionID, !trimmedSessionID.isEmpty {
@@ -212,7 +136,7 @@ public struct ICloudIncomingTurnForwarder: Sendable {
                 resolvedSessionID: resolvedSessionID, admittedTurn: admittedTurn)
         }
 
-        // Capture the person's surface when takeover arrives, before queueing can change it.
+        // Capture the user's surface when takeover arrives, before queueing can change it.
         let takeover = signatureVerified(msg) ? await MacWorkContinuation.admit(msg.text) : nil
 
         if let answered = await preparePhoneSession(phone, resolvedSessionID: resolvedSessionID,
@@ -251,7 +175,6 @@ public struct ICloudIncomingTurnForwarder: Sendable {
                 chatFileAccess: chatFileAccess, suppressUserAppend: suppressUserAppend,
                 chatClient: chatClient, turn: turn, progress: progress)
         }
-        // The turn and iOS placeholder share one correlation id so Stop targets the waiting run.
         sync.engine.registerActiveChatTask(streamTask, for: resolvedSessionID, runID: msg.id)
         let outcome = await streamTask.value
         progress.close()
@@ -264,54 +187,6 @@ public struct ICloudIncomingTurnForwarder: Sendable {
         }
     }
 
-    /// The phone's error answer for this message; a failed publication still consumes a turn that reached its end.
-    @MainActor
-    private func writeErrorReply(
-        _ text: String,
-        detail: String? = nil,
-        partialReply: String? = nil,
-        sessionID: String?,
-        turnReachedTerminalState: Bool = false,
-        needs: String? = nil,
-        to phone: ICloudPhoneCall
-    ) async -> Bool {
-        let (msg, route, routeKey) = (phone.msg, phone.route, phone.routeKey)
-        do {
-            var metadata = [
-                "kind": "error",
-                "errorDetail": iCloudBridge.phoneErrorDetail(detail ?? text),
-                "transport": "icloud",
-                "source": "mac",
-                "replyTo": route.replyTo,
-                "targetSourceKey": routeKey
-            ]
-            if let needs { metadata["needs"] = needs }
-            let body = partialReply.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
-            if body != nil { metadata["partialReply"] = "true" }
-            _ = try await sync.bridge.sendChatMessage(
-                text: body ?? text,
-                sessionID: sessionID,
-                correlationID: msg.id,
-                metadata: metadata
-            )
-            await sync.relay.sendICloudReplyPushNotification(
-                text: body ?? text,
-                sessionID: sessionID,
-                correlationID: msg.id,
-                kind: "error"
-            )
-            port.completed(sessionID: sessionID)
-            return true
-        } catch {
-            nativeLog("[iCloudBridge] failed to write error reply for msg %@: %@", msg.id, "\(error)")
-            if turnReachedTerminalState {
-                port.completed(sessionID: sessionID)
-            }
-            return turnReachedTerminalState
-        }
-    }
-
-    /// A signed control handoff stops the session's turn here and answers with its confirmation.
     @MainActor
     private func answerControlHandoff(_ phone: ICloudPhoneCall, trimmedSessionID: String?, resolvedSessionID: String,
                                       admittedTurn: Turn) async -> Bool {
@@ -349,7 +224,6 @@ public struct ICloudIncomingTurnForwarder: Sendable {
         }
     }
 
-    /// A control handoff after this message's arrival supersedes it.
     @MainActor
     private func supersededByControlHandoff(_ phone: ICloudPhoneCall, _ resolvedSessionID: String,
                                             _ receivedAtHandoffGeneration: Int) -> Bool {
@@ -358,7 +232,6 @@ public struct ICloudIncomingTurnForwarder: Sendable {
             receivedAtGeneration: receivedAtHandoffGeneration, sentAt: msg.timestamp)
     }
 
-    /// A superseded message is consumed with a cancelled answer.
     @MainActor
     private func consumeSupersededMessage(_ phone: ICloudPhoneCall, _ resolvedSessionID: String) async -> Bool {
         guard await sync.bridge.sendTerminalWithoutSavedReply("(cancelled)", kind: "cancelled", to: phone.msg,
@@ -367,7 +240,6 @@ public struct ICloudIncomingTurnForwarder: Sendable {
         return true
     }
 
-    /// Before the turn runs: a superseding handoff consumes it, a pending Stop settles, the session is indexed and anchored.
     @MainActor
     private func preparePhoneSession(_ phone: ICloudPhoneCall, resolvedSessionID: String,
                                      receivedAtHandoffGeneration: Int) async -> Bool? {
@@ -394,7 +266,6 @@ public struct ICloudIncomingTurnForwarder: Sendable {
         }
 
         port.received(in: resolvedSessionID)
-        // A person-sent phone message identifies their current conversation.
         let anchorRoot = PersistenceCore.defaultDataRoot()
         let anchorOperation = "conversation.anchor:" + resolvedSessionID
         do {
@@ -413,7 +284,6 @@ public struct ICloudIncomingTurnForwarder: Sendable {
         return nil
     }
 
-    /// The admitted phone turn, off the main actor: a helper's reply or the resident chat stream, under turn admission.
     private func runPhoneTurn(
         _ phone: ICloudPhoneCall, resolvedSessionID: String, incomingAttachments: [NativeAgentShared.MultimodalAttachment],
         chatFileAccess: String, suppressUserAppend: Bool,
@@ -468,7 +338,6 @@ public struct ICloudIncomingTurnForwarder: Sendable {
                         } catch {
                             nativeLog("[iCloudBridge] phone stream ended with error for %@: %@", msg.id, error.localizedDescription)
                         }
-                        // The producer joins transcript settlement and carries the authoritative ending.
                         return .ran(await execution.waitForProducerTermination(), partial: movement.text)
                     } onCancel: { execution.cancel() }
                 }
@@ -487,117 +356,6 @@ public struct ICloudIncomingTurnForwarder: Sendable {
         } catch {
             return .ran(.failure(error), partial: "")
         }
-    }
-
-    /// A turn that ends without a reply settles the phone's placeholder with its evidence.
-    @MainActor
-    private func finishWithoutReply(_ evidence: [String: String], _ phone: ICloudPhoneCall, _ resolvedSessionID: String,
-                                    _ replyMetadata: [String: String]) async -> Bool {
-        let msg = phone.msg
-        let publicationID = iCloudBridge.noPostPublicationID(msg.id)
-        do {
-            var metadata = replyMetadata
-            metadata["live"] = "true"
-            metadata.merge(evidence, uniquingKeysWith: { _, new in new })
-            _ = try await sync.bridge.sendChatMessage(text: "", sessionID: resolvedSessionID, correlationID: msg.id,
-                metadata: metadata, messageID: publicationID)
-            await port.completed(sessionID: resolvedSessionID)
-            return true
-        } catch {
-            nativeLog("[iCloudBridge] no-post msg %@ settlement not sent: %@", msg.id, "\(error)")
-            do {
-                let state = try await sync.bridge.retainedNoPostState(id: publicationID, correlationID: msg.id)
-                if state == "completed" {
-                    await port.completed(sessionID: resolvedSessionID)
-                    return true
-                }
-                if state == "publication_owed" { return true }
-                await sync.bridge.noteNoPostDeliveryFailure(messageID: msg.id, cause: error.localizedDescription)
-            } catch {
-                await sync.bridge.noteNoPostDeliveryFailure(messageID: msg.id, cause: error.localizedDescription)
-            }
-            return false
-        }
-    }
-
-    /// The phone receives the same terminal state during live delivery and recovery.
-    @MainActor
-    private func deliverPhoneOutcome(
-        _ outcome: MacSyncEngine.ICloudChatOutcome, _ phone: ICloudPhoneCall, resolvedSessionID: String, turnID: String,
-        turn: Turn, replyMetadata: [String: String]
-    ) async -> Bool {
-        let (msg, route, routeKey) = (phone.msg, phone.route, phone.routeKey)
-        let response: ChatResponse
-        switch outcome {
-        case .undispatched:
-            return false
-        case .steered(let readBy):
-            return await finishWithoutReply(["readBy": readBy], phone, resolvedSessionID, replyMetadata)
-        case .ran(.success(let settled), _):
-            response = settled
-        case .ran(.failure(let error), let partial):
-            if error is CancellationError {
-                let text = partial.isEmpty ? "(cancelled)" : partial
-                let retained = await sync.bridge.sendTerminalWithoutSavedReply(text, kind: "cancelled", to: msg,
-                    sessionID: resolvedSessionID, route: route, partial: !partial.isEmpty, notifyCancellation: true)
-                if retained { port.completed(sessionID: resolvedSessionID) }
-                return retained
-            }
-            if let chatError = error as? ChatOrchestrationError,
-               case .helperModelChoice(let sessionID, let reason, let message) = chatError {
-                return await writeErrorReply(
-                    message, partialReply: partial, sessionID: sessionID, turnReachedTerminalState: true,
-                    needs: Self.needsInteractionEnvelope(kind: "model_choice", target: sessionID, reason: reason), to: phone
-                )
-            }
-            return await writeErrorReply(
-                "NativeAgent hit an error answering that message.",
-                detail: ProviderRecoveryPolicy.personMessage(error) ?? ChatStreamErrorText.normalize(
-                    NativeAppSecretRedactor.redactedRemoteErrorDetail(error.localizedDescription), retryAction: "Retry"),
-                partialReply: partial, sessionID: resolvedSessionID, turnReachedTerminalState: true, to: phone
-            )
-        }
-
-        if response.isSilentCompletion {
-            do {
-                let root = sync.dataRoot
-                let silence = try await sync.storage.perform {
-                    try SwiftNativeChatOrchestrationClient.silentTurn(
-                        dataRoot: root, sessionId: resolvedSessionID, runId: turn.run, turnId: turn.id)
-                }
-                if let silence {
-                    return await finishWithoutReply(["silence": silence], phone, resolvedSessionID, replyMetadata)
-                }
-                return await writeErrorReply("NativeAgent returned an empty reply. Check NativeAgent logs for that run.",
-                    sessionID: resolvedSessionID, turnReachedTerminalState: true, to: phone)
-            } catch {
-                return await writeErrorReply("The turn's silence record could not be read; repair its experience storage.",
-                    detail: error.localizedDescription, sessionID: resolvedSessionID, turnReachedTerminalState: true, to: phone)
-            }
-        }
-
-        TurnTraceBus.fire(TurnTraceEvent(
-            turnId: turnID, kind: "surface.replyDeliveryStarted", sessionId: resolvedSessionID,
-            surface: "ios", payload: .object(["characters": .int(Int64(response.output.count))]), turn: turn))
-        do {
-            let verdict = try await sync.bridge.recoverReply(response, route: AgentBridgeCompletionRoute(
-                surface: "ios", sessionId: resolvedSessionID, sourceKey: routeKey, replyTo: route.replyTo, correlationId: msg.id),
-                firstPublication: true)
-            if verdict == "completed", response.terminalState == .failed || response.terminalState == .stopped {
-                let stopped = response.terminalState == .stopped
-                let text = response.output.isEmpty
-                    ? iCloudBridge.phoneErrorDetail(response.statusDetail
-                        ?? (stopped ? "NativeAgent cancelled that reply." : "The reply could not be completed."))
-                    : response.output
-                await sync.relay.sendICloudReplyPushNotification(text: text, sessionID: resolvedSessionID,
-                    correlationID: msg.id, kind: stopped ? "cancelled" : "error")
-            }
-        } catch {
-            nativeLog("[iCloudBridge] failed to publish CloudKit reply for msg %@: %@", msg.id, error.localizedDescription)
-        }
-        // The producer already settled. Its answer and delivery obligation survive an unconfirmed upload.
-        port.completed(sessionID: resolvedSessionID)
-        return true
     }
 
     nonisolated static func bridgeAttachments(
@@ -670,43 +428,6 @@ public struct ICloudIncomingTurnForwarder: Sendable {
         envelope.signature = String(repeating: "0", count: 64)
         _ = try NAChatMessageCodec.encode(envelope)
         return previews
-    }
-
-    private func sendICloudTextDelta(
-        _ flush: ICloudTextDeltaFlush,
-        turn: Turn,
-        sender: ICloudConflatedSender,
-        sessionID: String,
-        correlationID: String,
-        replyTo: String,
-        targetSourceKey: String
-    ) {
-        sender.submit(key: "delta") {
-            do {
-                _ = try await sync.bridge.sendChatMessage(
-                    text: flush.text,
-                    sessionID: sessionID,
-                    correlationID: correlationID,
-                    metadata: [
-                        "kind": "text_delta",
-                        "seq": String(flush.sequence),
-                        "flushReason": flush.reason.rawValue,
-                        "coalesced": "true",
-                        "chars": String(flush.text.count),
-                        "transport": "icloud",
-                        "source": "mac",
-                        "replyTo": replyTo,
-                        "targetSourceKey": targetSourceKey
-                    ]
-                )
-                TurnTraceBus.fire(TurnTraceEvent(turnId: turn.id, kind: "phone.deltaAccepted",
-                    sessionId: sessionID, surface: "ios", payload: .object([
-                        "messageId": .string(correlationID), "seq": .int(Int64(flush.sequence))
-                    ]), turn: turn))
-            } catch {
-                nativeLog("[iCloudBridge] failed text_delta seq=%d msg=%@: %@", flush.sequence, correlationID, "\(error)")
-            }
-        }
     }
 
     // Reconcile the session index under its file lock so concurrent updates remain idempotent.

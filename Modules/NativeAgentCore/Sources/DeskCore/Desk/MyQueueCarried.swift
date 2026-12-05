@@ -3,13 +3,11 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `MyQueueCarried.swift` | MY QUEUE's per-moment run reservations and owed Desk settlements. |
 
-/// What MY QUEUE's reflexes did for one moment, kept at desk/my-queue-carried.json. A habit's run is kept before its effects, so an interrupted run is
+/// MY QUEUE habit receipts are kept at desk/my-queue-carried.json. A habit's run is kept before its effects, so an interrupted run is
 /// handed to the agent and never repeated; a delivered effect keeps its Desk notes and once-close owed until they land. A file restored into another data
 /// root life neither settles nor matches here.
 package enum MyQueueCarried {
-    /// One moment's reflex: the habit's receipt (an unknown outcome until the call returns), and whether its effect was delivered and settled.
     package struct Run: Codable, Sendable, Equatable {
-        /// `carry.<handle>`: one kept run per step, its latest moment.
         package var key: String?
         /// The moment's once key, with an optional habit revision after the occurrence time.
         package var once: String?
@@ -19,7 +17,6 @@ package enum MyQueueCarried {
         package var done: Bool?
     }
 
-    /// Delivered effects whose Desk notes and once-close are still owed.
     package struct Settlement: Codable, Sendable, Equatable {
         package let id: String
         package let lifeID: String
@@ -29,6 +26,7 @@ package enum MyQueueCarried {
         package let reason: String
         /// Keep the finished action's note while the still-current step waits to say its words.
         let awaitsSpeech: Bool?
+        package var finished: Bool? = nil
     }
 
     struct Ledger: Codable, Sendable, Equatable {
@@ -57,7 +55,6 @@ package enum MyQueueCarried {
         }
     }
 
-    /// The run kept for this moment in the current life.
     package static func run(once: String, dataRoot: URL) async throws -> Run? {
         let life = try DataRootLife.current(in: dataRoot)
         return try await edit(dataRoot) { ledger in
@@ -80,7 +77,7 @@ package enum MyQueueCarried {
                 ledger.carriedRuns = kept(runs, open: open)
                 guard let noteAwaitingSpeech else { return nil }
                 if let owed = ledger.carriedSettlements?.first(where: {
-                    $0.lifeID == life && $0.item.objectValue?["handle"] == .string(item.handle) && $0.fingerprint == once
+                    $0.finished != true && $0.lifeID == life && $0.item.objectValue?["handle"] == .string(item.handle) && $0.fingerprint == once
                 }) {
                     return owed
                 }
@@ -118,7 +115,7 @@ package enum MyQueueCarried {
                 runs.append(Run(key: "carry." + item.handle, once: once, lifeID: life, habitReceipt: earlier?.habitReceipt, done: true))
                 ledger.carriedRuns = kept(runs, open: open)
                 if let owed = ledger.carriedSettlements?.first(where: {
-                    $0.lifeID == life && $0.item.objectValue?["handle"] == .string(item.handle) && $0.fingerprint == once
+                    $0.finished != true && $0.lifeID == life && $0.item.objectValue?["handle"] == .string(item.handle) && $0.fingerprint == once
                 }) {
                     if owed.awaitsSpeech != true { return owed }
                     ledger.carriedSettlements?.removeAll { $0.id == owed.id }
@@ -131,25 +128,59 @@ package enum MyQueueCarried {
 
     package static func owedSettlements(dataRoot: URL) async throws -> [Settlement] {
         let life = try DataRootLife.current(in: dataRoot)
-        return try await edit(dataRoot) { ledger in ledger.carriedSettlements?.filter { $0.lifeID == life } ?? [] }
+        return try await edit(dataRoot) { ledger in
+            ledger.carriedSettlements?.filter { $0.lifeID == life && $0.finished != true } ?? []
+        }
     }
 
     /// Land the deed's evidence even if the step changed or closed while delivery was in flight.
-    package static func finish(_ debt: Settlement, store: SwiftNativeDeskStore, closingStep: Bool = false) async throws {
+    @discardableResult
+    package static func finish(
+        _ debt: Settlement, store: SwiftNativeDeskStore, closingStep: Bool = false, keepProof: Bool = false
+    ) async throws -> Bool {
         try await SwiftNativePersistenceCore.withFileLock(store.opsPath) {
-            guard try await owedSettlements(dataRoot: store.dataRoot).contains(debt) else { return }
+            guard try await owedSettlements(dataRoot: store.dataRoot).contains(debt) else { return false }
             guard let item = DeskItem.fromJSON(debt.item), let entry = MyQueue.entry(item) else {
                 throw PersistenceCoreError.ioFailure("The intention's settlement snapshot is unreadable.")
             }
             if debt.awaitsSpeech == true, !closingStep,
                let current = try await MyQueue.entry(item.handle, store: store), current.step == entry.step,
-               try await run(once: debt.fingerprint, dataRoot: store.dataRoot) != nil { return }
+               try await run(once: debt.fingerprint, dataRoot: store.dataRoot) != nil { return false }
             try await store.recordCarriedNotes(debt.notes, for: item, once: debt.fingerprint)
             if debt.awaitsSpeech != true, debt.reason != "said", case .once = MyQueue.until(entry),
                let current = try await MyQueue.entry(item.handle, store: store), current.step == entry.step {
                 try await MyQueue.close(current, dropped: false, why: debt.reason, store: store)
             }
-            try await edit(store.dataRoot) { ledger in ledger.carriedSettlements?.removeAll { $0.id == debt.id } }
+            try await edit(store.dataRoot) { ledger in
+                if closingStep || keepProof, debt.awaitsSpeech != true {
+                    if let index = ledger.carriedSettlements?.firstIndex(where: { $0.id == debt.id }) {
+                        ledger.carriedSettlements?[index].finished = true
+                    }
+                } else {
+                    ledger.carriedSettlements?.removeAll { $0.id == debt.id }
+                }
+            }
+            return true
+        }
+    }
+
+    package static func finishedSettlements(dataRoot: URL) async throws -> [Settlement] {
+        let life = try DataRootLife.current(in: dataRoot)
+        return try await edit(dataRoot) { ledger in
+            ledger.carriedSettlements?.filter { $0.lifeID == life && $0.finished == true } ?? []
+        }
+    }
+
+    package static func isFinished(_ id: String, dataRoot: URL) async throws -> Bool {
+        let life = try DataRootLife.current(in: dataRoot)
+        return try await edit(dataRoot) { ledger in
+            ledger.carriedSettlements?.contains { $0.id == id && $0.lifeID == life && $0.finished == true } ?? false
+        }
+    }
+
+    package static func clearFinished(_ id: String, dataRoot: URL) async throws {
+        try await edit(dataRoot) { ledger in
+            ledger.carriedSettlements?.removeAll { $0.id == id && $0.finished == true }
         }
     }
 

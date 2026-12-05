@@ -6,15 +6,12 @@ import ProviderRouting
 import NativeAgentShared
 // Blueprint: | `ContextReceiptProjection.swift` | `ComposerContextReceiptRow`, `ComposerContextReceipt`, `ComposerContextReceiptState`, `ContextReceipts` |
 
-/// Use accepted context sizes and provider counts; split token shares by bytes and use the selected-model window.
 public struct ComposerContextReceiptRow: Identifiable, Equatable, Sendable {
     public let kind: ContextReceiptFace.Part.ID
     public let label: String
     /// Absent counts mean untraced evidence, never zero.
     public let detail: String?
-    /// Untraced size leaves the row visible without a share.
     public let bytes: Int?
-    /// Split provider tokens by bytes unless the component has a measured provider count.
     public var tokens: Int? = nil
     public var measured = false
     public var count: Int? = nil
@@ -30,7 +27,6 @@ public struct ComposerContextReceipt: Equatable, Sendable {
     /// The complete assembled size; nil when any component is unmeasured or
     /// the sum overflows. A partial sum cannot calibrate token shares.
     public let assembledBytes: Int?
-    /// Use this turn’s final request counters, never another turn’s receipt.
     public let lastRequestTokens: Int?
     /// Calibrate only a request with provider counts and byte-based input; image tokens are not bytes.
     public let bytesPerToken: Double?
@@ -55,7 +51,6 @@ public enum ComposerContextReceiptState: Equatable, Sendable {
     case receipt(ComposerContextReceipt)
 }
 
-// MARK: - Reading the trace
 
 public enum ContextReceipts {
     private static let snapshotKind = "context.snapshot"
@@ -63,9 +58,7 @@ public enum ContextReceipts {
     public static let rowLimit = 20_000
     public static let nearRowLimit = 2_000
 
-    /// Use the selected-model window, or the resolved model when unselected, and name its native window.
     public static func load(sessionId: String, selectedModel: String, dataRoot: URL) async throws -> ComposerContextReceiptState {
-        // Read newest rows first to bound parsing while favoring the latest turn.
         let near = try await load(sessionId: sessionId, reader: TurnTraceRecentReader(dataRootOverride: dataRoot, rowLimit: nearRowLimit))
         let loaded: ComposerContextReceiptState
         if case .outsideSearch = near {
@@ -76,7 +69,6 @@ public enum ContextReceipts {
         guard let windowModel = selected.isEmpty ? receipt.model : selected else {
             return .unavailable("context.snapshot has no valid model")
         }
-        // Share the composer’s selected model; absent catalog windows stay unknown.
         let route = try await SwiftNativeProviderRouting(dataRoot: dataRoot).chatRouteProvider()
         receipt.nativeWindowTokens = ProviderRouting.verifiedContextLength(forModel: windowModel, providerID: route, dataRoot: dataRoot)
         receipt.windowTokens = receipt.nativeWindowTokens
@@ -100,7 +92,7 @@ public enum ContextReceipts {
             read.events.contains { $0.kind == accepted && $0.sessionId == sessionId }
         }
         // A detail that no longer decodes names no turn; it cannot void this session's readable evidence.
-        let read = try await reader.read(now: now, history: true)
+        let read = try await reader.read(now: now, history: true, includeFirstRetainedAt: false)
         guard holdsTurn(read) else { return .outsideSearch }
         return project(events: read.events, sessionId: sessionId)
     }
@@ -353,7 +345,6 @@ public enum ContextReceipts {
         ).logicalInputTokens()
     }
 
-    // MARK: Details
 
     /// Persona is already in the system prompt; show its share without double counting bytes.
     private static func personaDetail(
@@ -434,7 +425,6 @@ public enum ContextReceipts {
         return value == 1 ? "1 \(one)" : "\(value) \(many)"
     }
 
-    // MARK: Payload access
 
     private static func int(_ payload: [String: JSONValue], _ key: String) -> Int? {
         guard let value = payload[key]?.exactIntegerValue, value >= 0 else { return nil }
@@ -474,7 +464,6 @@ extension ContextReceipts {
     }
 }
 
-// MARK: - Presentation
 
 public enum ComposerContextReceiptPresentation {
     public static func exact(_ count: Int) -> String {
@@ -492,7 +481,6 @@ public enum ComposerContextReceiptPresentation {
         return "\(whole)%"
     }
 
-    /// Use assembled bytes when provider token counts cannot be split, including image turns.
     public static func value(_ row: ComposerContextReceiptRow) -> String? {
         if let count = row.tokens { return ContextReceipts.formatTokens(count, approximate: !row.measured) }
         return row.bytes.map { "\(exact($0)) bytes" }
@@ -504,7 +492,6 @@ public enum ComposerContextReceiptPresentation {
         return formatter.localizedString(for: date, relativeTo: now)
     }
 
-    /// Use this turn’s final provider count, or assembled bytes when that count is unrecorded.
     public static func total(_ receipt: ComposerContextReceipt) -> (label: String, value: String, share: String?) {
         guard let last = receipt.lastRequestTokens else {
             return ("Assembled", receipt.assembledBytes.map { "\(exact($0)) bytes" } ?? "Size unavailable", nil)
@@ -531,7 +518,6 @@ public enum ComposerContextReceiptPresentation {
         return parts.joined(separator: ", ")
     }
 
-    /// Share the card’s row order and wording with the context page read.
     public static func lines(_ state: ComposerContextReceiptState) -> [(id: String, label: String)] {
         switch state {
         case .loading: return [("loading", "Reading the last turn…")]

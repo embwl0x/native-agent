@@ -1,5 +1,6 @@
 import Foundation
 import NativeAgentShared
+// Blueprint: | `SharedChatInbox.swift` | Durable share-to-chat handoff and its receipts |
 
 struct SharedChatItem: Codable, Identifiable, Sendable {
     let id: UUID

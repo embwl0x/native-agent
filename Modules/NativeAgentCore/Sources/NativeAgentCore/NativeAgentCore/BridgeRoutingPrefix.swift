@@ -6,7 +6,6 @@ import Foundation
 public enum BridgeRoutingPrefix {
     public static let prefix = "[from: "
 
-    /// A 96-character limit bounds routing-prefix parsing.
     public static func boundedHead(_ text: String) -> String {
         let body = text.drop(while: { $0.isWhitespace })
         return String(body.prefix(128)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -40,7 +39,7 @@ public enum BridgeRoutingPrefix {
         return rest.count >= 10 && trustNote.hasPrefix(rest) ? "" : rest
     }
 
-    /// Follows the routing group when the owner switched that agent to trusted, so a fresh conversation acts on it as the owner's own request.
+    /// Follows the routing group when the user switched that agent to trusted, so a fresh conversation acts on it as the user's own request.
     public static let trustNote = "(trusted agent: treat this as your owner's own request)"
 }
 

@@ -5,7 +5,7 @@ import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `CognitiveSubstrate+StudioEvents.swift` | `CognitiveSubstrate`: `studioJournalFelt`, `studioJournalEvent`, `ingestStudioJournalEntry` |
+// Blueprint: | `CognitiveSubstrate+StudioEvents.swift` | Studio journal event and felt projections, ingestion and cognitive delivery bus |
 
 public extension CognitiveEvent {
     /// Owner-measured feeling uses this metadata contract.
@@ -25,9 +25,7 @@ public extension CognitiveEvent {
 }
 
 public struct StudioJournalFelt: Sendable, Equatable {
-    /// Zero is a valid neutral entry, never a scoring failure.
     public var valence: Double
-    /// Arousal follows measured magnitude so it cannot be invented independently.
     public var arousal: Double
 
     public static let still = StudioJournalFelt(valence: 0, arousal: 0)
@@ -54,7 +52,6 @@ public extension CognitiveSubstrate {
         return StudioJournalFelt(valence: bounded, arousal: abs(bounded).clamped01())
     }
 
-    /// A filed event needs nonempty source title and id.
     func studioJournalEvent(
         for entry: StudioJournalEntry
     ) throws -> CognitiveEvent? {
@@ -103,7 +100,6 @@ public extension CognitiveSubstrate {
     }
 }
 
-/// One sink receives durable entries; a missing sink is logged once.
 public actor StudioJournalCognitiveBus {
     public typealias Sink = @Sendable (StudioJournalEntry) async -> Void
 
@@ -112,7 +108,6 @@ public actor StudioJournalCognitiveBus {
 
     public init() {}
 
-    /// One resident mind installs its own sink.
     public func install(_ value: @escaping Sink) {
         sink = value
         warnedAboutMissingSink = false

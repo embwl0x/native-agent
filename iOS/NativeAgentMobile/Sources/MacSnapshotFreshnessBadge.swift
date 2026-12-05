@@ -1,5 +1,7 @@
+import Foundation
 import SwiftUI
 import NativeAgentShared
+// Blueprint: | `MacSnapshotFreshnessBadge.swift` | Group rebuild failure and phone snapshot freshness display |
 
 /// A Mac-reported group rebuild failure marks its rows stale regardless of sync age.
 enum MacSnapshotGroupStaleness {

@@ -16,7 +16,6 @@ struct ThinkingGlow: View {
     var sessionId: String? = nil
     /// Keep working light on through tools and replies until settlement.
     var wholeTurn = false
-    /// Missing models in snapshots or panels must leave the light absent.
     @Environment(AppModel.self) private var appModel: AppModel?
 
     var body: some View {
@@ -39,6 +38,7 @@ private struct ThinkingGlowLayer: View {
 
     @FacePreference(HazeColor.storageKey) private var hazeRaw = HazeColor.defaultValue.rawValue
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.chatPageIsVisible) private var chatPageIsVisible
     /// Read fade state only here so its animation cannot invalidate parent views.
     @State private var shown = false
     /// Retain motion through fade-out so the light does not freeze while disappearing.
@@ -46,7 +46,6 @@ private struct ThinkingGlowLayer: View {
 
     static let fade = 0.4
     static let rimPeriod = 2.6
-    /// A full there-and-back takes twice this duration.
     static let shimmerSlide = 3.0
 
     var body: some View {
@@ -54,16 +53,24 @@ private struct ThinkingGlowLayer: View {
     }
 
     @ViewBuilder private var preferenceContent: some View {
+        let active = thinking && chatPageIsVisible
         Group {
             if running { effect }
         }
         .opacity(shown ? 1 : 0)
-        .onChange(of: thinking, initial: true) { _, now in
-            if now { running = true }
-            withAnimation(.easeInOut(duration: Self.fade)) {
-                shown = now
-            } completion: {
-                if !shown { running = false }
+        .onChange(of: active, initial: true) { _, now in
+            if now {
+                running = true
+                withAnimation(.easeInOut(duration: Self.fade)) { shown = true }
+            } else if !chatPageIsVisible {
+                shown = false
+                running = false
+            } else {
+                withAnimation(.easeInOut(duration: Self.fade)) {
+                    shown = false
+                } completion: {
+                    if !shown { running = false }
+                }
             }
         }
         .allowsHitTesting(false)
@@ -298,7 +305,6 @@ struct HazeBottomGlow: View {
 /// Mount only for working avatars; idle needs no view, and Reduce Motion keeps a stationary rim.
 struct WorkingRim: View {
     fileprivate static let bleed: CGFloat = 6
-    /// A circle uses half its side as the corner radius.
     let cornerRadius: CGFloat
     @FacePreference(HazeColor.storageKey) private var hazeRaw = HazeColor.defaultValue.rawValue
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

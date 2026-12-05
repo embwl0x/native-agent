@@ -5,7 +5,6 @@ import PersistenceCore
 
 // Blueprint: | `BodyEvidence.swift` | Body evidence classes, secret-free identities and bounded freshness/uncertainty metrics |
 
-/// A projection of the field's failed act, never a claim that every hand is unavailable.
 public struct OrganismHandPain: Sendable, Equatable {
     public let act: String
     public let cause: String
@@ -20,7 +19,6 @@ public struct OrganismHandPain: Sendable, Equatable {
     }
 }
 
-/// Canonical affect and appraised care history cross together; the body keeps no second care ledger.
 public struct OrganismLifeReading: Sendable {
     public let affect: CognitiveAffectState
     public let novelty: Double
@@ -48,7 +46,6 @@ public enum BodyEvidenceClass: String, Codable, Sendable, Equatable, CaseIterabl
     case liveToolCapability
     case approvalStore
     case processThermalState
-    /// Persisted evidence alone supports this reading.
     case lowPowerMode
 }
 

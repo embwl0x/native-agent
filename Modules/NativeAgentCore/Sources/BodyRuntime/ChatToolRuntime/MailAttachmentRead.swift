@@ -4,7 +4,7 @@ import MacNerves
 import PersistenceCore
 // Blueprint: | `MailAttachmentRead.swift` | `MailAttachmentRead`: one local Mail attachment's bytes for mail.save_attachment |
 
-/// mail.save_attachment stays native: its bytes reach the person's folder only through the trusted file-mutation path. The message is located by
+/// mail.save_attachment stays native: its bytes reach the user's folder only through the trusted file-mutation path. The message is located by
 /// Mail's index and its paired identity, and decoded by the same reader as `files.mime`.
 enum MailAttachmentRead {
     static func attachment(input: [String: JSONValue]) throws -> (filename: String, data: Data) {
@@ -15,14 +15,14 @@ enum MailAttachmentRead {
             throw failure(3, "Use the scope and paired message identity from a Mail read.")
         }
         let parts = try message(input: input).parts.filter { $0.filename != nil }
-        let matches = parts.enumerated().filter { index, part in
-            (input["index"] == nil || input["index"] == .int(Int64(index + 1)))
+        let matches = parts.filter { part in
+            (input["index"] == nil || input["index"] == part.attachmentIndex.map(JSONValue.int))
                 && (input["filename"] == nil || input["filename"] == .string(part.filename ?? ""))
         }
-        guard input["index"] != nil || input["filename"] != nil, matches.count == 1, let filename = matches[0].element.filename else {
+        guard input["index"] != nil || input["filename"] != nil, matches.count == 1, let filename = matches[0].filename else {
             throw failure(5, "Select one attachment by its 1-based index or unique filename from the Mail read.")
         }
-        guard let data = matches[0].element.data else {
+        guard let data = matches[0].data else {
             throw failure(4, "This attachment is not on disk. Download the message in Mail, then save it again.")
         }
         return (filename, data)

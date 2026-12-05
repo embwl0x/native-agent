@@ -5,7 +5,6 @@ import NativeAgentCore
 import SenseCore
 // Blueprint: | `ChatUpdateNote.swift` | Version note selection and launch transaction with supplied bundle resource/version inputs |
 
-/// A bundle-version change writes one note, delivered once through the next turn's dynamic segment outside the cached prefix.
 public struct ChatUpdateNoteRecord: Codable, Equatable, Sendable {
     public var from: String
     public var to: String
@@ -93,11 +92,8 @@ public enum ChatUpdateNoteDecision: Equatable, Sendable {
 }
 
 extension ChatUpdateNote {
-    /// Write the stored version only after deciding whether this launch is an update.
     public static let lastLaunchedVersionDefaultsKey = "NativeAgentLastLaunchedVersion"
 
-    /// Keep the whole note below the context projection's 4 KiB atom gate so oversized updates cannot disappear.
-    /// Leave trimmed detail on disk and include its location.
     public static let maximumNoteCharacters = 3200
 
     public static let bundledNotesRelativeDirectory = "docs/release-notes"
@@ -131,7 +127,6 @@ extension ChatUpdateNote {
             }
     }
 
-    /// Select notes in ascending version order; an unknown or downgraded current version still names its available note.
     public static func versionsToReport(
         from stored: String,
         to current: String,
@@ -149,7 +144,6 @@ extension ChatUpdateNote {
         return window
     }
 
-    /// The note is context for relevant replies, never an invitation to announce the update unprompted.
     public static func compose(
         from: String,
         to: String,
@@ -172,14 +166,13 @@ extension ChatUpdateNote {
         }
         text += """
 
-        You may summarise this for the person when they ask what changed, or when \
+        You may summarise this for the user when they ask what changed, or when \
         it fits the conversation. Do not announce it unprompted. The full notes \
         for any version are readable at \(bundledNotesRelativeDirectory)/<version>.md.
         """
         return text
     }
 
-    /// Call once per launch; write a note only for an actual update.
     @discardableResult
     public static func recordLaunch(
         dataRoot: URL,

@@ -4,34 +4,20 @@ import NativeAgentCore
 
 public enum ProviderRecoveryPolicy {
     enum Reconnect: Sendable {
-        case network(retryAfter: Int?)
-        case provider(retryAfter: Int?)
-
-        var retryAfter: Int? {
-            switch self {
-            case .network(let seconds), .provider(let seconds): return seconds
-            }
-        }
+        case network
+        case provider
     }
 
-    /// Only connection loss and capacity refusals admit another request, paced by the server's Retry-After when it sends one.
+    /// A lost connection reconnects when the network returns and an overloaded provider gets one immediate reconnect; a rate limit is the
+    /// provider's answer, so the turn stops and says when the provider serves again. No reconnect sleeps on a clock.
     static func reconnect(_ error: Error) -> Reconnect? {
-        func delay(_ error: Error) -> Int? {
-            if let diagnostic = error as? ProviderFailure.Diagnostic { return diagnostic.retryAfter }
-            if let wrapped = error as? any ProviderFailureWrapping { return delay(wrapped.providerFailureCause) }
-            return nil
-        }
         switch ProviderFailure.classify(error) {
-        case .network?, .offline?: return .network(retryAfter: delay(error))
-        case .overloaded?: return .provider(retryAfter: delay(error))
-        case .rateLimited(let seconds)?:
-            guard let seconds = seconds ?? delay(error) else { return nil }
-            return .provider(retryAfter: seconds)
+        case .network?, .offline?: return .network
+        case .overloaded?: return .provider
         default: return nil
         }
     }
 
-    /// One typed recovery verdict serves every adapter and surface while preserving the selected model.
     public static func isRecoverable(_ error: Error) -> Bool {
         if let wrapped = error as? any ProviderFailureWrapping {
             return isRecoverable(wrapped.providerFailureCause)
@@ -46,11 +32,11 @@ public enum ProviderRecoveryPolicy {
         ProviderFailure.classify(error) == .contextTooLong
     }
 
-    public static func personMessage(_ error: Error) -> String? {
+    public static func userMessage(_ error: Error) -> String? {
         if let stopped = error as? ProviderRecovery.Stopped { return stopped.errorDescription }
         if let repair = (error as? ProviderFailure.Diagnostic)?.repair { return repair.message }
-        if let report = error as? ProviderFailure.Report { return report.personDescription }
-        if let wrapped = error as? any ProviderFailureWrapping { return personMessage(wrapped.providerFailureCause) }
+        if let report = error as? ProviderFailure.Report { return report.userDescription }
+        if let wrapped = error as? any ProviderFailureWrapping { return userMessage(wrapped.providerFailureCause) }
         if let error = error as? LLMError { return error.errorDescription }
         return ProviderFailure.classify(error)?.errorDescription
     }

@@ -9,7 +9,6 @@ import Carbon
 
 // Blueprint: | `MacInputEvents.swift` | Per-event driver and target Write checks; reading and held-input release remain available |
 
-/// Centralized emission keeps synthesized input under one authority boundary.
 public protocol MacEventSink: Sendable {
     /// Unsupported sinks refuse rather than claim a no-op succeeded.
     var isAvailable: Bool { get }
@@ -55,8 +54,8 @@ public extension MacEventSink {
     }
 }
 
-/// A global key never waits for the person: while the person's own window holds the keyboard the key would land in their text, so it is refused at once
-/// and nothing is typed. The agent's keys reach their target by that app being in front, never by waiting for the person to click away.
+/// A global key never waits for the user: while the user's own window holds the keyboard the key would land in their text, so it is refused at once
+/// and nothing is typed. The agent's keys reach their target by that app being in front, never by waiting for the user to click away.
 private func requirePersonKeyboardFree() async throws {
     try await PersonOnlyWindows.requireKeyboardFree()
     try Task.checkCancellation()
@@ -121,7 +120,7 @@ struct DriverCheckedMacEventSink: MacEventSink {
 }
 
 
-/// Live HID-tap emission requires the owner's macOS Accessibility grant; this code never prompts or toggles it.
+/// Live HID-tap emission requires the user's macOS Accessibility grant; this code never prompts or toggles it.
 public struct CGEventSink: MacEventSink {
     public init() {}
 
@@ -236,13 +235,13 @@ public struct CGEventSink: MacEventSink {
         }
         // Await modifier key-down before creating the dependent event; preserve genuine HID flags.
         cg.flags.formUnion(flags(event.modifiers))
-        // Tag every pointer event so idle-clock consumers can distinguish agent input from the person's activity.
+        // Tag every pointer event so idle-clock consumers can distinguish agent input from the user's activity.
         return cg
     }
 
     public func post(scroll event: MacScrollEvent, turn: Turn, context: MacOperationContext) -> Bool {
         let units: CGScrollEventUnit = event.unit == .pixel ? .pixel : .line
-        // Scroll follows the cursor, so restore the agent’s point after returning the person’s cursor.
+        // Scroll follows the cursor, so restore the agent’s point after returning the user’s cursor.
         let scrollPoint = AgentPointerHold.begin(warpTo: AgentPointerHold.lastAgentPoint)
         var posted = false
         defer { scrollPoint.map { AgentPointerHold.posted(phase: nil, at: $0, emitted: posted) } }

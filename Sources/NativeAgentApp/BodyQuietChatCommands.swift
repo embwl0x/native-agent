@@ -84,7 +84,7 @@ struct BodyQuietChatCommands {
                     throw FaceWireError.invalidFeedOrder
                 }
                 if controls.workPaneClosed {
-                    return .refuse("Work pane", "owner_closed_pane", "The person closed the Work pane this turn, so it stays closed.")
+                    return .refuse("Work pane", "owner_closed_pane", "The user closed the Work pane this turn, so it stays closed.")
                 }
             }
             return nil
@@ -212,7 +212,7 @@ struct BodyQuietChatCommands {
     }
 
     private func draftChanged() -> QuietComposerOutcome {
-        .refuse("composer draft", "draft_changed", "The draft or attached files changed. The person's edit is preserved.")
+        .refuse("composer draft", "draft_changed", "The draft or attached files changed. The user's edit is preserved.")
     }
 
     @concurrent private static func faceAttachments(_ values: [MultimodalAttachment]) async throws -> [FaceAttachment] {

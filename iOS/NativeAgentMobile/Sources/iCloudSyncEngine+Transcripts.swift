@@ -45,7 +45,7 @@ extension iCloudSyncEngine {
                 let terminalRuns = Set(published.messages.filter {
                     $0.isTerminalReply
                 }.compactMap(\.runId))
-                // An expired exchange keeps its placeholder too: it carries the Send now the person may still use.
+                // An expired exchange keeps its placeholder too: it carries the Send now the user may still use.
                 let unfinished = ChatStore.shared.pendingExchanges.values.filter { $0.sessionID == session }
                 let unfinishedIDs = Set(unfinished.flatMap {
                     [$0.placeholderID, $0.request.appendedUserId].compactMap { $0 }

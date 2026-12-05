@@ -7,17 +7,13 @@ import NativeAgentShared
 // Blueprint: | `MacFourVerbs+Act.swift` | `MacFourVerbs`, `act`, `actHoldingSerial`, `addAttention`: Deadline-bound named acts, repetition and effect receipts; the act held under the act serial is its own stage |
 
 extension MacFourVerbs {
-    // MARK: 2 — HANDS
 
-    /// Keep perception, name resolution and verification in one call so callers need no intermediate handles. Every bounded repeat re-resolves moving targets;
-    /// ambiguity returns candidates without acting.
     @concurrent public func act(
         verb rawVerb: String,
         target: String,
         text: String? = nil,
         mode: MacTypeMode = .replace,
         to destination: String? = nil,
-        /// An absent to_app keeps both drag endpoints in the same window.
         toApp destinationApp: String? = nil,
         seconds: Double? = nil,
         repeat requestedRepeat: Int? = nil,
@@ -25,7 +21,6 @@ extension MacFourVerbs {
         holding: String? = nil,
         button: String? = nil,
         scrollAmount: Int? = nil,
-        /// An absent app uses the frontmost window; named apps stay behind unless raising is explicitly admitted.
         app: String? = nil,
         front: Bool = false,
         /// Steps replace verb/target so one call cannot select two conflicting act grammars.
@@ -129,7 +124,9 @@ extension MacFourVerbs {
             }
         }()
         if let refusal = context.driver?.takeAppActRefusal() {
-            return MacFourVerbsReply(ok: false, text: refusal.message, detail: refusal.fields)
+            var detail = refusal.fields
+            detail["foreground_readback"] = reply.detail["foreground_readback"]
+            return MacFourVerbsReply(ok: false, text: refusal.message, detail: detail)
         }
         var detail = reply.detail
         let elapsed = started.duration(to: .now).components
@@ -137,8 +134,6 @@ extension MacFourVerbs {
         return MacFourVerbsReply(ok: reply.ok, text: reply.text, detail: detail)
     }
 
-    /// The act once it holds the act serial: the continuation's own checks, the batch's flow, then the act brought forward or kept in the
-    /// background, and its reply led by observed effects. Every return here is the held reply that `act` settles.
     private func actHoldingSerial(
         verb rawVerb: String, target: String, text: String?, mode: MacTypeMode, to destination: String?, toApp destinationApp: String?,
         seconds: Double?, repeat requestedRepeat: Int?, interval: Double?, holding: String?, button: String?, scrollAmount: Int?,
@@ -171,7 +166,7 @@ extension MacFourVerbs {
             batchFront = nil
         }
         // The screen decides, not the flags: an app already in front is acted on in front (every event still requires its pid), and while Shotgun is up the
-        // person has handed the agent the screen, so an app behind is brought forward for the act. A native surface is never raised.
+        // user has handed the agent the screen, so an app behind is brought forward for the act. A native surface is never raised.
         let mayRaise = front || (PersonOnlyWindows.isShowing && context.nativeSurfaceApp == nil)
         // Continue a stopped batch only when the next batch preserves landed prefixes; another act invalidates that continuity.
         var flow: ActFlow?
@@ -203,7 +198,6 @@ extension MacFourVerbs {
             }
         }
         let run: ([MacActStep], String?, FrontExpectation?, Sighting?) async -> MacFourVerbsReply = { steps, anchorApp, expect, seen in
-            // In front, every hand event of this act requires that app's pid.
             await context.holding(\.requiredFrontPid, expect?.pid) { context in await context.holding(\.foregroundRequested, mayRaise) { context in
                 guard steps.isEmpty else { return await self.actSteps(steps, app: anchorApp, expect: expect, seen: seen, flow: flow, turn: turn,
                     context: context) }
@@ -234,7 +228,6 @@ extension MacFourVerbs {
             // Skip already-landed steps so continuation cannot duplicate their effects.
             guard let at = steps.indices.first(where: { flow?.kept($0) != true }) else { return nil }
             let first = steps[at]
-            // Exact selections resolve through the action owner, never as names.
             if first.handle != nil || first.place != nil { return nil }
             // An optional first step ("OK?") that isn't here is skipped once raised, like any optional step — it never stops the batch here.
             if first.target.hasSuffix("?"), first.target.count > 1 { return nil }
@@ -256,7 +249,6 @@ extension MacFourVerbs {
             inBack: { await run(steps, anchor, nil, $0) }
         , turn: turn, context: context) { await run(steps, nil, $0, $1) }
         if front, steps.isEmpty, reply.ok {
-            // Lead with observed effects so a suggested next step cannot obscure what already happened.
             let lines = reply.text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
             reply = MacFourVerbsReply(ok: true, text: ([String(lines[0]), Self.oneCallNudge] + lines.dropFirst().map(String.init))
                 .joined(separator: "\n"), detail: reply.detail)
@@ -291,7 +283,6 @@ extension MacFourVerbs {
         scrollAmount: Int?,
         app: String?,
         expect: FrontExpectation?,
-        /// Reuse the act's retained background read so input resolves against one observation.
         seen: Sighting?,
         place: MacImagePlace?,
         turn: Turn, context: MacOperationContext

@@ -5,7 +5,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `MacIntegrationPermissionStore.swift` | Checked, flocked consent; complete supported axes; explicit OFF fences Full Mac |
 
-// MARK: - Permission store
 
 /// Unset integrations use shipped defaults; present entries must contain every supported axis, and read failures never mean OFF.
 public actor MacIntegrationPermissionStore {
@@ -26,11 +25,9 @@ public actor MacIntegrationPermissionStore {
             guard let permission = permissions[integrationId],
                   (mode == .read ? MacIntegrationID.supportsRead(integrationId) : MacIntegrationID.supportsWrite(integrationId)),
                   !(mode == .read ? readiness.operatorReadOff : readiness.operatorWriteOff).contains(integrationId) else { return false }
-            // The owner’s switches fence Full Mac; Full Mac never widens them.
             return mode == .read ? permission.read : permission.write
         }
 
-        /// This snapshot with one stored write applied, for showing until the next read confirms it.
         public func with(_ integrationId: String, _ permission: MacIntegrationPermission) -> Snapshot {
             var permissions = permissions
             permissions[integrationId] = permission
@@ -44,7 +41,6 @@ public actor MacIntegrationPermissionStore {
         self.dataRoot = defaultDataRoot()
     }
 
-    /// Authority must use the engine’s data root.
     public init(dataRoot: URL) {
         self.dataRoot = dataRoot
     }
@@ -55,9 +51,7 @@ public actor MacIntegrationPermissionStore {
             .appendingPathComponent("mac_integration_permissions.json")
     }
 
-    // MARK: - Read
 
-    /// Environment presentation reads authority without mutating it or probing OS permissions.
     public func readinessChecked() async throws -> MacIntegrationPermissionReadiness {
         try await snapshotChecked().readiness
     }
@@ -84,7 +78,6 @@ public actor MacIntegrationPermissionStore {
             operatorWriteOff: Set(overrides.compactMap { $0.value["write"] == false ? $0.key : nil })))
     }
 
-    /// Explicit OFF wins over Full Mac; unsupported axes can never be granted.
     public func allows(_ integrationId: String, mode: MacIntegrationPermissionMode) async throws -> Bool {
         do {
             return try await snapshotChecked().allows(integrationId, mode: mode)
@@ -95,7 +88,6 @@ public actor MacIntegrationPermissionStore {
         }
     }
 
-    // MARK: - Write
 
     /// Read under the authority lock so changing one axis preserves the other and its override.
     @discardableResult
@@ -222,7 +214,6 @@ public actor MacIntegrationPermissionStore {
             dict["_operatorOverrides"] = .object(overrides.mapValues { axes in
                 .object(axes.mapValues(JSONValue.bool))
             })
-            // Persist only supported axes so the authority shape cannot invent capabilities.
             var perEntry: [String: JSONValue] = [:]
             if MacIntegrationID.supportsRead(integrationId) {
                 perEntry["read"] = .bool(clampedRead)
@@ -256,7 +247,6 @@ public actor MacIntegrationPermissionStore {
         return permission
     }
 
-    // MARK: - Disk reader
 
     /// Missing file means a fresh store. Existing damaged bytes are unavailable and remain untouched for explicit repair.
     private nonisolated static func loadRawStoreChecked(
@@ -382,7 +372,6 @@ public actor MacIntegrationPermissionStore {
         return dict
     }
 
-    /// Schema validation guarantees complete present entries; only missing integrations remain untouched.
     private nonisolated static func effectiveEntry(_ id: String, in raw: [String: JSONValue]) -> MacIntegrationPermission {
         let permission: MacIntegrationPermission
         if case .object(let entry)? = raw[id] {
@@ -394,7 +383,6 @@ public actor MacIntegrationPermissionStore {
             write: MacIntegrationID.supportsWrite(id) && permission.write && overrides?["write"] != false)
     }
 
-    /// The validated override map is the sole owner of explicit operator choices.
     private nonisolated static func operatorOverrides(in dict: [String: JSONValue]) -> [String: [String: Bool]] {
         if case .object(let rows)? = dict["_operatorOverrides"] {
             return rows.reduce(into: [String: [String: Bool]]()) { result, row in

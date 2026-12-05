@@ -10,7 +10,6 @@ public struct DeskNote: Sendable, Equatable {
     public var author: String?
     /// Typed release identity belongs only to system-release notes.
     public var releaseCondition: String?
-    /// A carried deed handles the occurrence that admitted it.
     public var carriedOccurrence: String?
 
     public init(ts: String, text: String, author: String? = nil, releaseCondition: String? = nil, carriedOccurrence: String? = nil) {
@@ -46,8 +45,6 @@ public struct DeskNote: Sendable, Equatable {
     }
 }
 
-// MARK: - Promotion dossier
-// Pursuits need typed evidence with at least one non-friction source.
 
 /// Friction alone cannot justify a pursuit.
 public enum DossierSource: Sendable, Equatable {
@@ -86,7 +83,6 @@ public enum DossierSource: Sendable, Equatable {
             }
             let clean = Set(noteIds.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
             guard !clean.isEmpty else { return "chat_observation: noteIds is empty" }
-            // Distinct days cannot exceed the number of cited notes.
             guard distinctDays >= 2 else { return "chat_observation: needs distinctDays ≥ 2" }
             return clean.count >= distinctDays ? nil : "chat_observation: distinctDays (\(distinctDays)) exceeds cited notes (\(clean.count))"
         case .traceFriction(let count, let window):
@@ -152,7 +148,6 @@ public struct PromotionDossier: Sendable, Equatable {
 
     public init(citations: [DossierSource]) { self.citations = citations }
 
-    /// Require at least one fully valid citation and one non-friction source before admitting a pursuit.
     public func validationError() -> String? {
         guard !citations.isEmpty else { return "dossier: no citations — a pursuit needs cited evidence" }
         for c in citations { if let e = c.structuralError() { return e } }

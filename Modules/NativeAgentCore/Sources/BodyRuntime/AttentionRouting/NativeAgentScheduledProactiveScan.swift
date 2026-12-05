@@ -16,7 +16,6 @@ public enum NativeAgentScheduledProactiveScan {
         public let score: Double
     }
 
-    // MARK: - W6/G5 — a project-shaped opportunity
 
     /// Five days gives active work about a working week before asking, avoiding progress-time nagging. Only now/next claim to be current work; watch/todo are
     /// intentionally backlog.
@@ -83,9 +82,7 @@ public enum NativeAgentScheduledProactiveScan {
         return opportunities
     }
 
-    // MARK: - G5: the first non-self-referential producer
 
-    /// Ask about stalled current work, excluding intentionally parked items, terminal work and agent-authored pursuits.
     static func deskOpportunities(
         items: [DeskItem],
         staleDays: Int,

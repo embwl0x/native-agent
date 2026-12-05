@@ -12,7 +12,6 @@ import MindCore
 extension AppActions {
     static func personalAppsGroup() throws -> [AppAction] {
         try [
-        // The rest of mail.* is answered by the native-mail part.
         .fold("mail_save_attachment", "mail"),
         .fold("mac_calendar_list_upcoming", "calendar", read: true),
         .fold("mac_calendar_calendars", "calendar", read: true),
@@ -37,9 +36,8 @@ extension AppActions {
         .fold("mac_notify", "notifications"),
         .fold("mobile_notify", "notifications"),
         .fold("phone_request", "pairing"),
-        // Location is read-only; the wait covers an open phone's push, tap, fix and 8-second Mac drain, not a closed phone. A real answer took
-        // about 65 s, so 90 s of wait (its call ends at 120 s with settlement) leaves room for the answer to arrive.
-        .fold("phone_request", "pairing", id: "phone.location", "Ask the paired iPhone for its current location", [],
+        .fold("phone_request", "pairing", id: "phone.location",
+              "Read home first for the iPhone's last-reported senses and their ages. Ask the paired iPhone for a fresh location when needed.", [],
               input: ["kind": .string("location.current"), "wait_seconds": .int(90)], read: true),
         ]
     }

@@ -6,7 +6,6 @@ import PersistenceCore
 
 // Blueprint: | `CognitiveSubstrate+FeltOrigins.swift` | `CognitiveSubstrate.feltDayOrigins`: shared felt-day provenance |
 
-/// Expose subject and metadata only; message payloads stay private.
 public struct CognitiveFeltOrigin: Sendable, Equatable {
     public var subjectType: String
     public var subjectID: String
@@ -22,7 +21,6 @@ public struct CognitiveFeltOrigin: Sendable, Equatable {
         }
     }
 
-    /// Metadata wins over the subject reference; blank ids cite nothing.
     public var studioEntryID: String? {
         if let value = metadata[CognitiveEvent.studioEntryIDMetadataKey]?
             .trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {

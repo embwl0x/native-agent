@@ -4,8 +4,6 @@ import PersistenceCore
 
 // Blueprint: | `MacFourVerbs+AppMap.swift` | `MacFourVerbs`: Verified chrome maps and control-scoped pointer evidence; fresh identity remains required |
 
-// Per-app maps live in `MacAppMaps.swift`. Record only verified named-control acts; reuse only when the live element at the remembered path matches kind, label
-// and request. A mismatch weakens or evicts the entry; stale memory must never redirect a click.
 extension MacFourVerbs {
     static func appMapFailure(_ error: Error, after reply: MacFourVerbsReply? = nil) -> MacFourVerbsReply {
         var detail = reply?.detail ?? ["effects": .string("none")]
@@ -21,7 +19,6 @@ extension MacFourVerbs {
         "button", "menu", "popup", "checkbox", "radio", "tab", "menu item", "disclosure", "stepper", "slider",
     ]
 
-    /// The name as a map key, or nil for an address that is positional (`row 3`, `button 2 Remove`) or aimed inside a thing (`top of …`).
     static func mapName(_ target: String) -> String? {
         let whole = normalize(target)
         guard !whole.isEmpty, labeledOrdinalAddress(in: target) == nil,
@@ -30,7 +27,6 @@ extension MacFourVerbs {
         return whole
     }
 
-    /// Remember controls only after verified acts so failed attempts cannot teach routes.
     func rememberVerified(_ target: String, _ candidate: ActTarget, in sighting: Sighting, turn: Turn, context: MacOperationContext) async throws {
         guard let bundle = sighting.bundleIdentifier, let window = sighting.windowKind,
               let asked = Self.mapName(target), let path = candidate.sourceAXPath, !path.isEmpty,
@@ -52,7 +48,6 @@ extension MacFourVerbs {
                            kind: candidate.kind, path: path)
     }
 
-    /// Identity is the live control in its window kind, including path and label. A success on another same-kind control says nothing about it.
     private static func pressControl(_ pressed: ActTarget, in sighting: Sighting) -> String? {
         guard let window = sighting.windowKind, let path = pressed.sourceAXPath, !path.isEmpty,
               let label = pressed.label, !label.isEmpty, mappableKinds.contains(pressed.kind),
@@ -68,24 +63,28 @@ extension MacFourVerbs {
         return try await MacAppMapStore.shared.pressRoute(bundle: bundle, control: control)?.suggestsPointer == true
     }
 
-    func learnRoute(pointer: Bool, pressed: ActTarget, reply: MacFourVerbsReply, in sighting: Sighting) async throws {
+    func learnRoute(pointerTarget: String?, pressed: ActTarget, reply: MacFourVerbsReply, in sighting: Sighting) async throws {
         guard let bundle = sighting.bundleIdentifier, let window = sighting.windowKind,
               let label = pressed.label, let control = Self.pressControl(pressed, in: sighting) else { return }
         let store = MacAppMapStore.shared
-        // Apply the same chrome-only privacy boundary as remembered controls.
-        let knownChrome: Bool
-        if MacAppMaps.isStableSystemLabel(label) { knownChrome = true }
-        else {
-            knownChrome = try await store.entries(bundle: bundle, window: window).contains {
-                $0.path == pressed.sourceAXPath && $0.label == label && $0.kind == pressed.kind
-            }
-        }
-        guard knownChrome else { return }
         let verification = Self.string(reply.detail["verification"])
         let outcome = reply.ok && verification == MotorVerificationState.satisfied.rawValue
             && Self.string(reply.detail["verification_scope"]) != MacActClosedLoop.ActClassification.readoutOnlyScope
             ? "satisfied" : verification == MotorVerificationState.failed.rawValue ? "failed" : "unverified"
-        try await store.recordPress(bundle: bundle, control: control, pointer: pointer, outcome: outcome)
+        let asked = pointerTarget.flatMap(Self.mapName)
+        let refresh = asked != nil && outcome == "satisfied" && reply.detail["verification_scope"] == .string("declared_effect")
+        let stable = MacAppMaps.isStableSystemLabel(label)
+        if refresh || !stable {
+            let entries = try await store.entries(bundle: bundle, window: window)
+                .filter { $0.label == label && $0.kind == pressed.kind }
+            if refresh, let asked, let path = pressed.sourceAXPath,
+               let known = entries.first(where: { $0.asked == asked }), known.path != path {
+                try await store.record(bundle: bundle, window: window, asked: asked, label: label, kind: pressed.kind, path: path)
+            } else if !stable, !entries.contains(where: { $0.path == pressed.sourceAXPath }) {
+                return
+            }
+        }
+        try await store.recordPress(bundle: bundle, control: control, pointer: pointerTarget != nil, outcome: outcome)
     }
 
     /// Read only the menu bar for chrome identity; a window walk could mistake user content for a stable app label.
@@ -117,19 +116,21 @@ extension MacFourVerbs {
         let live = sighting.targets
         var verified: [ActTarget] = []
         for entry in entries {
-            guard let element = live.first(where: { $0.sourceAXPath == entry.path && !$0.isSupplemental }) else {
-                // Not in this read at all: maybe gone, maybe past the read's caps. Weaken, don't guess.
-                try await store.penalize(bundle: bundle, window: window, path: entry.path, evict: false)
-                continue
+            guard let element = live.first(where: { $0.sourceAXPath == entry.path && !$0.isSupplemental }),
+                  !element.regionOnly else { continue }
+            if element.kind == entry.kind {
+                let label = Self.normalize(element.label ?? "")
+                guard !label.isEmpty else { continue }
+                if label == Self.normalize(entry.label) {
+                    if Self.answers(target, element), !verified.contains(where: { $0.sourceAXPath == element.sourceAXPath }) {
+                        verified.append(element)
+                    }
+                    continue
+                }
+                guard let observed = sighting.percept?.affordances.first(where: { $0.handle == element.handle })?.displayLabel,
+                      Self.normalize(observed) == label else { continue }
             }
-            if element.kind == entry.kind, !element.regionOnly,
-               Self.normalize(element.label ?? "") == Self.normalize(entry.label),
-               Self.answers(target, element) {
-                if !verified.contains(where: { $0.sourceAXPath == element.sourceAXPath }) { verified.append(element) }
-                continue
-            }
-            // Evict a contradicted path so a different live control cannot inherit the old name.
-            try await store.penalize(bundle: bundle, window: window, path: entry.path, evict: true)
+            try await store.evict(bundle: bundle, window: window, path: entry.path, kind: entry.kind, label: entry.label)
         }
         if verified.count > 1 { return .ambiguous(verified) }
         return verified.first.map { .hit($0) }

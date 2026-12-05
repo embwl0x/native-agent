@@ -1,158 +1,95 @@
-# NativeAgent Mobile — App Store Submission Kit
+# NativeAgent Mobile App Store submission
 
-Editable listing and review drafts for the release owner. Replace placeholders
-and check the exact signed archive before submission; this document is not a
-receipt for App Store processing, production deployment or review approval.
+Prepare the iPhone and iPad listing, review instructions, and signed archive.
+The `NativeAgentMobileApp` uses the Mac agent over the paired transport.
+Give review the exact compatible Mac build and the means to connect a provider.
 
-## Product positioning
-
-NativeAgent Mobile connects iPhone and iPad to the agent running in the Mac
-app. Live replies and actions require the Mac awake with NativeAgent open.
-State that dependency in the listing and review notes.
-
-Apple's [Guideline 4.2.3(i)](https://developer.apple.com/app-store/review/guidelines/#minimum-functionality)
-expects an app to function without requiring another app's installation. The
-Mac dependency therefore remains a companion-app review risk; disclosure alone
-does not resolve it. Before submission, the release owner must record an
-explicit decision: obtain an App Review position supporting this companion
-design, or make the unpaired iOS experience independently useful while keeping
-the agent runtime on the Mac. Skip on the pairing screen only opens the shell
-and does not resolve this decision.
-
-## App Store metadata drafts
+## Listing draft
 
 | Field | Draft |
-|---|---|
+| --- | --- |
 | Name | NativeAgent |
 | Subtitle | Your Mac agent, on iPhone |
-| Promotional text | Continue conversations, review activity, and direct your NativeAgent Mac from iPhone or iPad. |
+| Promotional text | Continue conversations, follow work, and review requests from your NativeAgent Mac on iPhone or iPad. |
 | Keywords | AI,assistant,Mac,companion,chat,memory,productivity,notifications |
 | Primary category | Productivity |
 | Copyright | [PUBLIC_COPYRIGHT_HOLDER_AND_YEAR] |
 
-### Description
-
-> Stay connected to the personal agent running on your Mac.
+> Stay connected to the personal agent running on your Mac. Continue chat
+> from iPhone or iPad, browse shared readings, review requests, and follow
+> work on Table. Share text, links, images, and PDFs into Chat.
 >
-> Continue chat from iPhone or iPad, review activity and approvals, browse
-> memories, and follow work on the Desk. Manage providers, connectors and
-> Trust, or share text, links, images and PDFs into Chat.
+> Live work requires NativeAgent open on an awake Mac, the same Apple Account
+> on both devices, and a connected AI provider on the Mac.
+
+The build supplies the support and privacy URLs. Supply review contact
+information, provider access instructions, and the exact Mac download URL
+in App Store Connect. Use sample content in screenshots and review material.
+`script/ios_release.sh` preflights the submission files in
+`distribution/ios/metadata/en-US/`. Use the phone's **Table** label in
+that listing and in screenshots. `ContentView` opens the `desk` page there.
+[Support](https://nativeagent.app/support) · [Privacy](https://nativeagent.app/privacy)
+
+## Permissions and capabilities
+
+The mobile `project.yml` and target entitlements declare the permissions
+below. Reconcile the declarations with the exact signed archive.
+
+| Declaration | Source owner and purpose |
+| --- | --- |
+| Microphone and Speech | `VoiceInputController` and `TalkModeController` capture and recognize speech. |
+| Camera and location when in use | `PhoneRequests` handles user-mediated photo and location requests. `PhonePlaces` saves locations. |
+| Always location, Motion, Focus, Photos, and Media & Apple Music | `PhonePlaces` and `PhoneSenses` supply opted-in readings. Chat can attach selected media. [What the readings share](mobile_companion.md#where-the-user-is) |
+| Production CloudKit and remote notifications | `CloudKitDeviceTransport` and `NativeAgentMobilePushDelegate` support paired messages and wakes. |
+| Communication and time-sensitive notifications | Check `com.apple.developer.usernotifications.communication` and `com.apple.developer.usernotifications.time-sensitive` in the signed mobile app. `NotificationService` prepares the remote presentation. |
+| Shared App Group | `SharedChatInbox` uses the App Group for Share handoffs. |
+
+The mobile target also declares CloudDocuments and a ubiquitous key-value
+store entitlement. The paired Mac message path is CloudKit.
+[Transport architecture](mobile_companion.md#transport-architecture)
+
+The bundled mobile privacy manifest declares no tracking and provides
+required reasons for file timestamps and UserDefaults. The project declares
+`ITSAppUsesNonExemptEncryption` as false. Complete the privacy, age-rating,
+and export answers for the archive and its distribution. [Privacy policy](../PRIVACY.md)
+
+## Review notes draft
+
+> This companion uses the agent running in NativeAgent on Mac. Keep that
+> Mac awake with NativeAgent open for live replies and actions.
 >
-> The Mac owns the agent runtime, provider calls and durable state. The
-> companion exchanges signed messages through your Apple account.
+> - Mac download: [PUBLIC_MAC_DOWNLOAD_URL]
+> - Builds: [IOS_VERSION_AND_BUILD], [MAC_VERSION_AND_BUILD]
+> - Provider setup: [REVIEW_PROVIDER_SETUP]
 >
-> Requires NativeAgent on an awake Mac, the same Apple Account on both devices,
-> and a configured AI provider on the Mac.
+> Complete Mac setup and use the same Apple Account on both devices.
+> On the phone, open **Pair with Mac** and choose **Connect** when the key is
+> available. On the Mac, use **Control → Connectors → iPhone**, match both
+> code groups, and choose **Pair**. Wait for confirmation, then send one
+> message from the phone and read the reply in that conversation.
 
-### URLs and review contact
+`PairingView` also exposes **Skip** when setup allows it. The shell opens
+without pairing. Live requests still require the paired Mac.
+[Pairing and confirmation](ios-device-pairing.md)
 
-Release configuration embeds these URLs; verify they are publicly reachable
-before submission:
-
-- Support: `https://nativeagent.app/support`
-- Privacy: `https://nativeagent.app/privacy`
-
-Supply `[PUBLIC_MAC_DOWNLOAD_URL]` for the exact compatible Mac build.
-Keep `[APP_REVIEW_CONTACT_NAME]`, `[APP_REVIEW_CONTACT_PHONE]`,
-`[APP_REVIEW_CONTACT_EMAIL]` and any review credentials in the appropriate
-App Store Connect fields.
-
-## Permission and capability inventory
-
-These declarations come from `iOS/NativeAgentMobile/project.yml` and the
-app's entitlements. Reconcile them with the signed archive:
-
-| Declaration | Purpose in the source |
-|---|---|
-| Microphone and speech recognition | Dictation and voice notes |
-| Photo library | Selected images in chat; opt-in count of visible photos dated today, Limited Access sufficient, partial counts labelled, no image upload by the sense |
-| Media & Apple Music | Opt-in Music app playback state and available title/artist, no audio or history |
-| Motion & Fitness | Opt-in activity flags/confidence; no pedometer fitness totals or HealthKit |
-| Focus Status | Opt-in Boolean Focus status, never the Focus kind |
-| Camera | Photo capture for an accepted phone request |
-| Location when in use | Save a place locally; current location for an accepted phone request |
-| Location always/when in use | Arrival/departure for places the user enables; significant-change wakes for brief enabled sense readings; Places exports no coordinates, but the Location sense, when the person turns it on, shares the phone's last known position with the paired Mac |
-| Remote notifications | APNS registration and background sync |
-| CloudKit, CloudDocuments and KVS | Companion sync and pairing |
-| Communication/time-sensitive notifications | Notification presentation |
-| App Groups | Shared app/extension storage |
-
-The Share extension requests its App Group. Inspect the other embedded
-extensions' signed entitlements as part of the archive, too.
-
-Settings → Phone senses also offers opt-in battery percentage, app audio-route
-category and network type; these need no extra system permission. Every sense
-explains its data, paired iCloud destination and use by the Mac's selected AI
-provider. Setup state shares missing steps even when an observation switch is
-off. Background delivery relies on existing wakes and never keeps the app alive.
-No health/fitness totals, HealthKit or WeatherKit are offered in this transport;
-see [candidate exclusions](mobile_companion.md#where-the-person-is).
-
-## App Privacy, age rating and export compliance
-
-Complete App Store Connect's questionnaires for the submitted build and
-services. Do not infer a final privacy label or age rating solely from source.
-
-`iOS/NativeAgentMobile/Resources/PrivacyInfo.xcprivacy` declares no tracking,
-an empty tracking-domain list, and required-reason entries for file timestamps
-and UserDefaults. The project sets `ITSAppUsesNonExemptEncryption: false`. These
-are source declarations to reconcile with the final archive and submission
-answers, not a determination of legal compliance.
-
-## App Review notes draft
-
-> NativeAgent Mobile is a companion to NativeAgent on Mac. The Mac runs the
-> agent and must remain awake with NativeAgent open for live chat and actions.
->
-> Mac download: [PUBLIC_MAC_DOWNLOAD_URL]
-> Compatible versions: iOS [IOS_VERSION_AND_BUILD], Mac [MAC_VERSION_AND_BUILD].
-> Provider setup for review: [REVIEW_PROVIDER_SETUP].
->
-> 1. Install both apps and use the same Apple Account on both devices.
-> 2. Complete Mac onboarding and provider setup.
-> 3. Open Connectors → iPhone in the Mac rail and Pair with Mac on the phone.
-> 4. Wait for the pairing key, using Check for Mac if needed, then tap Connect.
-> 5. Match the phone's displayed code to the waiting device on the Mac and
->    choose Pair. Tap Connect on the phone again.
-> 6. Send a short chat message and confirm the reply in that conversation.
->
-> Skip on the pairing screen permits entry to the shell; it does not provide
-> an independently running agent.
->
-> Review contact: [APP_REVIEW_CONTACT_DETAILS].
+The Mac dependency raises a minimum-functionality question under Apple's
+standalone-app guidance. The release owner records one path before
+submission. Obtain an App Review position supporting the paired design, or
+make the unpaired iOS experience independently useful while keeping the
+agent runtime on the Mac. [App Review Guideline 4.2.3(i)](https://developer.apple.com/app-store/review/guidelines/#minimum-functionality)
 
 ## Archive and submission
 
-`script/ios_release.sh` provides local readiness, archive and export steps:
+From clean source, set `NATIVEAGENT_PRODUCTION_CLOUDKIT_SCHEMA` to the
+production schema export. `./script/ios_release.sh --preflight` checks local
+readiness and Apple account inputs. `./script/ios_release.sh --archive --export`
+produces a signed archive and local export. The script distinguishes
+local/source blockers (exit 2) from missing account material (exit 3).
+Submission is a separate App Store Connect action.
 
-```sh
-./script/ios_release.sh --preflight
-./script/ios_release.sh --archive --export
-```
-
-It regenerates the Xcode project and checks signing/account prerequisites.
-It does not upload or submit to App Store Connect. Its exit codes distinguish
-local/source blockers (2) from missing account material (3).
-
-Before submission:
-
-- Resolve and record the companion-design review decision described above.
-- Confirm identifiers from `iOS/NativeAgentMobile/Config/CanonicalIdentifiers.xcconfig`:
-  `io.github.embwl0x.nativeagent.ios` and
-  `iCloud.io.github.embwl0x.nativeagent`.
-- Check production CloudKit/APNS entitlements, provisioning, version/build,
-  privacy manifest and extension packaging in the exact archive.
-- Use the compatible CloudKit-entitled Mac build; a
-  `NATIVEAGENT_PUBLIC_DEVICE_SYNC=none` Mac artifact is standalone.
-- Build, install and check the requested flows on the actual paired apps.
-  For this release, verify pairing and a chat round trip; include sharing,
-  approval or notification behavior when those areas changed.
-- Capture current iPhone/iPad screenshots with generic data and no pairing
-  keys, private conversations or credentials. Use Together, Table, Today,
-  the named agent tab, and Control.
-- Finalize listing, questionnaire answers, review contact/setup, hosted links,
-  and the account owner's upload/submission decision.
-
-Mac packaging: [Release setup](release_setup.md). Companion behavior:
-[Mobile companion](mobile_companion.md), [Sharing](ios-sharing.md) and
-[APNS push](apns-push.md).
+`iOS/NativeAgentMobile/Config/CanonicalIdentifiers.xcconfig` owns the IDs.
+Inspect the exact app and extension entitlements, the archive version/build,
+and the embedded privacy manifest. Check that the Mac and phone resolve the
+same production CloudKit container. Install both builds and verify pairing
+and a chat round trip before claiming compatibility.
+[Mac release setup](release_setup.md#device-sync) · [Share extension](ios-sharing.md)

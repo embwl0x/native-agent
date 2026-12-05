@@ -1,118 +1,11 @@
 import Foundation
+import Synchronization
 import NativeAgentShared
 import CryptoKit
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `TelegramUpdateInbox.swift` | `TelegramUpdateInbox`, `snapshots`, `ensurePending`, `failedReplyClaims`, `repair`: life-bound recovery |
-
-enum TelegramUpdateClaimPhase: String, Sendable, Equatable, Codable {
-    case pending
-    case awaitingSpeechPermission = "awaiting_speech_permission"
-    case processing
-    case completed
-    case outcomeUnknown = "outcome_unknown"
-    case sentUnconfirmed = "sent_unconfirmed"
-    case failedBeforeAnswer = "failed_before_answer"
-    case quarantined
-    case stopped
-}
-
-struct TelegramUpdateClaim: Sendable, Codable, Equatable {
-    var lifeID: String? = nil
-    let updateId: Int
-    let update: TelegramUpdate
-    var phase: TelegramUpdateClaimPhase
-    var assistantDelivery: TelegramAssistantDeliveryState? = nil
-    var assistantRunId: String? = nil
-    var assistantSessionId: String? = nil
-    var assistantOriginRunId: String? = nil
-    var settledAssistantRuns: [String: String] = [:]
-    var noRecoverableAnswer = false
-    var failedBeforeAnswer = false
-
-    var quarantineReason: String? = nil
-    /// An admitted retry retains its resolved request and conversation.
-    var resolvedRetryText: String?
-    var resolvedRetryMessage: TelegramMessage?
-    /// The source conversation was checked before the retry was pinned.
-    var resolvedRetrySourceSessionId: String? = nil
-    var resolvedSessionId: String?
-    let claimedAt: String
-    var updatedAt: String
-
-    /// Completion without an independent answer settles even a reserved, unpublished preview.
-    var isSettled: Bool {
-        guard phase == .completed || phase == .failedBeforeAnswer else { return false }
-        return noRecoverableAnswer
-            || ((phase == .failedBeforeAnswer || assistantDelivery?.isDelivered != false)
-                && (assistantRunId == nil || assistantDelivery != nil))
-    }
-}
-
-extension TelegramUpdateClaim {
-    enum CodingKeys: String, CodingKey {
-        case schemaVersion, lifeID, updateId, update, phase, assistantDelivery, assistantRunId, assistantSessionId,
-            assistantOriginRunId, settledAssistantRuns, noRecoverableAnswer, failedBeforeAnswer, quarantineReason,
-            resolvedRetryText, resolvedRetryMessage, resolvedRetrySourceSessionId, resolvedSessionId, claimedAt, updatedAt
-    }
-
-    init(from decoder: Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        guard try values.decode(JSONValue.self, forKey: .schemaVersion) == .int(1),
-              case .int(let rawId) = try values.decode(JSONValue.self, forKey: .updateId),
-              let id = Int(exactly: rawId) else {
-            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Invalid claim schema or ID"))
-        }
-        updateId = id
-        update = try values.decode(TelegramUpdate.self, forKey: .update)
-        phase = try values.decode(TelegramUpdateClaimPhase.self, forKey: .phase)
-        claimedAt = try values.decode(String.self, forKey: .claimedAt)
-        updatedAt = try values.decode(String.self, forKey: .updatedAt)
-        let string: (CodingKeys) throws -> String? = { key in
-            guard let raw = try values.decodeIfPresent(String.self, forKey: key) else { return nil }
-            guard key == .resolvedRetryText || !raw.isEmpty else {
-                throw DecodingError.dataCorruptedError(forKey: key, in: values, debugDescription: "Empty claim metadata")
-            }
-            return raw
-        }
-        lifeID = try string(.lifeID)
-        assistantRunId = try string(.assistantRunId)
-        assistantSessionId = try string(.assistantSessionId)
-        assistantOriginRunId = try string(.assistantOriginRunId)
-        quarantineReason = try string(.quarantineReason)
-        resolvedRetryText = try string(.resolvedRetryText)
-        resolvedSessionId = try string(.resolvedSessionId)
-        resolvedRetryMessage = try values.decodeIfPresent(TelegramMessage.self, forKey: .resolvedRetryMessage)
-        resolvedRetrySourceSessionId = try string(.resolvedRetrySourceSessionId)
-        assistantDelivery = try values.decodeIfPresent(TelegramAssistantDeliveryState.self, forKey: .assistantDelivery)
-        settledAssistantRuns = try values.decode([String: String].self, forKey: .settledAssistantRuns)
-        noRecoverableAnswer = try values.decode(Bool.self, forKey: .noRecoverableAnswer)
-        failedBeforeAnswer = try values.decode(Bool.self, forKey: .failedBeforeAnswer)
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var values = encoder.container(keyedBy: CodingKeys.self)
-        try values.encode(1, forKey: .schemaVersion)
-        try values.encode(lifeID, forKey: .lifeID)
-        try values.encode(updateId, forKey: .updateId)
-        try values.encode(update, forKey: .update)
-        try values.encode(phase, forKey: .phase)
-        try values.encode(assistantDelivery, forKey: .assistantDelivery)
-        try values.encode(assistantRunId, forKey: .assistantRunId)
-        try values.encode(assistantSessionId, forKey: .assistantSessionId)
-        try values.encode(assistantOriginRunId, forKey: .assistantOriginRunId)
-        try values.encode(settledAssistantRuns, forKey: .settledAssistantRuns)
-        try values.encode(noRecoverableAnswer, forKey: .noRecoverableAnswer)
-        try values.encode(failedBeforeAnswer, forKey: .failedBeforeAnswer)
-        try values.encode(quarantineReason, forKey: .quarantineReason)
-        try values.encode(resolvedRetryText, forKey: .resolvedRetryText)
-        try values.encode(resolvedRetryMessage, forKey: .resolvedRetryMessage)
-        try values.encodeIfPresent(resolvedRetrySourceSessionId, forKey: .resolvedRetrySourceSessionId)
-        try values.encode(resolvedSessionId, forKey: .resolvedSessionId)
-        try values.encode(claimedAt, forKey: .claimedAt)
-        try values.encode(updatedAt, forKey: .updatedAt)
-    }
-}
+import SenseCore
+// Blueprint: | `TelegramUpdateInbox.swift` | Checked Telegram update admission, mutation and indexed claim storage. |
 
 enum TelegramUpdateInboxError: Error, LocalizedError, Equatable {
     case malformedClaim(String)
@@ -322,7 +215,6 @@ public struct TelegramUpdateInbox: Sendable {
         }
     }
 
-    /// Phase and resolved retry input commit together; nil preserves retained input.
     @discardableResult
     func transition(
         updateId: Int,
@@ -452,7 +344,15 @@ public struct TelegramUpdateInbox: Sendable {
         for entry in index.entries.values.sorted(by: { $0.updateId < $1.updateId })
         where entry.phase == .pending || entry.phase == .processing
             || entry.phase == .awaitingSpeechPermission || entry.phase == .outcomeUnknown {
-            let claim = try decodeClaim(at: claimPath(updateId: entry.updateId))
+            let claim: TelegramUpdateClaim
+            do { claim = try decodeClaim(at: claimPath(updateId: entry.updateId)) }
+            catch {
+                let failure = repairFailure(error, dataRoot: dataRoot)
+                guard let owner = failure.owner else { throw error }
+                RepairOwed.owe(dataRoot, id: UUID().uuidString, kind: .run, operation: "telegram.inbox:" + directory.path, owner: owner,
+                    words: failure.message, nextCall: failure.nextCall)
+                continue
+            }
             if claim.phase != .stopped { recovered.append(claim) }
             if claim.phase != entry.phase {
                 index.entries[entry.updateId] = InboxClaimIndex.Entry(
@@ -466,55 +366,11 @@ public struct TelegramUpdateInbox: Sendable {
         return recovered
     }
 
-    func pruneTerminalClaims(dataRoot: URL) async {
-        do {
-            try await SwiftNativePersistenceCore.withFileLock(indexPath) {
-                try await pruneTerminalClaimsLocked(dataRoot: dataRoot)
-            }
-        } catch {
-            nativeLog("Telegram claim retention failed at %@: %@", indexPath.path, error.localizedDescription)
-        }
-    }
-
-    private func pruneTerminalClaimsLocked(dataRoot: URL) async throws {
-        let keep = 256
-        var index = try await loadIndex()
-        let terminal = index.entries.values
-            .filter { $0.phase == .completed || $0.phase == .failedBeforeAnswer }
-        guard terminal.count > keep else { return }
-        let referenced = try CodexCompletionReadout.unsettledAnswerRuns(
-            configRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot), dataRoot: dataRoot)
-        var eligible: [TelegramUpdateClaim] = []
-        for entry in terminal {
-            do {
-                let claim = try decodeClaim(at: claimPath(updateId: entry.updateId))
-                if Set(claim.settledAssistantRuns.keys).union([claim.assistantRunId, claim.assistantOriginRunId].compactMap { $0 })
-                    .isDisjoint(with: referenced) { eligible.append(claim) }
-            } catch {
-                nativeLog("Telegram claim retention kept unreadable update %@: %@", String(entry.updateId), error.localizedDescription)
-            }
-        }
-        eligible.sort { $0.updatedAt < $1.updatedAt }
-        var changed = false
-        for claim in eligible.prefix(max(0, eligible.count - keep)) {
-            let path = claimPath(updateId: claim.updateId)
-            guard claim.isSettled else { continue }
-            do {
-                try FileManager.default.removeItem(at: path)
-                index.entries.removeValue(forKey: claim.updateId)
-                changed = true
-            } catch {
-                nativeLog("Telegram claim retention could not remove %@: %@", path.path, error.localizedDescription)
-            }
-        }
-        if changed { try await writeIndex(index) }
-    }
-
-    private func claimPath(updateId: Int) -> URL {
+    func claimPath(updateId: Int) -> URL {
         directory.appendingPathComponent("\(updateId).json", isDirectory: false)
     }
 
-    private var indexPath: URL {
+    var indexPath: URL {
         directory.appendingPathComponent("claims_index.json", isDirectory: false)
     }
 
@@ -529,7 +385,7 @@ public struct TelegramUpdateInbox: Sendable {
         }
     }
 
-    private func decodeClaim(at path: URL) throws -> TelegramUpdateClaim {
+    func decodeClaim(at path: URL) throws -> TelegramUpdateClaim {
         var claim: TelegramUpdateClaim
         do {
             claim = try JSONDecoder().decode(TelegramUpdateClaim.self, from: Data(contentsOf: path))
@@ -566,7 +422,7 @@ public struct TelegramUpdateInbox: Sendable {
         try await SwiftNativePersistenceCore.writeDataAtomicDurableAsync(encoder.encode(claim), to: path)
     }
 
-    private func loadIndex() async throws -> InboxClaimIndex {
+    func loadIndex() async throws -> InboxClaimIndex {
         guard FileManager.default.fileExists(atPath: indexPath.path) else {
             // Only an empty store may bootstrap. Existing claims without an index need the explicit checked repair, never silent recovery.
             guard try await snapshots().isEmpty else {
@@ -591,7 +447,7 @@ public struct TelegramUpdateInbox: Sendable {
         return index
     }
 
-    private func writeIndex(_ index: InboxClaimIndex) async throws {
+    func writeIndex(_ index: InboxClaimIndex) async throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try await SwiftNativePersistenceCore.writeDataAtomicDurableAsync(
             JSONEncoder().encode(index),
@@ -612,7 +468,7 @@ public struct TelegramUpdateInbox: Sendable {
     }
 }
 
-private struct InboxClaimIndex: Codable, Sendable {
+struct InboxClaimIndex: Codable, Sendable {
     struct Entry: Codable, Sendable, Equatable {
         let updateId: Int
         let phase: TelegramUpdateClaimPhase

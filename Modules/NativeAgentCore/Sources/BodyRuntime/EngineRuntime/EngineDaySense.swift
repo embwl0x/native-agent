@@ -30,7 +30,6 @@ enum EngineDaySense {
 
     static func dayKey(_ date: Date) -> String { formatter("yyyy-MM-dd").string(from: date) }
 
-    /// The day line is one happening per local day: its key is the date, so a second post the same day writes nothing.
     static func post(dataRoot: URL) async {
         guard dataRoot.standardizedFileURL == PersistenceCore.defaultDataRoot().standardizedFileURL, !posting, !Task.isCancelled else { return }
         posting = true
@@ -81,14 +80,13 @@ enum EngineDaySense {
             var words: [String] = []
             let result = try await LocalPIMConnectorActions.calendarListUpcoming(input: [
                 "day": .string(dayKey(date)), "limit": .int(Int64(remaining))
-            ], titlesOnly: true, handsBack: true)
+            ], titlesOnly: true, handsBack: true, includesNextEntry: false)
             guard case .array(let events)? = result.objectValue?["events"] else {
                 throw CocoaError(.fileReadNoPermission)
             }
             for event in events.prefix(remaining) {
                 guard let row = event.objectValue, let title = row["title"]?.stringValue else { continue }
                 if row["allDay"] == .bool(true) {
-                    // Deduplicate a shared holiday across calendars.
                     if !words.contains(title) { words.append(title) }
                 } else if let raw = row["startAt"]?.stringValue,
                           let date = ISO8601DateFormatter().date(from: raw) {

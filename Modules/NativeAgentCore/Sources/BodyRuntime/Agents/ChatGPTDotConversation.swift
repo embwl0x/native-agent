@@ -8,7 +8,6 @@ import DeskCore
 import SenseCore
 // Blueprint: | `ChatGPTDotConversation.swift` | `ChatGPTDotConversation`, `refresh`, `conversation`, `TurnAdmission` |
 
-/// IPC ingress joins the canonical contact session, never a separate outbound reply tracker.
 actor ChatGPTDotConversation {
     let dataRoot: URL
     let engine: NativeAgentEngine.Reference
@@ -152,10 +151,9 @@ actor ChatGPTDotConversation {
             if case .object(let receipt)? = messages.first, case .string(let id)? = receipt["client_user_message_id"] {
                 clientID = id
             }
-            // Composer sends carry person authorship, not agent authorship.
-            let byPerson = turn.personInitiatedSend?.matches(["agent": .string("peer:" + peer.id), "text": .string(sent)]) == true
+            let byPerson = turn.userInitiatedSend?.matches(["agent": .string("peer:" + peer.id), "text": .string(sent)]) == true
             try await engine.resolve().chatClient(profile: .bridge).appendAgentConversationSend(sessionID: session, text: sent,
-                                                                             clientUserMessageID: clientID, byPerson: byPerson, turn: turn)
+                clientUserMessageID: clientID, byPerson: byPerson, messageID: clientID ?? UUID().uuidString, turn: turn)
             return .object(["status": .string("sent"), "sent": .bool(true)])
         }
         if let window, case .string(let asked)? = window["conversation_id"] {
@@ -168,6 +166,9 @@ actor ChatGPTDotConversation {
                         Nothing was sent or read.
                         """)])
             }
+        }
+        if let id = window?["message_id"]?.nonblankString {
+            return await readSend(peer: peer, id: id)
         }
         for message in messages {
             guard case .object(let fields) = message, case .string? = fields["id"],
@@ -187,6 +188,44 @@ actor ChatGPTDotConversation {
         let shown = if let window { try await readWindow(peer: peer, window: window) } else { result }
         let last = try ContactThread.lines(dataRoot: dataRoot, owner: peer.id).last
         return AgentConversationView.dotReply(shown, sentAt: last?.mine == true ? last?.at : nil, available: try engine.resolve().agents.dotTransport.snapshot.available)
+    }
+
+    static func sendFacts(id: String, agent: String, retained: Bool) -> JSONValue {
+        let admission = MessageFacts.evidence("chatgpt_recipient_turn", id)
+        let locator = retained ? MessageFacts.locator("agent.read", ["agent": .string(agent), "message_id": .string(id)]) : nil
+        return MessageFacts.project(id: id, accepted: admission, reached: admission, readWith: locator)
+    }
+
+    private func readSend(peer: AgentPeerContact, id: String) async -> JSONValue {
+        let agent = "peer:" + peer.id
+        let session = principal(peer).storedConversation("mcp-" + peer.id)
+        var fields: [String: JSONValue] = ["status": .string("unavailable"), "agent_id": .string(agent),
+            "conversation_id": .string(session), "message_id": .string(id),
+            "message_facts": MessageFacts.project(id: id, accepted: nil)]
+        do {
+            let files = try ChatSessionRetention.transcriptFiles(dataRoot: dataRoot, sessionId: session,
+                archived: ChatSessionRetention.archivedTranscripts(dataRoot: dataRoot))
+            for (_, file) in files {
+                let source = try await SwiftNativePersistenceCore.readJSONLReporting(file)
+                if source.rows.contains(where: { value in
+                    guard let row = value.objectValue else { return false }
+                    return row["role"] == .string("assistant") && row["source"] == .string("agent-bridge")
+                        && row["id"] == .string(id)
+                        && row["metadata"]?.objectValue?["dotClientUserMessageID"] == .string(id)
+                }) {
+                    fields["status"] = .string("read")
+                    fields["message_facts"] = Self.sendFacts(id: id, agent: agent, retained: true)
+                    return .object(fields)
+                }
+                guard source.report.isClean else {
+                    throw AgentConversationStore.Failure(message: "Dot's transcript has unreadable rows.")
+                }
+            }
+            fields["detail"] = .string("The exact send was not found in Dot's retained transcript.")
+        } catch {
+            fields["detail"] = .string("Dot's retained send could not be read: " + error.localizedDescription)
+        }
+        return .object(fields)
     }
 
     private func readWindow(peer: AgentPeerContact, window: [String: JSONValue]) async throws -> JSONValue {
@@ -318,7 +357,6 @@ actor ChatGPTDotConversation {
             let failed = pending[id]?.failed
             if failed != nil { continue }
             let lifeID = try DataRootLife.current(in: dataRoot)
-            // Inbound contact replies wake the agent in the contact’s canonical session.
             let turn = AgentContactTurn(taskID: UUID().uuidString, context: context, requestID: id, principal: principal,
                 parts: [.text(text + "\n\n(Dot sees your answer only if you send it to Dot with agent_message.)")],
                 bindRun: { _, _ in try await self.startAdmission(id: id, peer: peer.id) })
@@ -425,7 +463,6 @@ actor ChatGPTDotConversation {
                 } else { ownSend = false }
                 afterSend = ownSend ? date : nil
             } else if fields["kind"] == .string("dot") {
-                // Accept only answers to this install’s send or messages addressed to its configured resident.
                 let text = (fields["text"].flatMap { if case .string(let t) = $0 { return t }; return nil } ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let address = text.hasPrefix("@") ? String(text.dropFirst()) : text

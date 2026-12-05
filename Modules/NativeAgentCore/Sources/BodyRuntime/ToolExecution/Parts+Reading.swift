@@ -8,12 +8,10 @@ import CryptoKit
 // Blueprint: | `Parts+Reading.swift` | shared checked inventory and latest-version reads |
 
 extension Parts {
-    /// Every ability verb must resolve the same reference spelling, including IDs created by save.
     public static func referenceID(_ given: String) -> String {
         ToolNameAliases.authoredTool(given) ?? given.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// An ability is named by its id, its name or the door action it answers to (face.action, unique by admission's collision check).
     public func row(_ named: String, kind: AbilityStore.Kind? = .part) throws -> [String: JSONValue]? {
         let name = Self.referenceID(named)
         let all = try rows(kind: kind)
@@ -22,12 +20,10 @@ extension Parts {
             ?? all.first { Self.string(Self.fields($0["face"] ?? .null), "action")?.caseInsensitiveCompare(name) == .orderedSame }
     }
 
-    /// Bound IDs to 2–64 lowercase letters/digits/dashes/underscores with an initial letter so names produce stable references.
     public static func id(_ given: String) -> String {
         AbilityStore.normalizedID(referenceID(given))
     }
 
-    /// Waiting code is the latest version even while another version remains selected.
     public func latest(_ row: [String: JSONValue]) throws -> OwnedProgramStore.Candidate? {
         guard let id = Self.string(row, "id"),
               let digest = Self.string(row, "candidateDigest") ?? Self.string(row, "codeFingerprint") else { return nil }
@@ -50,9 +46,9 @@ extension Parts {
         return (false, detail,
          ["reason": .string("unknown_part"), "effects": .string("none"), "detail": .string(detail),
           "nearest_ids": .array(nearest.map(JSONValue.string)),
-          "remedy": Repair.remedy(owner: "abilities", nextCall: .object(["tool": .string("app"), "input": .object(["action": .string("ability.list")])]),
-              tap: nil,
-                                  instruction: "Choose an exact id from ability.list, or save a new ability.")])
+          "remedy": .object(["kind": .string("correct_arguments"),
+              "next_call": .object(["tool": .string("app"), "input": .object(["action": .string("ability.list")])]),
+              "instruction": .string("Choose an exact id from ability.list, or save a new ability.")])])
     }
 
     static func readCall(_ id: String) -> JSONValue {
@@ -65,7 +61,6 @@ extension Parts {
             instruction: "Choose an exact id from ability.list, or save a new ability.", recovery: .inspect)
     }
 
-    /// Label latest code by its source version so waiting code cannot look selected.
     public func read(_ named: String, offset: Int = 0, step: Int? = nil) async throws -> JSONValue {
         guard let row = try row(named, kind: nil), let id = Self.string(row, "id") else {
             let entries = try InstalledSkillInventory.entries(dataRoot: root)
@@ -160,7 +155,6 @@ extension Parts {
         return .object(out)
     }
 
-    /// List code and readable built-in guidance through the same inventory.
     public func list(offset: Int = 0) throws -> JSONValue {
         let rows = try rows(kind: nil).sorted { (Self.string($0, "id") ?? "") < (Self.string($1, "id") ?? "") }
         let start = min(max(0, offset), rows.count)
@@ -179,7 +173,6 @@ extension Parts {
             if case .double(let stamp)? = last {
                 item["last_run_at"] = .string(NativeTimestampFormat.plainZulu(Date(timeIntervalSinceReferenceDate: stamp)))
             } else { item["last_run_at"] = last ?? .null }
-            // The current version's rounds histogram (model rounds → uses) exposes the part's own learned cost.
             if case .object(let rounds)? = row["learned"]?.objectValue?["use"]?.objectValue?["rounds_per_use"], !rounds.isEmpty {
                 item["rounds_per_use"] = .object(rounds)
             }
@@ -192,10 +185,27 @@ extension Parts {
             parts.append(value); bytes += size
         }
         let end = start + parts.count
-        return .object(["status": .string("ok"), "abilities": .array(parts), "built_in_guidance": .array(guidance.map(JSONValue.string)),
+        var result: [String: JSONValue] = ["status": .string("ok"), "abilities": .array(parts), "built_in_guidance": .array(guidance.map(JSONValue.string)),
             "guidance_gaps": .array(guidanceGaps),
             "count": .int(Int64(parts.count)), "total": .int(Int64(rows.count)), "offset": .int(Int64(start)),
             "has_more": .bool(end < rows.count), "next_offset": end < rows.count ? .int(Int64(end)) : .null,
-            "next_call": end < rows.count ? .object(["action": .string("ability.list"), "args": .object(["offset": .int(Int64(end))])]) : .null])
+            "next_call": end < rows.count ? .object(["action": .string("ability.list"), "args": .object(["offset": .int(Int64(end))])]) : .null]
+        if start == 0 {
+            let abilities = rows.filter { $0["kind"] == .string(AbilityStore.Kind.part.rawValue) }
+            let pending = abilities.compactMap { row in
+                row["candidateDigest"]?.stringValue == nil ? nil : row["id"]?.stringValue
+            }
+            result.merge(Self.inventoryTotals(abilities, pendingIDs: pending)) { _, total in total }
+        }
+        return .object(result)
+    }
+
+    static func inventoryTotals(_ abilities: [[String: JSONValue]], pendingIDs: [String]) -> [String: JSONValue] {
+        ["state_totals": .object([
+            "active": .int(Int64(abilities.count { $0["status"] == .string("active") })),
+            "pending": .int(Int64(pendingIDs.count)),
+            "disabled": .int(Int64(abilities.count { $0["status"] == .string("disabled") })),
+            "failed": .int(Int64(abilities.count { $0["status"] == .string("failed") || $0["validationErrors"]?.arrayValue?.isEmpty == false })),
+        ]), "pending_ids": .array(pendingIDs.sorted().map(JSONValue.string))]
     }
 }

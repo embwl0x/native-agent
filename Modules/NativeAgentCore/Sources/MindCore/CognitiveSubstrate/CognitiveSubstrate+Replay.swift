@@ -8,9 +8,10 @@ extension CognitiveSubstrate {
     /// All replay artifacts, lineage, and the receipt commit together. A failed transaction discards the staged changes, keeping evidence eligible.
     @discardableResult
     public func integrateReplayChecked(
-        _ input: CognitiveReplayIntegrationInput
+        _ input: CognitiveReplayIntegrationInput, epoch: UInt64
     ) async throws -> CognitiveReplayIntegrationResult {
         await waitForMaintenanceTransition(includingReplay: true)
+        try requireMindEpoch(epoch)
         guard configuration.enabled else { return CognitiveReplayIntegrationResult() }
         let done = ScopedWaiter()
         replayTransitionDone = done
@@ -126,6 +127,7 @@ extension CognitiveSubstrate {
                 )
             }
             try await store.commitReplayIntegration(
+                epoch: epoch,
                 artifacts: writes,
                 receiptPayload: receiptPayload,
                 maxArtifacts: artifactCap(configuration),
@@ -150,7 +152,6 @@ extension CognitiveSubstrate {
         )
     }
 
-    // Cognition owns feelings and continuity; the Desk owns explicit task tracking.
 
     public func schemaProposalSnapshot() async -> [CognitiveSchemaProposal] {
         await schemaProposalSnapshot(from: Array(schemaProposals.values))
@@ -185,7 +186,6 @@ extension CognitiveSubstrate {
             lower.hasPrefix("schema proposal")
             || lower.hasSuffix("rem proposal")
         guard namesTheActNotTheThing else { return title }
-        // Use the first sentence as a title so the verdict and reason still fit.
         let lesson = {
             let flat = event.summary.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             return flat.count > 160 ? String(flat.prefix(159)) + "…" : flat
@@ -274,7 +274,6 @@ extension CognitiveSubstrate {
         )
     }
 
-    /// Publish the committed batch before applying retention to the resident timeline.
     func publishTimelineEvents(_ events: [CognitiveDevelopmentalTimelineEvent]) {
         for event in events {
             developmentalTimeline[event.id] = event

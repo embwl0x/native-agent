@@ -69,7 +69,6 @@ final class AppModel: Sendable {
     }
     var chatMessages: [ChatMessage] { engine.transcripts.displayedTranscript(for: activeChatSessionId).messages }
 
-    /// Fold transcript fetch failures into the chat panel's failed-endpoint list.
     var chatStateLoadFailed = false
 
     /// Transcript loading owns its failure; the session index settles its own read status.
@@ -79,25 +78,20 @@ final class AppModel: Sendable {
 
     /// Support Snapshot must not share Doctor's read state.
     var supportDiagnosticsLoading = false
-    /// Observe engine.memory because the live engine owns canonical memory state.
     @ObservationIgnored let engine: NativeAgentEngine
-    /// The only agent state the window's views read as stage one moves them over: finished values her owners post, applied per frame.
     @ObservationIgnored let face: FaceFeed
     @ObservationIgnored private let displayFrame = DisplayFrame()
     @ObservationIgnored private let workStatusPublication = WorkStatusPublication()
-    /// Share engine owners and per-turn effect gates through the immutable Mac client.
     @ObservationIgnored lazy var macChatClient = engine.chatClient(profile: .mac)
     /// Publish the persona name after profile reads and saves so memory distinguishes agent and user facts.
     func teachMemoryHygieneName(previousName: String?) {
         engine.memory.teachAssistantName(engine.persona.profile)
         if previousName != engine.persona.profile?.name { NativeAgentShortcuts.updateAppShortcutParameters() }
-        // Build agent-facing identity from the persona's name and chosen pronoun.
         let name = engine.persona.displayName
         if !name.isEmpty { AgentVoice.live = AgentVoice.current(name: name) }
     }
     var isSavingChatBrain: Bool { engine.providers.isSavingChatBrain }
     var chatProvider: String { currentChatBrainSelection?.provider ?? "" }
-    /// A new status retires the previous raw cause.
     var statusText: String = "Not checked" {
         didSet { statusCause = nil }
     }
@@ -107,7 +101,6 @@ final class AppModel: Sendable {
         UserFacingError.forAgent(statusText, cause: statusCause)
     }
 
-    /// Preserve the raw cause for the agent while the user sees a plain failure line.
     func setFailureStatus(_ error: Error, action: String) {
         setFailureStatus(UserFacingError.message(error, action: action), cause: error)
     }
@@ -191,11 +184,9 @@ final class AppModel: Sendable {
 
     var refreshAllInFlight = false
     var refreshAllQueued = false
-    // Retain every labeled authority-read failure until the next refresh pass.
     var refreshAllFailureDetails: [String] = []
     var isRecordingRefreshAllFailures = false
 
-    /// Record the labeled failure before returning nil.
     @MainActor
     func decodeLogged<T>(_ label: String, _ fetch: () async throws -> T) async -> T? {
         do {

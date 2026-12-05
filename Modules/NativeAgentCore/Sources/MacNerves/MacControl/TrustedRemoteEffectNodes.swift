@@ -59,11 +59,11 @@ public enum TrustedRemoteEffectError: Error, LocalizedError, Equatable, Sendable
         case .invalidNode(let reason): "invalid_remote_node: \(reason). Correct this field in mac_control/trusted_remote_nodes.json before execution."
         case .unknownNode(let id): "remote_node_not_found: \(id). Use app {action:\"node.list\"} to select a configured node."
         case .disabledNode(let name): """
-                remote_node_disabled: \(name). The owner must enable this node's enabled field in mac_control/trusted_remote_nodes.json before \
+                remote_node_disabled: \(name). The user must enable this node's enabled field in mac_control/trusted_remote_nodes.json before \
                 execution.
                 """
         case .executableDenied(let value): """
-                remote_executable_denied: \(value). Choose an allowed executable from app {action:\"node.list\"}; only the owner may expand allowedExecutables \
+                remote_executable_denied: \(value). Choose an allowed executable from app {action:\"node.list\"}; only the user may expand allowedExecutables \
                 in mac_control/trusted_remote_nodes.json.
                 """
         case .invalidArgument(let reason): "invalid_remote_argument: \(reason). Correct the reported argument in node.run before execution."
@@ -75,8 +75,6 @@ public enum TrustedRemoteEffectError: Error, LocalizedError, Equatable, Sendable
     }
 }
 
-/// Pin SSH identity per invocation with temporary known_hosts; auth stays in the local SSH agent/keychain. Operator-provisioned nodes return receipts
-/// directly without another store or remote-agent lifecycle.
 public final class TrustedRemoteEffectNodeStore: Sendable {
     private let root: URL
 

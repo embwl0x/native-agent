@@ -5,8 +5,8 @@ import NativeAgentCore
 import PersistenceCore
 import MacNerves
 import NativeAgentShared
+// Blueprint: | `NativeCognitionRuntime+Rhythm.swift` | Track verified-user rhythm and sense when night is due |
 
-// Blueprint: | `NativeCognitionRuntime+Rhythm.swift` | `NativeCognitionRuntime`. |
 
 struct RhythmRuntimeState: Sendable {
     var value: PersonRhythm?
@@ -43,7 +43,6 @@ extension NativeCognitionRuntime {
         await rescheduleResidualRepairDeadline()
     }
 
-    /// Release presence-carried work only after the presence edge reaches this owner.
     public func rhythmPresenceChanged(here: Bool) async {
         guard !isAdmissionClosed else { return }
         let at = now()
@@ -83,7 +82,7 @@ extension NativeCognitionRuntime {
         return value
     }
 
-    /// The person's usual quiet inside one gap, for the session bridge. Reads the kept rhythm only: a first rhythm is built by its own refresh, never
+    /// The user's usual quiet inside one gap, for the session bridge. Reads the kept rhythm only: a first rhythm is built by its own refresh, never
     /// on the turn. An unreadable rhythm is reported and counts as none, as does a missing one: the plain gap rule.
     func usualQuiet(from: Date, to: Date) -> TimeInterval {
         do { return try (rhythm.value ?? PersonRhythm.load(dataRoot))?.usualQuiet(from: from, to: to) ?? 0 }
@@ -134,7 +133,7 @@ extension NativeCognitionRuntime {
 
     func considerRhythm(runNow: Bool = false, reply: MindClockReply? = nil) {
         guard !isAdmissionClosed, rhythm.refresh == nil else {
-            reply?(.init("held", "The person's day is already refreshing or the runtime is stopping.")); return
+            reply?(.init("held", "The user's day is already refreshing or the runtime is stopping.")); return
         }
         guard mindStarted else { reply?(.init("held", "The mind starts when setup finishes.")); return }
         guard runNow || rhythm.dirty || rhythm.due.map({ $0 <= now() }) == true || rhythm.nightDue.map({ $0 <= now() }) == true else { return }
@@ -172,8 +171,6 @@ extension NativeCognitionRuntime {
         ])
     }
 
-    /// The next reading is a sense boundary, never a promised bedtime. With none due it says why: the person is here (and since when), or whether
-    /// they are here is unknown. Today and the agent's own state read (`mind.inner_state`) both read this.
     public func nextNight() async throws -> JSONValue {
         let at = now()
         let rest = try await restReading(at: at)
@@ -190,7 +187,7 @@ extension NativeCognitionRuntime {
         return .object(fields)
     }
 
-    /// Why presence is unknown, from Input Monitoring itself, with the step that ends it: no night is due until the person can be seen away.
+    /// Why presence is unknown, from Input Monitoring itself, with the step that ends it: no night is due until the user can be seen away.
     static func presenceUnknownCause() async -> String {
         if MacPersonInput.listening {
             return "I haven't felt your Mac input since NativeAgent started, so I can't tell yet when you're away; no night is due until I can."
@@ -217,7 +214,6 @@ extension NativeCognitionRuntime {
         return Date(timeIntervalSince1970: stamp.at)
     }
 
-    /// A source deadline reports time; only the turn program judges the world line. The body owns its 48-hour need.
     private func senseNight() async {
         rhythm.nightDue = nil
         guard !isAdmissionClosed, !Task.isCancelled else { return }
@@ -238,7 +234,7 @@ extension NativeCognitionRuntime {
             let once = ["night", body ? "body" : "world", rhythm.nightEpoch,
                         String(presence.since.timeIntervalSince1970), String(slot.timeIntervalSince1970)].joined(separator: ":")
             let happening = Happening(body ? .body : .world, subject: "night", door: "sense:night", who: "self",
-                words: body ? "My body needs a night." : "The person is away; this is the hour and the rest I have had.",
+                words: body ? "My body needs a night." : "The user is away; this is the hour and the rest I have had.",
                 once: once,
                 shows: try rest.serialize(pretty: false))
             await Attention.post(happening, dataRoot: dataRoot).value
@@ -246,7 +242,7 @@ extension NativeCognitionRuntime {
     }
 
     private func refreshRhythm() async -> MindClockResult {
-        guard !isAdmissionClosed, !Task.isCancelled else { return .init("stopped", "The person's day refresh stopped.") }
+        guard !isAdmissionClosed, !Task.isCancelled else { return .init("stopped", "The user's day refresh stopped.") }
         do {
             try refreshRhythmInterval(at: now())
             struct Stamp: Decodable { var at: Double; var key: String; var door: String? }
@@ -259,7 +255,7 @@ extension NativeCognitionRuntime {
                     rhythm.value?.lastTurnKey = stamp.key
                 }
             }
-            guard var value = rhythm.value else { return .init("unavailable", "The person's day has no readable rhythm.") }
+            guard var value = rhythm.value else { return .init("unavailable", "The user's day has no readable rhythm.") }
             let at = now(), calendar = Calendar.current, day = calendar.startOfDay(for: at)
             if rhythm.day != day || rhythm.zone != TimeZone.current.identifier {
                 rhythm.day = day
@@ -286,7 +282,7 @@ extension NativeCognitionRuntime {
             var felt = 0
             for (id, pending) in value.pending.sorted(by: { $0.key < $1.key }) {
                 guard !isAdmissionClosed, !Task.isCancelled else {
-                    return .init("stopped", "The person's day stopped; remaining rhythm breaks stay pending.")
+                    return .init("stopped", "The user's day stopped; remaining rhythm breaks stay pending.")
                 }
                 let words = pending.words(person: AgentScreen.names(dataRoot).person)
                 let event = CognitiveEvent(id: id, kind: .organismResolutionFelt,
@@ -306,7 +302,7 @@ extension NativeCognitionRuntime {
                              evidence: .init(source: PersonRhythm.path(dataRoot).path, id: "\(at.timeIntervalSince1970)"))
             return .init("refreshed",
                 """
-                    The person's real awake and activity history was kept; \(felt) care-admitted rhythm breaks felt, \(value.pending.count) considered. \
+                    The user's real awake and activity history was kept; \(felt) care-admitted rhythm breaks felt, \(value.pending.count) considered. \
                     No thought was opened.
                     """, fields: [
                 "felt": .int(Int64(felt)), "considered": .int(Int64(value.pending.count)),
@@ -316,13 +312,12 @@ extension NativeCognitionRuntime {
     }
 
     private func reportRhythmFailure(_ error: Error) {
-        ModuleLog(category: "Cognition")("The person's day could not be kept: %@", error.localizedDescription)
+        ModuleLog(category: "Cognition")("The user's day could not be kept: %@", error.localizedDescription)
         RepairOwed.owe(dataRoot, id: "rhythm", kind: .run, operation: "mind.rhythm", owner: "The person's day",
                       words: error.localizedDescription,
                           tap: "Read mind/rhythm.json and its source history; repair the reported cause, preserving the evidence.")
     }
 
-    /// Close the real awake interval within the shared sleep settlement.
     func settleRhythmForSleep() {
         guard var value = rhythm.value else { return }
         let at = now()

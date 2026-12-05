@@ -2,9 +2,7 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `TrustCenter+PolicyModels.swift` | `TrustCenterDefaultWorkspaceRoots`, `TrustCenterError` |
 
-// MARK: - Default trusted workspace roots
 
-/// App-approved roots remain available without broad Full Mac access.
 public enum TrustCenterDefaultWorkspaceRoots {
     /// Only the agent's workspace is seeded; Obsidian roots require connection or an existing saved grant.
     public static func defaultRoots(
@@ -20,7 +18,6 @@ public enum TrustCenterDefaultWorkspaceRoots {
     }
 }
 
-// MARK: - Errors
 
 public enum TrustCenterError: Error, LocalizedError {
     case invalidRequest

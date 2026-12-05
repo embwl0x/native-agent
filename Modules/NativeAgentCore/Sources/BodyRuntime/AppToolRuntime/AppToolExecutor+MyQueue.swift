@@ -8,29 +8,60 @@ import PersistenceCore
 // Blueprint: | `AppToolExecutor+MyQueue.swift` | `runMyQueue`; Exact-id intentions, schedules, habits and closure receipts |
 
 extension AppToolExecutor {
-    /// A relative amount of time is one moment from now, in words ("in 2 minutes") or as amount fields ({seconds:120}).
-    static func relativeMoment(_ text: String) -> TimeInterval? {
-        let words = text.lowercased().split(separator: " ").map(String.init)
-        guard words.count == 3, words[0] == "in", let count = Double(words[1]), count > 0,
-              let unit = ["second": 1.0, "seconds": 1, "sec": 1, "secs": 1, "minute": 60, "minutes": 60, "min": 60, "mins": 60,
-                          "hour": 3_600, "hours": 3_600, "day": 86_400, "days": 86_400][words[2]] else { return nil }
-        return count * unit
-    }
-
-    /// Amount fields the timing schema names, with no repeat kind (none, once or at), are one moment that far from now; any other field is not.
-    static func relativeMoment(_ fields: [String: JSONValue]) -> TimeInterval? {
-        let units: [String: TimeInterval] = ["seconds": 1, "interval_seconds": 1, "intervalSeconds": 1, "minutes": 60, "hours": 3_600,
-                                             "days": 86_400]
-        let kind = (fields["type"] ?? fields["kind"]).map { ($0.scalarText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-        guard kind.map(SchedulerJobNormalizer.momentKinds.contains) ?? true else { return nil }
-        let amounts = fields.filter { $0.key != "type" && $0.key != "kind" }
-        guard !amounts.isEmpty else { return nil }
-        var total: TimeInterval = 0
-        for (name, value) in amounts {
-            guard let unit = units[name], let count = value.scalarText.flatMap(Double.init), count.isFinite, count >= 0 else { return nil }
-            total += count * unit
+    private static func queueTiming(_ raw: JSONValue?, field: String, now: Date) throws -> (text: String?, rhythm: JSONValue?) {
+        guard let raw, raw != .null else { return (nil, nil) }
+        func invalid(_ words: String) -> ToolFailureError { ToolFailureError("\(field): \(words)", argumentPath: "$.\(field)", effects: .none) }
+        func dateWord(_ text: String) -> Date? {
+            NativeTimestampFormat.dateWordWindow(text, now: now)?.start
         }
-        return total > 0 ? total : nil
+        func relative(_ seconds: Double) throws -> String {
+            let epoch = now.timeIntervalSince1970 + seconds
+            guard seconds > 0, (try? SchedulerJobNormalizer.checkedEpoch(epoch)) != nil else {
+                throw invalid("Use a positive amount within the supported calendar range.")
+            }
+            return MyQueue.When.at(Date(timeIntervalSince1970: epoch)).stored
+        }
+        if case .object(let fields) = raw {
+            let kind = try SchedulerJobNormalizer.admittedKind(fields, field: field)
+            if kind.map(SchedulerJobNormalizer.rhythmKinds.contains) ?? (fields["cron"] != nil || fields["expression"] != nil) {
+                guard field == "when", let rhythm = SchedulerJobNormalizer.rhythm(raw) else {
+                    throw invalid("Supply a valid recurring schedule for when and a single ending condition for until.")
+                }
+                return (nil, rhythm)
+            }
+            let values = fields.filter { $0.key != "type" && $0.key != "kind" }
+            if let key = ["at", "run_at", "runAt"].first(where: { values[$0] != nil }) {
+                let at = field == "when" ? values[key]?.scalarText : values[key]?.stringValue
+                guard values.count == 1, kind == nil || kind == "once" || kind == "at",
+                      let at, let date = dateWord(at) ?? MyQueue.When.timeReading(at).date else {
+                    throw invalid("An absolute moment takes one date/time and an optional once or at kind.")
+                }
+                return (MyQueue.When.at(date).stored, nil)
+            }
+            let units: [String: Double] = ["seconds": 1, "interval_seconds": 1, "intervalSeconds": 1, "minutes": 60, "hours": 3600, "days": 86400]
+            guard kind.map(SchedulerJobNormalizer.momentKinds.contains) ?? true, !values.isEmpty else {
+                throw invalid("Use a valid timing object for \(field).")
+            }
+            var total = 0.0
+            for (key, value) in values {
+                guard let unit = units[key], let count = value.scalarText.flatMap(Double.init), count.isFinite, count >= 0 else {
+                    throw invalid("Expected a relative amount in seconds, minutes, hours or days.")
+                }
+                total += count * unit
+            }
+            return (try relative(total), nil)
+        }
+        guard let text = field == "when" ? raw.scalarText : raw.stringValue else { throw invalid("Supply timing as text or an object.") }
+        let dateText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let word = dateText.lowercased().hasPrefix("at ") ? String(dateText.dropFirst(3)) : dateText
+        if let date = dateWord(word) { return (MyQueue.When.at(date).stored, nil) }
+        let words = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ")
+        if words.count == 3, words[0] == "in", let count = Double(words[1]),
+           let unit = ["second": 1.0, "seconds": 1, "sec": 1, "secs": 1, "minute": 60, "minutes": 60, "min": 60, "mins": 60,
+                       "hour": 3600, "hours": 3600, "day": 86400, "days": 86400][String(words[2])] {
+            return (try relative(count * unit), nil)
+        }
+        return (text.trimmedNonEmpty, field == "when" ? SchedulerJobNormalizer.rhythm(raw) : nil)
     }
 
     /// Queued steps retain peer steering so later execution cannot outrank the originating turn.
@@ -76,7 +107,6 @@ extension AppToolExecutor {
         input[key]?.scalarText.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    /// Interpret and save a new or updated queue step.
     @MainActor
     private func addOrUpdateQueueStep(verb: String, input: [String: JSONValue], named: Set<String>, surface: String,
                                       turn: Turn, store: SwiftNativeDeskStore) async throws -> JSONValue {
@@ -86,7 +116,12 @@ extension AppToolExecutor {
             guard let id = queueText("id", in: input) else {
                 return Self.doorRefusal("invalid_input", "Nothing changed.", remedy: "fix_args", "Pass id: the step's desk.N.")
             }
-            if let value = input["wait_for"] {
+            if var value = input["wait_for"] {
+                if case .object(var fields) = value, let at = fields["at"]?.stringValue,
+                   let day = NativeTimestampFormat.dateWordWindow(at) {
+                    fields["at"] = .string(NativeTimestampFormat.plainZulu(day.start))
+                    value = .object(fields)
+                }
                 let trigger = DeskStep.CausalWait.Trigger(value)
                 guard named == ["id", "wait_for"], value == .null || trigger != nil else {
                     return Self.doorRefusal("invalid_input", "Nothing changed.", remedy: "fix_args",
@@ -105,10 +140,7 @@ extension AppToolExecutor {
                 return try await missingQueueStep(id, alias: alias, in: state, verb: verb, store: store)
             }
             editing = entry
-            // Parse the requested fields using add's grammar, keeping omitted fields exact below.
             input["text"] = .string(entry.step.words)
-            if input["when"] == nil { input["when"] = entry.step.rhythm ?? .string(entry.step.when + (entry.step.card.map { " " + $0 } ?? "")) }
-            if input["until"] == nil { input["until"] = entry.step.until.map(JSONValue.string) ?? .string("once") }
             if input["say"] == nil { input["say"] = entry.step.say.map(JSONValue.string) ?? .null }
             if input["action"] == nil { input["action"] = entry.step.action ?? .null }
         }
@@ -123,27 +155,18 @@ extension AppToolExecutor {
         guard let words = queueText("text", in: input) else {
             return Self.doorRefusal("invalid_input", "Nothing was queued.", remedy: "fix_args", "Pass text: the step in your own words.")
         }
-        let rhythm = input["when"].flatMap(SchedulerJobNormalizer.rhythm)
-        // Schedule objects with once/at and relative times are single moments, not repeating rhythms.
-        var whenText = queueText("when", in: input)
-        if let relative = whenText.flatMap(Self.relativeMoment) {
-            whenText = "at " + ISO8601DateFormatter().string(from: Date().addingTimeInterval(relative))
+        let now = Date()
+        let start: (text: String?, rhythm: JSONValue?)
+        let untilText: String?
+        do {
+            start = try Self.queueTiming(input["when"], field: "when", now: now)
+            untilText = try Self.queueTiming(input["until"], field: "until", now: now).text
+        } catch {
+            return Self.doorRefusal("invalid_input", "Nothing changed.", remedy: "fix_args", error.localizedDescription)
         }
-        if rhythm == nil, case .object(let fields)? = input["when"],
-           let at = (fields["at"] ?? fields["run_at"] ?? fields["runAt"])?.scalarText {
-            whenText = "at " + at
-        } else if rhythm == nil, case .object(let fields)? = input["when"], let relative = Self.relativeMoment(fields) {
-            whenText = "at " + ISO8601DateFormatter().string(from: Date().addingTimeInterval(relative))
-        } else if rhythm == nil, case .object? = input["when"] {
-            return Self.doorRefusal("invalid_input", "Nothing was queued.", remedy: "fix_args",
-                """
-                    A when object is a rhythm in the scheduler's grammar: {type: hourly|daily|weekly|monthly|cron|every, …}, e.g. {type:\"cron\", \
-                    expression:\"0 9,16 * * *\"}. A single time is at <ISO time> or {at:\"<ISO time>\"}; an amount with no rhythm type, e.g. \
-                    {seconds:120}, is one moment that far from now.
-                    """)
-        }
+        let (whenText, rhythm) = start
         let condition = rhythm == nil ? MyQueue.When(whenText) : .every
-        if condition == .every, rhythm == nil, editing == nil || named.contains("when") {
+        if condition == .every, rhythm == nil {
             return Self.doorRefusal("invalid_input", "Nothing was queued.", remedy: "fix_args",
                 "Use every N minutes, hours or days, a five-field cron expression, or a recurring schedule object such as {type:\"weekly\", …}.")
         }
@@ -152,7 +175,7 @@ extension AppToolExecutor {
             let words = supplied.trimmingCharacters(in: .whitespacesAndNewlines).split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == ":" })
             if words.first?.lowercased() == "when_user_messages", words.count > 1 {
                 return Self.doorRefusal("invalid_input", "Nothing was queued.", remedy: "fix_args",
-                    "No door \"\(words[1])\". A door is where the person writes from: \(MyQueue.Door.listed); omit it for any door.")
+                    "No door \"\(words[1])\". A door is where the user writes from: \(MyQueue.Door.listed); omit it for any door.")
             }
             let moment = supplied.lowercased().hasPrefix("at ") ? String(supplied.dropFirst(3)) : supplied
             return Self.doorRefusal("invalid_input", "Nothing was queued.", remedy: "fix_args",
@@ -164,25 +187,9 @@ extension AppToolExecutor {
                     (every N hours, every <cron>, or a schedule object).
                     """)
         }
-        var untilText = queueText("until", in: input)
-        if let relative = untilText.flatMap(Self.relativeMoment) {
-            untilText = "at " + ISO8601DateFormatter().string(from: Date().addingTimeInterval(relative))
-        }
-        if case .object(let fields)? = input["until"],
-           let at = (fields["at"] ?? fields["run_at"] ?? fields["runAt"])?.stringValue,
-           let moment = MyQueue.When("at " + at), case .at = moment {
-            untilText = "at " + at
-        } else if case .object(let fields)? = input["until"], let relative = Self.relativeMoment(fields) {
-            untilText = "at " + ISO8601DateFormatter().string(from: Date().addingTimeInterval(relative))
-        } else if let value = input["until"], value != .null, value.stringValue == nil {
-            return Self.doorRefusal("invalid_input", "Nothing was queued.", remedy: "fix_args",
-                """
-                    until is a moment {at:\"<ISO time>\"}, at <ISO time>, in N seconds|minutes|hours|days, an amount such as {seconds:120}, words \
-                    for when it is done, or standing.
-                    """)
-        }
-        let until = untilText.map { MyQueue.Until($0) } ?? (rhythm == nil ? .once : .standing)
-        if case .time(let ends) = until, ends <= Date(), editing == nil || named.contains("until") {
+        let effectiveRhythm = input["when"] == nil ? editing?.step.rhythm : rhythm
+        let until = untilText.map { MyQueue.Until($0) } ?? (effectiveRhythm == nil ? .once : .standing)
+        if case .time(let ends) = until, ends <= now {
             return Self.doorRefusal("invalid_input", "Nothing was queued.", remedy: "fix_args",
                 "until \(untilText ?? "") has already passed. Give a time ahead, words for when it is done, or standing.")
         }
@@ -246,7 +253,6 @@ extension AppToolExecutor {
         return .object(receipt)
     }
 
-    /// Close the exact open step and return its receipt.
     @MainActor
     private func closeQueueStep(verb: String, input: [String: JSONValue], store: SwiftNativeDeskStore) async throws -> JSONValue {
         guard let id = queueText("id", in: input) else {
@@ -270,7 +276,6 @@ extension AppToolExecutor {
         return .object(receipt)
     }
 
-    /// Return saved completion evidence or the exact-id refusal.
     @MainActor
     private func missingQueueStep(_ id: String, alias: String, in state: DeskState, verb: String,
                                   store: SwiftNativeDeskStore) async throws -> JSONValue {
@@ -279,7 +284,6 @@ extension AppToolExecutor {
             "Read the Desk for its exact desk.N or handle. Missing work is not proof of completion.")
     }
 
-    /// Read terminal evidence from the live Desk or its archive.
     @MainActor
     private func terminalQueueStep(_ id: String, alias: String, in state: DeskState, verb: String,
                                    store: SwiftNativeDeskStore) async throws -> JSONValue? {
@@ -323,7 +327,6 @@ extension AppToolExecutor {
         }
     }
 
-    /// Interpret saved completion evidence in the context of the requested verb.
     @MainActor
     private func queueCompletion(verb: String, _ id: String, done: Bool, at: String?, summary: String?,
                                  evidence: [String: JSONValue]) -> JSONValue {
@@ -345,7 +348,6 @@ extension AppToolExecutor {
                 "instruction": .string("Read the saved completion evidence; this step needs no further closure."), "next_call": .null])]) { _, value in value })
     }
 
-    /// Return the saved step, including the schedule and effective ending.
     @MainActor
     private func queueReceipt(_ entry: MyQueue.Entry, _ change: String) -> JSONValue {
         var fields: [String: JSONValue] = ["status": .string("ok"), "id": .string(entry.name), "handle": .string(entry.item.handle),
@@ -355,7 +357,6 @@ extension AppToolExecutor {
                  "when": .string(entry.step.causalWait?.trigger.words ?? (entry.step.when + (entry.step.card.map { " " + $0 } ?? ""))),
                  "confirmation": .string("\(entry.name) \(change): \"\(entry.step.words)\"")]
         if change == MyQueue.Change.reused.rawValue { fields["effects"] = .string("none") }
-        // Return the interpreted local moments so the caller can verify the schedule.
         if entry.step.rhythm != nil, change != "done", change != "dropped" {
             var times: [JSONValue] = [], cursor = Date()
             while times.count < 3, let next = IntentionClock.next(entry.step, after: cursor) {
@@ -372,7 +373,7 @@ extension AppToolExecutor {
         } }())
         if let say = entry.step.say { fields["say"] = .string(say); if entry.step.action == nil, change != "done", change != "dropped" {
             fields["at_its_moment"] = .string(MyQueue.spoken(entry) == nil ? "comes back to you with these words to say"
-                : "said to the person, then it comes back to you") } }
+                : "said to the user, then it comes back to you") } }
         fields["habit"] = entry.step.action ?? .null
         return .object(fields)
     }

@@ -17,7 +17,6 @@ enum XAIOAuthCredentialStore {
         }
     }
 
-    /// The caller validates and locks this metadata generation before resolving it.
     static func resolve(_ object: [String: Any]) throws -> [String: Any] {
         guard object["tokens"] == nil, !secretFields.contains(where: { object[$0] != nil }) else {
             throw ProviderRoutingError.configurationFailed(

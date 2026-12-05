@@ -11,7 +11,6 @@ import MacNerves
 public struct AgentContactCallback: Codable, Sendable, Equatable {
     let account: String
     var delivered: String?
-    /// Retain failed update causes as owed callback evidence.
     var failure: String?
 }
 
@@ -58,13 +57,11 @@ struct AgentContactPushConfig: Codable, Sendable {
     var account: String { "a2a-push:" + taskId + ":" + id }
     var callback: AgentContactCallback { .init(account: account) }
 
-    /// Keep the whole callback (URL and credentials) before it is acknowledged.
     func keep() throws {
         try AgentPeerCredentials.writeSecret(JSONEncoder().encode(Secret(url: url, token: token,
             scheme: authentication?.scheme, credentials: authentication?.credentials)), account: account)
     }
 
-    /// Relaunch resolves callbacks from their existing Keychain accounts.
     static func restored(_ callback: AgentContactCallback, id: String, taskId: String) throws -> Self {
         guard let data = try AgentPeerCredentials.readSecret(account: callback.account) else {
             throw AgentContactFailure(code: -32603, message: "The callback's Keychain destination is missing.")
@@ -138,7 +135,6 @@ struct AgentContactPushConfig: Codable, Sendable {
             let n = UInt32(bigEndian: ipv4.s_addr)
             if n >> 24 == 127 { return true }
             if allowHTTP { return false }
-            // Public unicast only; in particular reject metadata, LAN, CGNAT, link-local, multicast and unspecified addresses.
             return n != 0xA83F8110 && n >> 24 != 0 && n >> 24 != 10 && n >> 16 != 0xA9FE && n >> 16 != 0xC0A8 &&
                 n >> 20 != 0xAC1 && n >> 22 != 0x191 && n >> 17 != 0x6309 && n >> 28 < 14 &&
                 n >> 8 != 0xC00000 && n >> 8 != 0xC00002 && n >> 8 != 0xC63364 && n >> 8 != 0xCB0071

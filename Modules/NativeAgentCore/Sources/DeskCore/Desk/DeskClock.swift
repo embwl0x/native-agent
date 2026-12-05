@@ -50,7 +50,6 @@ public enum DeskClock {
         NativeTimestampFormat.parseCalendarDay(s)
     }
 
-    /// Unparseable dates cannot stand as dossier evidence.
     public static func isParseableDate(_ s: String) -> Bool {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.isEmpty { return false }

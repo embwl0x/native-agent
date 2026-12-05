@@ -4,18 +4,12 @@ import MindCore
 import NativeAgentCore
 import PersistenceCore
 
-// Blueprint: | `UserEye.swift` | `UserEye`: the agent's attunement to the user's eye: a revision the user made of their words, held for their next turn in that conversation as one line in their inner stream, stamped on provider acceptance |
+// Blueprint: | `UserEye.swift` | `UserEye`: the agent's attunement to the user's eye: a revision the user made of the agent's words, held for its next turn in that conversation as one line in its inner stream, stamped on provider acceptance |
 
-/// The user's eye. The user can often pick the better of two versions before they can say why; their revision of her words is that choice.
-/// When the user revises a message of hers (the Mac transcript's Revise), the pair is held for that conversation, and her next accepted turn
-/// there carries both versions once, in her own voice. What the difference means is hers to judge: she keeps competing readings of it in her
-/// memory as one open question, offers the other version where her readings would write differently, and lets the user's next choice settle
-/// it into their way, a preference she recalls like any other. The stem keeps no readings and judges nothing.
 public enum UserEye {
     public struct Revision: Codable, Equatable, Sendable {
         /// This revision's own identity: release and delivery name it, never a time read back from disk.
         public let id: String
-        /// Her message the user revised.
         public let message: String
         public let hers: String
         public let theirs: String
@@ -38,7 +32,6 @@ public enum UserEye {
         }
     }
 
-    /// Holds the user's revision for the conversation's next turn; the newest revision is the one held.
     public static func hold(_ revision: Revision, dataRoot: URL, sessionID: String) throws {
         guard let url = url(dataRoot: dataRoot, sessionID: sessionID) else {
             throw CocoaError(.fileWriteInvalidFileName, userInfo: [NSLocalizedDescriptionKey: "The revision has an invalid conversation identity."])
@@ -50,20 +43,18 @@ public enum UserEye {
         RepairOwed.settle(dataRoot, operation: readOperation, evidence: .init(source: "mind/eye", id: sessionID))
     }
 
-    /// A held revision that cannot be read owes repair under this operation; the next write settles it.
     public static let readOperation = "user.eye.read"
 
-    /// A revision whose send was refused never reached her; it is let go so another turn does not carry it.
+    /// A revision whose send was refused never reached the agent; it is let go so another turn does not carry it.
     public static func release(_ revision: Revision, dataRoot: URL, sessionID: String) {
         guard let url = url(dataRoot: dataRoot, sessionID: sessionID), (try? load(url))?.id == revision.id else { return }
         try? FileManager.default.removeItem(at: url)
     }
 
-    /// The held revision not yet delivered and the line her turn carries for it; nil when there is none.
     public static func pending(dataRoot: URL, sessionID: String) throws -> (id: String, line: String)? {
         guard let url = url(dataRoot: dataRoot, sessionID: sessionID), let revision = try load(url), revision.deliveredAt == nil else { return nil }
         let name = try MemoryRecallQueryExpansion.names(storeDirectory: dataRoot.appendingPathComponent("memory", isDirectory: true)).user
-            ?? "the person"
+            ?? "the user"
         return (revision.id, line(revision, name: name))
     }
 
@@ -85,7 +76,7 @@ public enum UserEye {
     }
 
     /// Each version's excerpt, at most `limit` characters, centered on the passage the user changed: what both share before and after it is cut
-    /// first, so a late edit in a long reply is what she sees.
+    /// first, so a late edit in a long reply is what the agent sees.
     static func excerpts(_ hers: String, _ theirs: String, limit: Int = 1_500) -> (hers: String, theirs: String) {
         let a = Array(hers.trimmingCharacters(in: .whitespacesAndNewlines)), b = Array(theirs.trimmingCharacters(in: .whitespacesAndNewlines))
         var head = 0
@@ -95,7 +86,6 @@ public enum UserEye {
         func cut(_ chars: [Character]) -> String {
             guard chars.count > limit else { return String(chars) }
             let changed = chars.count - head - tail
-            // Context on each side of the change, split evenly from what the change leaves of the limit.
             let context = max(0, (limit - changed) / 2)
             let start = max(0, head - context), end = min(chars.count, max(start + limit, chars.count - tail + context))
             let window = chars[start..<min(end, start + limit)]
@@ -104,7 +94,6 @@ public enum UserEye {
         return (cut(a), cut(b))
     }
 
-    /// In her own voice: both versions, then what she does with a difference she cannot yet name.
     static func line(_ revision: Revision, name: String) -> String {
         let shown = excerpts(revision.hers, revision.theirs)
         func quoted(_ text: String) -> String { "«" + text + "»" }

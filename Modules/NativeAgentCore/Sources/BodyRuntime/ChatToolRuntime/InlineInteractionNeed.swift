@@ -15,9 +15,8 @@ public enum InlineInteractionNeed {
         }) || ![.connector, .permission, .capability].contains(interaction.kind)
     }
 
-    /// macOS grants wait for the person's tap; other setup keeps its typed card.
+    /// macOS grants wait for the user's tap; other setup keeps its typed card.
     public static func envelope(invocation: ChatToolInvocation, _ interaction: InlineInteraction) -> JSONValue {
-        // A skill's step never raises a card: it hands back to the agent.
         if invocation.handsBack { return SkillRunContext.handBack(interaction.title) }
         var object: [String: JSONValue] = [
             "status": .string(blocksTurn(interaction) ? InlineInteractionWire.waitingStatus : "skipped"),
@@ -57,12 +56,10 @@ public enum InlineInteractionNeed {
         return interaction
     }
 
-    /// Typed cards preserve their envelope without an error; blocksTurn separately decides whether to yield to the person.
     public static func isWaiting(_ result: JSONValue) -> Bool {
         interaction(in: result) != nil
     }
 
-    // MARK: JSON bridging
 
     public static func encode(_ interaction: InlineInteraction) -> JSONValue? {
         guard let data = try? InlineInteractionWire.encoder().encode(interaction),

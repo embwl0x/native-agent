@@ -31,7 +31,6 @@ extension AppToolExecutor {
         }
     }
 
-    /// Mind actions use the live runtime's configuration and effect owners.
     @MainActor
     public static func runQuietMind(
         verb: String, input: [String: JSONValue], runtime: NativeCognitionRuntime,
@@ -63,7 +62,6 @@ extension AppToolExecutor {
             guard run.succeeded else {
                 return (false, (run.error ?? "The dream pass failed.") + Self.quietMindRetry, [:])
             }
-            // A held slot is busy, not broken: what it kept owed waits, named with its holder and when to call again.
             if !run.busy.isEmpty {
                 return (false, run.status + ". Busy, nothing broken: " + run.busy.joined(separator: "; ")
                     + ". Run mind.dream again once that slot opens to settle it.", ["status": .string("busy"), "busy": .array(run.busy.map(JSONValue.string))])

@@ -5,7 +5,6 @@ import PersistenceCore
 
 /// EOF, lastChunk and `final` cannot establish completion; only explicit task evidence can.
 public enum AgentA2AStream {
-    /// Coalesced display text is not evidence; only the accumulator's receipt decides the outcome.
     public struct LiveUpdate: Sendable {
         public var text: String?
         public var note: String?
@@ -23,7 +22,6 @@ public enum AgentA2AStream {
         return accumulator.receipt
     }
 
-    /// Live and final publication must share identity, validation and artifact folding.
     struct Accumulator: Sendable {
         let interface: AgentA2AWire.Interface
         let requestID: String?
@@ -98,7 +96,6 @@ public enum AgentA2AStream {
                     }) {
                         if payload["append"] == .bool(true), case .object(let old) = artifacts[index],
                            case .array(var before)? = old["parts"], case .array(var after)? = artifact["parts"] {
-                            // Only explicit append joins fragments; distinct parts keep their separators.
                             if case .object(let tail)? = before.last, case .string(let prefix)? = tail["text"],
                                case .object(let head)? = after.first, case .string(let suffix)? = head["text"] {
                                 _ = try AgentA2AWire.canonicalPart(.object(head), version: interface.version)

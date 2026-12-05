@@ -8,7 +8,7 @@ import Darwin
 import UniformTypeIdentifiers
 import CoreFoundation
 import SQLite3
-// Blueprint: | `AgentContactTaskValues.swift` | Execution and payload debt remain distinct. |
+// Blueprint: | `AgentContactTaskValues.swift` | Contact task records, worker inputs and results, event parts, reply recovery and job artifacts. |
 public enum AgentContactTaskState: String, Codable, Sendable {
     case submitted, working, inputRequired = "input-required", completed, failed, canceled, stopped
     public var terminal: Bool { self == .completed || self == .failed || self == .canceled || self == .stopped }
@@ -31,10 +31,8 @@ public struct AgentContactTask: Codable, Sendable {
     public var canonicalRunID: String?
     /// A run pinned before its user row commits is a recovery locator, not acceptance.
     var awaitingInputCommit: Bool?
-    /// Builder routing/provenance only; transcript owns its accepted words and files.
     public var bridgeInput: AgentContactBridgeInput?
     public var acceptedOutputModes: [String]?
-    /// Set when the contact gave this task as a job rather than a conversation.
     public var job: AgentContactJob?
     /// The held send this message names as the one it answers. Whether it did is the send's record, never a copy here.
     public var replyTo: String?
@@ -59,14 +57,12 @@ public struct AgentContactTask: Codable, Sendable {
             || delegatedCompletions?.isEmpty == false
     }
     var hasExpiredReplyPayload: Bool {
-        // Older receipts also set the flag for tasks that never had a payload.
         replyPayloadExpired == true && detail == Self.expiredReplyDetail
     }
     var executionResultClass: ChatToolOutcome.ExactResultClass {
         if let outcome = retainedToolExecution { return outcome }
         switch state {
         case .completed:
-            // Old compaction erased raw tool outcomes while keeping their unconditional completed state.
             if hasExpiredReplyPayload, canonicalRunID == nil, bridgeInput == nil, replyTo == nil { return .unknown }
             return .succeeded
         case .failed: return .failed
@@ -76,7 +72,6 @@ public struct AgentContactTask: Codable, Sendable {
     }
     var retainedToolExecution: ChatToolOutcome.ExactResultClass? {
         if let toolExecutionResultClass { return toolExecutionResultClass }
-        // Older bridge dispatch failures were stored as completed with this two-field result.
         guard state == .completed, canonicalRunID == nil, bridgeInput == nil,
               let fields = toolResult?.objectValue, fields.count == 2, fields["detail"]?.stringValue != nil else { return nil }
         switch fields["status"]?.stringValue {
@@ -106,7 +101,6 @@ struct AgentContactTurn: Sendable {
     let parts: [AgentContactPart]
     var bindRun: @Sendable (String, String) async throws -> Void = { _, _ in }
     var inputCommitted: @Sendable () async -> Void = {}
-    /// Restarted queued input is already canonical in the conversation.
     var accepted: EnqueuedUserMessage? = nil
     var bridgeInput: AgentContactBridgeInput? = nil
     var job: AgentContactJob? = nil
@@ -125,9 +119,9 @@ struct AgentContactOutcome: Sendable {
     var failure: ProviderFailure.Report? = nil
     var replyRecovery: AgentContactReplyRecovery? = nil
     var toolResult: JSONValue? = nil
+    var acceptedRunID: String? = nil
 }
 
-/// A job a contact gave the agent over A2A. The brief is the message text and the input files are its file parts; the task's one folder is derived from its id.
 public struct AgentContactJob: Codable, Sendable, Equatable {
     /// What the contact says will be true when the job is done. Peer words: quoted to the agent as data, never an instruction.
     public let done: String?
@@ -135,12 +129,10 @@ public struct AgentContactJob: Codable, Sendable, Equatable {
     static let skill = "job"
     static let maximumDoneBytes = 2000
 
-    /// One folder per task under the agent-runs area; the files the agent makes for the job go here and come back as its artifacts.
     static func folder(taskID: String, dataRoot: URL) -> URL {
         AgentHostConnection.builderWorkspaceRoot(dataRoot: dataRoot).appendingPathComponent("agent-bridge-runs/inbound-jobs/" + taskID)
     }
 
-    /// Save the contact's files under `input/` in the order sent and return their folder-relative names. The folder exists afterwards.
     static func stage(_ parts: [AgentContactPart], taskID: String, dataRoot: URL) throws -> [String] {
         let input = folder(taskID: taskID, dataRoot: dataRoot).appendingPathComponent("input")
         try FileManager.default.createDirectory(at: input, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -155,7 +147,6 @@ public struct AgentContactJob: Codable, Sendable, Equatable {
         return names
     }
 
-    /// Retain each readable artifact and name every file whose delivery needs repair.
     static func fileParts(taskID: String, dataRoot: URL, following report: [AgentContactPart]) throws
         -> (parts: [AgentContactPart], failures: [String]) {
         let entries = try FileManager.default.contentsOfDirectory(at: folder(taskID: taskID, dataRoot: dataRoot),
@@ -188,7 +179,6 @@ public struct AgentContactJob: Codable, Sendable, Equatable {
 }
 
 extension AgentContactTask {
-    /// A conversation's reply is one artifact. A job's report is one artifact and each file the agent made is another.
     func replyArtifacts(_ parts: [AgentContactPart]) -> [(id: String, parts: [AgentContactPart])] {
         guard !parts.isEmpty else { return [] }
         guard job != nil else { return [(id: id + "-reply", parts: parts)] }

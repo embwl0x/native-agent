@@ -8,7 +8,6 @@ import NativeAgentCore
 @MainActor
 public protocol MacChatSessionStore: AnyObject {
     var sessions: [NativeAgentShared.ChatSession] { get set }
-    /// Called only inside the index owner's LatestRead publication closure.
     func publishSessionIndexRead(_ sessions: [NativeAgentShared.ChatSession])
     func hasCachedTranscript(for sessionID: String) -> Bool
     func list() async throws -> [NativeAgentShared.ChatSession]
@@ -122,7 +121,6 @@ public final class MacChatSessionTransactions {
         load: (String) async throws -> Void
     ) async {
         guard !requestedId.isEmpty else { return }
-        // A user-selected session outranks the conversation anchor for the rest of this launch.
         if userInitiated {
             MacChatSelectionIntent.noteUserChoice()
         }
@@ -197,7 +195,6 @@ private func isMainAppSourceKey(_ sourceKey: String?) -> Bool {
 public enum MacChatSelectionIntent {
     public private(set) static var userChoseThisLaunch = false
 
-    /// Record explicit user selection, including sidebar picks and newly created sessions.
     public static func noteUserChoice() {
         userChoseThisLaunch = true
     }

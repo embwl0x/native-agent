@@ -3,17 +3,13 @@ import SwiftUI
 import NativeAgentShared
 // Blueprint: | `SimpleShellView.swift` | Simple's local selection draws contact and helper slots beside chat; every other page shows in place |
 
-/// Simple: the agent's card, the places and the folded Agents and Helpers lists beside one chat. Chat holds the conversation and the agents'
-/// and helpers' threads; every other place shows its tabs and pages in place, as Advanced does, and the view stays Simple.
 struct SimpleShellView: View {
     enum Pane: Hashable { case agent, contact(String), helper(String) }
     @Environment(AppModel.self) private var appModel
+    @Environment(\.chatPageIsVisible) private var chatPageIsVisible
     @Binding var pane: Pane
-    /// The page the window shows.
     let shown: ShellRailRow
-    /// Choosing a place, with the pages the layout shows of it.
     let choose: (ShellSurface, [ShellRailRow]) -> Void
-    /// Selecting one page: a place's tab, or Chat when a thread or the conversation opens.
     let select: (ShellRailRow) -> Void
 
     var body: some View {
@@ -25,7 +21,7 @@ struct SimpleShellView: View {
             ZStack {
                 SimpleChatLayout(visible: showingChat) {
                     ChatView()
-                        .environment(\.chatPageIsVisible, showingChat)
+                        .environment(\.chatPageIsVisible, showingChat && chatPageIsVisible)
                         .opacity(showingChat ? 1 : 0)
                         .allowsHitTesting(showingChat)
                         .disabled(!showingChat)

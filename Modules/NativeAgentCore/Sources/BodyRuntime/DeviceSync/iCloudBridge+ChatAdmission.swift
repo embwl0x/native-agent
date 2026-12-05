@@ -7,7 +7,7 @@ import NativeAgentCore
 import ProviderRouting
 import OSLog
 import Network
-// Blueprint: | `iCloudBridge+ChatAdmission.swift` | One durable ledger for admission, Stop, signed reply retention and settlement. |
+// Blueprint: | `iCloudBridge+ChatAdmission.swift` | One durable ledger for admission, Stop, linked and unlinked signed reply recovery and settlement. |
 
 extension iCloudBridge {
     enum ChatAdmission: Sendable {
@@ -86,7 +86,6 @@ extension iCloudBridge {
         }
     }
 
-    /// Reserve the authenticated CloudKit envelope before a turn starts.
     nonisolated static func reserveChat(_ message: BridgeMessage, dataRoot: URL, canDispatch: Bool) async -> ChatAdmission {
         do {
             let digest = MacSyncSnapshotIntegrity.digest(try message.canonicalBodyForSigning())
@@ -131,7 +130,6 @@ extension iCloudBridge {
                 case .missing:
                     break
                 }
-                // Pre-life messages are history owned by another install or restore, never new turns.
                 if message.timestamp < (try DataRootLife.began(in: dataRoot)) { return .completed }
                 guard inWindow else { return .stale }
                 guard canDispatch else { return .unavailable }
@@ -151,7 +149,6 @@ extension iCloudBridge {
         }
     }
 
-    /// The forwarder claims execution after preflight, just before handing work to its owner.
     nonisolated static func beginChat(_ message: BridgeMessage, sessionID: String, dataRoot: URL) async throws {
         let url = chatURL(message.id, dataRoot: dataRoot)
         try await SwiftNativePersistenceCore.withFileLock(url) {
@@ -206,7 +203,6 @@ extension iCloudBridge {
         }
     }
 
-    /// Recover the exact signed bytes named by the owning transaction (or its existing legacy receipt).
     nonisolated static func retainedReplyPublication(id: String, correlationID: String, dataRoot: URL) throws -> BridgeMessage? {
         let row: ChatRecord
         do {
@@ -229,7 +225,6 @@ extension iCloudBridge {
                 || metadata?["kind"] == "codex_completion" && metadata?["assistantRunId"] == correlationID)
     }
 
-    /// Before links were written, a reply could be retained under a random ID without a receipt.
     nonisolated static func unlinkedReplyPublication(correlationID: String, runID: String, dataRoot: URL) throws -> BridgeMessage? {
         let directory = chatURL(correlationID, dataRoot: dataRoot).deletingLastPathComponent()
         let files: [URL]

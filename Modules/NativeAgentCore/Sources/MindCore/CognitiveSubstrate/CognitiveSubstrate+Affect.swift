@@ -4,7 +4,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `CognitiveSubstrate+Affect.swift` | `CognitiveSubstrate`: `canonicalAffectProjection`, `decayAffectInMemory`, `applyAffectFromEvent` |
 
-/// One grounded choice from the existing shared interpretation, independent of another speaker's affect.
 public struct CognitiveRegisterChoice: Codable, Sendable, Equatable {
     public enum Stretch: String, Codable, Sendable { case conversation, until, untilReplaced = "until_replaced", released }
     public let name: String
@@ -98,7 +97,7 @@ public struct CognitiveChosenRegister: Codable, Sendable, Equatable {
 }
 
 extension CognitiveSubstrate {
-    /// Only the reply's grounded self-choice writes register state; incoming requests and affect signs cannot choose for her.
+    /// Only the reply's grounded self-choice writes register state; incoming requests and affect signs cannot choose for the agent.
     func holdRegister(_ choice: CognitiveRegisterChoice?, for event: CognitiveEvent, moment: String) {
         guard let choice, let session = event.sessionId, !session.isEmpty else { return }
         affect.chosenRegister = CognitiveChosenRegister(choice: choice, session: session, moment: moment, at: event.occurredAt)
@@ -114,7 +113,6 @@ extension CognitiveSubstrate {
             let charge = care.charge(at: fixedAt)
             careValence += charge
             careTension += max(0, -charge)
-            // A newly encountered concern invites curiosity; rereading it adds nothing.
             if care.origin == .grown, let first = care.story.first {
                 let age = max(0, fixedAt.timeIntervalSince(care.createdAt))
                 novelty += abs(first.moved) * pow(0.5, age / CognitiveCare.Depth.now.halfLife)
@@ -122,15 +120,27 @@ extension CognitiveSubstrate {
         }
         return OrganismLifeReading(
             affect: current, novelty: novelty.clamped01(), careTension: careTension.clamped01(),
-            careValence: careValence.clampedSigned(), handPain: currentHandPain())
+            careValence: careValence.clampedSigned(), handPain: currentHandPain(at: fixedAt))
     }
 
     /// Lexical unfamiliarity is evidence of novelty, not a semantic judgment. Reuse retained words; no embedder or interpretation call is needed.
     func topicNovelty(at now: Date) -> Double {
+        if let cached = cachedTopicNovelty, now >= cached.floorAt {
+            guard cached.unfamiliar > 0 else { return 0 }
+            let age = max(0, now.timeIntervalSince(cached.incomingAt))
+            return (cached.unfamiliar * pow(0.5, age / CognitiveCare.Depth.now.halfLife)).clamped01()
+        }
         func terms(_ text: String) -> Set<String> {
             Set(text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
         }
-        let nodes = field.peekNodes().filter {
+        let allNodes = field.peekNodes()
+        var floorAt = Date.distantPast
+        for node in allNodes where node.lastActivatedAt > floorAt { floorAt = node.lastActivatedAt }
+        for care in cares.values {
+            let careAt = max(care.createdAt, care.updatedAt)
+            if careAt > floorAt { floorAt = careAt }
+        }
+        let nodes = allNodes.filter {
             $0.turnKind.contributesToLivedState && $0.lastActivatedAt <= now
                 && ($0.kind == .conversationFocus || $0.kind == .correction || $0.kind == .care)
         }
@@ -139,9 +149,15 @@ extension CognitiveSubstrate {
             let kind = node.metadata["eventKind"]?.stringValue.flatMap(CognitiveEventKind.init(rawValue:))
             return (kind == .userMessageReceived || kind == .userCorrection)
                 && (node.sourceClass == .userStated || node.metadata["origin"]?.objectValue?["authored"] == .string("human"))
-        }).max(by: { $0.lastActivatedAt < $1.lastActivatedAt }) else { return 0 }
+        }).max(by: { $0.lastActivatedAt < $1.lastActivatedAt }) else {
+            if now >= floorAt { cachedTopicNovelty = (floorAt, .distantPast, 0) }
+            return 0
+        }
         let brought = terms(incoming.summary)
-        guard !brought.isEmpty else { return 0 }
+        guard !brought.isEmpty else {
+            if now >= floorAt { cachedTopicNovelty = (floorAt, .distantPast, 0) }
+            return 0
+        }
         var familiar: [String: Double] = [:]
         func remember(_ text: String, at seenAt: Date) {
             // The care owner's present-depth half-life also defines "recently" for this transient reading.
@@ -156,31 +172,29 @@ extension CognitiveSubstrate {
             // Touching an existing care in this exchange confirms familiarity; a care born from it is not prior evidence.
             remember(care.about, at: min(care.updatedAt, incoming.lastActivatedAt))
         }
-        // Each brought term has an equal share; neither a keyword list nor an absolute novelty threshold chooses the topic.
         let unfamiliar = brought.reduce(0.0) { $0 + (1 - (familiar[$1] ?? 0)) } / Double(brought.count)
+        if now >= floorAt { cachedTopicNovelty = (floorAt, incoming.lastActivatedAt, unfamiliar) }
         let age = max(0, now.timeIntervalSince(incoming.lastActivatedAt))
         return (unfamiliar * pow(0.5, age / CognitiveCare.Depth.now.halfLife)).clamped01()
     }
 
     /// The field holds failed receipts through progress and cancellation. Only a success of that act resolves its pain, never an earlier failed effect.
-    /// A tool receipt's own words for what went wrong, not its JSON: its detail, error or accepted shape, in that order.
     static func plainCause(_ summary: String) -> String {
-        guard let open = summary.firstIndex(of: "{"),
-              let object = try? JSONSerialization.jsonObject(with: Data(summary[open...].utf8)) as? [String: Any] else {
-            return String(summary.prefix(160))
+        guard let open = summary.firstIndex(of: "{") else { return String(summary.prefix(160)) }
+        if let object = try? JSONSerialization.jsonObject(with: Data(summary[open...].utf8)) as? [String: Any] {
+            for key in ["errorDetail", "detail", "error", "message", "accepted"] {
+                if let text = object[key] as? String, !text.isEmpty, !text.contains("{") { return String(text.prefix(160)) }
+            }
         }
-        for key in ["detail", "error", "message", "accepted"] {
-            if let text = object[key] as? String, !text.isEmpty { return String(text.prefix(160)) }
-        }
-        return String(summary[..<open]).trimmingCharacters(in: .whitespaces.union(CharacterSet(charactersIn: ":")))
+        return String(summary[..<open].prefix(160)).trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ":")))
     }
 
-    private func currentHandPain() -> [OrganismHandPain] {
+    private func currentHandPain(at fixedAt: Date) -> [OrganismHandPain] {
         var seen = Set<String>()
         var pain: [OrganismHandPain] = []
         // Pain is acute: a failure the act has not repeated in half an hour has healed, as has one the same act later did well.
-        let healed = Date().addingTimeInterval(-30 * 60)
-        let nodes = field.peekNodes().filter { $0.kind == .toolObservation && $0.turnKind.contributesToLivedState && $0.lastActivatedAt >= healed }
+        let window = fixedAt.addingTimeInterval(-30 * 60)...fixedAt
+        let nodes = field.peekNodes().filter { $0.kind == .toolObservation && $0.turnKind.contributesToLivedState && window.contains($0.lastActivatedAt) }
             .sorted {
                 if $0.lastActivatedAt != $1.lastActivatedAt { return $0.lastActivatedAt > $1.lastActivatedAt }
                 return $0.id.uuidString < $1.id.uuidString
@@ -261,7 +275,7 @@ extension CognitiveSubstrate {
                 }
             }
         case .assistantTurnCompleted:
-            // Speaking establishes no landing. The person's response and the agent's appraised care movements supply it.
+            // Speaking establishes no landing. The user's response and the agent's appraised care movements supply it.
             break
         case .appWake:
             next.arousal = saturatingApproach(next.arousal, 0.05)
@@ -269,7 +283,6 @@ extension CognitiveSubstrate {
             next.arousal = saturatingApproach(next.arousal, -0.1)
             next.taskPressure = saturatingApproach(next.taskPressure, -0.1)
         }
-        // Re-feel and dream residue share this await-free state update.
         next = refelt(next, for: event, at: now)
         next = colored(next, byResidueAt: now)
         affect = next
@@ -281,15 +294,12 @@ extension CognitiveSubstrate {
         return next
     }
 
-    // MARK: - Re-feeling a remembered feeling
 
     /// The strongest nudge one re-touched memory may apply to current affect. Small by design: recall COLORS the present, it does not replace it.
     static let refeelNudge = 0.08
     /// One nudge per node per hour. A memory re-served three times in a turn is one act of remembering, not three feelings.
     static let refeelRefractory: TimeInterval = 60 * 60
-    /// A tag this flat is not a feeling worth re-feeling.
     static let refeelValenceFloor = 0.12
-    /// How many re-touched nodes may contribute to one turn.
     static let refeelNodesPerTurn = 2
 
     /// Recall nudges only present affect, bounded per node; re-stamping the memory would ratchet its feeling on every recall.
@@ -345,7 +355,6 @@ extension CognitiveSubstrate {
         }
     }
 
-    /// Preserve first-seen record order so event and node decoding agree.
     static func memoryRecordIDs(fromEventMetadata metadata: [String: JSONValue]) -> [String] {
         var ids: [String] = []
         if case .array(let values)? = metadata["memoryRecordIds"] {
@@ -364,7 +373,6 @@ extension CognitiveSubstrate {
         return ids.filter { seen.insert($0).inserted }
     }
 
-    /// The night's lean, spent on this turn. Zero once the residue is used up.
     private func colored(_ state: CognitiveAffectState, byResidueAt now: Date) -> CognitiveAffectState {
         let lean = dreamResidueLean(at: now)
         guard lean != 0 else { return state }
@@ -379,7 +387,6 @@ extension CognitiveSubstrate {
         return next
     }
 
-    /// Stamp measured feeling as given; otherwise combine the exact post-event affect with care-weighted meaning and the caller's gated appraisal.
     func emotionTag(
         for event: CognitiveEvent,
         affect: CognitiveAffectState,
@@ -405,7 +412,6 @@ extension CognitiveSubstrate {
         // A completion's nearby tool traffic is no verdict on what the agent said. Its care movements are read from their owner at the body crossing.
         let meaning = event.kind == .assistantTurnCompleted ? 0
             : meaningWeightedOutcomeBase(for: event, appraisal: semantic) + semanticValenceTerm(semantic) + appraisal.valence
-        // Positive meaning damps negative residue by at most half.
         let dampedAffectTerm = (affectTerm < 0 && meaning > 0)
             ? affectTerm * (1 - min(0.5, meaning * 1.4))
             : affectTerm
@@ -516,7 +522,6 @@ extension CognitiveSubstrate {
         return (baseDelay, quietDelay)
     }
 
-    /// Decay an affect state to `now` using per-axis half-lives. Centralizes the decay math used by the pure live projection and persisted checkpoints.
     private func decayedAffect(
         _ state: CognitiveAffectState,
         to now: Date,
@@ -555,7 +560,6 @@ extension CognitiveSubstrate {
         return min(1, max(floor, v + delta * headroom))
     }
 
-    /// Quiet must last this long before ambient presence applies.
     private static let ambientPresenceGap: TimeInterval = 30 * 60
     /// Elapsed quiet time determines calm independently of scheduler ticks: 0.95 per five minutes is a 67.56-minute half-life.
     private static let ambientQuietCalmingHalfLife: TimeInterval =

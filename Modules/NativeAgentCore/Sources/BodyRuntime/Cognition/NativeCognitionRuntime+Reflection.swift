@@ -6,8 +6,8 @@ import NativeAgentCore
 import DeskCore
 import PersistenceCore
 import ProviderRouting
+// Blueprint: | `NativeCognitionRuntime+Reflection.swift` | Retain reflection work and settle its receipts |
 
-// Blueprint: | `NativeCognitionRuntime+Reflection.swift` | `NativeCognitionRuntime`. |
 
 private enum CognitiveReflectionPersonaError: Error, Sendable, CustomStringConvertible {
     case compileFailed(String)
@@ -31,13 +31,14 @@ extension NativeCognitionRuntime {
     public enum DreamReflection: Sendable { case judged(CognitiveReflectionReceipt), skipped(String) }
 
     /// Persist the provider receipt before returning; exact reason identity lets recovery integrate without another production call.
-    public func produceDreamReflection(id: UUID, material: [String: CognitiveReflectionCause]) async throws -> DreamReflection {
+    public func produceDreamReflection(id: UUID, material: [String: CognitiveReflectionCause], epoch: UInt64) async throws -> DreamReflection {
         await bootstrap()
         try Task.checkCancellation()
         guard usesLiveAppBody, !isAdmissionClosed else {
             throw PersistenceCoreError.ioFailure("dream reflection awaits the running mind")
         }
         if let bootstrapFailure { throw PersistenceCoreError.ioFailure(bootstrapFailure) }
+        guard await substrate.forgettingEpochs().mind == epoch else { throw CognitiveWriteDiscarded() }
         let reason = "dream:\(id.uuidString)"
         if let receipt = await substrate.reflectionReceiptSnapshot().first(where: {
             $0.request.reason == reason && !$0.cancelled && $0.judgment != nil
@@ -53,9 +54,12 @@ extension NativeCognitionRuntime {
         guard configuration.persistenceEnabled else {
             throw PersistenceCoreError.ioFailure("dream reflection requires durable inner life")
         }
-        var rem = replayReflectionMaterial ?? [:]
-        replayReflectionMaterial = nil
-        defer { if !rem.isEmpty { replayReflectionMaterial = rem.merging(replayReflectionMaterial ?? [:]) { _, new in new } } }
+        var rem: [String: CognitiveReflectionCause] = [:]
+        if let pending = replayReflectionMaterial, pending.epoch <= epoch {
+            if pending.epoch == epoch { rem = pending.causes }
+            replayReflectionMaterial = nil
+        }
+        defer { if !rem.isEmpty { retainReflectionMaterial((epoch, rem), replacingConflicts: false) } }
         let replay = await runEventDrivenReplay(reason: reason, material: nil)
         switch replay {
         case .completed: break
@@ -65,10 +69,9 @@ extension NativeCognitionRuntime {
         }
         let outcome = await runReflectionIfDue(
             llm: NativeAgentEngine.makeSharedLLMClient(dataRoot: dataRoot, cognitionRuntime: self),
-            reason: reason, material: material.merging(rem) { dream, _ in dream }, retainForDream: true)
+            reason: reason, material: material.merging(rem) { dream, _ in dream }, retainForDream: true, epoch: epoch)
         if case .skipped = outcome {} else { rem = [:] }
         await reportLoopOutcome(loopId: "cognition_reflection", outcome: outcome)
-        // Retain produced receipts even when care or mood settlement remains owed.
         if let receipt = await substrate.reflectionReceiptSnapshot().first(where: {
             $0.request.reason == reason && !$0.cancelled && $0.judgment != nil
         }) {
@@ -78,7 +81,6 @@ extension NativeCognitionRuntime {
         if outcome == Self.reflectionCancelled || outcome == Self.reflectionCancelledBeforeDispatch { throw CancellationError() }
         switch outcome {
         case .failed(let error): throw PersistenceCoreError.ioFailure("dream reflection failed: \(error)")
-        // Switched-off reflection settles with its off reason.
         case .skipped(let reason, _) where reason.hasPrefix(LoopTickOutcome.offPrefix):
             return .skipped(String(reason.dropFirst(LoopTickOutcome.offPrefix.count)))
         case .skipped(let reason, _) where reason.hasPrefix(LoopTickOutcome.busyPrefix):
@@ -107,7 +109,7 @@ extension NativeCognitionRuntime {
 
     /// Reflect only after committed dream/REM replay, retaining source material while joining the existing single flight.
     /// Keep admission inside runReflectionIfDue and provider work restricted to the live app body.
-    func scheduleEventDrivenReflection(reason: String, material: [String: CognitiveReflectionCause]) async {
+    func scheduleEventDrivenReflection(reason: String, material: ReplayReflectionMaterial) async {
         while let task = reflectionEventTask {
             await task.value
             guard !Task.isCancelled else { return }
@@ -119,25 +121,27 @@ extension NativeCognitionRuntime {
         }
     }
 
-    private func runEventDrivenReflection(reason: String, material: [String: CognitiveReflectionCause]) async {
+    private func runEventDrivenReflection(reason: String, material: ReplayReflectionMaterial) async {
         defer { reflectionEventTask = nil }
         guard !isAdmissionClosed, !Task.isCancelled else { return }
         let outcome = await runReflectionIfDue(
             llm: NativeAgentEngine.makeSharedLLMClient(dataRoot: dataRoot, cognitionRuntime: self),
             reason: reason,
-            material: material
+            material: material.causes, epoch: material.epoch
         )
-        if case .skipped = outcome { replayReflectionMaterial = material.merging(replayReflectionMaterial ?? [:]) { _, new in new } }
+        if case .skipped = outcome, await substrate.forgettingEpochs().mind == material.epoch {
+            retainReflectionMaterial(material, replacingConflicts: false)
+        }
         await reportLoopOutcome(loopId: "cognition_reflection", outcome: outcome)
     }
 
-    /// Dream and replay reflection share admission and retained settlement.
     @discardableResult
     public func runReflectionIfDue(
         llm: any LLMClient,
         reason: String,
         material: [String: CognitiveReflectionCause]? = nil,
-        retainForDream: Bool = false
+        retainForDream: Bool = false,
+        epoch: UInt64? = nil
     ) async -> LoopTickOutcome {
         await bootstrap()
         if let bootstrapFailure { return Self.beatReflection(.failed(error: bootstrapFailure)) }
@@ -168,16 +172,14 @@ extension NativeCognitionRuntime {
         }
         switch await substrate.planReflectionChecked(
             reason: reason,
-            material: material
+            material: material, expectedEpoch: epoch
         ) {
         case .admitted(let planned):
             request = planned
         case .refused(let admission):
-            // The refusing gate becomes the typed outcome once, here; its detail carries the spend and reservation evidence.
             if acquired { _ = await lease.releaseUnused(holder: "reflection", window: window) }
             switch admission.reason {
             case CognitiveSubstrate.reflectionRefusalDisabled: return Self.beatReflection(.off("reflection disabled"))
-            // The daily ceiling or a reflection already in flight means not now: it stays owed as busy, never failed.
             case CognitiveSubstrate.reflectionRefusalCeilingReached, CognitiveSubstrate.reflectionRefusalInFlight:
                 return Self.beatReflection(.busy(admission.detail))
             // Anything else (an unreadable policy or evidence) is a failure: waiting for another slot cannot repair it.
@@ -206,7 +208,6 @@ extension NativeCognitionRuntime {
         return outcome
     }
 
-    /// The proposer is judged after each completed reflection: off without unattended work, failed when the Desk will not read or take the pursuit.
     private func proposePursuitFromReflectionIfEligible(reason: String) async {
         let organ = "pursuit_proposer"
         guard !Task.isCancelled, !isAdmissionClosed else { return }
@@ -318,7 +319,6 @@ extension NativeCognitionRuntime {
         retainForDream: Bool
     ) async -> LoopTickOutcome {
         let result: CognitiveReflectionJudgment
-        // Bind one checked route for both execution and receipt attribution.
         var plannedRequest = request
         let route: TurnRouteAdmission
         do {
@@ -444,7 +444,6 @@ extension NativeCognitionRuntime {
         judgment: CognitiveReflectionJudgment?, cancelled: Bool, retainForDream: Bool,
         rejection: String, persistenceFailure: String
     ) async -> LoopTickOutcome? {
-        // Use sensory input's coalesced settlement for internal reflection mutations.
         defer { scheduleDirtyMicrocycle(reason: "reflection_result") }
         guard let receipt = await substrate.recordReflectionResult(
             request: request,
@@ -458,7 +457,6 @@ extension NativeCognitionRuntime {
             try await substrate.checkpointReflectionResultChecked(receipt)
             if !retainForDream { try await substrate.persistReflectionResultChecked(receipt) }
         } catch {
-            // Preserve retained judgment and pending effects across failure.
             return .failed(error: "\(persistenceFailure): \(error.localizedDescription)")
         }
         return nil

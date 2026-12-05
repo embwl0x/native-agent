@@ -26,7 +26,6 @@ enum SettingsLink {
 
 struct ShellPageFrame<Content: View>: View {
     let title: String
-    /// A nil page sentence leaves the title alone.
     var subtitle: String?
     @ViewBuilder var content: Content
 
@@ -47,7 +46,6 @@ struct ShellPageFrame<Content: View>: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         // Lists and Forms paint opaque backgrounds by default; expose the shared room.
         .scrollContentBackground(.hidden)
-        // Buttons use text colour; active controls use `hazeTinted`.
         .tint(NativeAgentShell.text)
         // Hide painted navigation chrome while retaining the native back gesture.
         .navigationTitle(title)

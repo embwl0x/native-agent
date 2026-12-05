@@ -2,6 +2,7 @@ import CloudKit
 import Foundation
 import NativeAgentShared
 import UserNotifications
+// Blueprint: | `MobileNotificationRouting.swift` | Phone notification category and destination routing |
 
 /// Push hints carry no approval authority: decisions re-read the synced row and use signed Mac actions.
 enum MobileNotificationRouting {

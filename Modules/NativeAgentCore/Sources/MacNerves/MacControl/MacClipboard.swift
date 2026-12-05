@@ -4,12 +4,13 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
+import Synchronization
+import UniformTypeIdentifiers
 
 import AppKit
 
-// Blueprint: | `MacClipboard.swift` | `MacClipboardRead`: Permission-bound pasteboard reads/writes; bounded redacted text and type metadata |
+// Blueprint: | `MacClipboard.swift` | Permission-bound pasteboard reads and writes, bounded redacted text and metadata-only copy observations |
 
-// MARK: - What one look at the pasteboard found
 
 public struct MacPasteboardType: Sendable, Equatable {
     public let identifier: String
@@ -24,7 +25,6 @@ public struct MacPasteboardType: Sendable, Equatable {
 }
 
 public struct MacPasteboardContents: Sendable, Equatable {
-    /// Keep raw text within the seam; every serialization must apply redaction before text leaves the process.
     public let text: String?
     public let concealed: Bool
     public let types: [MacPasteboardType]
@@ -53,9 +53,7 @@ public struct SystemMacPasteboardSource: MacPasteboardSource {
         let board = NSPasteboard.general
         let changeCount = board.changeCount
         let boardTypes = board.types ?? []
-        let concealed = boardTypes.contains {
-            $0.rawValue == "org.nspasteboard.ConcealedType" || $0.rawValue == "org.nspasteboard.TransientType"
-        }
+        let concealed = MacClipboardRead.isConcealed(boardTypes.map(\.rawValue))
         let text = concealed ? nil : board.string(forType: .string)
         let types = boardTypes.map { type in
             MacPasteboardType(
@@ -83,9 +81,29 @@ public func defaultMacPasteboardSource() -> any MacPasteboardSource {
     return SystemMacPasteboardSource()
 }
 
-// MARK: - The redaction boundary
 
 public enum MacClipboardRead {
+    package static let agentWrite = Mutex<Int?>(nil)
+
+    static func isConcealed(_ types: [String]) -> Bool {
+        types.contains("org.nspasteboard.ConcealedType") || types.contains("org.nspasteboard.TransientType")
+    }
+
+    package static func copied(since count: Int?) -> (count: Int, kind: String, concealed: Bool, byAgent: Bool)? {
+        let board = NSPasteboard.general
+        let current = board.changeCount
+        guard current != count else { return nil }
+        let types = board.types?.map(\.rawValue) ?? []
+        guard board.changeCount == current else { return nil }
+        let kind: String
+        if types.contains(UTType.fileURL.identifier) { kind = "file" }
+        else if types.contains(where: { UTType($0)?.conforms(to: .image) == true }) { kind = "image" }
+        else if types.contains(UTType.url.identifier) { kind = "url" }
+        else if types.contains(where: isTextType) { kind = "text" }
+        else { kind = "other" }
+        return (current, kind, isConcealed(types), agentWrite.withLock { $0 == current })
+    }
+
     /// Allow more than a window look's text cap because copied documents can be dense prose the AX tree cannot express.
     public static let defaultMaxChars = 8_000
     public static let hardMaxChars = 32_000
@@ -147,7 +165,6 @@ public enum MacClipboardRead {
         return (String(text.prefix(maxChars)), true)
     }
 
-    /// Types expose names and sizes only; reading bytes would disclose nontext content.
     public static func typesJSON(_ types: [MacPasteboardType]) -> JSONValue {
         .array(types.map { type in
             var row: [String: JSONValue] = ["type": .string(type.identifier)]
@@ -156,7 +173,6 @@ public enum MacClipboardRead {
         })
     }
 
-    /// Use unsupported-type evidence only to explain unrenderable contents; never read those bytes.
     public static func hasNonTextTypes(_ types: [MacPasteboardType]) -> Bool {
         types.contains { !isTextType($0.identifier) }
     }

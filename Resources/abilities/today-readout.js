@@ -7,7 +7,7 @@
     "description": "Draw Today as a timed timeline, upcoming intentions, earlier notes and named source gaps.",
     "actions": [], "inputSchema": {"type": "object",
       "required": ["moments","dream","nextDream","toward","thinking","intentions","conversations","builders","notes","clusters",
-        "keys","waitingRows","waiting","hour"]}
+        "keys","waitingRows","waiting","hour","pendingApprovals"]}
   }
 }
 */
@@ -57,8 +57,7 @@ function run(input) {
     if (nextNight.state === "available" && Number.isFinite(nextNight.at)) ahead.push(row("nextDream", "Next night check", nightLine, ["nextDream"]));
     if (input.toward.state === "available") {
         const t=input.toward, label=capital(t.label);
-        const title=t.sourceKind === "stagedApproval" ? "Pending approval"
-            : t.sourceKind === "peerReply" ? "Waiting on "+label
+        const title=t.sourceKind === "peerReply" ? "Waiting on "+label
             : t.sourceKind === "statedPlan" ? label : undefined;
         if (t.started) {
             ahead.push(row("facing","Waiting on "+t.label,"since "+t.started,["facing"]));
@@ -74,6 +73,7 @@ function run(input) {
         const day=i.time.startsWith("at ") ? "" : i.time;
         ahead.push(row(i.key, words || title, day, [i.key]));
     });
+    for (const approval of input.pendingApprovals) ahead.push(row(approval.key,approval.title,"Pending approval",[approval.key]));
     if (input.conversations.length) {
         const count=input.conversations.length, places=[...new Set(input.conversations.map(c=>c.surface))].sort().join(" and ");
         did.push(row("talked","Talked with you",spelled(count)+" "+(count===1 ? "conversation" : "conversations")+(places ? ", on "+places : "")+".",input.conversations.map(c=>c.key)));
@@ -141,7 +141,7 @@ function run(input) {
         did.push(result);
     });
     const facts=new Map();
-    [...moments,...intentions,...input.notes,...input.conversations,...input.builders].forEach(f=>facts.set(f.key,f));
+    [...moments,...intentions,...input.notes,...input.conversations,...input.builders,...input.pendingApprovals].forEach(f=>facts.set(f.key,f));
     if (dreamAvailable) facts.set("dream",{at:input.dream.at});
     if (input.nextDream.state === "available") facts.set("nextDream",{at:input.nextDream.at});
     if (input.toward.state === "available") facts.set("facing",{at:input.toward.at});
@@ -199,7 +199,7 @@ function face(input) {
     if (input.mode === "waiting") return {title:"Today",
         sections:[{id:"waiting",style:"waiting",rows:[{id:"waiting",title:run(input)}]}]};
     const decision=run(input), sections=[];
-    // A row leads only where its key leads; the person's decisions stand beside this face, drawn by the app.
+    // A row leads only where its key leads; the user's decisions stand beside this face, drawn by the app.
     const keys=input.keys, open=key=>(keys[key]||{}).open;
     const waiting=input.waitingRows.map(r=>({id:r.id,title:r.title,detail:r.detail,open:open(r.id)}));
     if (input.waitingDesk) waiting.push({id:"desk",title:run(input.waitingDesk),open:open("desk")});
@@ -210,7 +210,7 @@ function face(input) {
     for (const field of ["moments","intentions"]) {
         if (["available","partial"].includes(input[field].state)) for (const fact of input[field].rows) facts.set(fact.key,fact);
     }
-    for (const field of ["notes","conversations","builders"]) for (const fact of input[field]) facts.set(fact.key,fact);
+    for (const field of ["notes","conversations","builders","pendingApprovals"]) for (const fact of input[field]) facts.set(fact.key,fact);
     for (const [key,field] of [["dream","dream"],["nextDream","nextDream"],["facing","toward"],["thinking","thinking"]]) {
         if (["available","partial"].includes(input[field].state)) facts.set(key,input[field]);
     }
@@ -234,8 +234,8 @@ function face(input) {
             rows.push(shown);
             row.details.forEach((title,i)=>rows.push({id:"detail:"+shown.id+":"+i,title,tone:"quiet"}));
         }
-        if (rows.length) sections.push({id:area,title:area === "did" ? "What I did" : "Ahead",
-            style:area === "did" ? "timeline" : "list",rows});
+        for (let i=0;i<rows.length;i+=256) sections.push({id:i === 0 ? area : area+":"+i,title:area === "did" ? "What I did" : "Ahead",
+            style:area === "did" ? "timeline" : "list",rows:rows.slice(i,i+256)});
     }
     const earlier=decision.earlier.map(group=>{
         const order=group.members.slice().sort((a,b)=>facts.get(b.key).at-facts.get(a.key).at);
@@ -243,7 +243,9 @@ function face(input) {
         const rows=fold ? order.map(m=>({id:m.key,title:m.title,value:m.value || undefined,
             at:at([m.key]),tone:m.failure ? "failed" : "quiet",open:open(m.key)})) : undefined;
         const target=group.failure ? order.find(m=>m.failure) : order[0];
+        const note=facts.get(target.key);
         return {id:fold ? "earlier.decided."+group.kind : target.key,title:fold ? group.title : target.title,
+            detail:note.source === "attention.delivery" && note.failed === false ? note.summary : undefined,
             value:group.value || undefined,at:fold ? at(group.sources,true) : at([target.key]),
             tone,open:fold ? undefined : open(target.key),rows};
     });

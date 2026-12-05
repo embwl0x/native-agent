@@ -15,7 +15,6 @@ public struct MacAXActTarget: Sendable, Equatable {
     public let role: String
     public let title: String?
     public let value: String?
-    /// Nil when the action does not read enabled state.
     public let enabled: Bool?
     public let frame: MacAXFrame?
     public let actions: [String]
@@ -64,7 +63,6 @@ public struct MacAXActTarget: Sendable, Equatable {
 public struct MacAXActOutcome: Sendable, Equatable {
     public enum Status: String, Sendable {
         case performed, unsupported, failed, invalidTarget
-        /// The request was accepted; its effect has not been observed yet.
         case unverified
     }
     public let status: Status
@@ -101,7 +99,6 @@ public struct MacAXActOutcome: Sendable, Equatable {
 
 public enum MacAXPidResolution: Sendable, Equatable {
     case resolved(MacAXActTarget)
-    /// Missing process or published window invalidates the captured frame.
     case appGone
     case pathNotFound
     case menuPathDrifted
@@ -109,7 +106,6 @@ public enum MacAXPidResolution: Sendable, Equatable {
     case unavailable(String)
 }
 
-/// Window identity must survive the source's element handles.
 public struct MacAXWindowRef: Sendable, Equatable {
     public let handle: Int
     public let identity: MacAXWindowIdentity
@@ -117,6 +113,65 @@ public struct MacAXWindowRef: Sendable, Equatable {
     public init(handle: Int, identity: MacAXWindowIdentity) {
         self.handle = handle
         self.identity = identity
+    }
+}
+
+struct MacWindowSurface: Sendable {
+    enum Change: String {
+        case attached = "A sheet opened on the target window."
+        case detached = "A sheet detached from the target window."
+        case gone = "The target window closed or detached from its parent."
+    }
+    let window: MacAXWindowIdentity
+    let sheets: [MacAXNativeElementIdentity]?
+    let parent: MacAXNativeElementIdentity?
+
+    private static func members(_ element: AXUIElement, _ attribute: String, _ context: MacOperationContext) -> [MacAXNativeElementIdentity]? {
+        guard let raw = try? MacAXAttributeRead.checkedRaw(element, attribute, context: context), let elements = raw as? [AnyObject],
+              elements.allSatisfy({ CFGetTypeID($0) == AXUIElementGetTypeID() }) else { return nil }
+        return elements.map { MacAXNativeElementIdentity(element: $0 as! AXUIElement) }
+    }
+
+    static func listed(_ pid: Int32, _ context: MacOperationContext) -> [MacAXNativeElementIdentity]? {
+        guard !PersonOnlyWindows.isOwnProcess(pid) else { return nil }
+        return MacAXExecutionLane.sync { members(AXUIElementCreateApplication(pid), kAXWindowsAttribute, context.with(\.evidence, nil)) }
+    }
+
+    static func newWindow(_ pid: Int32, since listed: [MacAXNativeElementIdentity]?, known: [MacAXWindowRef], context: MacOperationContext) -> Bool? {
+        guard let listed, let after = Self.listed(pid, context) else { return nil }
+        let read = context.with(\.evidence, nil)
+        return MacAXExecutionLane.sync { after.enumerated().contains { index, native in
+            guard !listed.contains(native), !known.contains(where: { $0.identity.nativeWindow == native }),
+                  let id = try? MacAXAttributeRead.copyWindowIdentity(native.element, pid: pid, index: index, context: read) else { return false }
+            return id.role == kAXWindowRole && !id.attributeGaps.contains { $0.hasPrefix("AXSubrole:") }
+                && !MacPerceptionCompiler.modalSubroles.contains(id.subrole ?? "")
+        } }
+    }
+
+    init?(_ window: MacAXWindowIdentity?, context: MacOperationContext) {
+        guard let window, let native = window.nativeWindow, !PersonOnlyWindows.isOwnProcess(window.pid) else { return nil }
+        self.window = window
+        let context = context.with(\.evidence, nil)
+        (sheets, parent) = MacAXExecutionLane.sync {
+            let sheets = Self.members(native.element, "AXSheets", context)
+            guard window.role == kAXSheetRole || MacPerceptionCompiler.modalSubroles.contains(window.subrole ?? ""),
+                  let parent = MacAXAttributeRead.copyElement(native.element, kAXParentAttribute, context: context),
+                  Self.members(parent, "AXSheets", context)?.contains(native) == true else { return (sheets, nil) }
+            return (sheets, MacAXNativeElementIdentity(element: parent))
+        }
+    }
+
+    func change(context: MacOperationContext, observed: Self? = nil, removed: (MacAXNativeElementIdentity) -> Bool = { _ in true }) -> Change? {
+        guard let native = window.nativeWindow else { return nil }
+        if window.closed == true { return .gone }
+        let context = context.with(\.evidence, nil)
+        return MacAXExecutionLane.sync {
+            if let parent, Self.members(parent.element, "AXSheets", context)?.contains(native) == false { return .gone }
+            let after = observed?.window.nativeWindow == native ? observed?.sheets : Self.members(native.element, "AXSheets", context)
+            guard let sheets, let after else { return nil }
+            if sheets.contains(where: { !after.contains($0) && removed($0) }) { return .detached }
+            return after.contains(where: { !sheets.contains($0) }) ? .attached : nil
+        }
     }
 }
 
@@ -131,7 +186,6 @@ public struct MacAXTextInput: Sendable, Equatable {
     }
 }
 
-/// Separate action and read protocols so the read seam cannot mutate UI.
 public protocol MacAXActSource: Sendable {
     func isTrusted() -> Bool
     /// Resolve in the captured process so a focus change cannot select another app.
@@ -154,23 +208,19 @@ public protocol MacAXActSource: Sendable {
     /// Keystrokes require the target or its descendant to own AX focus; unknown focus grants no admission.
     func isFocusedElement(_ target: MacAXActTarget, pid: Int32, context: MacOperationContext) -> Bool
     func focusedElement(pid: Int32, context: MacOperationContext) -> MacAXActTarget?
-    /// Positive editability evidence, independent of readable value/selection.
     func acceptsTextInput(_ target: MacAXActTarget, context: MacOperationContext) -> Bool
     func matchesTextInputTarget(_ focused: MacAXActTarget, target: MacAXActTarget, context: MacOperationContext) -> Bool
     /// Hit-test inside the named app before clicking so a point cannot target another process.
     func elementAtPosition(x: Double, y: Double, pid: Int32, context: MacOperationContext) -> MacAXActTarget?
     func textInput(_ target: MacAXActTarget, context: MacOperationContext) -> MacAXTextInput?
-    /// The element's native AXURL, not its display label or a guessed path.
     func url(of target: MacAXActTarget, context: MacOperationContext) throws -> URL?
-    /// Missing menu key equivalents remain nil.
     func menuShortcut(_ target: MacAXActTarget, context: MacOperationContext) -> (glyphs: String, chord: String)?
     /// Keystroke typing focuses through AXFocused, never an activating AXPress.
     func setFocused(_ target: MacAXActTarget, turn: Turn, context: MacOperationContext) -> MacAXActOutcome
     /// The app's focused window, or nil when unknown; unknown is never evidence that synthesized input will reach the named window.
     func focusedWindow(pid: Int32, context: MacOperationContext) -> MacAXWindowRef?
     /// Raise the exact window and activate its app; either operation alone can leave a different window key.
-    func raise(_ window: MacAXWindowRef, context: MacOperationContext) -> MacAXActOutcome
-    /// Read the last raise diagnostic after a nonperformed raise, including an unverified activation.
+    func raise(_ window: MacAXWindowRef, context: MacOperationContext) async -> MacAXActOutcome
     var raiseDiagnostic: String? { get }
     func reread(_ target: MacAXActTarget, context: MacOperationContext) -> MacAXActTarget?
 }

@@ -6,7 +6,6 @@ import Synchronization
 // Blueprint: | `CloudKitDeviceTransport+PairingStatus.swift` | Account-slot claims, pairing, presence and serialized status delivery |
 
 extension CloudKitDeviceTransport {
-    // MARK: pairing
 
     private static func pairingSecret(in record: CKRecord) throws -> Data {
         guard let hex = record["secretHex"] as? String,
@@ -39,13 +38,10 @@ extension CloudKitDeviceTransport {
         ck["role"] = self.role.rawValue as CKRecordValue
         ck["secretHex"] = secretHex as CKRecordValue
         ck["publishedAt"] = publishedAt as CKRecordValue
-        let op = CKModifyRecordsOperation(recordsToSave: [ck], recordIDsToDelete: nil)
-        op.savePolicy = policy
-        op.qualityOfService = .userInitiated
-        try await self.performModifyRecords(op)
+        try await saveRecord(ck, policy: policy)
     }
 
-    /// The account has one Mac pairing slot: claim only an absent or self-owned record. Another Mac keeps the phone until the person moves it with
+    /// The account has one Mac pairing slot: claim only an absent or self-owned record. Another Mac keeps the phone until the user moves it with
     /// `publishPairing`; an unreadable claim changes nothing.
     @discardableResult
     public func claimPairing(secret: Data) async throws -> Bool {
@@ -86,7 +82,6 @@ extension CloudKitDeviceTransport {
         return state.withLock { $0.pairingClaim == .elsewhere }
     }
 
-    /// Whether this transport may read and write the phone's records: always on the phone; on a Mac, only once it has read that it holds the pairing.
     public var holdsPairing: Bool {
         return state.withLock { role != .mac || $0.pairingClaim == .held }
     }
@@ -116,7 +111,6 @@ extension CloudKitDeviceTransport {
             : DeviceSyncError.transient(message: "This Mac has not read yet whether it holds the iPhone pairing.")
     }
 
-    /// The handler receives the peer's key and when the peer published it (nil when the record does not say).
     public func observePairing(onChange: @escaping @Sendable (Data, Date?) async -> Bool) async {
         setPairingHandler(onChange)  // last registration wins (single forwarder)
         // Register pushes before draining so pairing changes cannot fall between the two.
@@ -129,7 +123,6 @@ extension CloudKitDeviceTransport {
         catch { nativeLog("[ck-device] observePairing: initial read failed: \(error)") }
     }
 
-    /// The peer's published key and when the peer published it, by the peer's own clock (nil when the record does not say).
     public func peekPairing(recovery: DeviceSyncRecovery = .init()) async throws -> (secret: Data, publishedAt: Date?) {
         guard recovery.isActive else { throw CancellationError() }
         let peerRole: NADeviceRole = role == .mac ? .ios : .mac
@@ -153,7 +146,6 @@ extension CloudKitDeviceTransport {
         return true
     }
 
-    // MARK: status
 
     static func statusRecordName(role: NADeviceRole, key: String, pairingSecret: Data) -> String {
         let identity = HMAC<SHA256>.authenticationCode(for: Data("NativeAgent.status.identity.v1".utf8),
@@ -161,7 +153,6 @@ extension CloudKitDeviceTransport {
         return "status.\(role.rawValue)." + identity.map { String(format: "%02x", $0) }.joined() + ".\(key)"
     }
 
-    /// One status record belongs to the authenticated pairing.
     public func setStatus(key: String, value: String, pairingSecret: Data) async throws {
         try await writeStatus(key: key, pairingSecret: pairingSecret) { value }
     }
@@ -182,16 +173,12 @@ extension CloudKitDeviceTransport {
                 ck["value"] = try value() as CKRecordValue
                 ck["role"] = self.role.rawValue as CKRecordValue
                 ck["updatedAt"] = updatedAt as CKRecordValue
-                let op = CKModifyRecordsOperation(recordsToSave: [ck], recordIDsToDelete: nil)
-                op.savePolicy = .changedKeys
                 // Phone status needs nondiscretionary transport while the app is backgrounded.
-                op.qualityOfService = .userInitiated
-                try await self.performModifyRecords(op)
+                try await self.saveRecord(ck, policy: .changedKeys)
             }
         }
     }
 
-    // MARK: presence
 
     /// Reuse the deployed notification schema without alerts: presence has no direction, so subscriptions and incoming pulls exclude it. Each beat
     /// keeps it younger than the retention cutoff.
@@ -217,11 +204,8 @@ extension CloudKitDeviceTransport {
                 let signature = HMAC<SHA256>.authenticationCode(for: Data("\(recordName):\(timestamp)".utf8),
                                                               using: SymmetricKey(data: pairingSecret))
                 ck["payloadJSON"] = Data(signature).base64EncodedString() as CKRecordValue
-                let op = CKModifyRecordsOperation(recordsToSave: [ck], recordIDsToDelete: nil)
-                op.savePolicy = .changedKeys
                 // Liveness cannot be discretionary: utility priority permits network recovery deferral.
-                op.qualityOfService = .userInitiated
-                try await self.performModifyRecords(op)
+                try await self.saveRecord(ck, policy: .changedKeys)
             }
         }
     }
@@ -253,7 +237,7 @@ extension CloudKitDeviceTransport {
         try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
             state.withLock { state in
                 state.pendingStatusWrites.removeValue(forKey: key)?.completion.resume(
-                    throwing: DeviceSyncError.transient(message: "CloudKit status write was superseded before sending."))
+                    throwing: DeviceSyncError.supersededStatusWrite)
                 state.pendingStatusWrites[key] = (work, completion)
                 guard state.statusWrites[key] == nil else { return }
                 state.statusWrites[key] = Task.detached(priority: .utility) {
@@ -328,7 +312,6 @@ extension CloudKitDeviceTransport {
         }
     }
 
-    /// Only the serialized status drain may run this body.
     private func drainStatusBody(recovery: DeviceSyncRecovery) async -> DeviceSyncDrainResult {
         let handlers = loadStatusHandlers()
         guard !handlers.isEmpty else { return .skipped(0) }

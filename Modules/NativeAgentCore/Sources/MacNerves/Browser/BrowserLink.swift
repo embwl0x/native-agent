@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `BrowserLink.swift` | `BrowserLink` struct |
+// Blueprint: | `BrowserLink.swift` | Browser link URL and visible text evidence |
 
 public struct BrowserLink: Codable, Sendable, Hashable {
     public let url: String

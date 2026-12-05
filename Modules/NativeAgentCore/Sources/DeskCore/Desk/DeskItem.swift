@@ -4,9 +4,7 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `DeskItem.swift` | Derived work and explicit progress; statusDescription shares persisted wait truth |
 
-// MARK: - Item (a derived row — never serialized as a mutation, only state.json)
 
-/// Progress is explicit; the Desk cannot infer completed work.
 public struct DeskProgress: Sendable, Equatable {
     public let done: Int
     public let total: Int
@@ -38,10 +36,8 @@ public struct DeskProgress: Sendable, Equatable {
 }
 
 public struct DeskItem: Sendable, Equatable {
-    /// The project and kind an item takes when it is filed with none: what the Desk files a task the person starts as.
     public static let tasksProject = "Tasks"
     public static let tasksKind = DeskKind.project
-    /// The project a pursuit goes under when it is opened with none: where the agent's own pursuits are filed.
     public static let workshopProject = "workshop"
     /// Interpret persisted person waits consistently across readers without rewriting stored work.
     public var statusDescription: String {
@@ -96,7 +92,7 @@ public struct DeskItem: Sendable, Equatable {
     public var blockedOn: [String]
     public var deferUntil: String?
     public var origin: DeskOrigin       // immutable after create; default .owner
-    public var pursuit: Pursuit?        // present only for origin=agent, kind=project
+    public var pursuit: Pursuit?
     public var workAttempts: [DeskWorkAttempt]
 
     /// The pursuit cap and work-session gates share this exact recognized shape.

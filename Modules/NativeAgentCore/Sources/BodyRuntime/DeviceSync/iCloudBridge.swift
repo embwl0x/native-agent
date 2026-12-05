@@ -8,7 +8,6 @@ import NativeAgentCore
 import ProviderRouting
 import OSLog
 // Blueprint: | `iCloudBridge.swift` | Canonical chat ledger; push/lifecycle receives never select a timed alternate reader. |
-/// Serial checks never suspend; cancellation can still run while delivery awaits a chat reply.
 @MainActor
 public final class iCloudBridge: ObservableObject {
     static let pushLog = Logger(subsystem: "NativeAgent.DeviceSync", category: "push")
@@ -32,7 +31,7 @@ public final class iCloudBridge: ObservableObject {
     }
     var accountFailureGeneration: UInt64 = 0
     var accountFailureReadError: String? { didSet { refreshPhoneConnection() } }
-    /// Another Mac's pairing suppresses phone writes until the person explicitly moves it here.
+    /// Another Mac's pairing suppresses phone writes until the user explicitly moves it here.
     @Published public internal(set) var phonePairedElsewhere = false {
         didSet { refreshPhoneConnection() }
     }
@@ -40,16 +39,13 @@ public final class iCloudBridge: ObservableObject {
     var phonePairingSettled = false {
         didSet { refreshPhoneConnection() }
     }
-    /// Connectors and Doctor must share the owners' pairing, transport and accepted-contact evidence.
     @Published public internal(set) var phoneConnection = NAPhoneConnection(
         pairing: .init(.waiting, "Checking this Mac's pairing."),
         transport: .init(.waiting, "iCloud is not checked yet."),
         exchange: .init(.waiting, "No message from your iPhone yet."))
-    /// Every surface reads this one standing: connected once the phone has spoken over the shared key, able to approve once its device key is paired.
     @Published public internal(set) var phoneStanding = NAPhoneStanding(connected: nil, waiting: 0, approvers: 0)
     var transportRefusal: NAPhoneConnection.Fact? { didSet { refreshPhoneConnection() } }
     var pairingKeyUnreadable = false { didSet { refreshPhoneConnection() } }
-    /// What last happened to this Mac's acceptance on its way to a phone that has not confirmed it; the pairing fact says it.
     var pairingConfirmationNote: String? { didSet { refreshPhoneConnection() } }
     var lastPhoneContactAt: Date? { didSet { refreshPhoneConnection(); readWhilePhoneOpen() } }
     var phoneOpenReadTask: Task<Void, Never>?
@@ -68,7 +64,6 @@ public final class iCloudBridge: ObservableObject {
         return "NativeAgent.pairing.cloudKitPublicationOwed.v1." + root.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
     var messageHandler: ((BridgeMessage, ICloudPhoneRoute) async -> Bool)?
-    // Only the entitlement-checked resolver installs this CloudKit transport.
     var deviceTransport: CloudKitDeviceTransport?
     var doctorTransportHealth: ICloudBridgeHealthSnapshot.Health = .unmeasured {
         didSet { refreshPhoneConnection() }
@@ -77,12 +72,12 @@ public final class iCloudBridge: ObservableObject {
         didSet { refreshPhoneConnection() }
     }
     var doctorSendMeasured = false
+    var doctorSendTransportFailure: ICloudBridgeHealthSnapshot.Health?
     var onTransportSucceeded: (() -> Void)?
     public lazy var phoneRequests = MacPhoneRequestChannel(bridge: self)
     var usesCloudKitDeviceTransport: Bool {
         isSetUp && deviceTransport != nil
     }
-    // Receive events coalesce; the transport owns message deduplication.
     var deviceDrainTask: Task<Bool, Never>?
     var deviceDrainGeneration: Int?
     var deviceDrainQueued = false
@@ -113,7 +108,6 @@ public final class iCloudBridge: ObservableObject {
     var incomingObserverTask: Task<Void, Never>?
     /// Controls remain owned here until their signed publication and receipt land. This also retains the original envelope while ledger storage is unavailable.
     var pendingOutcomePublications: [String: BridgeMessage] = [:]
-    /// Fair selection among owed outcomes; never evidence about delivery.
     var outcomePublicationCursor = ""
     var incomingObserverTaskID = UUID()
     var transportSetupTask: Task<Void, Never>?
@@ -162,8 +156,10 @@ public final class iCloudBridge: ObservableObject {
         } else {
             health = doctorTransportHealth
         }
+        var failures = doctorSendFailures
+        failures["transport"] = doctorSendTransportFailure
         return .init(health: health, sendMeasured: doctorSendMeasured,
-                     sendFailures: doctorSendFailures, pairedPhones: pairedPhones)
+                     sendFailures: failures, pairedPhones: pairedPhones)
     }
     static func transportHealth(_ error: Error) -> ICloudBridgeHealthSnapshot.Health {
         switch error as? DeviceSyncError {
@@ -175,11 +171,22 @@ public final class iCloudBridge: ObservableObject {
         default: return .unavailable(error.localizedDescription)
         }
     }
-    func recordSendResult(operation: String, error: Error? = nil) async {
+    func recordSendResult(operation: String?, error: Error? = nil) async {
         // A pairing held elsewhere is one receive-health fact, not a new send failure on every refused write.
         if case .pairedElsewhere? = error as? DeviceSyncError { return }
-        doctorSendMeasured = true
-        doctorSendFailures[operation] = error.map(Self.transportHealth)
+        if (error as? DeviceSyncError)?.isSupersededStatusWrite == true { return }
+        if operation != nil || error == nil { doctorSendMeasured = true }
+        if let operation { doctorSendFailures[operation] = error.map(Self.transportHealth) }
+        if error == nil { doctorSendTransportFailure = nil }
+        else if operation == nil, let transportError = error as? DeviceSyncError {
+            switch transportError {
+            case .quotaExceeded, .notConfigured, .unauthorized, .transient, .underlying:
+                doctorSendTransportFailure = Self.transportHealth(transportError)
+            default: break
+            }
+        } else if operation == nil, let error = error as? DeviceSyncSendOutcomeUnknown {
+            doctorSendTransportFailure = Self.transportHealth(error)
+        }
         if let error, case .account(let failure) = error as? DeviceSyncError {
             await recordAccountFailure(failure)
         }
@@ -197,7 +204,6 @@ public final class iCloudBridge: ObservableObject {
             seenMessageIDs.remove(oldest)
         }
     }
-    // Synchronous MainActor persistence prevents replay inside CloudKit's 30-second repull window.
     private static let ckProcessedIDsDefaultsKey = "NativeAgent.iCloud.ckProcessedIDs.v1"
     func persistCKSeenIDs() {
         ICloudSeenIDDefaultsStore.save(

@@ -175,7 +175,6 @@ extension AdaptiveMemoryPromoter {
         catch { oweRecoveryRepair(id, cause: "The route's answer could not be recorded: \(error.localizedDescription)", door: door) }
     }
 
-    /// How many turns are owed to the agent (recorded, not yet lived) in this data root's journal; nil when its door or journal read is unavailable.
     public func owedMomentCount(dataRoot: URL) async -> Int? {
         guard let door, door.dataRoot.standardizedFileURL == dataRoot.standardizedFileURL else { return nil }
         return await door.unlived()?.count
@@ -186,13 +185,11 @@ extension AdaptiveMemoryPromoter {
         await drainOwedRows(door: door, isIdle: isIdle)
     }
 
-    /// At wake, recover unfinished moments while the live owner remains idle.
     public func drainOwedMomentsAtWake() async {
         guard let door else { return }
         await drainOwedRows(door: door, isIdle: heldDrainIsIdle)
     }
 
-    /// Before the dream reads the day, drain due moments from this root one at a time while yielding to live work.
     public func drainOwedAtNight(dataRoot: URL) async {
         guard let door, door.dataRoot.standardizedFileURL == dataRoot.standardizedFileURL else { return }
         await drainOwedRows(door: door, isIdle: heldDrainIsIdle, joining: true)
@@ -251,7 +248,6 @@ extension AdaptiveMemoryPromoter {
         }
     }
 
-    /// Replay under recorded provenance: fold one meaning or judge one moment alone. Meaning is saved before folding; already-lived pieces remain inert.
     @discardableResult
     private func askOwedMoments(memory: SwiftNativeMemoryV2, door: LivedMomentDoor,
                                attempted: inout Set<String>) async -> Bool {
@@ -317,7 +313,6 @@ extension AdaptiveMemoryPromoter {
                 oweRecoveryRepair(moment.id, cause: "The recorded meaning is unreadable.", door: door)
                 continue
             }
-            // The oldest owed moment is judged alone, its meaning stored and folded; the rest wait for the next pass.
             attempted.insert(moment.id)
             if stored == nil, memoryManager == nil {
                 oweRecoveryRepair(moment.id, cause: "The memory judgment owner is unavailable.", door: door)
@@ -351,7 +346,6 @@ extension AdaptiveMemoryPromoter {
         } catch { oweRecoveryRepair(id, cause: error.localizedDescription, door: door) }
     }
 
-    /// Judge an owed moment alone, or refold its recorded meaning, under its recorded provenance; local writes remain due on the next drain.
     private func settleOwed(_ moment: CognitiveLivedMoment, turn: CognitiveMomentTurn,
                             meaning: AfterTurnInterpretation?,
                             memory: SwiftNativeMemoryV2, door: LivedMomentDoor) async {
@@ -366,8 +360,8 @@ extension AdaptiveMemoryPromoter {
             Self.whyInterpretation(turn: turn.turnId ?? turn.runId ?? turn.messageId ?? moment.id, session: turn.sessionId,
                 surface: turn.surface, route: TurnEnvelope.fromPersistedMetadata(turn.envelope)?.replyRoute,
                 outcome: !unfinished ? ([.skipped, .emptyInput].contains(result.extraction.semanticStatus)
-                        ? "settled with nothing to judge" : "judged while she was idle")
-                    : after?.meaning != nil ? "judged while she was idle; its fold remains owed"
+                        ? "settled with nothing to judge" : "judged while the agent was idle")
+                    : after?.meaning != nil ? "judged while the agent was idle; its fold remains owed"
                     : "left owed: " + (result.extraction.failure?.localizedDescription ?? "no judgment was made; due on the next drain"),
                 heldTurn: nil, meaning: after?.meaning ?? result.interpretation.flatMap(Self.encodedMeaning))
         }
@@ -384,7 +378,6 @@ extension AdaptiveMemoryPromoter {
         oweRecoveryRepair(moment.id, cause: result.extraction.failure?.localizedDescription ?? "The fold remains owed; due on the next drain.", door: door)
     }
 
-    /// Recovery must retain the recorded turn's provenance.
     func replayRecorded(_ moment: CognitiveLivedMoment, turn: CognitiveMomentTurn, dataRoot: URL,
                                 memory: SwiftNativeMemoryV2,
                                 meaning: AfterTurnInterpretation? = nil) async -> AdaptiveMemoryObservation {

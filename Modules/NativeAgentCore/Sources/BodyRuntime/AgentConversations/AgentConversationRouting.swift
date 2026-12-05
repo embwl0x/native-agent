@@ -5,7 +5,6 @@ import PersistenceCore
 
 /// Argument translation only. Callers must dispatch through the original tool's admission and execution owners; this type grants no authority or tool access.
 public enum AgentConversationRouting {
-    /// Security reads the same checked contact and recipe owners as dispatch.
     public static func messagesHostByCommand(conversation: AgentConversationContext, _ raw: String, dataRoot: URL) throws -> Bool {
         let input: [String: JSONValue] = ["agent": .string(raw)]
         if HelperContact.matches(conversation: conversation, input) { return false }
@@ -148,13 +147,18 @@ public enum AgentConversationRouting {
                                      conversation: object["conversation_id"], task: nil) {
             object["read_with"] = locator
         }
+        if route.tool == "bot_ask", let id = object["entry_id"]?.nonblankString {
+            let accepted = MessageFacts.evidence("helper_shelf_entry", id)
+            let read = object["status"] == .string("completed") && object["reply"]?.nonblankString != nil
+                ? MessageFacts.evidence("helper_shelf_answer", id) : nil
+            object["message_facts"] = MessageFacts.project(id: id, accepted: accepted, reached: read, read: read)
+        }
         if ["shelf_read", "shelf_entry"].contains(route.tool) {
             return AgentConversationView.read(.object(object), agent: route.agent, input: input)
         }
         return .object(object)
     }
 
-    /// A scoped recovery reference, never an execution or an authority grant.
     public static func readLocator(agent: String, message: JSONValue?, conversation: JSONValue?, task: JSONValue?) -> JSONValue? {
         func identifier(_ value: JSONValue?) -> JSONValue? {
             guard case .string(let text)? = value, !text.isEmpty else { return nil }

@@ -48,7 +48,6 @@ final class DetachedChatPanel: NSPanel {
         self.titleVisibility = .visible
         self.isMovableByWindowBackground = false
         self.animationBehavior = .documentWindow
-        // A resize floor prevents the window collapsing into a sliver.
         self.contentMinSize = NSSize(width: 420, height: 320)
     }
 
@@ -60,14 +59,12 @@ final class DetachedChatPanel: NSPanel {
     override var acceptsFirstResponder: Bool { true }
 }
 
-// MARK: - Controller
 
 @MainActor
 final class DetachedChatWindowController: NSObject, NSWindowDelegate {
     static let shared = DetachedChatWindowController()
 
     private var panels: [String: DetachedChatPanel] = [:]
-    /// Each open panel's kept frame, ended with the panel.
     private var frames: [String: WindowFrame] = [:]
     private weak var appModel: AppModel?
     private let defaults = UserDefaults.standard
@@ -76,12 +73,10 @@ final class DetachedChatWindowController: NSObject, NSWindowDelegate {
 
     private override init() { super.init() }
 
-    /// Inject AppModel because the singleton panel controller predates it.
     func attach(appModel: AppModel) {
         self.appModel = appModel
     }
 
-    // MARK: - Appearance
 
     func applyAppearanceToOpenPanels(_ appearance: NSAppearance?) {
         for panel in panels.values where panel.appearance != appearance {
@@ -161,7 +156,7 @@ final class DetachedChatWindowController: NSObject, NSWindowDelegate {
         panel.contentViewController = NSHostingController(rootView: AnyView(view))
         panel.delegate = self
 
-        // Center only unsaved windows so relaunch preserves the person's chosen placement.
+        // Center only unsaved windows so relaunch preserves the user's chosen placement.
         let frame = WindowFrame(panel, name: panel.autosaveKey)
         frames[sessionId] = frame
         if !frame.restored, origin == nil {
@@ -184,7 +179,7 @@ final class DetachedChatWindowController: NSObject, NSWindowDelegate {
         panels[sessionId]?.close()
     }
 
-    /// The renderer's disconnect closes every panel but keeps the list to reopen: only the person's own close forgets a panel.
+    /// The renderer's disconnect closes every panel but keeps the list to reopen: only the user's own close forgets a panel.
     private var closingForTeardown = false
     func closeAllKeepingPersisted() {
         closingForTeardown = true
@@ -209,7 +204,6 @@ final class DetachedChatWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    // MARK: - Persist set
 
     private func persistedSet() -> [String] {
         let raw = defaults.string(forKey: Self.persistKey) ?? ""

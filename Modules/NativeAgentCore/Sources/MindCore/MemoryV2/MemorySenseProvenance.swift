@@ -14,7 +14,6 @@ public enum MemorySenseProvenance {
         return warning
     }
 
-    /// Share warning wording across every presentation.
     public static func presentation(_ text: String, metadata: JSONValue?) -> String {
         (warning(in: metadata).map { "[\($0)]\n" } ?? "") + text
     }

@@ -47,7 +47,6 @@ public struct BoardSliceView: View {
     }
 }
 
-/// Paints a board in view space, transformed into board points: a quiet dot grid, sections, arrows, then cards, words and pen lines.
 public enum BoardPainter {
     public struct Palette {
         let fill: (String?) -> Color
@@ -187,7 +186,6 @@ public enum BoardPainter {
         var inside = context
         inside.clip(to: shape)
         if let title = facts["title"]?.stringValue {
-            // The Desk number is how the person and she both name the card.
             let caption = [facts["alias"]?.stringValue, facts["state"]?.stringValue, facts["what"]?.stringValue].compactMap { $0 }
                 .joined(separator: " · ")
             let heading = inside.resolve(Text(title).font(Font(element.boardFont(table: true, heading: true, textScale: textScale)))

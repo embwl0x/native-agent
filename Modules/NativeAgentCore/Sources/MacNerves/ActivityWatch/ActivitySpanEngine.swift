@@ -2,7 +2,6 @@ import Foundation
 
 // Blueprint: | `ActivitySpanEngine.swift` | `ActivitySpanEngine.process`: capture state transitions, policy gates, source title redaction and store commands |
 
-// MARK: - Clock
 
 public struct SystemActivityClock: Sendable {
     public init() {}
@@ -17,7 +16,6 @@ public struct SystemActivityClock: Sendable {
     }
 }
 
-// MARK: - Input vocabulary
 
 public enum ActivityInputEvent: Sendable, Equatable {
     case activate(pid: pid_t, bundleId: String, appName: String, at: Double)
@@ -31,12 +29,10 @@ public enum ActivityInputEvent: Sendable, Equatable {
     case sleep(at: Double)
     case wake(at: Double)
     case terminate(at: Double)
-    /// Observation loss supplies no evidence for later duration.
     case observationUnavailable
     case heartbeat(at: Double)
 }
 
-/// Mirror store commands one-to-one so the watcher only forwards effects.
 public enum ActivityStoreCommand: Sendable, Equatable {
     case open(ActivitySpan)
     case touch(id: String, at: Double)
@@ -48,11 +44,8 @@ public enum ActivityStoreCommand: Sendable, Equatable {
     case reconcileAbandoned
 }
 
-// MARK: - The state machine
 
-/// Every open has one close; crash-abandoned rows settle at the next start.
 /// Lock and sleep close at the boundary; locked AX data is unreliable, so write nothing until unlock/wake.
-/// Every event advances last_seen_at; heartbeat alone is not sufficient.
 /// Floor timestamps at the last emitted close so clock steps cannot invent or rewind duration.
 public struct ActivitySpanEngine: Sendable {
     public struct OpenSpan: Sendable, Equatable {
@@ -60,7 +53,6 @@ public struct ActivitySpanEngine: Sendable {
         public let pid: pid_t
         public let bundleId: String
         public let appName: String
-        /// The first title settles on the span without splitting it.
         public var titleRedacted: String?
         /// Tracks whether the title is decided; nil is a legitimate settled value.
         public var titleSettled: Bool
@@ -70,9 +62,7 @@ public struct ActivitySpanEngine: Sendable {
 
     public private(set) var policy: ActivityPolicy
     public private(set) var openSpan: OpenSpan?
-    /// Locked, sleeping or inactive sessions must write nothing.
     public private(set) var isGated: Bool
-    /// Floor all emitted timestamps at the highest one already emitted.
     public private(set) var lastEmittedAt: Double
 
     private var lockedByLock = false
@@ -114,12 +104,10 @@ public struct ActivitySpanEngine: Sendable {
         policy.allowsTitleCapture(bundleID: bundleID)
     }
 
-    /// Settle rows left open by a prior process before observing new activity.
     public func startupReconcile() -> [ActivityStoreCommand] {
         [.reconcileAbandoned]
     }
 
-    // MARK: Event processing
 
     public mutating func process(_ event: ActivityInputEvent) -> [ActivityStoreCommand] {
         switch event {
@@ -183,13 +171,11 @@ public struct ActivitySpanEngine: Sendable {
         // The boundary already closed the span; write nothing while locked or asleep.
         guard !isGated else { return [] }
 
-        // Reject excluded apps before any capture processing.
         guard policy.allowsCapture(bundleID: bundleId) else {
             return [closeCurrent(reason: .appChange, at: at)].compactMap { $0 }
         }
 
         if openSpan?.pid == pid {
-            // Same-app reactivation is an event, not a new span.
             return handleTouch(at: at)
         }
 
@@ -218,7 +204,6 @@ public struct ActivitySpanEngine: Sendable {
             return handleTouch(at: at)
         }
 
-        // No raw title may cross this source-redaction boundary.
         let redacted = ActivityTitleRedaction.redact(raw)
 
         // Nil is a legitimate settled initial title.
@@ -242,7 +227,6 @@ public struct ActivitySpanEngine: Sendable {
         return commands
     }
 
-    // MARK: Span primitives
 
     private mutating func openNew(
         pid: pid_t, bundleId: String, appName: String, titleRedacted: String?,

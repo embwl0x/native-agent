@@ -2,6 +2,7 @@ import ActivityKit
 import SwiftUI
 import WidgetKit
 import NativeAgentShared
+// Blueprint: | `PhoneTurnWidget.swift` | Live Activity presentation for Mac turn and work progress |
 
 struct PhoneTurnWidget: Widget {
     var body: some WidgetConfiguration {

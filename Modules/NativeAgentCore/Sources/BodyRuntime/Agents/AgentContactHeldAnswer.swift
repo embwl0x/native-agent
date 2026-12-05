@@ -5,11 +5,10 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `AgentContactHeldAnswer.swift` | `AgentContactHeldAnswer`: a contact's answer held as its one send row for the conversation store to deliver |
 
-/// Holding needs no open turn: bind the turn's saved answer as the contact's one send row, then hand delivery to the conversation store every door drains.
 public enum AgentContactHeldAnswer {
     package static func complete(dataRoot: URL, peer: AgentPeerContact, session: String, deliveryID: String, requestDigest: String,
                                  response: ChatResponse, client: SwiftNativeChatOrchestrationClient, turn: Turn,
-                                 lifecycle: CodexCompletionLifecycle) async throws {
+                                 lifecycle: ReplyCompletionLedger) async throws {
         let outcome: Result<Void, Error> = await settle {
             do {
                 guard response.terminalState == .completed else {

@@ -11,14 +11,13 @@ extension EnvironmentValues {
     @Entry var boardPage: String? = nil
 }
 
-/// One version of a board as read from Make.
 struct BoardArrival: Equatable {
     let document: BoardDocument
     let version: String
 }
 
 /// A board's state for its Make ref, shared by every drawing of it and outliving each one: the newest version read from Make, and the
-/// person's changes on their way into the next version. Changes go to Make one save at a time; one made while a save runs waits for it
+/// user's changes on their way into the next version. Changes go to Make one save at a time; one made while a save runs waits for it
 /// and goes onto the version that save laid. A save Make refuses because a newer version exists (`version_superseded`, nothing written)
 /// waits for that version to be read and is made again on it; any other failure is said as it was said and never made again, since
 /// it may have landed: what landed is drawn when it is read.
@@ -34,7 +33,6 @@ struct BoardArrival: Equatable {
 
     let reference: String
     private(set) var latest: BoardArrival?
-    /// The newest version read from Make. A drawing of an older one is a look back: it is drawn as it is, and changes go on the newest.
     private(set) var read = 0
     private(set) var isSaving = false
     /// How many versions arrived that no save from here laid: a change begun before one of them lands on a newer version than it was made on.
@@ -43,7 +41,6 @@ struct BoardArrival: Equatable {
     /// The version the save under way was made on. Once a newer version is read, that version holds the save's change or Make will
     /// refuse it, so the change is no longer drawn on top of it.
     private var layingOn: String?
-    /// The version a save was refused on for a newer one: the change waits until a version past it is read.
     private var refusedOn: String?
     private var waiting: [BoardEdit] = []
     private var laid: Set<String> = []
@@ -51,7 +48,6 @@ struct BoardArrival: Equatable {
 
     private init(_ reference: String) { self.reference = reference }
 
-    /// The board as the person sees it: the newest version with every change of theirs not yet laid.
     var current: BoardDocument? {
         guard let latest else { return nil }
         var document = latest.document
@@ -116,7 +112,6 @@ struct BoardArrival: Equatable {
             layingOn = nil
             isSaving = false
             if let words { MakePieceWords.shared.said[reference] = words }
-            // The Make pane follows the newest version after a save, as it does for a table.
             WorkPaneState.shared.selectedMakeVersions[reference] = nil
             lay(appModel)
         }
@@ -153,7 +148,7 @@ struct MacTableSlice: View {
 }
 
 /// A board piece on a page (the Desk), drawn across its versions: a new version replaces the one drawn only once it has been read, so a
-/// card the person is holding stays in their hand and their change goes onto whatever arrived meanwhile.
+/// card the user is holding stays in their hand and their change goes onto whatever arrived meanwhile.
 struct PageMakeBoard: View {
     let reference: String
     let version: String
@@ -211,12 +206,10 @@ struct PageMakeBoard: View {
             } catch { issue = "I couldn't read this board: " + error.localizedDescription }
         }
         .modifier(FaceObservation(demand: reference == BoardDocument.tableRef && version == "0" ? nil : .key(key)))
-        // Leaving the board lets go of what its last save said.
         .onDisappear { if slice == nil { MakePieceWords.shared.said[reference] = nil } }
     }
 }
 
-/// A board file is read off the main actor, and only within the words Make takes in hand.
 enum BoardFile {
     static func read(_ grant: ResourceGrant) async throws -> BoardDocument {
         let opened = try await FaceResourceAccess.resolve(grant)
@@ -240,7 +233,6 @@ struct MakeBoardView: View {
     let arrival: BoardArrival
     var cards: [String: PartFace.Value] = [:]
     var choices: [[String: PartFace.Value]] = []
-    /// A picture of the page: drawn as read, nothing to change.
     var still = false
     @Environment(AppModel.self) private var appModel
     @Environment(\.boardFillsWindow) private var fillsWindow
@@ -513,7 +505,8 @@ struct MakeBoardView: View {
             self.camera = camera
             commit([edit])
             chosen = edit.id; picking = false; tool = .select
-        }, zoom: { self.camera = camera.zoomed(by: $0, at: middle) }, fit: { self.camera = nil }).padding(Self.tableToolsInset)
+        }, zoom: { self.camera = camera.zoomed(by: $0, at: middle) }, fit: { self.camera = nil },
+           popOut: fillsWindow ? nil : { ShellFaceCalls.showTable(appModel) }).padding(Self.tableToolsInset)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { toolsHeight = $0 }
         if let chosen, let element = document.element(chosen), writing == nil,
            let frame = geometry.elementFrame(element, in: document) {
@@ -606,7 +599,6 @@ private struct BoardScrollPan: NSViewRepresentable {
     func updateNSView(_ view: WheelView, context: Context) { view.pan = pan }
     static func dismantleNSView(_ view: WheelView, coordinator: ()) { view.removeMonitor() }
 
-    /// A transparent wheel receiver bounded by the board's visible rectangle.
     final class WheelView: NSView {
         var pan: ((CGSize) -> Void)?
         private var monitor: Any?
@@ -638,8 +630,6 @@ private struct BoardScrollPan: NSViewRepresentable {
     }
 }
 
-/// One element's words being written in place: Return keeps them, Escape leaves them as they were, and clicking away keeps them. It
-/// settles once. On the Desk's table the editor fills the card, a click inside the card keeps writing, and Escape keeps a new note's words.
 private struct BoardWordsEditor: View {
     let text: String
     let font: Font

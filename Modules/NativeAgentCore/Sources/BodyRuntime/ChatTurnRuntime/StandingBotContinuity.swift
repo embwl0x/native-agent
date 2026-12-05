@@ -93,7 +93,6 @@ public enum StandingBotContinuity {
                 if admitted {
                     return try await run(turn, work)
                 }
-                // A helper's loop is its own work in its own conversation; it never joins another turn.
                 return try await TurnAdmission.shared.runAlone(dataRoot: dataRoot, sessionID: bot.sessionID, turn: turn,
                     operation: { turn in try await run(turn, work) })
             }

@@ -13,12 +13,10 @@ extension Turn {
         get { self[MakeRegistrationPart.self] }
         set { self[MakeRegistrationPart.self] = newValue }
     }
-    /// The person-approved model/provider override for a resumed request.
     public var modelOverride: InlineInteractionModelOverride.Binding? {
         get { self[ModelOverridePart.self] }
         set { self[ModelOverridePart.self] = newValue }
     }
-    /// Full Mac admitted for this explicit image-generation act.
     var imageGenerationFullMac: Bool {
         get { self[ImageGenerationFullMacPart.self] }
         set { self[ImageGenerationFullMacPart.self] = newValue }

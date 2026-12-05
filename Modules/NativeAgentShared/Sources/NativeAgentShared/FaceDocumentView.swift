@@ -107,7 +107,6 @@ struct FaceDocumentBlock: View {
     }
 }
 
-/// Native readouts supply the owner answer without putting a long body in a face value.
 public struct FaceDocumentContent: View {
     private let text: String
     private let format: String?
@@ -126,7 +125,6 @@ public struct FaceDocumentContent: View {
     }
 }
 
-/// A passive document page holds its read for exactly as long as it is mounted.
 public struct FaceDocumentReader: View {
     private let identity: AnyHashable
     private let title: String?
@@ -187,7 +185,6 @@ private struct FaceDocumentReaderBody: View {
     }
 }
 
-/// TextKit owns glyph layout and scroll; the surrounding face supplies its card and type.
 public struct FaceLongText: View {
     public let text: String
     public let format: String?
@@ -265,7 +262,6 @@ public struct FaceLongText: View {
 
     @concurrent nonisolated private static func parse(_ text: String) async throws -> AttributedString {
         try Task.checkCancellation()
-        // A document's links obey chat's link policy: an untrusted scheme keeps its words and loses the link.
         return ChatLinkPolicy.sanitized(try AttributedString(markdown: text, options: .init(interpretedSyntax: .full, failurePolicy: .throwError)))
     }
 }

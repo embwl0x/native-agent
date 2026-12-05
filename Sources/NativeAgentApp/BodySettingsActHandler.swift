@@ -98,8 +98,7 @@ final class BodySettingsActHandler: FaceActHandler {
             try BodyFaceDoctor.report(report)
             return .acknowledged
         case .notificationResponse(let response):
-            let model = try requireModel()
-            try await handleFaceNotification(response, model: model, target: BodyFacePresentation.current(model: model))
+            try await handleFaceNotification(response, model: try requireModel())
             return .acknowledged
         case .restoreConversation:
             return try await restoreFaceConversation()
@@ -133,7 +132,8 @@ final class BodySettingsActHandler: FaceActHandler {
             let target = try BodyFacePresentation.current(model: requireModel())
             return try UpdateController.shared.interaction(operation: operation, action: action, renderer: target.connection)
         case .beginOAuth(let provider):
-            return try await beginFaceOAuth(provider)
+            do { return try await beginFaceOAuth(provider) }
+            catch is CancellationError { return .cancelled }
         case .answerCard(let answer): return try await cardActions().answer(answer)
         case .verifyCardOnReturn(let card, let session, let revision):
             return try await cardActions().verify(.init(card: card, session: session, revision: revision))
@@ -152,7 +152,6 @@ final class BodySettingsActHandler: FaceActHandler {
         }
     }
 
-    /// Restore the body's saved conversation and acknowledge its selection.
     private func restoreFaceConversation() async throws -> FaceActReply {
         let model = try requireModel()
         await model.loadChatState()
@@ -162,7 +161,6 @@ final class BodySettingsActHandler: FaceActHandler {
         return try await engine.faceActs.handle(.selectConversation(session: model.activeChatSessionId, userInitiated: false))
     }
 
-    /// Admit the mounted composer observation and start its provider read.
     private func observeFaceComposer(id: UUID, session: String) throws -> FaceActReply {
         guard !session.isEmpty else {
             throw PartCallError(code: "conversation_required", message: "Choose a conversation before observing its composer.")
@@ -175,7 +173,6 @@ final class BodySettingsActHandler: FaceActHandler {
         return .observation(id: id)
     }
 
-    /// Mount a keyed presentation demand at its body owner.
     private func observeFaceDemand(id: UUID, demand: FaceDemand) async throws -> FaceActReply {
         guard case .key(let key) = demand else {
             throw PartCallError(code: "observation_owner_unmounted", message: "This presentation has not been mounted in the body.")
@@ -202,7 +199,6 @@ final class BodySettingsActHandler: FaceActHandler {
         return .observation(id: id)
     }
 
-    /// Write the preference and read back the value for the commit receipt.
     private func setFacePreference(_ key: String, value: PartFace.Value) async throws -> FaceActReply {
         if key == "chatPersona" {
             guard case .string(let name) = value, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -223,9 +219,8 @@ final class BodySettingsActHandler: FaceActHandler {
         return committed(saved, identities: [key])
     }
 
-    /// Save the OAuth sign-in, then report any routing or publication failure.
     private func beginFaceOAuth(_ provider: String) async throws -> FaceActReply {
-        let result = await NativeOAuthFlow.startOAuthFlow(platform: BodyOAuthPlatform.self, providerId: provider, dataRoot: engine.dataRoot)
+        let result = try await NativeOAuthFlow.startOAuthFlow(platform: BodyOAuthPlatform.self, providerId: provider, dataRoot: engine.dataRoot)
         guard result.ok else {
             throw PartCallError(code: "oauth_failed", message: result.error ?? "Sign-in did not complete.")
         }
@@ -244,7 +239,6 @@ final class BodySettingsActHandler: FaceActHandler {
         return .committed(.init(identities: [provider], value: saved, revision: nil, effects: .known, publicationFailure: issue))
     }
 
-    /// Run the supported Mac control action under the person's turn.
     private func runFaceMacControl(_ request: MacControlRequest) async throws -> FaceActReply {
         guard let action = MacControlWorkbenchAction(rawValue: request.action) else {
             throw PartCallError(code: "unknown_mac_action", message: "Choose a supported Mac control action.")
@@ -255,7 +249,6 @@ final class BodySettingsActHandler: FaceActHandler {
         return committed(PartFace.Value(result.toJSON(readContent: nil)))
     }
 
-    /// Save Grok credentials before refreshing the connector presentation.
     private func importFaceGrokCredentials(_ request: GrokCredentialWrite) async throws -> FaceActReply {
         guard let secret = String(data: request.secret, encoding: .utf8) else {
             throw PartCallError(code: "invalid_secret_encoding", message: "The submitted credentials are not UTF-8.")
@@ -275,7 +268,6 @@ final class BodySettingsActHandler: FaceActHandler {
         return committed(.bool(true), identities: [request.contact, request.operation.uuidString], publicationFailure: issue)
     }
 
-    /// Reindex Spotlight and refresh the body's memory diagnostics.
     private func reindexFaceSpotlight() async throws -> FaceActReply {
         let result = await MemorySpotlightReindexOperation.run(dataRoot: engine.dataRoot)
         await engine.memory.refreshDiagnostics()
@@ -285,7 +277,6 @@ final class BodySettingsActHandler: FaceActHandler {
         return committed(.string(result.userMessage), identities: ["spotlight"])
     }
 
-    /// Apply the requested Inbox action and refresh the list after it commits.
     private func runFaceInboxAction(id: String, action: String) async throws -> FaceActReply {
         let turn = personTurn("inbox." + action)
         let target = try BodyFacePresentation.current(model: requireModel())
@@ -299,10 +290,7 @@ final class BodySettingsActHandler: FaceActHandler {
         return committed(.object(["action": .string(action)]), identities: [id], publicationFailure: issue)
     }
 
-    /// Open the conversation that owns the card link.
     private func openFaceCard(_ id: String) async throws -> FaceActReply {
-        // The card's own conversation, opened as a notification opens one: where its request was raised, or the thread its matter came
-        // from. A card: link names a request by its id or its matter's, and a note by its matter's.
         let owner = ForPerson.at(engine.dataRoot)
         var found = try await owner.matter(id)
         if found == nil, !id.hasPrefix("interaction:") { found = try await owner.matter("interaction:" + id) }

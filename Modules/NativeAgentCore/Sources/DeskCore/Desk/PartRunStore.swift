@@ -50,19 +50,22 @@ public enum PartRunStore {
         catch { throw failure("run_cleanup_failed", "Checkpoint cleanup at \(url.path) failed: \(error.localizedDescription).", at: url) }
     }
 
-    public static func waitingIDs(root: URL) throws -> [String] {
+    private static func retainedFiles(root: URL) throws -> [URL] {
         let paths: [URL]
         let directory = file("", root: root).deletingLastPathComponent()
         do { paths = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
-        catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { return [] }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile { return [] }
         catch { throw failure("run_inventory_unavailable", "Saved-run inventory at \(directory.path) could not be read: \(error.localizedDescription).",
             at: directory) }
-        return paths.filter { $0.lastPathComponent.range(of: "^run-[0-9a-f]{8}\\.json$", options: .regularExpression) != nil }
+        return paths.filter { $0.lastPathComponent.range(of: "^run-[0-9a-f]{8}\\.(json|claimed)$", options: .regularExpression) != nil }
+    }
+
+    public static func waitingIDs(root: URL) throws -> [String] {
+        try retainedFiles(root: root).filter { $0.pathExtension == "json" }
             .map { $0.deletingPathExtension().lastPathComponent }.sorted()
     }
 
-    public static func save(_ run: [String: JSONValue], id: String, root: URL) async throws {
-        let fm = FileManager.default
+    public static func save(_ run: [String: JSONValue], id: String, root: URL, replacing predecessor: Claim? = nil) async throws {
         let url = file(id, root: root)
         do {
             var run = run
@@ -77,24 +80,22 @@ public enum PartRunStore {
                 throw failure("run_checkpoint_too_large", "Checkpoint exceeds \(byteLimit) bytes; nothing was saved.", at: url)
             }
             try ClaimOwnership.withLocations {
-                try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: url)
-                do {
-                    let runs = try fm.contentsOfDirectory(at: url.deletingLastPathComponent(),
-                        includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey])
-                        .filter { $0.lastPathComponent != url.lastPathComponent
-                            && $0.lastPathComponent.range(of: "^run-[0-9a-f]{8}\\.json$", options: .regularExpression) != nil }
-                    let newest = try runs.map { path -> (URL, Date) in
-                        let properties = try path.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
-                        guard properties.isRegularFile == true, let date = properties.contentModificationDate else {
-                            throw failure("run_retention_unavailable", "Checkpoint modification time is unavailable at \(path.path).", at: path)
-                        }
-                        return (path, date)
-                    }.sorted { $0.1 > $1.1 }
-                    for (old, _) in newest.dropFirst(keep - 1) { try fm.removeItem(at: old) }
-                } catch {
-                    throw failure("run_retention_failed", "Checkpoint was saved at \(url.path), but retention failed: \(error.localizedDescription).",
-                        at: url, effects: .occurred)
+                let files = try retainedFiles(root: root)
+                guard !files.contains(where: { $0.deletingPathExtension().lastPathComponent == id }) else {
+                    throw failure("run_id_in_use", "Run \(id) already exists. The new checkpoint was not saved.", at: url)
                 }
+                if let predecessor {
+                    guard files.contains(where: { $0.standardizedFileURL.path == predecessor.path }) else {
+                        throw failure("run_claim_missing", "The predecessor checkpoint is missing. The new checkpoint was not saved.", at: url)
+                    }
+                } else if files.count >= keep {
+                    throw ToolFailureError("Stopped-run capacity (\(keep)) is full. This checkpoint was not saved.", effects: .none,
+                        owner: url.deletingLastPathComponent().path, nextCall: ToolFailureError.call("app", ["page": .string("tools")]),
+                        code: "run_capacity_full", status: .refused,
+                        instruction: "Resume or release an existing stopped run to free space. Keep the current receipt and do not repeat completed effects.",
+                        recovery: .inspect)
+                }
+                try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: url)
             }
         } catch let error as ToolFailureError { throw error }
         catch { throw failure("run_save_failed",

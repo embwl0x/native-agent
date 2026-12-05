@@ -7,7 +7,6 @@ import PersistenceCore
 // Blueprint: | `MemoryStorage+Tombstones.swift` | `MemoryStorage`: exact/semantic suppression and owed vectors |
 
 extension MemoryStorage {
-    // MARK: - Tombstones
 
     /// Forgetting copies an existing record's vector without admitting new semantics. It must commit even when the model or epoch is unavailable; convergence
     /// owns any needed vector replacement. Preserve an existing embedding when the new write carries none.

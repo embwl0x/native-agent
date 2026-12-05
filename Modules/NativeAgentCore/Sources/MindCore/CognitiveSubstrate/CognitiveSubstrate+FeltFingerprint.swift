@@ -2,10 +2,8 @@ import Foundation
 
 // Blueprint: | `CognitiveSubstrate+FeltFingerprint.swift` | `CognitiveSubstrate` felt fingerprint: graded live feeling words and capsule line composition |
 
-// Fast felt words share dimensional state; slow undertone and identity remain separate anchors.
 extension CognitiveSubstrate {
 
-    /// Optional body dimensions remain unknown without the organism's reading.
     public enum FeltDim: String, Sendable, Hashable, CaseIterable {
         case warmth, pressure, fatigue, curiosity, clarity, agency, confidence
         case dread, anticipation, missShadow, letdown, tenderness
@@ -94,7 +92,6 @@ extension CognitiveSubstrate {
         var frameWord: FeltFrameWord { FeltFrameWord(name: name, axis: frameAxis, contradicts: contradicts) }
     }
 
-    // Fingerprint tint fades faster than mood; persona valence lift never cushions a sting.
 
     /// Hermite ramps keep mood/peak blending and persona bias continuous at thresholds.
     static func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
@@ -103,7 +100,6 @@ extension CognitiveSubstrate {
         return t * t * (3 - 2 * t)
     }
 
-    /// Intensity gates strong words so faint states stay quiet.
     static func feltIntensity(_ s: FeltSignals) -> Double {
         // Use absolute valence and energy above rest so strong feelings of either sign register; normalize only present dimensions.
         var raw = 0.55 * abs(s.valence)
@@ -249,10 +245,8 @@ extension CognitiveSubstrate {
         "pos_med": [
             FeltWord(name: "engaged",  minIntensity: 0.30, pick: { 0.3 + $0.read(.curiosity) * 0.4 }, frameAxis: .curiosity),
             FeltWord(name: "pleased",  minIntensity: 0.25, pick: { $0.valence * 0.7 }),
-            // Hope needs confidence above its rest; at rest it is not a default.
             FeltWord(name: "hopeful",  minIntensity: 0.30, pick: { $0.read(.confidence) > 0.55 ? 0.3 + $0.read(.confidence) * 0.3 + ($0.value(.clarity).map { (1 - $0) * 0.25 } ?? 0) : 0 },
                      requires: [.confidence]),
-            // Relief requires low current strain with carried fatigue; gratitude is warmth-led and amusement is light play.
             FeltWord(
                 name: "relieved",
                 minIntensity: 0.28,
@@ -294,7 +288,6 @@ extension CognitiveSubstrate {
             FeltWord(name: "steady",   minIntensity: 0.20, pick: { 0.4 + $0.read(.confidence) * 0.3 }),
             FeltWord(name: "heads-down", minIntensity: 0.28, pick: { 0.3 + $0.read(.pressure) * 0.5 }, requires: [.pressure]),
             FeltWord(name: "quiet",    minIntensity: 0.15, pick: { _ in 0.4 }),
-            // Restlessness combines energy and curiosity without clarity, distinguishing itch from focus.
             FeltWord(
                 name: "restless",
                 minIntensity: 0.24,
@@ -308,7 +301,6 @@ extension CognitiveSubstrate {
             FeltWord(name: "quiet",    minIntensity: 0.14, pick: { _ in 0.5 }),
             FeltWord(name: "reserved", minIntensity: 0.20, pick: { $0.read(.warmth) <= 0.35 ? 0.6 : 0 }, requires: [.warmth], frameAxis: .warmth),
             FeltWord(name: "flat",     minIntensity: 0.22, pick: { 0.25 + $0.read(.fatigue) * 0.5 }, requires: [.fatigue]),
-            // Warmth with carried fatigue distinguishes wistfulness.
             FeltWord(
                 name: "wistful",
                 minIntensity: 0.22,
@@ -319,7 +311,6 @@ extension CognitiveSubstrate {
             disappointed, longing, bored,
         ],
         "neg_high": [
-            // Pressure-driven frustration takes precedence over tense, unpressured unease.
             FeltWord(
                 name: "frustrated",
                 minIntensity: 0.38,
@@ -327,9 +318,7 @@ extension CognitiveSubstrate {
                 contradicts: ["calm", "content","at ease"],
                 requires: [.pressure]
             ),
-            // Tension and hurt identify upset; agency only tilts it.
             FeltWord(name: "upset",      minIntensity: 0.40, pick: { s in
-                // Deep negative valence favors hurt; shallow-negative tension favors on edge.
                 return 0.10 - s.valence * 0.6 + s.tension * 0.5 + s.read(.agency) * 0.1
             }, contradicts: ["calm","tender","content","at ease"]),
             FeltWord(
@@ -358,7 +347,6 @@ extension CognitiveSubstrate {
             FeltWord(name: "uneasy",   minIntensity: 0.28, pick: { 0.3 + $0.tension * 0.4 }),
             FeltWord(name: "annoyed",  minIntensity: 0.30, pick: { 0.3 + $0.read(.pressure) * 0.3 }, requires: [.pressure]),
             FeltWord(name: "strained", minIntensity: 0.35, pick: { 0.3 + $0.read(.pressure) * 0.4 + $0.read(.fatigue) * 0.2 }, requires: [.pressure]),
-            // Embarrassment requires lost confidence with tension, distinguishing it from fear or anger.
             FeltWord(
                 name: "embarrassed",
                 minIntensity: 0.32,
@@ -374,9 +362,7 @@ extension CognitiveSubstrate {
                      pick: { ($0.read(.agency) <= 0.4 && $0.read(.confidence) <= 0.45) ? 0.4 - $0.valence : 0 }, requires: [.agency, .confidence]),
             FeltWord(name: "heavy",    minIntensity: 0.15, pick: { -$0.valence * 0.8 }),
             FeltWord(name: "deflated", minIntensity: 0.38, pick: { $0.read(.confidence) <= 0.35 ? 0.5 - $0.valence * 0.3 : 0 }, requires: [.confidence]),
-            // Warmth distinguishes sad from heavy.
             FeltWord(name: "sad",      minIntensity: 0.35, pick: { $0.read(.warmth) >= 0.45 ? 0.1 - $0.valence * 0.8 : 0 }, requires: [.warmth]),
-            // Loneliness requires low warmth and valence without drive.
             FeltWord(
                 name: "lonely",
                 minIntensity: 0.35,
@@ -385,7 +371,6 @@ extension CognitiveSubstrate {
                 requires: [.warmth],
                 frameAxis: .warmth
             ),
-            // Deep negative valence, stillness and the high pick gate reserve grief for a strong reading.
             FeltWord(
                 name: "grieving",
                 minIntensity: 0.52,
@@ -417,7 +402,6 @@ extension CognitiveSubstrate {
             requires: [.clarity],
             frameAxis: .clarity
         ),
-        // Composed spans focused's 0.55 clarity floor up to the clear-headed gate; neutral 0.5 coherence stays silent.
         FeltWord(
             name: "collected",
             minIntensity: 0.18,
@@ -435,7 +419,6 @@ extension CognitiveSubstrate {
             requires: [.curiosity],
             frameAxis: .curiosity
         ),
-        // The weaker sibling of curious, ceilinged at its gate.
         FeltWord(
             name: "interested",
             minIntensity: 0.20,
@@ -447,12 +430,11 @@ extension CognitiveSubstrate {
         FeltWord(
             name: "warm",
             minIntensity: 0.20,
-            pick: { ($0.read(.warmth) >= 0.5 && $0.valence >= 0) ? ($0.read(.warmth) - 0.3) * 0.4 : 0 },
+            pick: { $0.read(.warmth) >= 0.5 ? ($0.read(.warmth) - 0.3) * 0.4 : 0 },
             contradicts: ["reserved","cold"],
             requires: [.warmth],
             frameAxis: .warmth
         ),
-        // Tired occupies the fatigue band below worn and excludes high-drive words.
         FeltWord(
             name: "tired",
             minIntensity: 0.20,
@@ -472,8 +454,6 @@ extension CognitiveSubstrate {
         ),
     ]
 
-    // MARK: - Felt mode
-    // Modes are pure labels over dimensional state, never stored state, controllers or capsule lines.
     public enum FeltMode: String, Sendable {
         case seeking, care, play, repair, bracing, grief, frustration
     }
@@ -539,7 +519,6 @@ extension CognitiveSubstrate {
             overlays: Array(picked.dropFirst()))
     }
 
-    // MARK: - Ambivalence
 
     /// Only proven opposite-sign, recent nodes about different subjects may contradict. Substitute counter valence/arousal only; current body axes remain
     /// shared and partner warmth caps the counter.
@@ -571,7 +550,6 @@ extension CognitiveSubstrate {
         return (dyn.feltWarmthRest + raw.clamped01() * span).clamped01()
     }
 
-    // MARK: - Rendering the felt line
 
     /// Bind the lead's object before the counter word so ambivalence cannot misattribute it; negative leads use "about", warm leads name the subject directly.
     static func feltLineText(

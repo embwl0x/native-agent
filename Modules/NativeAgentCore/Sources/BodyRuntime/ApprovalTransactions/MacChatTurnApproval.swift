@@ -26,7 +26,7 @@ public enum TurnApprovalRead {
         guard !candidates.isEmpty else { return nil }
 
         let chosen = candidates
-            // A card the person's own words decided ran its call on their word: it reads as theirs, never as expired.
+            // A card the user's own words decided ran its call on their word: it reads as theirs, never as expired.
             .map { (candidate: $0, outcome: $0.row.decidedByPersonsWord ? ApprovalRequest.Outcome.approved
                 : ApprovalRequest.Outcome(status: $0.row.status, decision: $0.row.decision)) }
             .sorted { lhs, rhs in
@@ -58,7 +58,7 @@ public enum TurnApprovalRead {
 
     private static let inputSummaryLimit = 120
 
-    /// Fields worth naming first: they are the ones that decide whether a person says yes. Order is the display preference, not an allowlist.
+    /// Fields worth naming first: they are the ones that decide whether the user says yes. Order is the display preference, not an allowlist.
     private static let preferredInputKeys = [
         "path", "file_path", "filepath", "paths", "directory", "dir",
         "to", "recipient", "recipients", "chat_id", "channel",
@@ -89,7 +89,6 @@ public enum TurnApprovalRead {
             .sorted { $0.key < $1.key }
         for (key, value) in ordered + fallback {
             guard let scalar = scalarText(value) else { continue }
-            // The value alone says what is asked; only a nested object needs its name, in words.
             return redactedLine(value is [String: Any] ? "\(key.replacingOccurrences(of: "_", with: " ")): \(scalar)" : scalar)
         }
         return nil

@@ -3,7 +3,6 @@ import Foundation
 // Blueprint: | `StoreReloadDebouncer.swift` | `StoreReloadDebouncer`, `Timer`: one reload in flight until actual exit |
 
 public actor StoreReloadDebouncer {
-    /// Actor-owned trailing-edge sleeper. Domain state stays with the caller.
     public struct Timer: Sendable {
         private var generation: UInt64 = 0
         private var pending: Task<Void, Never>?
@@ -19,7 +18,6 @@ public actor StoreReloadDebouncer {
             }
         }
 
-        /// Consume only the currently armed generation on the owning actor.
         public mutating func take(_ expected: UInt64) -> Bool {
             guard expected == generation, pending != nil else { return false }
             pending = nil
@@ -90,7 +88,6 @@ public actor StoreReloadDebouncer {
 
     private func reloadFinished() {
         activeReload = nil
-        // Only current visibility and edges may admit a follow-up reload.
         if dirty && visible { schedule() }
     }
 }

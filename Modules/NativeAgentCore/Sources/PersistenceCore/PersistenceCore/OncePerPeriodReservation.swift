@@ -10,7 +10,6 @@ public enum OncePerPeriodReservation: Sendable {
     case failed(Error)
 }
 
-/// PersistenceCore owns durable exclusion shared by background loops and lower-level organs.
 public func reserveOncePerPeriod(
     at marker: URL,
     stamp: String,

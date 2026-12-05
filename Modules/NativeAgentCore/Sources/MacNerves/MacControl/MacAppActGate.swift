@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import NativeAgentCore
 import PersistenceCore
@@ -38,7 +39,6 @@ public struct MacAppActRefusal: Error, LocalizedError, Sendable {
 
 public enum MacAppActGate {
 
-    /// Bind the security owner's checked decision for this concrete call.
     public static func withAdmission<T>(origin: SecurityOriginContext, dataRoot: URL,
                                         turn: Turn, context: MacOperationContext, operation: (Turn, MacOperationContext) async throws -> T) async throws -> T {
         let authority = await SwiftNativeSecurityCenter(dataRoot: dataRoot).fullMacYoloAuthority(origin: origin, turn: turn)
@@ -59,7 +59,6 @@ public enum MacAppActGate {
         return held.keys.isEmpty
     }
 
-    /// A served screen address has one binding for admission and execution.
     public static func unwrappingScreenAddress(_ input: [String: JSONValue]) -> [String: JSONValue] {
         let address: [String: JSONValue]
         switch input["target"] {
@@ -227,7 +226,6 @@ public enum MacAppActGate {
                 return MacAppActRefusal(code: "operator_permission_off",
                     message: message, integration: integration)
             }
-            // The owner's Write switch governs agent actions even under Full Mac.
             guard snapshot.allows(integration, mode: .write) else {
                 return MacAppActRefusal(code: "integration_permission_denied",
                     message: """
@@ -246,8 +244,8 @@ public enum MacAppActGate {
         context: MacOperationContext) -> MacAppActRefusal? {
         if PersonOnlyWindows.isOwnProcess(pid) {
             return MacAppActRefusal(code: "cannot_act_on_own_process",
-                message: "NativeAgent's own window is person-only. Use app pages and actions; inbox.approve can answer an exact card "
-                    + "on the person's own authenticated message. Otherwise ask them to tap it.", integration: nil)
+                message: "NativeAgent's own window is for the user only. Use app pages and actions; inbox.approve can answer an exact card "
+                    + "on the user's own authenticated message. Otherwise ask them to tap it.", integration: nil)
         }
         guard !looking else { return nil }
         guard let pid, pid > 0 else {
@@ -262,13 +260,11 @@ public enum MacAppActGate {
         return refusal(bundleID: bundle, throughAppleEvents: throughAppleEvents, dataRoot: dataRoot, context: context)
     }
 
-    /// Every refusal of this kind names the fact that failed and the next step, so the caller fixes that fact instead of guessing.
     static func unavailable(_ fact: String, next: String) -> MacAppActRefusal {
         MacAppActRefusal(code: "app_action_target_unavailable",
             message: "I can't establish which app this input would reach: \(fact). \(next); this input was not admitted.", integration: nil)
     }
 
-    /// Retain a refusal as the act's outcome, never as a permission cache.
     @discardableResult static func admit(_ refusal: MacAppActRefusal?, context: MacOperationContext) -> Bool {
         guard let refusal else { return true }
         context.driver?.noteAppActRefusal(refusal)

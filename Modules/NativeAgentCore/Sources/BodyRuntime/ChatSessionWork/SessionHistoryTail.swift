@@ -7,7 +7,6 @@ struct SessionTranscriptError: LocalizedError, Sendable {
     let errorDescription: String?
 }
 
-// Half-budget checkpoints derive from the transcript's cumulative replay size; finer whole-turn cuts follow them.
 package struct SessionHistoryTail: Sendable {
     package struct Checkpoint: Sendable {
         package let row: Int
@@ -34,7 +33,6 @@ package struct SessionHistoryTail: Sendable {
         self.starts = starts
     }
 
-    /// A whole turn starts at a person's row that no earlier run still holds; the first row opens the first turn.
     static func turnStarts(_ rows: [SessionHistoryPromptRenderer.Renderable]) -> [Int] {
         var runEnds: [String: Int] = [:]
         for (index, row) in rows.enumerated() {
@@ -72,7 +70,6 @@ package struct SessionHistoryTail: Sendable {
             }
             previous = characters
         }
-        // When no half-budget cut fits (a long new message), each later whole-turn start is the next cut to try.
         let last = checkpoints.last?.row ?? 0
         var before = checkpoints.last?.characters ?? 0
         for start in starts where start > last {

@@ -15,7 +15,6 @@ struct AppInboxCardActionEffects: InboxCardActionEffects {
         try await answerRequest(id: id, action: action, quiet: quiet, turn: turn)
     }
 
-    /// Provider requests open the same protected entry as Providers; other requests open their conversation.
     @MainActor
     private func answerRequest(id: String, action: String, quiet: Bool, turn: Turn) async throws {
         let interactions = engine.interactions
@@ -48,6 +47,21 @@ struct AppInboxCardActionEffects: InboxCardActionEffects {
         }
     }
 
+    @MainActor func openApprovals() async {
+        ApplicationLifetime.shared.request(.activity(.approvals))
+    }
+
+    @MainActor func openChatDraft(_: String) async throws {
+        throw FaceWireError.disconnected
+    }
+
+    @MainActor func openSpokenChat(_ sessionID: String) async throws {
+        guard let model = ApplicationLifetime.shared.appModel else { throw FaceWireError.disconnected }
+        try await BodyFacePresentation.current(model: model).present(.openConversation(session: sessionID, message: nil))
+    }
+}
+
+extension InboxCardActionEffects {
     func resolveApproval(id: String, decision: String, dataRootOverride: URL?, turn: Turn) async throws {
         let provenance = try await ApprovalExecution.decisionProvenance(id: id, turn: turn,
             dataRoot: dataRootOverride ?? PersistenceCore.defaultDataRoot())
@@ -65,18 +79,5 @@ struct AppInboxCardActionEffects: InboxCardActionEffects {
 
     func chatClient(dataRoot: URL) -> SwiftNativeChatOrchestrationClient {
         NativeAgentEngine.forRoot(dataRoot).chatClient(profile: .background)
-    }
-
-    @MainActor func openApprovals() async {
-        NotificationCenter.default.post(OpenApprovalsRequest())
-    }
-
-    @MainActor func openChatDraft(_: String) async throws {
-        throw FaceWireError.disconnected
-    }
-
-    @MainActor func openSpokenChat(_ sessionID: String) async throws {
-        guard let model = ApplicationLifetime.shared.appModel else { throw FaceWireError.disconnected }
-        try await BodyFacePresentation.current(model: model).present(.openConversation(session: sessionID, message: nil))
     }
 }

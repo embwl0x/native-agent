@@ -9,7 +9,6 @@ public enum BotEventIntake {
         BotEventRouter(dataRoot: dataRoot, isAutonomyEnabled: isAutonomyEnabled)
     }
 
-    /// Only channels the socket-mode runner already receives can wake a bot.
     public static func slackMessage(
         channelId: String,
         text: String,

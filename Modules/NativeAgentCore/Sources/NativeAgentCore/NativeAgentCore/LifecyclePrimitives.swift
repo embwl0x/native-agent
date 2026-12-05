@@ -4,12 +4,9 @@ import os
 
 // Blueprint: | `LifecyclePrimitives.swift` | `ScopedWaiter`, `BoundedWait`: parking and bounded waits |
 
-// MARK: - ScopedWaiter
 
-/// The one way a task parks; continuation bodies never touch isolated state. Shared with the phone; Core callers retain the same ScopedWaiter identity.
 public typealias ScopedWaiter = NativeAgentShared.ScopedWaiter
 
-// MARK: - BoundedWait
 
 /// Thrown when a `BoundedWait` deadline expires. Typed on purpose: a caller that wants to tolerate a timeout must name it, and a `catch` that erases it is
 /// visible in review.
@@ -27,7 +24,6 @@ public struct BoundedWaitTimeout: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
-/// Every unbounded await gets a deadline by construction. No unbounded wait may be held under a file lock.
 public enum BoundedWait {
     public static let logger = Logger(subsystem: "com.nativeagent.core", category: "bounded-wait")
 

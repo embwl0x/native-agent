@@ -11,7 +11,6 @@ public struct RuntimeHealth: Codable, Hashable, Sendable {
     public var app: String
     public var version: String
     public var dataDir: String
-    /// The engine's launch, independent of when health is read or drawn.
     public var launchedAt: Date
 
     public init(ok: Bool, reachable: Bool?, doctorStatus: String?, doctorIssue: String?,

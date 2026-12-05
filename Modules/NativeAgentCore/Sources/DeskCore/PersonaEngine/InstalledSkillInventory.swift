@@ -3,11 +3,9 @@ import CryptoKit
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `InstalledSkillInventory.swift` | InstalledSkillInventory owner. |
+// Blueprint: | `InstalledSkillInventory.swift` | Find and match installed skills against the catalog |
 
-/// Share skill identity and availability across discovery, UI and recall.
 public enum InstalledSkillInventory {
-    /// Guidance files exclude identities owned by executable parts.
     public nonisolated static func files(dataRoot: URL) throws -> [URL] {
         try files(dataRoot: dataRoot, excluding: AbilityStore(dataRoot: dataRoot).guidanceExclusions())
     }

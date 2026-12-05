@@ -3,9 +3,9 @@ import Foundation
 import NativeAgentCore
 import OSLog
 import PersistenceCore
+import Synchronization
 // Blueprint: | `FileSenseRegistry.swift` | AbilityStore projections and publication; locked helper lifetimes exclude read bookkeeping |
 
-/// Project records from ability files and bundle defaults to keep a single lifecycle owner.
 public final class FileSenseRegistry: Sendable {
     public let root: URL
     private static let logger = Logger(subsystem: "NativeAgent", category: "SenseRegistry")
@@ -18,7 +18,6 @@ public final class FileSenseRegistry: Sendable {
 
     struct Version: Sendable {
         var record: SenseRecord
-        /// Nil means source could not be checked, never an empty manifest.
         var files: [String]?
         var sourceFailure: String? = nil
 
@@ -48,6 +47,22 @@ public final class FileSenseRegistry: Sendable {
         }
     }
 
+    final class PresentationSource: Sendable {
+        let entries: [Entry]
+        let bundledSources: [URL]
+        let memo = Mutex<(senseAccounting: [String: JSONValue], stamps: [String], records: [SenseRecord])?>(nil)
+
+        init(entries: [Entry]) {
+            self.entries = entries
+            bundledSources = entries.flatMap(\.versions).compactMap { version in
+                let record = version.record
+                guard record.language != .native, record.origin == .builtIn, record.candidateDigest == nil,
+                      let entry = record.entry else { return nil }
+                return BuiltInSenses.resourceRoot().appendingPathComponent(entry)
+            }
+        }
+    }
+
     struct Store: Sendable {
         var senses: [Entry] = []
     }
@@ -74,7 +89,7 @@ public final class FileSenseRegistry: Sendable {
         guard analysis.names("read") else { throw Self.failure("A JavaScript sense needs read(request).") }
         return try await withStore { store in
             var record = input
-            record.reach = try JSONDecoder().decode(SenseReach.self, from: part["reach"]!.serializedData(pretty: false))
+            record.reach = try part["reach"]!.decoded(as: SenseReach.self)
             let previous = store.senses.first { $0.id == record.id }
             if input.origin == .shared, let previous {
                 let current = previous.current.record
@@ -116,7 +131,7 @@ public final class FileSenseRegistry: Sendable {
               case .object(let proof) = try programs.proof(candidate, key: key),
               case .array(let receipts)? = proof["receipts"], case .object(let receipt)? = receipts.first,
               let page = receipt["page"] else { throw Self.failure("Try this exact sense in this conversation before keeping it.") }
-        let shown = try JSONDecoder().decode(NativePage.self, from: page.serializedData(pretty: false))
+        let shown = try page.decoded(as: NativePage.self)
         var record = try Self.record(candidate)
         record.verbs = Array(Set(shown.things.flatMap(\.verbs))).sorted()
         record.status = .on; record.enabledAt = Date()
@@ -151,8 +166,38 @@ public final class FileSenseRegistry: Sendable {
     public func presentationRecords() throws -> [SenseRecord] {
         try abilities.withCatalog { try presentationRecords($0) }
     }
+    package func presentationRecords(_ part: AbilityStore.SelectedPart) throws -> [SenseRecord] {
+        try part.sensePresentationRecords(registry: self, abilities: abilities)
+    }
     package func presentationRecords(_ snapshot: AbilityStore.CatalogSnapshot) throws -> [SenseRecord] {
-        try readStore(snapshot, defaults: BuiltInSenses.defaults()).senses.map(\.presentationRecord)
+        let source = try senseSource(snapshot)
+        let defaults = try BuiltInSenses.defaults()
+        var senseAccounting: [String: JSONValue] = [:]
+        for entry in source.entries {
+            if let row = snapshot.accounting.rows[entry.id] { senseAccounting[entry.id] = row }
+        }
+        for version in defaults where senseAccounting[version.record.id] == nil {
+            if let row = snapshot.accounting.rows[version.record.id] { senseAccounting[version.record.id] = row }
+        }
+        func sourceStamps() -> [String]? {
+            try? [AbilityStore.fileRevision(signingKeyPath)] + source.bundledSources.map {
+                try AbilityStore.fileRevision($0.resolvingSymlinksInPath())
+            }
+        }
+        let stamps = sourceStamps()
+        if let stamps, let cached = source.memo.withLock({ $0 }),
+           cached.senseAccounting == senseAccounting, cached.stamps == stamps {
+            return cached.records
+        }
+        let store = try readStore(snapshot, defaults: defaults)
+        let records = store.senses.map(\.presentationRecord)
+        if let stamps, !store.senses.contains(where: { $0.current.sourceFailure != nil || $0.previous?.sourceFailure != nil }) {
+            source.memo.withLock {
+                guard sourceStamps() == stamps else { return }
+                $0 = (senseAccounting, stamps, records)
+            }
+        }
+        return records
     }
 
     public func allChecked() async throws -> [SenseRecord] {
@@ -218,7 +263,7 @@ public final class FileSenseRegistry: Sendable {
                 throw Self.failure("This sense is bundled with the app. Switch it off to stop using it.")
             }
             if !ownerAuthorized, CapabilityLifecycle.requiresOwnerToEnable(isOff: record.status == .off, disabledBy: record.disabledBy) {
-                throw SenseFailure(code: "owners_call", message: "The owner switched \(id) off, so dropping it is theirs: ask them. Nothing changed.")
+                throw SenseFailure(code: "owners_call", message: "The user switched \(id) off, so dropping it is theirs: ask them. Nothing changed.")
             }
             store.senses.remove(at: i)
             return (!preview, record)
@@ -241,7 +286,7 @@ public final class FileSenseRegistry: Sendable {
                 _ = try self.sourceFiles(resumed)
             }
             store.senses[i].current.record.status = status
-            // An owner's off-switch belongs to the owner; the agent's off-switch belongs to the agent.
+            // The user's off-switch belongs to the user; the agent's off-switch belongs to the agent.
             store.senses[i].current.record.disabledBy = status == .off ? (ownerAuthorized ? "owner" : "hers") : nil
             store.senses[i].current.record.unavailableReason = nil
             if status == .on {
@@ -273,7 +318,6 @@ public final class FileSenseRegistry: Sendable {
         return changed
     }
 
-    /// Record the read against the retained version that actually ran.
     public func recordUse(senseID: String, version: Int, turn: Turn?) async throws {
         try await withStore(turn: turn) { store in
             let i = try Self.index(senseID, in: store)
@@ -301,7 +345,7 @@ public final class FileSenseRegistry: Sendable {
                     before: .array(try before.senses.map { entry in try .fromEncodable(entry.current.record) }),
                     ownerAuthorized: ownerAuthorized, senseRecords: true, turn: turn)
                 let rows: [JSONValue] = try checked.arrayValue!.map { value in
-                    let record = try JSONDecoder().decode(SenseRecord.self, from: value.serializedData(pretty: false))
+                    let record = try value.decoded(as: SenseRecord.self)
                     var fields = value.objectValue!
                     if let bundled = defaults.first(where: { $0.record.id == record.id }),
                        try Self.metadata(record) == Self.metadata(bundled.record) {
@@ -341,10 +385,10 @@ public final class FileSenseRegistry: Sendable {
         try abilities.withCatalog { try readStore($0, defaults: defaults) }
     }
 
-    private func readStore(_ snapshot: AbilityStore.CatalogSnapshot, defaults: [Version]) throws -> Store {
-        let catalog = snapshot.catalog
-        let entries = try snapshot.source.senseRecords.read {
-            try catalog.files.filter { $0.kind == .sense && $0.metadata["record"]?.objectValue != nil }.map { file in
+    private func senseSource(_ snapshot: AbilityStore.CatalogSnapshot) throws -> PresentationSource {
+        try snapshot.source.senseSource.read {
+            let catalog = snapshot.catalog
+            let entries = try catalog.files.filter { $0.kind == .sense && $0.metadata["record"]?.objectValue != nil }.map { file in
                 func version(_ retained: AbilityStore.File) throws -> Version {
                     let fields = try abilities.record(retained, statistics: nil)
                     let record = try JSONDecoder().decode(SenseRecord.self, from: JSONValue.object(fields).serializedData(pretty: false))
@@ -352,7 +396,13 @@ public final class FileSenseRegistry: Sendable {
                 }
                 return Entry(id: file.id, current: try version(file), previous: try catalog.retained[.previous]?[file.id].map(version))
             }
+            return PresentationSource(entries: entries)
         }
+    }
+
+    private func readStore(_ snapshot: AbilityStore.CatalogSnapshot, defaults: [Version]) throws -> Store {
+        let catalog = snapshot.catalog
+        let entries = try senseSource(snapshot).entries
         func accounted(_ version: Version, fields: [String: JSONValue]?) throws -> Version {
             guard let fields else { return version }
             var version = version

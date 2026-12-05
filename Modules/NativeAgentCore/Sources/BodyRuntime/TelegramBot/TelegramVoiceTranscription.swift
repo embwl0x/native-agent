@@ -7,9 +7,8 @@ import ProviderRouting
 import NativeAgentShared
 import Darwin
 import AudioToolbox
-// Blueprint: | `TelegramVoiceTranscription.swift` | Speech final/error and cancellation own recognition; the Mac's own audio reader owns conversion |
+// Blueprint: | `TelegramVoiceTranscription.swift` | On-device Speech for admitted media files and Telegram voice notes, with system audio conversion for Telegram |
 
-// MARK: - Telegram voice transcription
 
 public struct TelegramVoiceTranscription: Sendable, Codable, Equatable {
     public let utterance: SpeechUtterance
@@ -130,7 +129,7 @@ struct TelegramPreparedVoiceAudio: Sendable {
 
 /// Owns system-temp audio outside the data root; cleaned after use, never backed up, exported or synced. PrivacyMap's telegram tree does not count it.
 enum TelegramVoiceAudioPreparer {
-    static let speechReadableExtensions: Set<String> = ["aif", "aiff", "caf", "m4a", "mp3", "mp4", "wav"]
+    static let speechReadableExtensions: Set<String> = ["aif", "aiff", "caf", "m4a", "m4v", "mov", "mp3", "mp4", "wav"]
 
     static func prepareSpeechURL(
         _ attachment: TelegramMediaAttachment
@@ -196,7 +195,6 @@ enum TelegramVoiceAudioPreparer {
         }
     }
 
-    /// One reader for every container Core Audio knows; what it cannot open is refused by name. Writes 16 kHz mono 16-bit PCM.
     private static func decodeWithSystemAudio(input: URL, output: URL, format: String) throws {
         func unreadable(_ step: String, _ status: OSStatus) -> TelegramVoiceTranscriptionError {
             .conversionFailed("This Mac cannot read \(format) audio (\(step), status \(status)).")
@@ -272,6 +270,10 @@ public final class SwiftAppleSpeechTranscriber: Sendable {
         )
     }
 
+    public func transcribe(fileAt url: URL) async throws -> SpeechUtterance {
+        try await recognizeOnce(url: url)
+    }
+
     private func recognizeOnce(url: URL) async throws -> SpeechUtterance {
         try Task.checkCancellation()
         // Headless work cannot safely prompt: read authorization here; MainActor permission preflight owns requests.
@@ -291,7 +293,6 @@ public final class SwiftAppleSpeechTranscriber: Sendable {
         }
     }
 
-    /// Human-readable label for the non-prompting authorization gate.
     private static func authorizationLabel(_ status: SFSpeechRecognizerAuthorizationStatus) -> String {
         switch status {
         case .authorized: return "authorized"

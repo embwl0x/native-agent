@@ -17,7 +17,6 @@ extension AppQuietSettingsHost: SettingsFaceHost {
             shortcutTitle: ShotgunController.shared.shortcutTaken?.title)
     }
 
-    /// The Mac's own Settings buttons, run as the person's verbs (`settings.update`, `settings.data_limits`, `settings.copy_build_identity`).
     static func settingsMacVerb(_ verb: String) -> (ok: Bool, detail: String, fields: [String: JSONValue])? {
         switch verb {
         case "settings_update":
@@ -36,7 +35,7 @@ extension AppQuietSettingsHost: SettingsFaceHost {
             }
             return (true, "Opened data limits on the Mac.", [:])
         case "settings_copy_build_identity":
-            ChatClipboard.copy(settingsBuildIdentity)
+            MacClipboard.copy(settingsBuildIdentity)
             return (true, "Copied the running build identity on the Mac.", [:])
         default: return nil
         }
@@ -97,13 +96,12 @@ private struct MacSettingsFaceSnapshot: SettingsFaceExtrasSnapshot {
             rows.append(.init(id: "shortcut-status", title: "Shotgun shortcut unavailable",
                               detail: "\(shortcutTitle) is taken by another app. Pick another, or use View ▸ Show Shotgun.", tone: .attention))
         }
-        // Folded until opened, unless a row in it needs the person: a fold never hides a failure or a conflict.
+        // Folded until opened, unless a row in it needs the user: a fold never hides a failure or a conflict.
         return [.init(id: "app", title: "Updates and help", style: .list, rows: rows,
                       folded: rows.contains { $0.tone == .attention || $0.tone == .failed } ? nil : true)]
     }
 }
 
-// MARK: - Software update row
 
 /// Keep feed availability, preference and readiness separate so an in-flight check cannot resemble a local build.
 enum SoftwareUpdateRowPresentation {
@@ -152,7 +150,6 @@ enum SoftwareUpdateRowPresentation {
     }
 }
 
-// MARK: - Settings face updates
 
 /// Platform owners have no files to watch. Observe their actual values even when no Settings view exists.
 @MainActor
@@ -197,7 +194,7 @@ final class SettingsFaceUpdates {
                 }
             }
         }
-        let declared = Self.preferenceDefaults
+        let declared = BodySettingsPreferences.declaredPreferences
         let keys = Set(QuietSettings.defaultsKeys(host: AppQuietSettingsHost(appModel))).union(declared.keys)
         let feed = appModel.engine.settingsFeed
         preferences = Task.detached {
@@ -216,17 +213,6 @@ final class SettingsFaceUpdates {
     }
 
     deinit { task.cancel(); preferences.cancel(); embeddings.cancel() }
-
-    private static var preferenceDefaults: [String: PartFace.Value] {
-        [SimpleViewMode.key: .string(SimpleViewMode.simple), HazeColor.key: .string(HazeColor.defaultValue.rawValue),
-         AppearanceController.preferenceKey: .bool(true),
-         WorkPaneState.openKey: .bool(false), WorkPaneState.sidebarsHiddenKey: .bool(false),
-         WorkPaneState.widthKey: .double(WorkPane.defaultWidth), "voiceAutoRead": .bool(false),
-         "nativeagent.showTour": .bool(false), ShotgunController.enabledKey: .bool(true),
-         ShotgunShortcut.storageKey: .string(ShotgunShortcut.optionSpace.rawValue), MoodTintPreference.key: .bool(true),
-         "studioWanderEnabled": .bool(true), "cognitiveSubstrateEnabled": .bool(true), "chatFileAccess": .string("auto"),
-         WindowFollowsPreference.key: .bool(true)]
-    }
 
     private static func read(_ appModel: AppModel) -> Reading {
         let updater = UpdateController.shared

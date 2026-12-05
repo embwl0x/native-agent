@@ -54,7 +54,6 @@ extension AppQuietSettingsHost {
     }
 }
 
-// MARK: - connections
 
 extension AppQuietToolHost {
     /// The connections verbs' own checks of what they name, made before any effect: the run makes them, and the gate makes them before any
@@ -66,8 +65,6 @@ extension AppQuietToolHost {
         return await appModel.engine.connectionsFence(verb, input: input, turn: turn)
     }
 
-    /// The Full Mac connections verbs' one switch: the connector or phone a verb names (read now) throws its owner's refusal, or the verb's
-    /// effect comes back to run. Nil for a verb whose lookups are another owner's.
     private func prepareConnections(verb: String, input: [String: JSONValue], turn: Turn) async throws -> (@MainActor () async -> JSONValue)? {
         func decided(_ tool: String) {
             BodyDecidedRow.post(turn: turn, requester: "Full Mac", tool: tool, sessionID: input["__session_id"]?.scalarText,
@@ -92,7 +89,7 @@ extension AppQuietToolHost {
                     }
                     return .object(["status": .string("ok"), "changed": .bool(true), "id": .string(connector.id),
                                     "detail": .string(on ? "\(connector.name) is on."
-                                        : "\(connector.name) is off. Turning it back on is the owner's below Full Mac.")])
+                                        : "\(connector.name) is off. Below Full Mac, only the user can turn it back on.")])
                 case .failed(let detail):
                     // Preserve the raw cause alongside the plain failure line.
                     let line = appModel.statusCause == nil ? detail : appModel.statusForAgent
@@ -127,13 +124,12 @@ extension AppQuietToolHost {
                 }
                 decided("pairing.remove \(phone.id)")
                 return .object(["status": .string("ok"), "changed": .bool(true), "id": .string(phone.id),
-                                "detail": .string("Removed the phone: it no longer decides approvals. Pairing it again is the owner's.")])
+                                "detail": .string("Removed the phone: it no longer decides approvals. Only the user can pair it again.")])
             }
         default: return nil
         }
     }
 
-    /// The connector a call names by `id` (its id or its name), read now, or the refusal that lists the ids there are.
     private func namedConnector(_ input: [String: JSONValue]) async -> Result<ConnectorRecord, QuietArgumentRefusal> {
         let wanted = input["id"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let connectors: [ConnectorRecord]
@@ -158,7 +154,6 @@ extension AppQuietToolHost {
             """, extra: ["id": .string(connector.id), "argument_path": .string("args.value")])))
     }
 
-    /// The paired or waiting phone a call names by `id`, read now, with the store that holds it, or the refusal that lists the ids there are.
     private func namedPhone(_ input: [String: JSONValue]) async -> Result<(PairedPhoneStore, PairedPhoneStore.Phone), QuietArgumentRefusal> {
         guard let store = appModel.engine.sync.owner?.pairedPhones else {
             return .failure(QuietArgumentRefusal(AppToolExecutor.failure("pairing_unavailable", "Pairing is unavailable, so nothing was removed.")))
@@ -224,7 +219,6 @@ extension AppQuietToolHost {
             case nil:
                 return AppToolExecutor.failure("clear_logs_busy", "A clear is already running; read app {page:\"connectors\"} in a moment.")
             }
-        // The rest are the verbs the rows of Providers, Connectors and Capabilities call; their owners run them.
         default:
             return await appModel.engine.connectionsVerb(verb, input: input, turn: turn)
         }

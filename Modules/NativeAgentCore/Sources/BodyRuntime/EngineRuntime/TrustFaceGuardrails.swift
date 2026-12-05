@@ -1,7 +1,6 @@
 import Foundation
 import NativeAgentShared
 import DeskCore
-
 // Blueprint: | `TrustFaceGuardrails.swift` | Policy-derived guardrail rows and the lock rows read from `PermissionLaw` and levers for Trust’s shared face |
 
 /// Tone is presentation only and must never become authority.
@@ -20,7 +19,6 @@ struct TrustGuardrailRow: Identifiable, Hashable, Sendable {
     let tone: TrustGuardrailTone
 }
 
-/// Derive rows from policy without keeping another state owner.
 enum TrustGuardrailSummary {
     /// Use the page's resolved access mode so the summary cannot disagree with its picker.
     /// Before policy loads, return no rows; the caller shows loading instead of guessing.
@@ -33,7 +31,6 @@ enum TrustGuardrailSummary {
         ]
     }
 
-    // MARK: - Rows
 
 
     private static func filesRow(policy: TrustPolicy, accessMode: String) -> TrustGuardrailRow {
@@ -88,7 +85,7 @@ enum TrustGuardrailSummary {
     }
 
     private static func backupsRow(policy: TrustPolicy) -> TrustGuardrailRow {
-        let on = policy.filePolicy?.requireBackupBeforeWrite ?? true
+        let on = SwiftNativeTrustCenter.requiresBackupBeforeWrite(policy)
         return TrustGuardrailRow(
             id: "backups",
             title: "If I get something wrong",
@@ -140,12 +137,7 @@ enum TrustGuardrailSummary {
     }
 }
 
-/// What asks the person first, as the Trust card draws it: a locked row for each kind of act the permission law makes ask at the saved
-/// posture, then one folded row holding the kinds that run on their own, the kinds this standing leaves out and what only the person can
-/// do. Which row is locked comes only from `PermissionLaw.verdict`, the table the gate reads for every call; lever names come from their
-/// declarations (`AppAction.Owner.person`). Deciders that answer from a call's own input are not drawn as locks: the fold names their kinds.
 enum TrustLockCard {
-    /// `levers`: every lever as its declaration names it, in declaration order, and whether a card can carry the agent's ask for it.
     static func rows(posture: PermissionPosture, levers: Result<[(name: String, asks: Bool)], Error>) -> [PartFace.Row] {
         var locked: [PartFace.Row] = [], runs: [PartFace.Row] = [], out: [PartFace.Row] = []
         for act in PermissionLaw.Act.allCases {
@@ -154,7 +146,7 @@ enum TrustLockCard {
             var detail = written, tone: PartFace.Tone? = nil
             if act == .lever {
                 switch levers {
-                // Where the standing allows an ask, the person's word decides one as their card does; where it does not, neither does.
+                // Where the standing allows an ask, the user's word decides one as their card does; where it does not, neither does.
                 case .success(let levers): detail = (level == "confirm" ? leverTruth + " " : "") + list(levers.filter { $0.asks }.map { $0.name })
                 case .failure(let error):
                     detail = "What is yours to decide could not be read: " + error.localizedDescription
@@ -167,11 +159,10 @@ enum TrustLockCard {
             switch level {
             case "confirm": locked.append(row("I ask you first", symbol: "lock"))
             case "auto": runs.append(row("I don't ask first"))
-            // Left out is neither locked nor on: it sits in the fold, "Not available" as the page has always said it.
             default: out.append(row("Not available"))
             }
         }
-        // What no card can carry is the person's alone at every standing: no lock, no "On".
+        // What no card can carry is the user's alone at every standing: no lock, no "On".
         let onlyYours = ((try? levers.get()) ?? []).filter { !$0.asks }.map { $0.name }
         let only: [PartFace.Row] = onlyYours.isEmpty ? [] : [.init(id: "lock.only_you", title: "Only you can do these", detail: list(onlyYours))]
         // The card says who decides, never whether a thing can be done at all (an app's own Write switch, what the standing reaches):
@@ -180,8 +171,6 @@ enum TrustLockCard {
         return locked + [PartFace.Row(id: "lock.rest", title: fold, detail: caseByCase, rows: runs + out + only)]
     }
 
-    /// Who decides what is the person's: their word in our conversation does, as their tap and their card do (`PersonAct`), so the agent does
-    /// it when asked and asks first only when it is its own idea.
     static let leverTruth = "When you ask me for one of these, I do it. When it's my own idea, I ask you first:"
 
     /// The deciders that answer from a call's own input (where it came from, which limit it widens, which ability it keeps), by kind. True
@@ -191,13 +180,11 @@ enum TrustLockCard {
         + "and keeping an ability, my turn "
         + "program included."
 
-    /// Names in one sentence, as they are declared.
     private static func list(_ names: [String]) -> String {
         guard let first = names.first else { return "" }
         return ([first] + names.dropFirst().map { $0.prefix(1).lowercased() + $0.dropFirst() }).joined(separator: ", ") + "."
     }
 
-    /// The person's words for each kind of act, first person as the page speaks. The lever kind's detail is its declarations' names.
     static func words(_ act: PermissionLaw.Act) -> (title: String, detail: String) {
         switch act {
         case .send:

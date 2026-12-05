@@ -8,7 +8,7 @@ import DeskCore
 import PersistenceCore
 import ProviderRouting
 import NativeAgentShared
-// Blueprint: | `NativeCognitionRuntime+BodyEvidence.swift` | `NativeCognitionRuntime`. |
+// Blueprint: | `NativeCognitionRuntime+BodyEvidence.swift` | Read checked device, provider, memory, dream and approval evidence |
 
 extension NativeCognitionRuntime {
     nonisolated static func makeOrganismBodyRead(
@@ -19,7 +19,7 @@ extension NativeCognitionRuntime {
     ) async -> OrganismBodyRead {
         let signedPeer: SignedPeerEvidence?
         var peerReadFailure: String?
-        do { signedPeer = try SignedPeerEvidenceStore.load(dataRoot: dataRoot) }
+        do { signedPeer = try SignedPeerEvidenceStore.load(dataRoot: dataRoot); bodySourceRead("mobile/signed_peer_evidence.json", dataRoot: dataRoot) }
         catch {
             signedPeer = nil
             peerReadFailure = bodySourceFailure(error, source: "mobile/signed_peer_evidence.json", dataRoot: dataRoot)
@@ -32,7 +32,6 @@ extension NativeCognitionRuntime {
                     id: "signed-peer:\($0.eventID)",
                     evidenceClass: .signedPeerContact,
                     observedAt: $0.peerCreatedAt,
-                    // Bound authenticated phone timestamps by receipt time before judging freshness.
                     receivedAt: $0.contactAt
                 )]
             } ?? [],
@@ -224,7 +223,7 @@ extension NativeCognitionRuntime {
         now: Date
     ) -> DreamIntegrityReading {
         let latest: Date?
-        do { latest = try ConversationHistory.dreamConsolidationMark(dataRoot: dataRoot) }
+        do { latest = try ConversationHistory.dreamConsolidationMark(dataRoot: dataRoot); bodySourceRead("dream_diary/.dream_state.json", dataRoot: dataRoot) }
         catch {
             _ = bodySourceFailure(error, source: "dream_diary/.dream_state.json", dataRoot: dataRoot)
             return DreamIntegrityReading(generatedAt: now, storeAvailable: false, completionEvidence: [])
@@ -248,7 +247,6 @@ extension NativeCognitionRuntime {
         dataRoot: URL,
         now: Date
     ) async -> ToolCapabilityReading {
-        // Enabled abilities establish configuration; missing or stale runs remain unproven rather than unavailable.
         let abilities = AbilityStore(dataRoot: dataRoot)
         let configured: Bool
         let liveReceipt: (id: String, at: Date)?
@@ -263,6 +261,7 @@ extension NativeCognitionRuntime {
                 configurationDate = date
             } else { configurationDate = nil }
             liveReceipt = try await TurnTracePersistLane(dataRootOverride: dataRoot).newestSuccessfulDispatch()
+            bodySourceRead("abilities and the life record", dataRoot: dataRoot)
         } catch {
             let cause = bodySourceFailure(error, source: "abilities and the life record", dataRoot: dataRoot)
             return ToolCapabilityReading(generatedAt: now, configured: false, liveCapabilityObserved: false,
@@ -341,7 +340,6 @@ extension NativeCognitionRuntime {
         let fixedAt = now()
         if sensesHost, sample == nil { return (nil, fixedAt) }
         let (thermal, observedAt) = sample ?? (.nominal, fixedAt)
-        // Low Power Mode never changes what the agent does.
         let reading = ResourcePressureReading(
             generatedAt: fixedAt,
             thermalPressure: thermal,
@@ -357,8 +355,6 @@ extension NativeCognitionRuntime {
         return (reading, fixedAt)
     }
 
-    /// A body read that was stopped was never a failed source. Rows filed for one, before a stop was told apart from a failure, are
-    /// settled once a launch; a source that truly failed keeps its row.
     private static let stoppedReadsSettled = OSAllocatedUnfairLock(initialState: false)
     nonisolated static func settleStoppedBodyReads(dataRoot: URL) {
         guard stoppedReadsSettled.withLock({ done in defer { done = true }; return !done }) else { return }
@@ -371,9 +367,16 @@ extension NativeCognitionRuntime {
         }
     }
 
+    private static let bodySourcesRead = OSAllocatedUnfairLock(initialState: Set<String>())
+    nonisolated static func bodySourceRead(_ source: String, dataRoot: URL) {
+        guard bodySourcesRead.withLock({ $0.insert(source).inserted }) else { return }
+        RepairOwed.settle(dataRoot, owner: source, after: "cognition.body:" + source, evidence: .init(source: "cognition.body", id: source))
+    }
+
     nonisolated static func bodySourceFailure(_ error: Error, source: String, dataRoot: URL) -> String {
         let cause = source + ": " + error.localizedDescription
         if error is CancellationError { return cause }
+        bodySourcesRead.withLock { _ = $0.remove(source) }
         RepairOwed.owe(dataRoot, id: "body-source:" + UUID().uuidString, kind: .run,
             operation: "cognition.body:" + source, owner: source,
             words: "Body evidence is unavailable: " + cause,
@@ -382,7 +385,11 @@ extension NativeCognitionRuntime {
     }
 
     func checkedPhoneNotificationConfiguration() async -> Bool? {
-        do { return try await SwiftNativeAPNSSender().deliverableTargetCount(dataRoot: dataRoot) > 0 }
+        do {
+            let reachable = try await SwiftNativeAPNSSender().deliverableTargetCount(dataRoot: dataRoot) > 0
+            Self.bodySourceRead("phone notification targets", dataRoot: dataRoot)
+            return reachable
+        }
         catch {
             _ = Self.bodySourceFailure(error, source: "phone notification targets", dataRoot: dataRoot)
             return nil

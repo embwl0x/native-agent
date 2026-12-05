@@ -1,14 +1,14 @@
+import CoreFoundation
+import CoreGraphics
+import ObjectiveC
+import QuartzCore
 import AppKit
 import Foundation
 import Observation
 import NativeAgentShared
 import SwiftUI
+// Blueprint: | `TranscriptDocumentController.swift` | Mac transcript geometry, layout, painting, and reader receipts |
 
-// Blueprint: | `TranscriptDocumentController.swift` | The Mac's glass on the Shared reader core: scroll view, whole-document layout, held height, FaceAct receipts, hover, find and menus |
-
-/// The Mac's reader: the Shared core owns the document, its edits, the reader's place and the paced reveal; this owns the scroll view
-/// the document sits in, laying the whole document out so positions are real, the end's held height, FaceAct receipts, hover, find
-/// and menus. The reader's place after an edit is the first visible paragraph at the offset it had, or the end while they follow it.
 @MainActor
 final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelegate {
     let scrollView = TranscriptDocumentScrollView()
@@ -16,20 +16,20 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
     let attachments = TranscriptAttachments()
     let model: TranscriptDocumentModel
     private weak var handle: TranscriptDocumentHandle?
-    private var appModel: AppModel?
+    private(set) var appModel: AppModel?
     private var environment: EnvironmentValues?
 
-    private var sessionID = ""
+    private(set) var sessionID = ""
     private var presentation = ""
     private var readerRequested = false
     private var actTask: Task<Void, Never>?
     private var pendingActs: [UUID: Task<Void, Never>] = [:]
     private var lastGeometry: TranscriptReaderGeometry?
     private var inlineChanges: Task<Void, Never>?
-    private var speechChanges: Task<Void, Never>?
-    private var data = TranscriptAttachmentData(sessionID: "", conversation: nil)
+    var speechChanges: Task<Void, Never>?
+    private(set) var data = TranscriptAttachmentData(sessionID: "", conversation: nil)
 
-    private var containerWidth = TranscriptMetrics.column
+    private(set) var containerWidth = TranscriptMetrics.column
     private var pressWidth = TranscriptMetrics.column
     private var scaleObserver: NotificationCenter.ObservationToken?
     private var displayOptionsObserver: NotificationCenter.ObservationToken?
@@ -40,20 +40,19 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
     /// The last measured end. NSTextView sizes itself to TextKit's usage estimate, which guesses at paragraphs it has not laid out and can
     /// fall far short of the last line, so the estimate never shrinks the view below this.
     private var heldHeight: CGFloat?
-    /// Where laying out the whole document has reached, as a character offset; nil once every paragraph has its real position.
     private var layoutOffset: Int?
     private var layoutPassOwed = false
     private var liveScrolling = false
     private var firstPaintOwed = true
-    private var completeDocument = false
-    private var completeRequested = false
-    private var completeActions: [@MainActor () -> Void] = []
+    private(set) var completeDocument = false
+    var completeRequested = false
+    var completeActions: [@MainActor () -> Void] = []
     private var reportedFirstRender: Set<String> = []
-    private var pendingReveal: String?
+    var pendingReveal: String?
     private var widthRestylePending = false
     private var widthRestyleOwed = false
     /// The strip the hover bar hangs in below its message (text-view y range): the pointer crossing it keeps that message's bar.
-    private var hoverReach: ClosedRange<CGFloat>?
+    var hoverReach: ClosedRange<CGFloat>?
 
     init(model: TranscriptDocumentModel) {
         self.model = model
@@ -156,7 +155,6 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
     /// Hidden or offscreen copies never take keys.
     var isActive: Bool { pageVisible && !quiet }
 
-    // MARK: Input
 
     func update(
         sessionID: String, presentation: String, topInset: CGFloat, bottomInset: CGFloat,
@@ -187,6 +185,7 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
             self.presentation = presentation
             resetSession(sessionID, reader: captureReader)
         }
+        attachments.updateEnvironment(environment)
 
         setInsets(top: topInset, bottom: bottomInset)
         submitReader()
@@ -195,7 +194,7 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
     }
 
     /// Reader commands share one ordered chain, including release after the last acknowledgement.
-    private func send(_ act: FaceAct, settlement: Bool = false) {
+    func send(_ act: FaceAct, settlement: Bool = false) {
         guard !quiet else { return }
         guard let client = appModel?.client else {
             model.pressIssue = "The transcript has no face connection."
@@ -318,21 +317,19 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         rehover()
     }
 
-    // MARK: Geometry
 
-    private var clip: NSClipView { scrollView.contentView }
+    var clip: NSClipView { scrollView.contentView }
     override var readingTop: CGFloat { clip.bounds.minY + scrollView.contentInsets.top }
     private var readingBottom: CGFloat { clip.bounds.maxY - scrollView.contentInsets.bottom }
     private var maxOriginY: CGFloat {
         max(-scrollView.contentInsets.top, textView.frame.height + scrollView.contentInsets.bottom - clip.bounds.height)
     }
-    /// The laid-out end is within the reading area, or the reader has run out of view to scroll: the reader's scroll landed at the end.
     override var reachesEnd: Bool? {
         guard let last = lastFragmentFrame(ensuringLayout: true) else { return shown.blocks.isEmpty ? true : nil }
         return documentEnd(last) - readingBottom <= 1 || textView.frame.height - readingBottom <= 1
     }
 
-    private func scroll(toOriginY y: CGFloat) {
+    func scroll(toOriginY y: CGFloat) {
         let clamped = min(max(y, -scrollView.contentInsets.top), maxOriginY)
         clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: clamped))
         scrollView.reflectScrolledClipView(clip)
@@ -425,7 +422,6 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         }
     }
 
-    /// Sizes the view to the end and seats the end at the reading bottom. Returns whether either moved.
     private func hold(end: CGFloat) -> Bool {
         heldHeight = end
         let resized = textView.frame.height != end
@@ -458,7 +454,6 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
     override var textOrigin: CGPoint { textView.textContainerOrigin }
     override var holdsScroll: Bool { liveScrolling }
     override func shiftScroll(by shift: CGFloat) { scroll(toOriginY: clip.bounds.origin.y + shift) }
-    /// A reader away from the end keeps their place inside a view sized to the end.
     override func willRestorePlace() { sizeViewToEnd() }
 
     override func open() {
@@ -475,7 +470,6 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
 
     func scrollViewDidLayout() {
         submitReader()
-        requestRestyle()
         if pendingOpen { open() }
         viewportDidLayout()
     }
@@ -489,8 +483,10 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
 
     /// TextKit can move its estimated viewport without changing the document view's height.
     func viewportDidLayout() {
-        requestRestyle()
-        guard !pendingOpen, !selfMoving else { return }
+        guard !pendingOpen, !selfMoving else {
+            requestRestyle()
+            return
+        }
         if following, !liveScrolling { landAtEnd() }
         didMove()
     }
@@ -550,7 +546,6 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         send(.firstVisibleReply(.init(reader: readerID, session: sessionID, message: target.message, turn: target.turn, script: script, visible: true)))
     }
 
-    // MARK: The one edit
 
     override func attachment(blockID: String, ref: TranscriptAttachmentRef, role: String) -> NSTextAttachment {
         attachments.attachment(blockID: blockID, ref: ref, role: role)
@@ -587,7 +582,6 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         didMove()
     }
 
-    // MARK: Width, insets, text size
 
     /// The column narrowed or widened: the text reflows in place and the bubbles re-measure on the next turn of the run loop,
     /// because the storage must not be edited inside the view's own layout.
@@ -599,7 +593,7 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         continueDocumentLayout()
         containerWidth = width
         // While the window is dragged, the bubbles on screen follow the column on the next turn of the run loop, so they move with the text
-        // they sit in; every bubble is measured once more, and the reader restyled, when the person lets go.
+        // they sit in; every bubble is measured once more, and the reader restyled, when the user lets go.
         guard !scrollView.inLiveResize else {
             widthRestyleOwed = true
             guard !widthRestylePending else { return }
@@ -620,7 +614,6 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         }
     }
 
-    /// The window stopped resizing: the one re-measure the resize owed.
     func liveResizeEnded() {
         guard widthRestyleOwed else { requestRestyle(); return }
         widthRestyleOwed = false
@@ -667,7 +660,6 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         requestRestyle()
     }
 
-    // MARK: The live reply
 
     /// Hidden, offscreen and Reduce Motion copies show the current words at once; otherwise the display link paces them in.
     override var revealsAtOnce: Bool { quiet || reduceMotion || !pageVisible || textView.window == nil }
@@ -676,8 +668,6 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         textView.displayLink(target: target, selector: selector)
     }
 
-    /// One storage splice appends prepared glyphs, retaining intervening text when it crosses paragraphs. A following reader stays at
-    /// the end; any other keeps the clip where it was.
     override func applyReveal(including previousReveal: [String] = []) {
         let changes = revealChanges(including: previousReveal)
         guard let first = changes.first else { return }
@@ -698,37 +688,6 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         didMove()
     }
 
-    // MARK: Hit testing
-
-    private func hit(atViewPoint point: NSPoint) -> (fragment: NSTextLayoutFragment, block: Int)? {
-        let origin = textView.textContainerOrigin
-        guard let fragment = layout.textLayoutFragment(for: CGPoint(x: point.x - origin.x, y: point.y - origin.y)) else { return nil }
-        let character = content.offset(from: content.documentRange.location, to: fragment.rangeInElement.location)
-        guard let block = block(atCharacter: character), block < shown.blocks.count else { return nil }
-        return (fragment, block)
-    }
-
-    /// The message a block's menu and hover bar act on: a person's or the agent's words, never a fold, a gap line or a tool row.
-    private func actionable(_ block: TranscriptBlock) -> TranscriptMessageReference? {
-        switch block.kind {
-        case .foldHeadline, .foldDetail, .gap: return nil
-        default: break
-        }
-        guard ["user", "assistant", "system"].contains(block.role) else { return nil }
-        return TranscriptMessageReference(session: sessionID, id: block.messageID, role: block.role,
-            action: data.actions.first { $0.message == block.messageID })
-    }
-
-    func menuTarget(atViewPoint point: NSPoint) -> TranscriptMenuTarget? {
-        guard let hit = hit(atViewPoint: point) else { return nil }
-        let block = shown.blocks[hit.block]
-        var code: String?
-        if case .code = block.kind { code = block.id }
-        return TranscriptMenuTarget(message: actionable(block), codeBlockID: code)
-    }
-
-    // MARK: Folds
-
     /// A fold headline's link toggles its run; every other link opens as the system opens it.
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
         guard let group = TranscriptFoldLink.group(link) else { return false }
@@ -736,263 +695,9 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         return true
     }
 
-    func toggleFold(atViewPoint point: NSPoint) -> Bool {
-        guard let hit = hit(atViewPoint: point), hit.fragment is TranscriptFoldFragment else { return false }
-        let group = shown.blocks[hit.block].messageID
-        setFold(group, open: !folds.openFolds.contains(group))
-        return true
-    }
-
-    /// The App process keeps which tool rows the reader opened.
     override func foldWillToggle(rows: [String], open: Bool) {
         send(.setTranscriptFold(reader: readerID, rows: rows, expanded: open))
     }
-
-    // MARK: Requests from the host
-
-    func reveal(_ messageID: String) {
-        if !completeDocument, !shown.blocks.contains(where: { $0.messageID == messageID }) {
-            withCompleteDocument { [weak self] in self?.reveal(messageID) }
-            return
-        }
-        guard !pendingOpen, let position = shown.blocks.firstIndex(where: { $0.messageID == messageID }) else {
-            pendingReveal = messageID
-            return
-        }
-        pendingReveal = nil
-        if let group = shown.blocks[position].foldGroup, !folds.openFolds.contains(group) { setFold(group, open: true) }
-        guard let location = location(at: start(position)) else { pendingReveal = messageID; return }
-        layout.ensureLayout(for: NSTextRange(location: location))
-        guard let frame = layout.textLayoutFragment(for: location)?.layoutFragmentFrame else { pendingReveal = messageID; return }
-        readerMove {
-            let reading = clip.bounds.height - scrollView.contentInsets.top - scrollView.contentInsets.bottom
-            scroll(toOriginY: frame.midY + textView.textContainerOrigin.y - scrollView.contentInsets.top - reading / 2)
-            layout.textViewportLayoutController.layoutViewport()
-        }
-    }
-
-    private func revealIfAsked() {
-        if let asked = pendingReveal, !pendingOpen, shown.blocks.contains(where: { $0.messageID == asked }) {
-            reveal(asked)
-        }
-    }
-
-    func goToLatest() {
-        guard !pendingOpen else { return }
-        following = true
-        readerMove { landAtEnd() }
-    }
-
-    func find(_ action: NSTextFinder.Action) {
-        withCompleteDocument { [weak self] in
-            guard let self else { return }
-            if action == .showFindInterface { self.textView.window?.makeFirstResponder(self.textView) }
-            self.textView.findInCompleteDocument(action)
-        }
-    }
-
-    /// Full-document commands wait for the press's complete script, including every older paragraph.
-    func withCompleteDocument(_ action: @escaping @MainActor () -> Void) {
-        if completeDocument { action(); return }
-        completeActions.append(action)
-        requestCompleteDocument()
-    }
-
-    var hasPendingDocumentCommand: Bool { !completeActions.isEmpty }
-
-    private func requestCompleteDocument() {
-        guard !completeDocument else { return }
-        guard !completeRequested else { return }
-        completeRequested = true
-        model.waitingForCompleteDocument = true
-        send(.transcriptReceipt(reader: readerID, receipt: .complete))
-    }
-
-    // MARK: Hover
-
-    func hover(atViewPoint point: NSPoint?) {
-        guard !model.barHovered else { return }
-        if let point, let reach = hoverReach, model.hover != nil, reach.contains(point.y) { return }
-        guard let point, let hit = hit(atViewPoint: point) else {
-            setHover(nil, code: nil)
-            return
-        }
-        let block = shown.blocks[hit.block]
-        let origin = textView.textContainerOrigin
-        var code: TranscriptCodeCopy?
-        if let fragment = hit.fragment as? TranscriptCodeFragment {
-            let y = fragment.layoutFragmentFrame.minY + origin.y + fragment.topGap + fragment.headerHeight / 2
-            let x = origin.x + containerWidth - TranscriptMetrics.gutter - TranscriptMetrics.codePadH
-            code = TranscriptCodeCopy(blockID: block.id, anchor: hostPoint(NSPoint(x: x, y: y)))
-        }
-        guard let message = actionable(block) else {
-            setHover(nil, code: code)
-            return
-        }
-        var last = hit.block
-        while last + 1 < shown.blocks.count, shown.blocks[last + 1].messageID == message.id { last += 1 }
-        guard let location = location(at: start(last)), let fragment = layout.textLayoutFragment(for: location) else {
-            setHover(nil, code: code)
-            return
-        }
-        // The bar sits in the room under the message; a card or other hosted view starting right there has that room, and its own controls.
-        if last + 1 < shown.blocks.count, case .attachment = shown.blocks[last + 1].kind {
-            setHover(nil, code: code)
-            return
-        }
-        var seatsRight = false
-        if case .user = shown.blocks[hit.block].kind { seatsRight = true }
-        let bottom = fragment.layoutFragmentFrame.maxY + origin.y
-        let x = origin.x + (seatsRight ? containerWidth - TranscriptMetrics.gutter : TranscriptMetrics.gutter)
-        // The bar's top sits just under the message's last line, so it never covers the words it acts on.
-        let anchor = hostPoint(NSPoint(x: x, y: bottom + 2))
-        setHover(TranscriptHover(message: message, canRetry: canRegenerate(message), seatsRight: seatsRight, anchor: anchor), code: code)
-        hoverReach = bottom...(bottom + NativeAgentShellLayout.hoverBarStrip)
-    }
-
-    /// The pointer left the hover bar: hover whatever is under it now.
-    func rehover() {
-        guard let window = textView.window else { return }
-        let point = textView.convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        hover(atViewPoint: textView.visibleRect.contains(point) ? point : nil)
-    }
-
-    /// A text-view point in the SwiftUI host's space (top-left origin).
-    private func hostPoint(_ point: NSPoint) -> CGPoint {
-        let converted = textView.convert(point, to: scrollView)
-        return CGPoint(x: converted.x, y: scrollView.isFlipped ? converted.y : scrollView.bounds.height - converted.y)
-    }
-
-    private func setHover(_ hover: TranscriptHover?, code: TranscriptCodeCopy?) {
-        if hover == nil { hoverReach = nil; model.barHovered = false }
-        if model.hover != hover { model.hover = hover }
-        if model.codeCopy != code { model.codeCopy = code }
-    }
-
-    // MARK: Actions
-
-    func canRegenerate(_ message: TranscriptMessageReference) -> Bool { message.action?.canRetry == true }
-
-    func isReading(_ message: TranscriptMessageReference) -> Bool {
-        guard let id = model.speechOperation else { return false }
-        return appModel?.face.slot(.voice(id)).select("speaking", as: VoiceFace.self) {
-            $0?.message == message.id && $0?.phase == .speaking
-        } == true
-    }
-
-    private func messageText(_ id: String, markdown: Bool) -> String? {
-        let positions = shown.blocks.indices.filter { shown.blocks[$0].messageID == id }
-        return text(for: positions.map { NSRange(location: start($0), length: lengths[$0]) }, markdown: markdown)
-    }
-
-    func copyMessage(_ id: String) {
-        guard completeDocument else { withCompleteDocument { [weak self] in self?.copyMessage(id) }; return }
-        guard let text = messageText(id, markdown: false) else { showToast("No visible message text to copy."); return }
-        ChatClipboard.copy(text)
-        showToast("Copied")
-    }
-
-    func copyMarkdown(_ id: String) {
-        guard completeDocument else { withCompleteDocument { [weak self] in self?.copyMarkdown(id) }; return }
-        guard let text = messageText(id, markdown: true) else { showToast("No visible message text to copy."); return }
-        ChatClipboard.copy(text)
-        showToast("Copied as Markdown")
-    }
-
-    func copyCode(_ blockID: String) {
-        guard let position = index[blockID], case .code(_, let text) = shown.blocks[position].kind else { return }
-        // A code block's lines are U+2028 inside its one paragraph; the clipboard gets them back as newlines, as selection copy does.
-        ChatClipboard.copy(text.replacingOccurrences(of: "\u{2028}", with: "\n"))
-    }
-
-    func readAloud(_ id: String) {
-        guard let client = appModel?.client else { return }
-        let operation = UUID(), session = sessionID
-        model.speechOperation = operation
-        observeSpeech(operation)
-        Task {
-            do {
-                try TranscriptFaceReply.success(try await client.act(.voice(.speak(
-                    id: operation, session: session, message: id, text: ""))))
-            } catch { showToast(error.localizedDescription) }
-        }
-    }
-
-    func stopReading() {
-        guard let client = appModel?.client, let operation = model.speechOperation else { return }
-        Task {
-            do { try TranscriptFaceReply.success(try await client.act(.voice(.stopSpeech(id: operation)))) }
-            catch { showToast(error.localizedDescription) }
-        }
-    }
-
-    private func observeSpeech(_ operation: UUID) {
-        guard let appModel else { return }
-        let selection = appModel.face.slot(.voice(operation)).selection("state", as: VoiceFace.self) { $0?.state }
-        speechChanges?.cancel()
-        let changes = Observations { selection.part }
-        speechChanges = Task { [weak self] in
-            for await state in changes {
-                guard !Task.isCancelled, let self, model.speechOperation == operation, model.controller === self else { return }
-                if case .unavailable(let failure)? = state { showToast(failure.localizedDescription) }
-            }
-        }
-    }
-
-    func regenerate(_ id: String) {
-        model.retryMessage = id
-        model.retryRequested = true
-    }
-
-    func retry(_ id: String, choice: RetryChoice) {
-        guard let client = appModel?.client else { return }
-        let session = sessionID
-        Task {
-            do { try TranscriptFaceReply.success(try await client.act(.regenerate(session: session, message: id, choice: choice))) }
-            catch { showToast(error.localizedDescription) }
-        }
-    }
-
-    func remember(_ id: String) {
-        guard completeDocument else { withCompleteDocument { [weak self] in self?.remember(id) }; return }
-        guard let client = appModel?.client, let text = messageText(id, markdown: false) else {
-            showToast("No visible message text to remember.")
-            return
-        }
-        Task {
-            do {
-                let reply = try await client.act(.remember(text: text))
-                try TranscriptFaceReply.success(reply)
-                guard case .acknowledged = reply else { throw TranscriptFaceReply.unexpected }
-                showToast("Remembered")
-            } catch { showToast(error.localizedDescription) }
-        }
-    }
-
-    /// The user's revision of her words starts from them, whole.
-    func revise(_ id: String) {
-        guard completeDocument else { withCompleteDocument { [weak self] in self?.revise(id) }; return }
-        guard let text = messageText(id, markdown: true) else { showToast("No visible message text to revise."); return }
-        model.revising = TranscriptRevision(session: sessionID, id: id, text: text)
-    }
-
-    /// Throws when the send is not accepted, so the sheet keeps the user's words and shows why.
-    func sendRevision(_ revision: TranscriptRevision, text: String) async throws {
-        guard let appModel else { throw WireFailure(code: "face_unavailable", message: "The app is not connected.", cause: nil, effects: .none) }
-        _ = try await appModel.chatAct(.revise(session: revision.session, message: revision.id, from: revision.text, text: text))
-    }
-
-    func showData(_ id: String) {
-        model.dataMessage = TranscriptMessageReference(session: sessionID, id: id, role: "", action: nil)
-    }
-
-    func showToast(_ text: String) { model.show(text) }
-
-    private func openExchange(_ exchange: OtherRoomExchange) {
-        model.openedContact = exchange.contactID
-    }
-
-    // MARK: Writing Tools
 
     /// Code, attachments, folds and gap lines are not prose; Writing Tools leaves them alone.
     func textView(_ textView: NSTextView, writingToolsIgnoredRangesInEnclosingRange enclosingRange: NSRange) -> [NSValue] {

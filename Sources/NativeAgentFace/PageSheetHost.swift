@@ -4,7 +4,6 @@ import NativeAgentShared
 
 // Blueprint: | `PageSheetHost.swift` | Shared page sheet framing and the focused Desk research sheet |
 
-/// Reuse page controls instead of duplicating them in focused sheets.
 enum DeskPageSheet: String, Identifiable {
     case research
 

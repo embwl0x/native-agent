@@ -7,17 +7,10 @@ import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
 import AppKit
-// Blueprint: | `EnginePartWake.swift` | `EnginePartWake`, `start`, `deliver`, `run`, `readsOnly`, `reindex`, `held`, `resumed`, `holdBack`, `tainted_signal`, `changed`, `changed_more`, `person.away`, `person.here`, `network.down`, `network.up`, `chrome.tab_taken`, `AgentOpened` |
+// Blueprint: | `EnginePartWake.swift` | Watch and index sources, deliver wakes and retain held work |
 
-/// Deliver source signals after their own work settles, including durable turn terminals. Schedules belong to TriggerScheduler and file watches to
-/// senses; this owner never polls. Catalog-backed wakes retain only held/resumed when Autonomy is off or the catalog is unreadable;
-/// other catalog-backed signals are dropped in those cases. Source subscriptions bypass the catalog and retain sense.source.changed through
-/// holdBack when Autonomy is off, preserving their helper generation. Each unattended run gets its own resident gate chain, approval route,
-/// current Trust and source taint; approvals wait through quiet hours.
-/// Suppress self-write and self-turn echoes. Part runs and carried habits run in their own session, never a conversation or the agent's mind stream.
 actor EnginePartWake {
     static let shared = EnginePartWake()
-    /// The session every part run and carried habit runs and traces in.
     static let session = "parts"
     /// Unreadable catalogs leave the signal index unavailable, never empty.
     private var index: [String: [AbilityStore.File]]?
@@ -37,13 +30,11 @@ actor EnginePartWake {
     private var stopped = false
     /// Retain signal receipt, not presence state, so late sources can refine departure without signalling absence twice.
     private var lastSignalledPresence: Bool?
-    /// Coalesce identical pending news per part.
     private var waiting: [String: UUID] = [:]
     /// Coalesce file news by part and watched path without dropping member changes.
     private var fileInputs: [UUID: [String: JSONValue]] = [:]
     /// Hold wakes across Autonomy or catalog unavailability without losing source helper generations.
     private var heldBack: [String: (signal: String, part: String?, payload: [String: JSONValue], origin: AbilityStore.WakeOrigin, delivery: UUID?)] = [:]
-    /// Observe Trust only while wakes are held.
     private var autonomyWatch: Task<Void, Never>?
     private var retiringWatches: [UUID: Task<Void, Never>] = [:]
     private var posts: [UUID: Task<Void, Never>] = [:]
@@ -171,7 +162,7 @@ actor EnginePartWake {
         let signal = transition.here ? "person.here" : "person.away"
         AbilityStore(dataRoot: dataRoot).signal(signal, payload)
         let happening = Happening(.world, subject: "person", door: "presence",
-            words: transition.here ? "The person is back at the Mac." : "The person stepped away.",
+            words: transition.here ? "The user is back at the Mac." : "The user stepped away.",
             once: signal + ":" + String(Int(transition.since.timeIntervalSince1970)), signal: signal)
         post(happening, dataRoot: dataRoot)
     }
@@ -184,7 +175,7 @@ actor EnginePartWake {
             once: "mac:network:\(up):" + String(at.timeIntervalSince1970)), dataRoot: dataRoot)
     }
 
-    /// The person taking a tab signals the parts and posts a world happening, so the agent can hear it before its next call on that tab fails.
+    /// The user taking a tab signals the parts and posts a world happening, so the agent can hear it before its next call on that tab fails.
     private func tabTaken(_ taken: ChromeTabTaken, dataRoot: URL, epoch: UUID) {
         guard lifecycle == epoch, !Task.isCancelled else { return }
         let signal = "chrome.tab_taken"
@@ -192,7 +183,7 @@ actor EnginePartWake {
         if let host = taken.host { payload["host"] = .string(host) }
         AbilityStore(dataRoot: dataRoot).signal(signal, payload)
         let happening = Happening(.world, subject: "chrome.tab", door: "chrome",
-            words: "The person took your Chrome tab \(taken.tabID)" + (taken.host.map { " (" + $0 + ")" } ?? "") + ".",
+            words: "The user took your Chrome tab \(taken.tabID)" + (taken.host.map { " (" + $0 + ")" } ?? "") + ".",
             once: signal + ":" + String(taken.tabID) + ":" + taken.at, signal: signal)
         post(happening, dataRoot: dataRoot)
     }
@@ -271,16 +262,15 @@ actor EnginePartWake {
         let fileNews = signal.hasPrefix("file.changed:") && payload["changed"] != nil
         // Queue identity excludes member paths but retains provenance, including peer taint.
         var identity = fileNews ? payload.filter { !["path", "changed", "changed_more"].contains($0.key) } : payload
-        if signal == "body.changed" { identity["generation"] = nil }
+        let jointSignal = AbilityStore.bodyJointSignals.contains(signal)
+        if jointSignal { identity["generation"] = nil }
         let news = (fileNews ? indexed : signal) + ((try? JSONValue.object(identity).serialize(pretty: false)) ?? "")
         guard let index else {
-            // Keep unread wakes pending until the catalog reads again.
             if ["held", "resumed"].contains(signal) { heldBack[(only ?? "") + "\u{0}" + news] = (signal, only, payload, origin, delivery) }
             return
         }
         let parts = (index[indexed] ?? []).filter { (only == nil || $0.id == only) && $0.id != except }
         guard !parts.isEmpty else { return }
-        // Keep wake evidence separate from part input, which receives `input.wake`.
         var input = payload
         input["signal"] = .string(signal)
         input["at"] = .string(ISO8601DateFormatter().string(from: Date()))
@@ -308,12 +298,13 @@ actor EnginePartWake {
                     // Recheck Autonomy at execution because it may change while queued.
                     let refusal = await UnattendedWork.refusal(dataRoot: dataRoot)
                     guard self.lifecycle == epoch, !Task.isCancelled else { return }
-                    // Retain held and resumed wakes while the catalog is unavailable.
                     if self.index == nil, ["held", "resumed"].contains(signal) {
                         return self.holdBack(key, signal, part: file.id, payload, dataRoot: dataRoot, epoch: epoch,
                                              origin: origin, delivery: wakeDelivery)
                     }
                     guard let current = self.index?[indexed]?.first(where: { $0.id == file.id }) else { return }
+                    var wakeInput = input
+                    if jointSignal, !current.wakes.contains(signal) { wakeInput["signal"] = .string("body.changed") }
                     if let refused = refusal {
                         if ["held", "resumed"].contains(signal) {
                             self.holdBack(key, signal, part: file.id, payload, dataRoot: dataRoot, epoch: epoch,
@@ -327,10 +318,10 @@ actor EnginePartWake {
                             await Self.receipt(refused, call: ["action": .string("authored." + current.id)], turn: turn, dataRoot: dataRoot)
                         } else { refused }
                         TurnTraceBus.fire(TurnTraceEvent(turnId: wake, kind: "part.wake", sessionId: Self.session, surface: "chat",
-                            payload: .object(["part": .string(current.id), "input": .object(input), "result": result]), turn: turn))
+                            payload: .object(["part": .string(current.id), "input": .object(wakeInput), "result": result]), turn: turn))
                         return nativeLog("[wake] %@ did not wake %@: unattended work refused (see part.wake)", signal, file.id)
                     }
-                    await Self.run(current, input: input, dataRoot: dataRoot, origin: origin, delivery: wakeDelivery)
+                    await Self.run(current, input: wakeInput, dataRoot: dataRoot, origin: origin, delivery: wakeDelivery)
                     guard self.lifecycle == epoch, !Task.isCancelled else { return }
                     // A source arrival has no caller deadline; lifecycle cancellation and slot release end this wait.
                     let waited = await OwnedProgramRunner.waitedForSlot(file.id, dataRoot: dataRoot, deadline: nil)
@@ -391,7 +382,6 @@ actor EnginePartWake {
         }
     }
 
-    /// Preserve successive member changes and count source or merge omissions.
     private static func mergeFileNews(_ earlier: [String: JSONValue], _ later: [String: JSONValue], watched: String) -> [String: JSONValue] {
         guard case .array(let first)? = earlier["changed"], case .array(let next)? = later["changed"] else { return later }
         var merged = later
@@ -437,180 +427,6 @@ actor EnginePartWake {
         }
     }
 
-    private static func run(_ file: AbilityStore.File, input: [String: JSONValue], dataRoot: URL, origin: AbilityStore.WakeOrigin,
-                            delivery: UUID) async {
-        let wake = "wake-" + UUID().uuidString.lowercased()
-        let taint = PeerDataTaint()
-        if case .string(let agent)? = input["agent"] { taint.mark(dataRoot: dataRoot, peer: agent) }
-        let work = "wake:" + file.id
-        let turn = Turn(dataRoot: dataRoot, id: wake, run: wake, session: Self.session)
-            .with(\.envelope, .native(work)).with(\.verifiedSessionID, Self.session)
-            .with(\.partID, file.id).with(\.peerSteering, taint)
-            .with(\.abilityRunSource, .wake(part: file.id, origin: origin, delivery: delivery))
-        // Tainted signals may reach only read-only parts; effectful parts skip with a trace because a card itself is a decision.
-        let readOnly: Bool
-        do {
-            if taint.isTainted(dataRoot: turn.dataRoot) { readOnly = try Self.readsOnly(file, dataRoot: dataRoot) }
-            else { readOnly = false }
-        }
-        catch {
-            await RepairOwed.owe(dataRoot, id: "wake-classification:" + wake, kind: .run,
-                operation: "wake.classification:\(file.id)", owner: "abilities/\(file.id)",
-                words: """
-                    Wake admission could not read the action catalog: \(error.localizedDescription). Repair the catalog before this part handles another \
-                    peer-steered wake.
-                    """).value
-            let refused: JSONValue = .object(["status": .string(file.kind == .part ? "refused" : "unavailable"),
-                "checker": .string("wake_admission"),
-                "reason": .string("action_catalog_unavailable"), "detail": .string(error.localizedDescription), "effects": .string("none"),
-                "remedy": Repair.remedy(owner: "action catalog", nextCall: nil, tap: nil,
-                    instruction: "Repair the reported catalog source before this part handles another peer-steered wake.")])
-            let result = if file.kind == .part {
-                await receipt(refused, call: ["action": .string("authored." + file.id)], turn: turn, dataRoot: dataRoot)
-            } else { refused }
-            TurnTraceBus.fire(TurnTraceEvent(turnId: wake, kind: "part.wake", sessionId: Self.session, surface: "chat",
-                payload: .object(["part": .string(file.id), "result": result]), turn: turn))
-            return
-        }
-        if taint.isTainted(dataRoot: turn.dataRoot), !readOnly {
-            let peer = taint.sourceDescription(dataRoot: turn.dataRoot)
-            // Read peer identity from authenticated contact bindings, never steering text; name every authenticated peer or none.
-            let sources: [String] = if case .string(let agent)? = input["agent"] { agent.components(separatedBy: ", ") } else { [] }
-            let names = sources.map { PeerDataTaint.sourceName(turn.dataRoot, $0) }
-            let tap = !names.isEmpty && names.allSatisfy({ $0 != nil })
-                ? names.compactMap { $0 }.map { "Trust > Connected agents > " + $0 }.joined(separator: "; ") : nil
-            let failure = CapabilityLifecycle.peerRefusal(peer, tap: tap)
-            nativeLog("[wake] %@ skipped a tainted %@ signal: it can write", file.id, String(describing: input["signal"]))
-            let refused: JSONValue = .object(["status": .string(file.kind == .part ? "refused" : "skipped"), "reason": .string("tainted_signal"),
-                "checker": .string("wake_peer_admission"), "effects": .string("none"),
-                "detail": .string(failure.message), "remedy": Repair.why(owner: failure.owner ?? "peer \(peer) (not elevated)",
-                    tap: failure.tap ?? "Trust > Connected agents (steering peer unidentified)")])
-            let result = if file.kind == .part {
-                await receipt(refused, call: ["action": .string("authored." + file.id)], turn: turn, dataRoot: dataRoot)
-            } else { refused }
-            TurnTraceBus.fire(TurnTraceEvent(turnId: wake, kind: "part.wake",
-                sessionId: Self.session, surface: "chat",
-                payload: .object(["part": .string(file.id), "input": .object(input), "result": result]), turn: turn))
-            return
-        }
-        let result = await throughOwnDoor(work: work, turn: turn, engine: NativeAgentEngine.forRoot(dataRoot), wake: .object(input)) { door in
-            if file.kind == .sense { return try await sense(file.id, input: .object(["wake": .object(input)]), turn: door.turn) }
-            // Provide wake material through `input.wake`, never the part’s own input.
-            let call: [String: JSONValue] = ["action": .string("authored." + file.id), "args": .object([:])]
-            return try await door.perform("app", call)
-        }
-        if file.kind == .part {
-            _ = await receipt(result, call: ["action": .string("authored." + file.id)], turn: turn, dataRoot: dataRoot)
-        }
-        // Every unattended run leaves a trace in the parts session.
-        TurnTraceBus.fire(TurnTraceEvent(turnId: wake, kind: "part.wake",
-            sessionId: Self.session, surface: "chat",
-            payload: .object(["part": .string(file.id), "input": .object(input), "result": Self.outcome(result)]), turn: turn))
-    }
-
-    /// Retain carried steering when admitting a habit as the agent’s own call.
-    static func runCarried(_ step: DeskStep, handle: String, engine: NativeAgentEngine) async -> JSONValue {
-        let dataRoot = engine.dataRoot
-        guard let call = DeskStep.plannedAction(step.action)?.objectValue else {
-            return .object(["status": .string("refused"), "reason": .string("invalid_action"), "effects": .string("none"),
-                "detail": .string("The stored habit is not {action,args?}; repair or drop it with queue.update.")])
-        }
-        let action = call["action"]?.stringValue ?? ""
-        let part = action.hasPrefix("authored.") ? String(action.dropFirst(9)) : nil
-        let taint = PeerDataTaint(dataRoot: dataRoot, restoring: step.peers + step.elevated)
-        taint.keep(line: step.words)
-        let run = "habit-" + UUID().uuidString.lowercased()
-        let work = "carry." + handle
-        let turn = Turn(dataRoot: dataRoot, id: run, run: run, session: Self.session)
-            .with(\.envelope, .native(work)).with(\.verifiedSessionID, Self.session)
-            .with(\.partID, part).with(\.peerSteering, taint)
-            .with(\.fileAccessCeiling, step.fileAccessCeiling ?? .init())
-        guard await UnattendedWork.allowed(dataRoot: dataRoot) else {
-            return await receipt(.object(["status": .string("refused"), "reason": .string("autonomy_off"),
-                "checker": .string("unattended_work"), "detail": .string("The habit did not run: Autonomy is off."), "effects": .string("none"),
-                "remedy": Repair.why(owner: "Autonomy", tap: "Trust > Autonomy",
-                    instruction: "Only the person can turn Autonomy on; leave this habit waiting until they do.")]),
-                call: call, turn: turn, dataRoot: dataRoot)
-        }
-        let result = await throughOwnDoor(work: work, turn: turn, engine: engine) { door in
-            try await door.perform("app", call)
-        }
-        let retained = await receipt(result, call: call, turn: turn, dataRoot: dataRoot)
-        TurnTraceBus.fire(TurnTraceEvent(turnId: run, kind: "habit.run", sessionId: Self.session, surface: "chat",
-            payload: .object(["workIdentity": .string(work), "call": .object(call), "result": Self.outcome(result)]), turn: turn))
-        return retained
-    }
-
-    /// Door-entry failures and wake refusals use the dispatch owner without rerunning the refused work.
-    private static func receipt(_ result: JSONValue, call: [String: JSONValue], turn: Turn, dataRoot: URL) async -> JSONValue {
-        guard ToolResult(result).outcome.isFailure, result.objectValue?["dispatch_receipt_id"] == nil else { return result }
-        return await ChatToolDispatchTracer.traceUndispatched(turn: turn, tool: "app", input: call, surface: "chat", result: result,
-            dataRoot: dataRoot)
-    }
-
-    /// Share one unattended posture and gate chain across signalled parts and carried moments, without a planning model.
-    private static func throughOwnDoor(work: String, turn: Turn, engine: NativeAgentEngine, wake: JSONValue? = nil,
-        operation: @escaping @Sendable (PartDoor) async throws -> JSONValue) async -> JSONValue {
-        let dataRoot = engine.dataRoot
-        let client = engine.chatClient(profile: .background)
-        AgentOpened.shared.began(turn.id)
-        let result = await TurnTraceContext.$turnId.withValue(turn.id) {
-            do {
-                return try await client.withCurrentChatModel(turn: turn) { turn, admit in
-                    try await engine.withPartDoor(envelope: .native(work), turn: turn,
-                        wake: wake, admitModel: { turn in
-                            guard let turn else { throw PartError.invalid("The model call has no originating turn.") }
-                            return try await admit(turn)
-                        }) { door in
-                        try Task.checkCancellation()
-                        return try await operation(door)
-                    }
-                }
-            } catch { return ChatToolOutcome.failure(error: error, tool: "app") }
-        }
-        await settle { AgentOpened.shared.ended(turn.id, dataRoot: dataRoot) }
-        return result
-    }
-
-    /// Read-only requires every declared capability and dependency action to be a read by the registry’s classification.
-    private static func readsOnly(_ file: AbilityStore.File, dataRoot: URL) throws -> Bool {
-        if file.kind == .part, let own = try AppActions.authored(dataRoot: dataRoot, turn: nil).first(where: { $0.id == "authored." + file.id }) {
-            return own.read
-        }
-        var capabilities: [String] = [], actions: [String] = []
-        if case .object(let reach)? = file.metadata["reach"], case .array(let list)? = reach["capabilities"] {
-            capabilities = list.compactMap { if case .string(let s) = $0 { return s }; return nil }
-        }
-        if case .object(let record)? = file.metadata["record"], case .array(let list)? = record["actions"] {
-            actions = list.compactMap { if case .string(let s) = $0 { return s }; return nil }
-        }
-        let capabilitiesRead = capabilities.allSatisfy { ["app_data_read", "computer_files"].contains($0) || $0.hasPrefix("app_read:") }
-        return try capabilitiesRead && actions.allSatisfy { try AppActions.action($0, dataRoot: dataRoot, turn: nil)?.read == true }
-    }
-
-    /// Bound outcome detail so its trace row is never cut.
-    private static func outcome(_ result: JSONValue) -> JSONValue {
-        guard case .object(let fields) = result else { return result }
-        return .object(fields.filter { ["status", "reason", "detail", "effects", "log", "remedy"].contains($0.key) })
-    }
-
-    /// Deliver sense wakes through the resident owner.
-    private static func sense(_ id: String, input: JSONValue, turn: Turn) async throws -> JSONValue {
-        let hub = SensesHub.shared
-        try await hub.waitUntilReady()
-        guard let receiver = hub.runner, let source = hub.source,
-              let record = try await hub.registry?.all().first(where: { $0.id == id && $0.status == .on }) else {
-            throw SenseFailure(code: "unavailable", message: "Sense \(id) is off, or the senses are not installed.")
-        }
-        try Task.checkCancellation()
-        if case .failed(let failure) = await receiver.run(record, request: .event(input), source: source,
-            operation: .init(turn: turn, passive: true)) {
-            throw failure
-        }
-        return .object(["status": .string("ok")])
-    }
-
-    /// Resolve relative and `workspace/` paths from the agent’s workspace, never the app’s working directory.
     private static func watchedURL(_ signal: String, dataRoot: URL) -> URL {
         NativeAgentWorkspaceRoot.resolveFileEntryPath(
             NativeAgentWorkspaceRoot.fileSpelling(String(signal.dropFirst(13))), dataRoot: dataRoot)
@@ -673,7 +489,9 @@ actor EnginePartWake {
         }
         var built: [String: [AbilityStore.File]] = [:]
         for file in files {
-            for signal in Set(file.wakes.map({ Self.indexedSignal($0, dataRoot: dataRoot) })) {
+            var signals = Set(file.wakes.map { Self.indexedSignal($0, dataRoot: dataRoot) })
+            if signals.remove("body.changed") != nil { signals.formUnion(AbilityStore.bodyJointSignals) }
+            for signal in signals {
                 built[signal, default: []].append(file)
             }
         }

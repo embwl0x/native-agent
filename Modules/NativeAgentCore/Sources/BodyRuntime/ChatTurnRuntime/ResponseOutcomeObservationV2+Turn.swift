@@ -27,7 +27,6 @@ extension ResponseOutcomeObservationV2 {
         let packet = context?.fluidContextTurn?.packet
         let toolReferences = Array((result?.toolDispatches ?? []).prefix(64).enumerated()).compactMap {
             index, dispatch -> ResponseOutcomeToolReference? in
-            // A folded app action is recorded as the tool it ran.
             guard let tool = closedToken(dispatch.ranCall.tool, maximum: 128)
             else { return nil }
             let sourceID = dispatch.id ?? "sequence:\(index)"
@@ -51,7 +50,6 @@ extension ResponseOutcomeObservationV2 {
         var states: [String: OutcomeEvidenceState] = [
             "responsePersistence": .observed,
             "context": packet == nil ? .censored : .observed,
-            // Preserve the admitted route on the canonical row; model names alone cannot attest transport identity.
             "provider": context?.providerId == nil
                 ? (result == nil ? .censored : .unknown)
                 : .observed,
@@ -80,7 +78,6 @@ extension ResponseOutcomeObservationV2 {
                 closedToken($0.receipt.id, maximum: 128)
             },
             providerID: context.flatMap { closedToken($0.providerId, maximum: 128) },
-            // A turn that ended before its result names the model its admitted context ran.
             providerModel: result == nil ? context.flatMap { closedToken($0.modelId, maximum: 256) }
                 : result.flatMap { closedToken($0.modelUsed, maximum: 256) },
             reasoningEffort: observation.flatMap { closedToken($0.reasoningEffort, maximum: 64) },

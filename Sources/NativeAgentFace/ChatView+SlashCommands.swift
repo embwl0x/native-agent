@@ -38,7 +38,7 @@ extension ChatView {
             switch await appModel.startActiveChatTurn(message, attachments: attachments, expectedSessionId: session) {
             case .accepted(let accepted):
                 guard accepted == session else { return }
-                // Sent words leave the chat they were sent from even if the person has moved on; only scroll and focus need it in view.
+                // Sent words leave the chat they were sent from even if the user has moved on; only scroll and focus need it in view.
                 guard appModel.activeChatSessionId == session, draftSessionId == session else {
                     appModel.clearChatDraftAfterSend(message, sessionId: session, editedAt: messageEditedAt)
                     if appModel.chatPendingAttachments[session] == attachments { appModel.chatPendingAttachments[session] = nil }

@@ -5,8 +5,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `NativeOAuthFlow.swift` | Checked sign-in ownership and setup-token persistence off the UI actor; browser presentation uses its platform port |
 
-// MARK: - NativeOAuthFlow
-// Provider and connector sign-in share one callback and persistence owner.
 
 public struct OAuthFlowResult: Sendable {
     public init(ok: Bool, error: String?) { self.ok = ok; self.error = error }
@@ -21,7 +19,6 @@ public enum NativeOAuthFlow {
             .replacingOccurrences(of: "\n", with: "")
             .replacingOccurrences(of: "\t", with: "")
     }
-    /// Provider sheets and inline cards must save setup tokens in the same shape.
     @concurrent public nonisolated static func saveAnthropicSetupToken(_ raw: String, dataRoot: URL) async -> String? {
         let t = normalizedSetupToken(raw)
         guard t.hasPrefix("sk-ant-oat") else {
@@ -34,7 +31,6 @@ public enum NativeOAuthFlow {
             let now = ISO8601DateFormatter().string(from: Date())
             let payload: [String: Any] = [
                 "access_token": t,
-                // Setup tokens describe credential origin without changing the sheet's sign-in method.
                 "auth_mode": "oauth",
                 "saved_at": now,
             ]
@@ -50,24 +46,22 @@ public enum NativeOAuthFlow {
     /// ASWebAuthenticationSession intercepts the registered scheme; its host selects the provider.
     public static let callbackURLScheme = "nativeagent"
 
-    // MARK: - Public entry
 
-    /// Sign-in returns only after persistence succeeds or its failure is surfaced.
     @concurrent
     public static func startOAuthFlow(
         platform: any NativeOAuthPlatformPort.Type,
         providerId: String,
         dataRoot: URL? = nil
-    ) async -> OAuthFlowResult {
-        // Every sign-in flow persists under the selected root.
+    ) async throws -> OAuthFlowResult {
+        try Task.checkCancellation()
         let root = dataRoot ?? PersistenceCore.defaultDataRoot()
         if normalizedOAuthProviderId(providerId) == "xai_oauth_direct" {
-            return await startXAIOAuthFlow(platform: platform, dataRoot: root)
+            return try await startXAIOAuthFlow(platform: platform, dataRoot: root)
         }
 
         // ChatGPT sign-in uses the native loopback listener because its client requires a loopback redirect.
         if providerId == "openai_oauth_direct" {
-            return await startOpenAILoopbackFlow(platform: platform, dataRoot: root)
+            return try await startOpenAILoopbackFlow(platform: platform, dataRoot: root)
         }
 
         let config: ProviderOAuthConfig
@@ -95,7 +89,6 @@ public enum NativeOAuthFlow {
             return OAuthFlowResult(ok: false, error: "Invalid authorization URL: \(error.localizedDescription)")
         }
 
-        // OS session cancellation and callback failures must propagate.
         let callbackURL: URL
         do {
             callbackURL = try await platform.runAuthSession(
@@ -103,8 +96,7 @@ public enum NativeOAuthFlow {
                 providerId: providerId
             )
         } catch where platform.isCanceledLogin(error) {
-            return OAuthFlowResult(ok: false,
-                error: "Sign-in canceled.")
+            throw CancellationError()
         } catch {
             return OAuthFlowResult(ok: false,
                 error: "Auth session failed: \(error.localizedDescription)")
@@ -118,6 +110,7 @@ public enum NativeOAuthFlow {
             return OAuthFlowResult(ok: false, error: message)
         }
 
+        try Task.checkCancellation()
         let tokens: [String: Any]
         do {
             tokens = try await config.exchangeCode(
@@ -131,7 +124,6 @@ public enum NativeOAuthFlow {
                 error: "Token exchange failed: \(OAuthGrantOperations.redact(error.localizedDescription))")
         }
 
-        // Write the exact schema the selected adapter reads.
         do {
             try signInAttempts.commit(attempt) {
                 try config.persistTokens(tokens, root)

@@ -1,19 +1,11 @@
+import ApplicationServices
+import DeskCore
 import Foundation
 import NativeAgentCore
-import NativeAgentShared
 import PersistenceCore
 import SenseCore
-import DeskCore
-import CoreGraphics
-import CoreText
-import ScreenCaptureKit
-import AppKit
-import ApplicationServices
-import UserNotifications
-import os
-// Blueprint: | `MacScreenViewTextRedaction.swift` | One secret-decision owner for text, pixels and enclosing captions |
-/// Displayed secrets include static text: apply shape and caption checks while preserving ordinary prose. Cover lone OTPs, opaque tokens, masks, inline labeled
-/// tokens and nearby secret values; caption evidence never assigns action identity.
+// Blueprint: | `MacScreenViewTextRedaction.swift` | Shared AX field, legend and caption redaction decisions |
+
 public enum MacScreenViewTextRedaction {
     /// Field names bypass prose caption-length and code-disqualifier limits.
     public static let secretFieldLabelTokens: [String] = [
@@ -37,7 +29,6 @@ public enum MacScreenViewTextRedaction {
         "cvv", "cvc", "csc", "cvv2", "cid",
         "security code", "card verification", "card security",
     ]
-    /// Explicit recovery labels justify masking shorter word runs than the unlabeled threshold.
     public static let seedPhraseLabelTokens: [String] = [
         "seed phrase", "recovery phrase", "seed words", "recovery words",
         "mnemonic", "backup phrase", "secret phrase", "secret recovery phrase",
@@ -60,19 +51,15 @@ public enum MacScreenViewTextRedaction {
         "airport", "region", "state", "sort code", "swift code", "referral",
         "invite", "tracking",
     ]
-    /// Known key prefixes are unambiguous enough to bypass the opaque-token length floor.
     public static let knownSecretPrefixes: [String] = [
         "sk-", "sk_", "pk_", "rk_", "ghp_", "gho_", "ghu_", "ghs_",
         "github_pat_", "xoxb-", "xoxp-", "xoxa-", "akia", "asia", "aiza",
         "ya29.", "eyj", "npm_", "glpat-", "shpat_",
     ]
-    /// Long captions are sentences rather than secret labels.
     public static let maxLabelChars = 40
-    /// Token bounds prevent a secret caption from masking an entire paragraph.
     public static let maxValueChars = 128
     /// Match the legend’s label-inference reach so both channels judge nearby captions consistently.
     public static let proximityPoints: Double = 240
-    /// Replace secret characters with the shared digest shape and a reason so callers can audit withholding without mistaking it for failed sight.
     public static func redactedText(_ secret: String, reason: String) -> JSONValue {
         guard case .object(var object) =
             MacInjectionResultRedaction.redactedSecret(secret) else {
@@ -81,14 +68,12 @@ public enum MacScreenViewTextRedaction {
         object["reason"] = .string(reason)
         return .object(object)
     }
-    /// Standalone checks protect labels and values even without caption context.
     public static func standaloneSecretReason(_ raw: String) -> String? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         if isMaskedRun(text) { return "masked_secret" }
         if isOneTimeCode(text) { return "otp_shape" }
         if let inline = inlineLabeledSecretReason(text) { return inline }
-        // Check shapes cheapest-first, each with its own false-positive guard.
         if isPaymentCardNumber(text) { return "card_number_shape" }
         if isRecoveryPhrase(text) { return "recovery_phrase_shape" }
         if isHighEntropyToken(text) { return "high_entropy_token" }
@@ -116,7 +101,6 @@ public enum MacScreenViewTextRedaction {
         guard text.count >= 3, text.count <= 4 else { return false }
         return text.allSatisfy { $0.isNumber }
     }
-    /// Only short secret-naming captions qualify, never sentences.
     public static func looksLikeSecretLabel(_ raw: String) -> Bool {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !text.isEmpty, text.count <= maxLabelChars else { return false }
@@ -130,7 +114,6 @@ public enum MacScreenViewTextRedaction {
         }
         return true
     }
-    /// Transfer complete-snapshot caption verdicts without truncation; paths must stay aligned with text items.
     public static func applied(
         to items: [MacScreenViewBuilder.VisibleText],
         paths: [[Int]] = [],
@@ -172,7 +155,6 @@ public enum MacScreenViewTextRedaction {
         }
         return .string(MacAccessibilityReader.truncate(text, to: valueChars))
     }
-    /// Redact action-result name/value echoes too; existing redaction objects pass through unchanged.
     public static func redactedElementJSON(
         _ value: JSONValue,
         valueChars: Int = MacAXLimits.hardValueChars,
@@ -192,12 +174,10 @@ public enum MacScreenViewTextRedaction {
         }
         return .object(object)
     }
-    /// Redact at serialization while the shared reader remains read-only; preserve all addressing and action evidence.
     public struct NodeSecretContext: Sendable {
         public let secretLabelFrames: [MacAXFrame]
         public let cvvLabelFrames: [MacAXFrame]
         public let seedLabelFrames: [MacAXFrame]
-        /// Enclosing secret groups need both a naming title and a frame around the value.
         public let enclosingCaptions: [EnclosingCaption]
         public init(
             secretLabelFrames: [MacAXFrame],
@@ -240,7 +220,6 @@ public enum MacScreenViewTextRedaction {
             enclosingCaptions: enclosingCaptions(nodes)
         )
     }
-    /// Combine standalone shape, the value’s own caption and nearby-caption evidence.
     static func redactedNodeString(
         _ text: String,
         valueChars: Int,
@@ -302,7 +281,6 @@ public enum MacScreenViewTextRedaction {
         return try SenseSandboxProfile.containsResolved(resolved, roots: [resolvedCredentials])
     }
 
-    /// Redact every text channel without removing node addressing.
     public static func redactedNodeFields(
         _ node: MacAXNode,
         valueChars: Int = MacAXLimits.hardValueChars,
@@ -369,7 +347,6 @@ public enum MacScreenViewTextRedaction {
         if let frame = attributes.frame { object["frame"] = frame.toJSON() }
         if let summary = attributes.listSummary { object["list_summary"] = .string(summary) }
         let frame = node.attributes.frame
-        // Enclosing secret captions protect untitled descendants too.
         let enclosing = enclosingKinds(
             forNodeAt: frame,
             path: node.path,
@@ -402,7 +379,6 @@ public enum MacScreenViewTextRedaction {
                 value,
                 valueChars: valueChars,
                 frame: frame,
-                // A control’s own title captions its value, protecting short CVVs and displayed keys.
                 under: node.attributes.title,
                 enclosing: enclosing,
                 context: context
@@ -461,7 +437,6 @@ public enum MacScreenViewTextRedaction {
             return normalized.contains(needle)
         }
     }
-    /// Enclosing captions use stricter word-boundary matching than nearby captions.
     public static func enclosingCaptionKinds(forCaption raw: String) -> EnclosingCaptionKinds {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.count <= maxLabelChars else { return .none }
@@ -470,7 +445,6 @@ public enum MacScreenViewTextRedaction {
         let seed = captionContainsWord(normalized, anyOf: seedPhraseLabelTokens)
         var secret = captionContainsWord(normalized, anyOf: secretLabelTokens)
         if secret {
-            // Use the same qualified-code disqualifiers as nearby-caption geometry.
             let matchedOnlyCode = !secretLabelTokens.contains {
                 $0 != "code" && $0 != "pin"
                     && captionContainsWord(normalized, anyOf: [$0])
@@ -524,7 +498,6 @@ public enum MacScreenViewTextRedaction {
             && outer.x + outer.w >= inner.x + inner.w - slack
             && outer.y + outer.h >= inner.y + inner.h - slack
     }
-    /// Captions select applicable secret shapes; shape checks still decide withholding.
     static func enclosingSecretReason(_ text: String, kinds: EnclosingCaptionKinds) -> String? {
         guard kinds.any else { return nil }
         if kinds.cvv, isShortCodeValue(text) { return "enclosing_cvv" }
@@ -533,314 +506,5 @@ public enum MacScreenViewTextRedaction {
         }
         if kinds.secret, looksLikeRedactableValue(text) { return "enclosing_secret_caption" }
         return nil
-    }
-    /// Coverage must be complete; callers own timing and minimum frame size.
-    public static func inspectSecretFields(source: any MacAXElementSource, root: MacAXElementRef,
-        deadline: Date, context: MacOperationContext) throws -> [MacAXNode] {
-        try context.holding(\.readDeadline, deadline) { context in
-            // A list can publish every row and cell as visible with frames far off the window (Music's library): they cannot appear in the window's pixels.
-            let bounds = source.attributes(of: root, context: context)?.frame
-            let snapshot = MacAccessibilityReader.walk(source: source, root: root, limits: .whole,
-                read: { ref, context in try source.checkedMaskingAttributes(of: ref, context: context) }, deadline: deadline, stopAtCut: true,
-                skipping: { ref, context in bounds.map { source.liesWhollyOutside(ref, bounds: $0, context: context) } ?? false }, context: context)
-            // Under Full Mac nothing is masked, so a cut walk or an unframed element withholds no pixels.
-            guard !snapshot.truncated || context.seesAsPerson else {
-                throw SenseFailure(code: "redaction_coverage_unavailable",
-                    message: "AX inspection was cut: \(snapshot.truncationReasons.joined(separator: ", ")). "
-                    + snapshot.readFailures.joined(separator: "; "))
-            }
-            guard !snapshot.nodes.isEmpty else { throw SenseFailure(code: "redaction_coverage_unavailable", message: "AX inspection returned no nodes.") }
-            for node in snapshot.nodes where !context.seesAsPerson {
-                let attributes = node.attributes
-                // Static prose and container captions can reveal secrets too.
-                guard MacScreenViewBuilder.isMarkable(attributes)
-                    || MacScreenViewBuilder.textRoles.contains(attributes.role)
-                    || attributes.title != nil || attributes.value != nil || !attributes.attributeGaps.isEmpty else { continue }
-                guard let frame = attributes.frame,
-                      frame.w >= 0 && frame.h >= 0,
-                      [frame.x, frame.y, frame.w, frame.h].allSatisfy(\.isFinite) else {
-                    throw SenseFailure(code: "redaction_coverage_unavailable",
-                        message: "Secret masking element at path \(node.path) (\(attributes.role)) has unreadable AXPosition/AXSize: no finite frame.")
-                }
-            }
-            return snapshot.nodes
-        }
-    }
-    /// Mask withheld words and secret controls together; incomplete deadline coverage withholds the window pixels.
-    public static func secretFrames(
-        nodes: [MacAXNode],
-        geometry: MacScreenViewGeometry,
-        deadline: Date,
-        strict: Bool = false,
-        context: MacOperationContext
-    ) -> [MacAXFrame]? {
-        // Under Full Mac her eyes see what the person sees.
-        if context.seesAsPerson { return [] }
-        let context = nodeSecretContext(nodes)
-        let names = MacScreenViewBuilder.LabelIndex(nodes)
-        // If indexing exceeds the share’s deadline, mask the whole window rather than disclose unchecked pixels.
-        guard Date() < deadline else { return nil }
-        // A text element with an unread attribute may hold a secret, or be a caption nobody could read. Elsewhere an app answers "failure" for
-        // what it does not have (a window's value, an image's description, a button's subrole): there are no words there to cover.
-        // An unread title is unread words on any element: a group's title can caption all it holds.
-        let unread = nodes.filter { node in
-            // An unread description over read prose hides nothing: only a code-shaped value could be the secret it would caption.
-            let gaps = node.attributes.attributeGaps.filter { gap in
-                !(gap.hasPrefix(kAXDescriptionAttribute + ":") && node.attributes.value.map { !couldBeCaptionedSecret($0) } == true)
-            }
-            return !gaps.isEmpty && (MacAXAttributeRead.textValueRoles.contains(node.attributes.role)
-                || gaps.contains { $0.hasPrefix("AXTitle:") })
-        }
-        var frames: [MacAXFrame] = []
-        for node in nodes {
-            guard Date() < deadline else { return nil }
-            let attributes = node.attributes
-            guard let frame = attributes.frame, frame.w > 0, frame.h > 0,
-                  !strict || [frame.x, frame.y, frame.w, frame.h].allSatisfy(\.isFinite) else {
-                if strict, attributes.title != nil || attributes.value != nil
-                    || attributes.queryFields?.values.contains(where: { $0.stringValue != nil }) == true { return nil }
-                continue
-            }
-            guard strict || geometry.intersects(frame) else { continue }
-            if strict, attributes.queryFields?["redacted"] == .bool(true) {
-                frames.append(frame)
-                continue
-            }
-            let enclosing = enclosingKinds(forNodeAt: frame, path: node.path, among: context.enclosingCaptions)
-            func withheld(_ text: String?, under label: String?) -> Bool {
-                guard let text else { return false }
-                if case .object = redactedNodeString(text, valueChars: MacAXLimits.hardValueChars, frame: frame,
-                    under: label, enclosing: enclosing, context: context) { return true }
-                return false
-            }
-            let control = MacScreenViewBuilder.isMarkable(attributes)
-            let name = control ? MacScreenViewBuilder.inferLabel(for: node, in: names).label : attributes.title
-            // Whatever an unread element could name is covered with it: what it holds, a row or cell named by what it holds, and what
-            // sits where its words would be the label.
-            let underUnread = unread.contains { other in
-                guard other.path != node.path else { return true }
-                guard let caption = other.attributes.frame else { return true }
-                return isStrictAncestor(other.path, of: node.path)
-                    || (MacLookHandle.contentIdentityRoles.contains(attributes.role) && isStrictAncestor(node.path, of: other.path))
-                    || labelDistance(caption, forValueAt: frame, proximity: proximityPoints) != nil
-            }
-            if underUnread || withheld(name, under: nil) || withheld(attributes.value, under: name)
-                || (control && MacScreenViewBuilder.isSecretField(role: attributes.role, subrole: attributes.subrole,
-                        label: name, value: attributes.value)) {
-                frames.append(frame)
-            }
-        }
-        return frames
-    }
-    /// AX and OCR caption geometry must share units and a top-left origin.
-    static func labelDistance(_ label: MacAXFrame, forValueAt value: MacAXFrame, proximity: Double) -> Double? {
-        guard label.w > 0, label.h > 0, value.w > 0, value.h > 0 else { return nil }
-        let sameRow = label.y < value.y + value.h && label.y + label.h > value.y
-        let toTheLeft = label.x + label.w <= value.x + 1
-        if sameRow, toTheLeft {
-            let distance = value.x - (label.x + label.w)
-            return distance >= 0 && distance <= proximity ? distance : nil
-        }
-        let above = label.y + label.h <= value.y + 1
-        let horizontallyOverlapping = label.x < value.x + value.w && label.x + label.w > value.x
-        if above, horizontallyOverlapping {
-            let distance = value.y - (label.y + label.h)
-            return distance >= 0 && distance <= proximity ? distance : nil
-        }
-        return nil
-    }
-    /// Nearby captions mask only code-shaped tokens, not ordinary prose such as a Cancel button.
-    /// A value an unread caption could name as secret: one unbroken run of at least four characters, of any length. Words with spaces are prose.
-    static func couldBeCaptionedSecret(_ raw: String) -> Bool {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.count >= 4 && !text.contains(where: \.isWhitespace)
-    }
-    static func looksLikeRedactableValue(_ raw: String) -> Bool {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.count >= 4, text.count <= maxValueChars else { return false }
-        guard !text.contains(where: { $0 == " " || $0 == "\n" || $0 == "\t" }) else { return false }
-        let hasDigit = text.contains { $0.isNumber }
-        let allCaps = text.allSatisfy { !$0.isLowercase } && text.contains { $0.isLetter }
-        return hasDigit || allCaps || text.count >= 12
-    }
-    /// Dot filenames bypass only generic positional matching; standalone and explicitly captioned secret shapes still apply.
-    static func isFilenameShapedToken(_ raw: String) -> Bool {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.count >= 2, text.count <= maxValueChars else { return false }
-        guard text.hasPrefix(".") else { return false }
-        guard !text.contains(where: { $0.isWhitespace }) else { return false }
-        return text.dropFirst().allSatisfy {
-            $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_"
-        }
-    }
-    /// One positional-value predicate keeps prose, legends and perception compilation consistent about filenames.
-    static func isLabeledSecretValue(_ text: String) -> Bool {
-        looksLikeRedactableValue(text) && !isFilenameShapedToken(text)
-    }
-    static func isMaskedRun(_ text: String) -> Bool {
-        let masks: Set<Character> = ["•", "●", "*", "·", "∙", "◦", "⁕", "✱", "◍", "＊"]
-        let stripped = text.filter { !$0.isWhitespace }
-        guard stripped.count >= 4 else { return false }
-        return stripped.allSatisfy { masks.contains($0) }
-    }
-    /// Only a whole-line six- to eight-digit code qualifies as an unlabeled OTP; surrounding prose disqualifies it.
-    static func isOneTimeCode(_ text: String) -> Bool {
-        guard text.count <= 12 else { return false }
-        guard !text.contains(where: { $0.isLetter }) else { return false }
-        let digits = text.filter { $0.isNumber }
-        guard digits.count >= 6, digits.count <= 8 else { return false }
-        let separators: Set<Character> = [" ", "-", "–", "—", "\u{00A0}"]
-        return text.allSatisfy { $0.isNumber || separators.contains($0) }
-    }
-    /// Inline secret captions require a single-token value so password instructions remain readable prose.
-    static func inlineLabeledSecretReason(_ text: String) -> String? {
-        guard text.count <= 200 else { return nil }
-        for separator in [":", "=", "："] {
-            guard let range = text.range(of: separator) else { continue }
-            let label = String(text[text.startIndex..<range.lowerBound])
-            let value = String(text[range.upperBound...])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !value.isEmpty else { continue }
-            // Captioned CVVs and recovery phrases bypass the generic token length/whitespace limits.
-            if isCardVerificationLabel(label), isShortCodeValue(value) {
-                return "labeled_cvv"
-            }
-            if isSeedPhraseLabel(label), isRecoveryPhrase(value, labeled: true) {
-                return "labeled_recovery_phrase"
-            }
-            guard looksLikeSecretLabel(label) else { continue }
-            // Spaced cards and recovery words need dedicated shapes because generic tokens reject whitespace.
-            guard looksLikeRedactableValue(value)
-                || isPaymentCardNumber(value)
-                || isRecoveryPhrase(value, labeled: true) else { continue }
-            return "labeled_inline_secret"
-        }
-        return nil
-    }
-    /// Explicit recovery captions justify shorter word runs than the unlabeled twelve-word floor.
-    public static let labeledSeedMinWords = 6
-    /// Require a Luhn checksum for 13–19 digit card shapes so ordinary numeric identifiers are less likely to be masked.
-    static func isPaymentCardNumber(_ raw: String) -> Bool {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, text.count <= 32 else { return false }
-        let separators: Set<Character> = [" ", "-", "–", "—", "\u{00A0}"]
-        guard text.allSatisfy({ $0.isNumber || separators.contains($0) }) else { return false }
-        let digits = text.filter { $0.isNumber }
-        guard digits.count >= 13, digits.count <= 19 else { return false }
-        return luhnValid(digits)
-    }
-    static func luhnValid(_ digits: String) -> Bool {
-        var sum = 0
-        var double = false
-        for character in digits.reversed() {
-            guard let value = character.wholeNumberValue else { return false }
-            if double {
-                let doubled = value * 2
-                sum += doubled > 9 ? doubled - 9 : doubled
-            } else {
-                sum += value
-            }
-            double.toggle()
-        }
-        return sum % 10 == 0
-    }
-    /// Unlabeled recovery phrases need whole-line lowercase words of three to eight letters and no common function words. Favor missed unlabeled phrases over
-    /// masked prose; explicit captions bypass that guard and lower the floor to six words.
-    static func isRecoveryPhrase(_ raw: String, labeled: Bool = false) -> Bool {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, text.count <= 400 else { return false }
-        let words = text.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
-        guard words.count >= (labeled ? labeledSeedMinWords : 12) else { return false }
-        for word in words {
-            guard word.count >= 3, word.count <= 8 else { return false }
-            guard word.allSatisfy({ $0.isLetter && $0.isLowercase }) else { return false }
-            if !labeled, proseFunctionWords.contains(word) { return false }
-        }
-        return true
-    }
-    /// Base64 needs a marker, no dot or colon, mixed case, digits, short same-case letter runs and sufficient entropy to exclude paths. Markerless base64url
-    /// tokens use the opaque-token detector.
-    static func isBase64Token(_ text: String) -> Bool {
-        guard text.count >= 20, text.count <= maxValueChars else { return false }
-        guard !text.contains(where: { $0.isWhitespace }) else { return false }
-        guard !text.contains("."), !text.contains(":") else { return false }
-        let markers: Set<Character> = ["+", "/", "="]
-        let allowed = text.allSatisfy {
-            $0.isLetter || $0.isNumber || markers.contains($0) || $0 == "-" || $0 == "_"
-        }
-        guard allowed else { return false }
-        guard text.contains(where: { markers.contains($0) }) else { return false }
-        guard text.contains(where: { $0.isUppercase }),
-              text.contains(where: { $0.isLowercase }),
-              text.contains(where: { $0.isNumber }) else { return false }
-        guard longestSameCaseRun(text) <= 5 else { return false }
-        return shannonEntropyBitsPerCharacter(text) >= 3.5
-    }
-    /// Long same-case letter runs suggest words rather than encoded bytes.
-    static func longestSameCaseRun(_ text: String) -> Int {
-        var best = 0
-        var current = 0
-        var previous: Bool?
-        for character in text {
-            guard character.isLetter else {
-                current = 0
-                previous = nil
-                continue
-            }
-            let upper = character.isUppercase
-            if upper == previous { current += 1 } else { current = 1; previous = upper }
-            best = max(best, current)
-        }
-        return best
-    }
-    static func shannonEntropyBitsPerCharacter(_ text: String) -> Double {
-        guard !text.isEmpty else { return 0 }
-        var counts: [Character: Int] = [:]
-        for character in text { counts[character, default: 0] += 1 }
-        let total = Double(text.count)
-        return counts.values.reduce(0.0) { partial, count in
-            let probability = Double(count) / total
-            return partial - probability * log2(probability)
-        }
-    }
-    /// Opaque tokens must exclude URL, path, email and prose syntax; known key prefixes may bypass the length floor.
-    static func isHighEntropyToken(_ text: String) -> Bool {
-        guard !text.contains(where: { $0.isWhitespace }) else { return false }
-        let allowed = text.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "." }
-        guard allowed else { return false }
-        let lowered = text.lowercased()
-        if knownSecretPrefixes.contains(where: { lowered.hasPrefix($0) }), text.count >= 12 {
-            return true
-        }
-        guard text.count <= maxValueChars else { return false }
-        guard text.count >= 20 else { return false }
-        // Dotted runs are names or versions rather than opaque tokens.
-        guard !text.contains(".") else { return false }
-        let hasDigit = text.contains { $0.isNumber }
-        let hasLetter = text.contains { $0.isLetter }
-        guard hasDigit, hasLetter else { return false }
-        // Keep ordinary CamelCase identifiers legible even when they meet the entropy thresholds.
-        guard !looksLikeCamelCaseIdentifier(text) else { return false }
-        return Set(text).count >= 10
-    }
-    /// CamelCase word segmentation distinguishes ordinary identifiers from short random fragments.
-    static func looksLikeCamelCaseIdentifier(_ text: String) -> Bool {
-        var segments: [String] = []
-        var current = ""
-        for character in text {
-            if character.isUppercase, !current.isEmpty {
-                segments.append(current)
-                current = String(character)
-            } else {
-                current.append(character)
-            }
-        }
-        if !current.isEmpty { segments.append(current) }
-        guard segments.count >= 3 else { return false }
-        return segments.allSatisfy { segment in
-            let letters = segment.prefix { $0.isLetter }
-            guard letters.count >= 3 else { return false }
-            return segment.dropFirst(letters.count).allSatisfy { $0.isNumber }
-        }
     }
 }

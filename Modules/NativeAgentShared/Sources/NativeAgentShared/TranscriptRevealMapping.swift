@@ -10,7 +10,7 @@ public enum TranscriptRevealMapping: Equatable, Sendable, Codable {
     public init(_ block: TranscriptBlock, rendered: String) {
         do { self = .mapped(try Self.cuts(block, rendered: rendered)) }
         catch {
-            // The paragraph then shows whole, with no reveal; why is a diagnostic, never the person's to act on.
+            // The paragraph then shows whole, with no reveal; why is a diagnostic, never the user's to act on.
             Logger(subsystem: "com.nativeagent.app", category: "transcript-reveal")
                 .notice("Reveal mapping fell back for \(block.id, privacy: .public): \(error.localizedDescription, privacy: .public)")
             self = .failed(reason: error.localizedDescription)

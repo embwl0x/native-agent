@@ -4,7 +4,7 @@
 `builtin.json` is a package manifest, not a serialized SenseRecord: parse
 `corner` with SenseCorner(key:), then construct a JavaScript, built_in record
 using its declared mode, version and verbs. All ten entries are live:
-OOXML/iWork/EPUB v7, RTF/RTFD v6 and Figma v5. Source comes from the matching
+iWork v9, OOXML/EPUB/RTFD v8, RTF v7 and Figma v5. Source comes from the matching
 ability file or the bundled built-in source. Preserve existing grown senses.
 The helper installs the shared libraries once per sense realm before evaluating the manifest entry.
 The SDK's local `sense.redactText(text)` uses the shared Swift policy before
@@ -38,11 +38,17 @@ owner; filesystem access is deliberately absent in the kit.
 - OOXML: DOCX paragraphs, controls, tables, headers, footers and notes;
   XLSX worksheet cells, shared/inline strings, formulas and named table
   ranges; PPTX slides in presentation order, shape text, tables and notes.
-  Styles, rendered pictures/charts and recalculation are not provided.
-  XLSX numbers are explicitly stored numbers, including date serials.
+  Word and PowerPoint select the first markup-compatibility choice whose required
+  namespaces the reader supports, or the declared fallback.
+  XLSX preserves sheet order, lists chartsheets and recovers omitted cell coordinates
+  from worksheet rows. Supported date, time and elapsed formats label the raw serial
+  using the workbook date system. Other numbers retain their stored value. Shared
+  formula followers identify an available in-range master and report their cache.
+  Rendered pictures/charts, formula translation and recalculation are outside the reader.
 - iWork 2013+: ZIP or nested Index.zip, Apple-framed raw Snappy, bounded
   protobuf, TSWP text, Numbers sheets/tables/v5 BNC cell tiles, Pages body
-  and drawable text/tables, Keynote slide tree and drawable text/tables.
+  and drawable text/tables (including text boxes attached inline to the body),
+  Keynote slide tree and drawable text/tables.
   Plain strings, rich text references, decimal128, double, boolean, date
   and duration cells are decoded. Formula evaluation, visual layout,
   legacy pre-BNC cells and incremental/diff archives are unsupported.
@@ -51,17 +57,18 @@ owner; filesystem access is deliberately absent in the kit.
   interpreted. Pages drawable order is archive order, not rendered pages.
 - EPUB: OPF spine order and XHTML blocks. External resources, DRM and
   non-XHTML spine items are unsupported. No network or script execution.
+  XHTML spine chapters also decode the XHTML named entities.
 - DOCX, PPTX, EPUB and RTF tables publish table, row and cell things;
   table text joins cells with ` | ` and rows with newlines. Pages, Numbers
   and XLSX retain their existing table/sheet and coordinate-addressed cells.
-  DOCX prints the table once; row/cell text is available on direct addressed
+  DOCX, RTF and RTFD print each table once. Row and cell text is available on direct addressed
   reads. PPTX shape labels use declared placeholder roles or ordered Text
   names, with separate paragraph things. Keynote labels use slide/placeholder
   roles or ordered Text names; Pages and Numbers text labels also avoid archive
   IDs. Numbers table dimensions describe the populated data extent, and empty
   cells are omitted from both text and things.
-- RTF: version 1, Unicode escapes and Windows-1252, paragraphs and table
-  rows/cells. Nested tables and other legacy code pages fail explicitly.
+- RTF version 1 supports Unicode escapes, Windows-1252, MacRoman and strict UTF-8
+  in paragraphs and table cells. Unsupported code pages and nested tables fail explicitly.
   RTFD reads TXT.rtf from ZIP material and names attachments without rendering
   their bytes.
 - Figma canvas: named AX nodes/targets plus retained on-device window text,
@@ -70,17 +77,17 @@ owner; filesystem access is deliberately absent in the kit.
   visual-layout understanding. Identifiers win over AX paths. Paths are
   explicitly described as dependent on tree layout. The read fails visibly
   when neither AX nor recognized text yields readable rows.
-- ZIP64, encryption, unknown compression, oversized entries, invalid
-  checksums and ambiguous identities fail explicitly. ZIP member limit:
-  8,000; captured source/ZIP input: 16 MiB; decoded member: 32 MiB;
-  cumulative decoded expansion: 128 MiB.
+- ZIP open accepts bounded single-disk ZIP and ZIP64 and rejects encryption and duplicate paths. Reading a member
+  checks compression, size and checksum. Limits are 8,000 ZIP members,
+  16 MiB captured source/ZIP input, 32 MiB per decoded member and 128 MiB
+  cumulative decoded expansion.
 
 ## Bounded check after integration and install
 
 1. Confirm the installed bundle contains Senses/builtin.json, frame.js,
    AUTHORING.md and each of the ten manifest entry paths. Confirm the
    registry has those corners and provenance matches the declared modes/versions.
-2. Through the existing files.read/mac.read door, read one existing small
+2. Through `files.read`, read one existing small
    document of each supported kind, using its real path. Confirm a known
    paragraph, worksheet A1, named Numbers table/cell, slide and EPUB
    chapter match the source. Use a real Numbers document with at least
@@ -95,6 +102,3 @@ owner; filesystem access is deliberately absent in the kit.
 5. On an existing unsupported/corrupt sample, confirm the sense reports
    failure and the raw route stays available. Do not generate workloads,
    run suites, or claim Swift compilation proves the JS document views.
-
-P7 does not launch, quit or install the app. Installed behavior and manifest
-registration are checked by the integration owner after the packages merge.

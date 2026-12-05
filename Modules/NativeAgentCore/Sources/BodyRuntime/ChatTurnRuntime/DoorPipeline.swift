@@ -51,6 +51,17 @@ public struct DoorPipeline: ToolDispatchClient {
             }
         } catch { return ChatToolOutcome.failure(error: error, tool: tool) }
         let scoped = policy.scoping(invocation)
+        if CanonicalToolNameDispatcher.canonical(tool) == "context_expand" {
+            do {
+                switch try ContextExpandRoute.translate(input: input) {
+                case .native: break
+                case .delegated(let target):
+                    return await self.preApprovalRefusal(turn: turn, invocation: invocation, tool: target.tool, input: target.input, surface: surface)
+                }
+            } catch {
+                return ChatToolOutcome.failure(error: error, tool: tool)
+            }
+        }
         return await endpoint.preApprovalRefusal(turn: turn, invocation: scoped, tool: tool, input: input, surface: surface)
     }
 
@@ -120,7 +131,7 @@ public struct DoorPipeline: ToolDispatchClient {
             } catch {
                 if case .object(var fields) = result {
                     fields["made_record_unavailable"] = .string("trust/made.json was not updated (\(error.localizedDescription)), so removing "
-                        + "what this made asks the person as removing the person's things does.")
+                        + "what this made asks the user as removing the user's things does.")
                     result = .object(fields)
                 }
             }
@@ -129,7 +140,7 @@ public struct DoorPipeline: ToolDispatchClient {
     }
 
     func dispatchNormalized(tool: String, input: [String: JSONValue], surface: String, turn: Turn, work: ChatTurnWork) async throws -> JSONValue {
-        // The person's act admits its own call once per form in one run; every other call here is judged as the agent's.
+        // The user's act admits its own call once per form in one run; every other call here is judged as the agent's.
         let turn = PermissionLaw.admitting(tool: tool, input: input, turn: turn)
         if let refusal = await endpoint.unrecognizedAppActionRefusal(tool: tool, input: input, surface: surface,
             turn: turn, invocation: work.invocation) { return refusal }
@@ -165,8 +176,6 @@ public struct DoorPipeline: ToolDispatchClient {
             ),
             enforceAutonomy: false, turn: turn
         )
-        // .block is the person's Trust (Safe's blocked level, Pause everything) or their security policy: a good call it stops is refused
-        // before it ran, as the person's call. .ask enters the approval flow and denies if no filer exists.
         if envelope.decision == .block {
             await audit(envelope, turn: turn)
             if let refusal = await argumentRefusal(denied: true, tool: tool, input: input, surface: surface, turn: turn, work: work) { return refusal }
@@ -174,7 +183,6 @@ public struct DoorPipeline: ToolDispatchClient {
                 extra: (envelope.remedy.map { ["remedy": $0] } ?? [:]).merging(["decided_by": .string("trust")]) { $1 })
         }
 
-        // Use SecurityCenter's decision for this exact call, including roots, profile, class, reach and saved user entries.
         let approvedReplayAuthorizes: Bool, injectionReplayApprovalID: String?
         let replayInput = work.invocation[BoundDoorAction.self]?.submitted ?? input
         switch try await verifyReplay(tool: tool, input: replayInput, surface: surface, turn: turn, envelope: envelope) {
@@ -187,15 +195,13 @@ public struct DoorPipeline: ToolDispatchClient {
             envelope: envelope, approvedReplayAuthorizes: approvedReplayAuthorizes, injectionReplayApprovalID: injectionReplayApprovalID)
         if let refusal = try await settleWhoDecides(&judged) { return refusal }
         try Task.checkCancellation()
-        // An owner that needs the person's yes for this exact call says so in its reply (`needs_person`, with its words): the call then asks
-        // as a gate's ask does, and the person's Approve replays it as their own act. The person's own act, or its replay, never asks again.
+        // An owner that needs the user's yes for this exact call says so in its reply (`needs_person`, with its words): the call then asks
+        // as a gate's ask does, and the user's Approve replays it as their own act. The user's own act, or its replay, never asks again.
         while true {
         switch judged.decision {
         case .allow:
             if let result = try await runAllowed(&judged) { return result }
         case .deny(let reason):
-            // A good call the person's Trust denies is refused before it ran, in the gate's words: the person's call, not a failure. Its
-            // deny was audited above, with the argument check.
             return ChatToolOutcome.refusedBeforeRunning(code: "owners_call", detail: reason,
                 extra: (envelope.remedy.map { ["remedy": $0] } ?? [:]).merging(["decided_by": .string("trust")]) { $1 })
         case .requireApproval(let gateReason):
@@ -208,7 +214,6 @@ public struct DoorPipeline: ToolDispatchClient {
         try await endpoint.listAvailableTools(turn: turn, surface: surface)
     }
 
-    // Forward the actual inner schemas so wrapping gates cannot change the offered catalog.
     public func listAvailableToolSchemas(named names: Set<String>, turn: Turn?, surface: String) async throws -> [LLMToolSchema] {
         try await endpoint.listAvailableToolSchemas(named: names, turn: turn, surface: surface)
     }

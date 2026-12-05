@@ -1,15 +1,11 @@
 import Foundation
 // Blueprint: | `Experience.swift` | Canonical experiences with birth steering stamps and obligation lifecycle contracts |
 
-/// One happening in the agent's life (docs/EXPERIENCE.md), written once by the owner of the happening and only ever appended to: evidence attaches, claims
-/// accrue, obligations settle. Everything else is a view of experiences by id. Destinations name `her`, `person`, `conversation:<session>`, or a
-/// door's `<surface>:<destination>`.
 public struct Experience: Codable, Sendable, Equatable {
     public enum Kind: String, Codable, Sendable {
         case heard, answer, act, decision, run, message, happening, thought
     }
 
-    /// A raw record this experience stands on: its store, named the way that store names itself, and the record's id there. Never a copy.
     public struct Ref: Codable, Sendable, Hashable {
         public var source: String
         public var id: String
@@ -23,7 +19,6 @@ public struct Experience: Codable, Sendable, Equatable {
         case none, occurred, unknown
     }
 
-    /// The one outcome, owned by the domain that produced it.
     public struct Outcome: Codable, Sendable, Equatable {
         public var domain: String
         public var status: String
@@ -40,10 +35,8 @@ public struct Experience: Codable, Sendable, Equatable {
     public struct Face: Codable, Sendable, Equatable {
         public var words: String
         public var artifacts: [Ref]
-        /// The row every door draws it as (on a page, in a conversation, in an alert), and the part that speaks it.
         public var row: PartFace.Row?
         public var from: String?
-        /// An alert's line between its title and body, as the call that told it gave it; the alert doors draw it, other doors do not.
         public var subtitle: String?
         public init(words: String, artifacts: [Ref], row: PartFace.Row? = nil, from: String? = nil, subtitle: String? = nil) {
             self.words = words
@@ -59,9 +52,7 @@ public struct Experience: Codable, Sendable, Equatable {
         public var to: String
         public var phase: ObligationPhase
         public var attempt: String?
-        /// The record that last moved it: for `accepted`, the acceptance itself.
         public var evidence: Ref?
-        /// Why its owner let it go.
         public var reason: ObligationPhase.LetGo?
         public init(to: String) {
             self.to = to
@@ -89,13 +80,21 @@ public struct Experience: Codable, Sendable, Equatable {
     public var evidence: [Ref]
     public var outcome: Outcome?
     public var face: Face?
+    public static func addressSpellings(_ address: String) -> (current: String, earlier: String) {
+        switch address {
+        case "her", "self": ("self", "her")
+        default: (address, address)
+        }
+    }
+
     public var addressedTo: [String]
+    public mutating func normalizeAddresses() {
+        addressedTo = addressedTo.map { Self.addressSpellings($0).current }
+    }
     public var owes: [String: Obligation]
     public var claims: [Claim]
     public var steeredBy: [String]?
-    /// The change itself, on an experience of kind `happening`.
     public var happening: Happening?
-    /// What it attended, on an experience of kind `thought`.
     public var thought: Thought?
 
     public init(id: String, kind: Kind, cause: [String] = [], evidence: [Ref] = [], outcome: Outcome? = nil,
@@ -115,7 +114,6 @@ public struct Experience: Codable, Sendable, Equatable {
         self.steeredBy = steeredBy
     }
 
-    /// It still owes something; the open experiences are the picture the agent is in.
     public var isOpen: Bool { owes.values.contains { !$0.phase.isSettled } }
 
     /// A run's answer, named by the run so every door that delivers it can settle it without a lookup, and its birth is the same whoever writes it.
@@ -136,7 +134,6 @@ public enum ObligationPhase: String, Codable, Sendable, Hashable {
 
     public enum LetGo: String, Codable, Sendable { case cancelled, failed, expired, abandoned }
 
-    /// Accepted by its destination, or let go by its owner.
     public var isSettled: Bool { self == .accepted || self == .letGo }
 
     public enum Step: Sendable, Equatable { case already, allowed, refused }

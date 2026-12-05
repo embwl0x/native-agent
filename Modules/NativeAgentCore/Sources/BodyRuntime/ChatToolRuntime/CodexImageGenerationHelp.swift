@@ -1,5 +1,4 @@
 // Blueprint: | `CodexImageGenerationHelp.swift` | `CodexImageGenerationHelp` enum |
-/// Tool help for app image.generate: read with the action, never global prompt context.
 package enum CodexImageGenerationHelp {
     package static let usage = """
     Codex route only: a bounded general Codex worker calls image_gen.imagegen without a NativeAgent HTTP image request or platform API key. Inspect \

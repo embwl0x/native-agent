@@ -6,8 +6,6 @@ import DeskCore
 import SenseCore
 // Blueprint: | `BotRunnerScheduler.swift` | `BotRunnerScheduler`: helper cadence declarations, queued runs and durable scheduling failures |
 
-/// A helper's cadence is one time on the one clock, `helper:<id>`, declared from its definition; the clock delivers it here and the helper runs. A requested
-/// run (by hand, or an event) runs as soon as it is queued. Helpers think for themselves; only their clock is the clock's.
 public actor BotRunnerScheduler {
     static let clockOwner = "helper"
 
@@ -18,12 +16,11 @@ public actor BotRunnerScheduler {
     private let providerCheck: BotRunner.ProviderCheck
     private let queue: BotRunQueue
     private let events: BotEventStore
-    /// Recheck unattended authority on admission; manual requests carry the person's explicit authority.
+    /// Recheck unattended authority on admission; manual requests carry the user's explicit authority.
     private let isAutonomyEnabled: @Sendable () async -> Bool
     private var inFlight: [UUID: Task<Void, Never>] = [:]
     private var attached = false
     private var observer: Task<Void, Never>?
-    /// Quit closed admission for good; nothing starts after it.
     private var closed = false
     /// Retain the gate's observed reason; rereading a toggled switch could invent a different refusal.
     private var lastUnattendedHold: [UUID: (reason: BotMissedRun.Reason, detail: String?)] = [:]
@@ -48,7 +45,6 @@ public actor BotRunnerScheduler {
         BotRunner(dataRoot: dataRoot, session: session, providerCheck: providerCheck)
     }
 
-    /// An occurrence that did not run, kept per helper until the next one replaces it.
     private var missedPath: URL { disk.root.appendingPathComponent("missed-runs.json") }
 
     public struct BotSchedule: Sendable {
@@ -57,7 +53,6 @@ public actor BotRunnerScheduler {
         public let unattended: Bool
     }
 
-    /// Read-only projection: each live helper's next time on the clock and its last missed occurrence.
     public func effectiveSchedule() async throws -> BotSchedule {
         let unattended = await isAutonomyEnabled()
         let bots = try definitions.list()
@@ -75,7 +70,6 @@ public actor BotRunnerScheduler {
 
     static func timeID(_ id: UUID) -> String { clockOwner + ":" + id.uuidString }
 
-    /// Cron follows the clock's calendar rhythm path; intervals keep the helper's spacing floor and remain absolute instants.
     private static func rhythm(_ cadence: BotCadence) -> JSONValue? {
         switch cadence {
         case .cron(let expression): return .object(["type": .string("cron"), "expression": .string(expression)])
@@ -83,7 +77,6 @@ public actor BotRunnerScheduler {
         }
     }
 
-    /// The clock delivers helper times here; definitions declare cadences and queued requests run.
     public func attach() async {
         guard !attached, !closed else { return }
         attached = true
@@ -97,7 +90,6 @@ public actor BotRunnerScheduler {
         await changed()
     }
 
-    /// A definition or the queue changed: the clock follows the definitions, and queued requests run.
     private func changed() async {
         guard !closed else { return }
         await declareTimes()
@@ -117,10 +109,7 @@ public actor BotRunnerScheduler {
         for run in runs { await run.value }
     }
 
-    // MARK: - The clock's helper times
 
-    /// Each helper that runs on a cadence (not paused, not deleted, not manual) holds one time; a time whose definition changed is declared again from
-    /// the new definition, and a time with no such helper is withdrawn.
     private func declareTimes() async {
         let clock = OneClock.at(dataRoot)
         do {
@@ -140,8 +129,9 @@ public actor BotRunnerScheduler {
                         time = previous
                         time.rhythm = rhythm
                     } else {
-                        time = .init(id: id, rhythm: rhythm, next: try StandingBotsDisk.nextOccurrence(bot, after: Date()),
-                                     payload: .object(["revision": revision]))
+                        let zone = TimeZone.current
+                        let next = try StandingBotsDisk.nextOccurrence(bot, after: Date(), zone: zone)
+                        time = .init(id: id, rhythm: rhythm, next: next, zone: zone, payload: .object(["revision": revision]))
                     }
                     try await clock.declare(time)
                 } catch {
@@ -169,9 +159,9 @@ public actor BotRunnerScheduler {
                 return
             }
             let now = Date()
-            try await OneClock.at(dataRoot).declare(.init(id: time.id, rhythm: Self.rhythm(bot.cadence),
-                                                          next: try StandingBotsDisk.nextOccurrence(bot, after: now, lastRunAt: now, beyond: due),
-                                                          payload: time.payload))
+            let zone = TimeZone.current
+            let next = try StandingBotsDisk.nextOccurrence(bot, after: now, lastRunAt: now, beyond: due, zone: zone)
+            try await OneClock.at(dataRoot).declare(.init(id: time.id, rhythm: Self.rhythm(bot.cadence), next: next, zone: zone, payload: time.payload))
             guard await isAutonomyEnabled() else { return try recordMissed(id, due: due, reason: .autonomyOff) }
             guard inFlight[id] == nil else {
                 return try recordMissed(id, due: due, reason: .notRun, detail: "its previous run was still working")
@@ -198,9 +188,7 @@ public actor BotRunnerScheduler {
         }
     }
 
-    // MARK: - Requested runs
 
-    /// Runs each queued request (by hand or an event) that is not already running. An event rechecks unattended authority after its wait.
     private func runRequests() async {
         do {
             let bots = try definitions.list()
@@ -243,15 +231,12 @@ public actor BotRunnerScheduler {
         }
     }
 
-    // MARK: - Outcomes
 
-    /// Recheck after the claim wait using its locked definition; record any hold before spending.
     private func holdUnattendedRun(bot id: UUID, request: UUID?, paused: Bool) async throws -> Bool {
         let enabled = await isAutonomyEnabled()
         guard Task.isCancelled || !enabled || paused else { return false }
         let detail = Task.isCancelled ? "Background work stopped" : (enabled ? "the bot is paused" : "Autonomy is off")
         lastUnattendedHold[id] = enabled ? (.notRun, detail) : (.autonomyOff, nil)
-        // A scheduled occurrence has no request, so it never touches event evidence.
         if let request { try events.hold(bot: id, request: request, detail: detail) }
         return true
     }

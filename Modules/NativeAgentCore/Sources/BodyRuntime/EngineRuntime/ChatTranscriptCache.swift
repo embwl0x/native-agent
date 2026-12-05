@@ -21,7 +21,6 @@ import AppKit
 import CoreGraphics
 // Blueprint: | `ChatTranscriptCache.swift` | `ChatTranscriptCache`; One decoded disk revision shared by transcript readers |
 
-/// Hold decoded history across appends; optimistic rows and rendering remain outside the disk cache.
 public actor ChatTranscriptCache {
     static let shared = ChatTranscriptCache()
 

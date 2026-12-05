@@ -32,7 +32,6 @@ enum TOMLEntrySplice {
             guard wanted else { continue }
             guard values[key] == nil else { throw AgentHostConfigWriter.Failure.unparsable("duplicate ownership field") }
             let value = line[line.index(after: equal)...].trimmingCharacters(in: .whitespaces)
-            // Decode scalar strings while excluding trailing TOML comments from their values.
             let pattern = #"^("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$"#
             guard let match = value.range(of: pattern, options: .regularExpression) else { continue }
             let matched = String(value[match])
@@ -179,7 +178,6 @@ enum TOMLEntrySplice {
         return start..<end
     }
 
-    // Parse only the header; splice ranges still refer to the untouched text.
     private static func tableHeader(in line: String) throws -> String? {
         guard line.hasPrefix("[") else { return nil }
         let pattern = #"^\[(?:[^\"'#]|\"(?:[^\"\\]|\\.)*\"|'[^']*')*\](?=\s*(?:#.*)?$)"#

@@ -1,9 +1,7 @@
 import Foundation
 // Blueprint: | `InboxAction.swift` | Shared signed iPhone-to-Mac inbox envelope; Codable wire schema for both transports and platforms |
 
-/// The device signature and inner HMAC travel in this same envelope on both platforms.
 public struct InboxAction: Codable, Sendable {
-    /// Classify current Mac string responses at the signed response boundary.
     public static func responseResultClass(_ response: [String: String]) -> String {
         // Ledger replay can report uncertainty as an error without result_class. That code is evidence of an unknown outcome, never confirmed
         // failure.

@@ -2,7 +2,6 @@ import Foundation
 
 // Blueprint: | `DreamNight.swift` | `DreamNight`, `DreamDiaryWeeks`. |
 
-/// Share the runner's diary section shape so readers and receipts agree on the latest dream.
 public struct DreamNight: Sendable, Equatable {
     public struct Dream: Sendable, Equatable {
         /// Use section time for later dreams; the first section relies on file time.
@@ -63,7 +62,6 @@ extension DreamEntry {
     public var night: DreamNight { DreamNight(content ?? "") }
 }
 
-/// Share calendar-week grouping between Dreams and dream_diary_read while preserving newest-first entry order.
 public enum DreamDiaryWeeks {
     public struct Week: Identifiable, Sendable {
         public let id: String

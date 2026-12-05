@@ -5,9 +5,7 @@ import PersistenceCore
 import CryptoKit
 // Blueprint: | `StudioRecall.swift` | Read-only recall and encounter-intake values |
 
-// MARK: - Recall query
 
-/// AND filters and newest-first order preserve the response as evidence without assigning taste scores.
 public struct StudioRecallQuery: Sendable, Equatable {
     public var text: String?
     public var title: String?
@@ -42,7 +40,6 @@ public struct StudioRecallQuery: Sendable, Equatable {
     }
 }
 
-/// Report omitted coverage alongside verbatim matches.
 public struct StudioRecallResult: Sendable, Equatable {
     public var entries: [StudioJournalEntry]
     public var matchedCount: Int
@@ -53,12 +50,10 @@ public struct StudioRecallResult: Sendable, Equatable {
     public var historyUnreadable: [String] = []
 }
 
-// MARK: - Encounter intake
 
 /// Studio's shared vocabulary for an unjournaled work already in reach; intake invents no work.
 public struct StudioEncounterCandidate: Sendable, Equatable, Hashable {
     public enum Source: String, Sendable, CaseIterable, Equatable {
-        /// A consult with real artifact refs is an invitation, not an assignment.
         case named
         case unjournaledWork
     }
@@ -69,7 +64,6 @@ public struct StudioEncounterCandidate: Sendable, Equatable, Hashable {
     public var creator: String?
     /// Intake exposes paths as text only; an encounter requires actually viewing the work through the vision or browser owner.
     public var reference: String?
-    /// Use consult or entity identity to deduplicate candidates.
     public var originID: String
 
     public init(

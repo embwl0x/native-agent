@@ -100,7 +100,7 @@ final class SettingsDock {
         try Task.checkCancellation()
         try await target.face.model.engine.settingsFeed.deliverFaces()
         guard self.target?.id == target.id else { return }
-        // A grant that takes effect after one restart keeps its guidance up to say so; the person closes it by leaving System Settings.
+        // A grant that takes effect after one restart keeps its guidance up to say so; the user closes it by leaving System Settings.
         if grantedAtOpen == false, permissionSnapshot?.status == .granted, !Self.awaitsRestart(capability) { await closeCurrent() }
     }
 

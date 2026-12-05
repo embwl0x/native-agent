@@ -17,6 +17,7 @@ public final class BrowserIPCServer: BridgeHTTPServer {
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var connectionTimeouts: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var connectionOperations: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var startCompletion: AsyncStream<String>.Continuation?
     public private(set) var ipcToken: String = ""
     public private(set) var ipcPort: UInt16 = 0
     public private(set) var discoveryFailure: String?
@@ -24,7 +25,6 @@ public final class BrowserIPCServer: BridgeHTTPServer {
     private nonisolated let transport: NativeLoopbackListener
     private let effects: any BrowserIPCWindowEffects
 
-    /// Doctor reads listener and discovery admission in one actor turn.
     public var listenerSnapshot: (failure: String?, boundPort: UInt16?, isActive: Bool, port: UInt16) {
         let health = transport.health
         let ready = ipcPort != 0 && health.isActive
@@ -59,9 +59,15 @@ public final class BrowserIPCServer: BridgeHTTPServer {
         catch let error as CocoaError where error.code == .fileNoSuchFile { return }
     }
 
-    // MARK: - IPC server
 
-    public func start() {
+    private func finishStarting() {
+        startCompletion?.yield("BrowserIPC")
+        startCompletion = nil
+    }
+
+    public func start(settled: AsyncStream<String>.Continuation? = nil) {
+        if let settled { startCompletion = settled }
+        defer { if ipcToken.isEmpty || ipcPort != 0 { finishStarting() } }
         guard !transport.isActive, ipcToken.isEmpty else { return }
 
         guard let token = BridgeCore.generateToken() else {
@@ -109,6 +115,7 @@ public final class BrowserIPCServer: BridgeHTTPServer {
             return
         }
         ipcPort = port
+        finishStarting()
         print("[BrowserIPC] listening on 127.0.0.1:\(port)")
     }
 
@@ -128,6 +135,7 @@ public final class BrowserIPCServer: BridgeHTTPServer {
             discoveryFailure = discoveryFailure.map { $0 + " " + detail } ?? detail
             nativeLog(detail)
         }
+        finishStarting()
     }
 
     public func stop() {
@@ -151,7 +159,6 @@ public final class BrowserIPCServer: BridgeHTTPServer {
             if case .failed = state    { Task { @MainActor in self?.dropIPCConnection(key) } }
         }
         conn.start(queue: .global(qos: .userInitiated))
-        // Bound idle peers; cancellation evicts their connections even when no complete request arrives.
         connectionTimeouts[key] = Task { [weak self, weak conn] in
             try? await Task.sleep(for: Self.ipcIdleTimeout)
             guard !Task.isCancelled else { return }
@@ -161,14 +168,12 @@ public final class BrowserIPCServer: BridgeHTTPServer {
         BridgeCore.readRequest(conn, buffered: Data(), maxBodyBytes: 2 * 1024 * 1024, server: self)
     }
 
-    /// Retiring the connection also retires its deadline and exact routed task.
     private func dropIPCConnection(_ key: ObjectIdentifier) {
         connections.removeValue(forKey: key)
         connectionTimeouts.removeValue(forKey: key)?.cancel()
         connectionOperations.removeValue(forKey: key)?.cancel()
     }
 
-    // MARK: - Routing
 
     public nonisolated func route(conn: NWConnection, method _: String, path: String, headers: [String: String], body: Data) {
         Task { @MainActor in

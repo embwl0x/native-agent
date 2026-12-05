@@ -6,10 +6,8 @@ import PersistenceCore
 
 public enum ChromeNativeHostRegistration {
     static let hostID = "com.nativeagent.chrome"
-    /// Registration and relay authentication share one extension identity.
     static let extensionID = ChromeHostIdentity.extensionID
 
-    /// The bundled registered relay is the control socket's required peer.
     static func bundledRelayURL() -> URL {
         Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/NativeAgentChromeRelay")
     }

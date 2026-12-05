@@ -10,7 +10,6 @@ package enum ChatToolSessionInjection {
         JSONValue.firstTrimmedString(input, keys: ["__session_id", "session_id"]) ?? ""
     }
 
-    /// Transport-verified session first, then the direct tool loop's session. Without either, leave the caller's explicit input intact.
     package static func currentSession(turn: Turn) -> String? {
         [turn.verifiedSessionID, turn.session]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -33,7 +32,7 @@ package enum ChatToolSessionInjection {
         // Inject __session_id so dispatch and the app door do not depend on model-supplied session fields.
         var out = input
         out["__session_id"] = .string(sessionId)
-        if toolName == "scratchpad_read" {
+        if toolName == "scratchpad_read", (out["session_id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             out["session_id"] = .string(sessionId)
         }
         // An event read stays in the calling conversation unless it asks for the whole life (scope:all). A receipt_id names one receipt
@@ -47,7 +46,6 @@ package enum ChatToolSessionInjection {
             out["current_session_id"] = .string(sessionId)
         }
         if toolName == "tool_result_page" {
-            // Inject the session so model omission cannot lose continuity.
             let hasSession: Bool = {
                 if case .string(let s) = out["session_id"] ?? .null,
                    !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

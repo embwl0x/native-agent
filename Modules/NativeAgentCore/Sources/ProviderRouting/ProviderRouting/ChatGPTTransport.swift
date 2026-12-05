@@ -196,7 +196,6 @@ public final class ChatGPTTransport: HTTPProviderProfile {
         guard value.count > maximumCharacters else { return value }
         return String(value.prefix(maximumCharacters)) + "…"
     }
-    /// Only the selected account's catalog can admit a normalized model ID.
     private func coerceToGPTModel(_ requested: String?, preview: Bool) throws -> String {
         guard let r = requested?.trimmingCharacters(in: .whitespaces), !r.isEmpty else {
             throw LLMError.modelUnavailable(provider: "openai_oauth_direct", model: "")
@@ -207,7 +206,6 @@ public final class ChatGPTTransport: HTTPProviderProfile {
             }
             return r
         }()
-        // Empty normalization sentinel keeps invalid IDs from becoming a model pick.
         let normalized = SwiftNativeProviderRouting.normalizeModelIdStatic(stripped)
         if accountModel(normalized, preview: preview) != nil {
             return normalized

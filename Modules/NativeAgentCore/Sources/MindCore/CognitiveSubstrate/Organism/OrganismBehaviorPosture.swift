@@ -1,6 +1,5 @@
 import Foundation
-
-// Blueprint: | `OrganismBehaviorPosture.swift` | `OrganismBehaviorPosture`: typed evidence, optimism bounds and directives |
+// Blueprint: | `OrganismBehaviorPosture.swift` | Behavior posture with claim discipline, tool strategy and fixed normal loop budget |
 
 public enum OrganismClaimDiscipline: String, Codable, Sendable, Equatable, CaseIterable {
     case normal
@@ -111,7 +110,6 @@ public struct OrganismBehaviorPosture: Codable, Sendable, Equatable {
     }
 
     public func privateRuntimeContext() -> String {
-        // Default posture renders nothing; only extra directives and reviews appear.
         var items = directives.filter { $0 != Self.defaultDirective }
         items += reviewSignals.map { "Review: \($0)." }
         guard !items.isEmpty else { return "" }
@@ -176,7 +174,6 @@ public struct OrganismBehaviorPosture: Codable, Sendable, Equatable {
         if bodySchema.providerPathRequiresCaution || bodySchema.toolPathRequiresCaution || predictionSummary.strategyCaution >= 0.18 {
             return .verifyBeforeRetry
         }
-        // Prefer a known path only while its capability evidence is fresh.
         if predictionSummary.bodyConfidence.toolPath >= 0.58,
            !bodySchema.toolPathIsUnprovenOrStale {
             return .preferKnownPath
@@ -227,7 +224,6 @@ public struct OrganismBehaviorPosture: Codable, Sendable, Equatable {
     }
 }
 
-// MARK: - Lossless posture decisions
 
 /// Only confident, current typed beliefs license optimism; this gate can only move posture toward caution.
 public enum BodyBeliefOptimism {
@@ -266,7 +262,6 @@ public extension BodySchema {
         return belief.state != .healthy
     }
 
-    /// Unavailable or unknown categories require caution; unproven or stale capability withholds optimism through `toolPathIsUnprovenOrStale`.
     var toolPathRequiresCaution: Bool {
         guard let reading = toolCapabilityReading else { return !toolHandsAvailable }
         switch reading.category {
@@ -277,7 +272,6 @@ public extension BodySchema {
         }
     }
 
-    /// Withhold `preferKnownPath` without confident, current capability evidence.
     var toolPathIsUnprovenOrStale: Bool {
         guard let reading = toolCapabilityReading else { return false }
         switch reading.category {
@@ -308,10 +302,8 @@ public extension BodySchema {
         guard let belief = notificationDeliveryBelief else { return notificationPathHealthy != true }
         switch belief.category {
         case .unconfigured, .configured, .deviceReceived, .displayed, .userSeen:
-            // Nothing is owed a receipt: no transport, nothing sent yet, or the last delivery was acknowledged.
             return false
         case .transportAccepted, .failed, .unknown:
-            // The last delivery was attempted with no receipt or failed, inside its evidence horizon; or the targets cannot be read.
             return belief.sourceUnavailable != nil || belief.metrics.freshness > 0
         }
     }

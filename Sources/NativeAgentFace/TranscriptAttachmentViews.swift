@@ -11,7 +11,6 @@ struct TranscriptAttachmentRoot: View {
         if let environment = box.environment {
             TranscriptAttachmentFrame(resized: { box.resized() }) { TranscriptAttachmentBody(box: box) }
                 .accessibilityElement(children: .contain)
-                // Every attachment has its own host, including in detached conversations.
                 .macFaceStyle()
                 .environment(\.self, environment)
         }

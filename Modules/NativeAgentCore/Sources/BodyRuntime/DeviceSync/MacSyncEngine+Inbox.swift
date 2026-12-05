@@ -83,7 +83,7 @@ extension MacSyncEngine {
                     "code": refusal?.code ?? "unknown_outcome",
                     "message": refusal?.message ?? "Mac could not confirm whether this command completed, so it was not retried automatically.",
                     "msgId": action.msgId, "transactionId": action.transactionId ?? action.msgId, "action": action.action]
-        return try signedResponse(body)
+        return try signedResponse(body, secret: pairingSecret())
     }
 
     private func reserveAndRunInboxAction(
@@ -112,7 +112,6 @@ extension MacSyncEngine {
                                attempts: 1, error: response["message"], response: response, directory: directory)
     }
 
-    /// Failed response readback must keep the command pending.
     func writeInboxResponse(_ response: [String: String], to responseURL: URL) async -> Bool {
         let responseData: Data
         do {
@@ -123,7 +122,6 @@ extension MacSyncEngine {
             return false
         }
         for attempt in 1...2 {
-            // A landed response decodes from disk to exactly the values written.
             let landed = await Task.detached(priority: .utility) { [responseURL, responseData] () -> Bool in
                 guard Self.coordinatedWriteReturningError(data: responseData, to: responseURL) == nil else { return false }
                 guard let readBack = Self.coordinatedRead(at: responseURL),
@@ -166,7 +164,6 @@ extension MacSyncEngine {
         )
     }
 
-    /// A terminal result is present only when authentication ends processing.
     private func authenticateCloudKitAction(
         _ action: InboxAction, data: Data, message: BridgeMessage, generation: UInt64
     ) async -> Bool? {
@@ -179,7 +176,6 @@ extension MacSyncEngine {
         }
         guard isActive, generation == snapshotLifecycleGeneration else { return false }
         if let authenticationError {
-            // This Mac's own missing secret is its storage to repair; any other failure is the phone signing with a key this Mac does not hold.
             if authenticationError.contains("pairing secret unavailable") {
                 syncError = "Rejected CloudKit action: \(authenticationError)"
                 return false
@@ -293,7 +289,7 @@ extension MacSyncEngine {
                 "msgId": action.msgId,
                 "transactionId": transactionId,
                 "action": action.action,
-            ]) else {
+            ], secret: pairingSecret()) else {
                 syncError = "Pairing secret unavailable; CloudKit action \(action.msgId) remains unacknowledged."
                 return false
             }

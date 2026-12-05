@@ -29,10 +29,8 @@ public struct OnboardingStartResult: Sendable, Equatable {
         return .fresh
     }
     public let hasExisting: Bool
-    /// Pending identity or the name from the checked current profile; nil while unavailable.
     public let currentPersonaName: String?
     public let abilityOverview: [AbilityOverviewEntry]
-    /// A durable completion intent exists; only its exact identity may resume it.
     public let pendingRecovery: Bool
     /// True when transaction-owned persona bytes exist without a canonical identity anchor or resumable manifest. The only honest next step is an explicit,
     /// backup-preserving reset; treating this as complete would hide a broken first run, while treating it as fresh would dead-end submit.

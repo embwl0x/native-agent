@@ -9,9 +9,7 @@ import PersistenceCore
 /// Capture shown keys and revisions so delayed dream judgments address the evidence actually seen.
 public struct CognitiveCareNight: Sendable, Equatable {
     public var block: String
-    /// When the owner captured this reading, independent of delayed delivery.
     public var readAt: Date
-    /// The exact care revision shown at each key, including its open gap.
     public var keys: [String: CognitiveCare]
     public var answers: [String]
     public var clusters: [[UUID]]
@@ -60,7 +58,7 @@ extension CognitiveSubstrate {
         return nil
     }
 
-    /// Only owner review may grant life depth.
+    /// Only the user may grant life depth after review.
     public static let careLifeApprovalAction = "care.life"
     static let careStuckAfter: TimeInterval = 7 * 86_400
     static let dreamMovedCares = 8
@@ -68,7 +66,6 @@ extension CognitiveSubstrate {
     static let dreamMomentsPerCare = 3
     static let maximumCareStoryLines = 24
 
-    /// Depth determines the unmoved horizon before fading.
     static func careFadeHorizon(_ depth: CognitiveCare.Depth) -> TimeInterval? {
         switch depth {
         case .now: return 2 * 86_400
@@ -78,9 +75,7 @@ extension CognitiveSubstrate {
         }
     }
 
-    // MARK: - What the dream is shown
 
-    /// The dream sees recent movement and stuck gaps; disabled inner life contributes no block.
     public func careNightMaterial() async throws -> CognitiveCareNight? {
         guard configuration.enabled else { return nil }
         await waitForMaintenanceTransition()
@@ -161,7 +156,6 @@ extension CognitiveSubstrate {
         }
         if !clusters.isEmpty {
             lines.append("--- MAY BE ONE CARE (meaning nominations, not decisions) ---")
-            // A care names one thing; facets belong in its story rather than separate cares.
             lines.append("A care is one thing you care about; the sides of it live in its story. Merging keeps every story entry, "
                 + "movement and phrasing of the merged cares and lets the thing deepen as one. Merge cares that are one thing "
                 + "seen from different sides; keep apart cares that are about different things.")
@@ -202,9 +196,7 @@ extension CognitiveSubstrate {
             selfStoryRefs: selfMaterial.storyRefs, selfChangeRefs: selfMaterial.changeRefs, selfPeople: selfMaterial.people)
     }
 
-    // MARK: - The night's pass
 
-    /// Apply committed judgments, then story-derived fading/deepening; season-to-life depth still requires owner review.
     @discardableResult
     public func passCaresNight(_ night: CognitiveCareNight) async throws -> [CognitiveCare] {
         await waitForMaintenanceTransition()
@@ -238,7 +230,7 @@ extension CognitiveSubstrate {
             let span = calendar.dateComponents([.day], from: moved.first ?? now, to: moved.last ?? now).day ?? 0
             while let next = Self.careEarnedDepth(care.depth, days: moved.count, span: span) {
                 care.record(CognitiveCare.Moment(
-                    at: now, moved: 0, by: .her, felt: "deepened", note: "now part of my \(next.rawValue)",
+                    at: now, moved: 0, by: .agent, felt: "deepened", note: "now part of my \(next.rawValue)",
                     source: night.source, depthChange: .init(from: care.depth, to: next))) { $0.depth = next }
                 deeper = true
                 deepened += 1
@@ -254,7 +246,8 @@ extension CognitiveSubstrate {
         if !changed.isEmpty { markDirty(at: now) }
         // Revision checks can make a retry's judgments inert even though their resident revisions still owe a write. Save the owner's actual snapshot,
         // including merged/faded rows, before acknowledging this night.
-        if case .failure(let error) = await saveCares(Array(cares.keys), at: now) {
+        do { try await saveCares(Array(cares.keys), at: now) }
+        catch let error as CognitiveCareNotSaved {
             await recordReceipt(kind: "cares.night_unsaved", payload: .object([
                 "source": .string(night.source), "error": .string(error.description),
             ]))
@@ -263,6 +256,7 @@ extension CognitiveSubstrate {
         // The agent's reading refers to the exact stories shown before this pass; tonight's new depth/stance entries become material for the agent's next
         // night.
         try await settleSelfKnowledge(night, at: now)
+        try requireMindEpoch(epoch)
         try await settleLivedSelf(changed, at: now)
         await recordReceipt(kind: "cares.night", payload: .object([
             "source": .string(night.source),
@@ -279,10 +273,10 @@ extension CognitiveSubstrate {
             "stancesProposed": .int(Int64(night.stanceChanges.count)),
             "stances": .array(stanceOutcomes),
         ]))
+        try requireMindEpoch(epoch)
         return ready
     }
 
-    /// The same ordered judgments as the committed night, on a value copy of the current owner. No save, receipt, epoch change or self settlement.
     public func previewCaresNight(_ night: CognitiveCareNight) -> JSONValue {
         if let why = carePreviewRefusal() {
             return .object(["outcome": .string("unavailable"), "why": .string(why)])
@@ -306,27 +300,27 @@ extension CognitiveSubstrate {
 
     /// A life-card approval is acknowledged only after life depth saves, including on retry.
     public func deepenCareToLife(_ id: UUID, source: String) async -> Bool {
+        let epoch = mindEpoch
         await waitForMaintenanceTransition()
-        guard configuration.enabled, var care = cares[id] else { return false }
+        guard epoch == mindEpoch, configuration.enabled, var care = cares[id] else { return false }
         let now = dependencies.now()
         if care.depth == .life {
-            return (try? await saveCares([id], at: now).get()) != nil
+            return (try? await saveCares([id], at: now)) != nil
         }
         care.record(CognitiveCare.Moment(
-            at: now, moved: 0, by: .her, felt: "deepened", note: "now part of my life",
+            at: now, moved: 0, by: .agent, felt: "deepened", note: "now part of my life",
             source: source, depthChange: .init(from: care.depth, to: .life))) { $0.depth = .life }
         care.fadedAt = nil
         cares[id] = care
         markDirty(at: now)
-        return (try? await saveCares([id], at: now).get()) != nil
+        return (try? await saveCares([id], at: now)) != nil
     }
 
-    // MARK: - The agent's story
 
     func careStoryLines() -> [String] {
         var lines: [(at: Date, text: String)] = []
         for care in cares.values {
-            for moment in care.story where moment.by == .her {
+            for moment in care.story where moment.by.current == .agent {
                 let date = NativeTimestampFormat.calendarDay(moment.at)
                 if let change = moment.depthChange {
                     lines.append((moment.at, "\(date): \(care.about) became part of my \(change.to.rawValue)"))
@@ -342,14 +336,12 @@ extension CognitiveSubstrate {
         return lines.sorted { $0.at > $1.at }.prefix(Self.maximumCareStoryLines).map(\.text)
     }
 
-    // MARK: - Reading a story
 
     static func careLastMoved(_ care: CognitiveCare) -> Date {
         max(care.story.last(where: { $0.moved != 0 })?.at ?? care.createdAt,
             care.folded?.movedDays?.last ?? care.createdAt)
     }
 
-    /// Story earns the next depth; life depth requires owner review.
     static func careEarnedDepth(_ depth: CognitiveCare.Depth, days: Int, span: Int) -> CognitiveCare.Depth? {
         switch depth {
         case .now where days >= 2 && span >= 0: return .lately
@@ -358,7 +350,6 @@ extension CognitiveSubstrate {
         }
     }
 
-    /// Only the declared settle/let-go wire shapes are accepted.
     static func careNightAnswer(_ line: String) -> (key: String, how: String?)? {
         func clean(_ text: Substring) -> String {
             text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "[]")))

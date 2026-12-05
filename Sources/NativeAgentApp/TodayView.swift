@@ -11,4 +11,3 @@ enum ActivitySection: String, Sendable, Identifiable {
 
 }
 
-// MARK: - Today face and Activity destinations

@@ -99,7 +99,6 @@ public struct GrokLinkCredential: Codable, Sendable {
         }
         return (url, key)
     }
-    /// Take a pasted address and/or key; the other part already saved stays.
     public mutating func takePasted(url: String?, key: String?) throws {
         if let url { guard Self.usableURL(url) else { throw Failure.invalid } }
         if let key { guard Self.usableKey(key) else { throw Failure.invalid } }

@@ -6,7 +6,6 @@ import DeskCore
 private enum ChromeOriginPart: TurnPart { static let unset: SecurityOriginContext? = nil }
 
 extension Turn {
-    /// The authority origin of this Chrome invocation.
     public var chromeOrigin: SecurityOriginContext? {
         get { self[ChromeOriginPart.self] }
         set { self[ChromeOriginPart.self] = newValue }

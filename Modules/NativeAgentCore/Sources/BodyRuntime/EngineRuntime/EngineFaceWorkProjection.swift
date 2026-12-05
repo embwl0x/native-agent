@@ -135,7 +135,8 @@ enum EngineFaceWorkProjection {
         let records = board.items.map {
             "\($0.alias)  \($0.handle)  \($0.kind.rawValue)  \($0.status.rawValue)  \($0.origin.rawValue)  \($0.project)  —  \($0.title)"
         }.joined(separator: "\n")
-        return DeskDiagnosticsFace(rows: [row("projection", "The agent's view", board.debugProjection),
+        let projection = board.deskState.map { DeskPage.render($0) } ?? ""
+        return DeskDiagnosticsFace(rows: [row("projection", "The agent's view", projection),
             row("records", "All items (debug — raw records with numbers)", records)],
             state: state(board.deskError ?? issue, loaded: true, owner: "Desk"))
     }
@@ -249,7 +250,6 @@ enum EngineFaceWorkProjection {
         return MakeStudio.webTypes.contains(type) ? "web" : MakeStudio.imageTypes.contains(type) ? "image" : "file"
     }
 
-    /// A Make version's title, as the shelf and the Desk name it.
     static func versionTitle(_ ref: String, _ version: MakeStudio.Version) -> String { ref + "-" + version.file }
 
     private static func shelfFace(_ metadata: [MakeStudio.Meta], newest: String?, loaded: Bool, issue: String?) -> MakeShelfFace {
@@ -259,15 +259,11 @@ enum EngineFaceWorkProjection {
                 FaceMakeVersion(reference: meta.ref, version: String(version.n), title: versionTitle(meta.ref, version),
                     date: NativeTimestampFormat.parseISO8601(version.created),
                     prompt: version.prompt.map(NativeAppSecretRedactor.redactText),
-                    // A board is named as one, so the Make pane draws it as the piece it is across its versions.
                     kind: BoardDocument.isBoard(type: (version.file as NSString).pathExtension) ? BoardDocument.type
                         : makeKind(URL(fileURLWithPath: version.file)))
             }
         }
-        let selected = newest == BoardDocument.tableRef ? pieces.max {
-            ($0.versions.last?.created ?? "") < ($1.versions.last?.created ?? "")
-        }?.ref : newest
-        return MakeShelfFace(versions: versions, newest: selected, state: state(issue, loaded: loaded, owner: "Make shelf"))
+        return MakeShelfFace(versions: versions, newest: newest, state: state(issue, loaded: loaded, owner: "Make shelf"))
     }
 
     private static func senseFace(_ view: SenseInteractiveView?, revision: String?, loaded: Bool, issue: String?) -> SenseViewFace {

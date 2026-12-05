@@ -13,7 +13,6 @@ enum AliveMetrics {
 }
 
 enum AlivePalette {
-    /// White is the only highlight that reads as light on a pale card.
     static let highlight = adaptive(dark: NSColor.white.withAlphaComponent(0.12),
                                     light: NSColor.white.withAlphaComponent(0.7))
 
@@ -24,7 +23,6 @@ enum AlivePalette {
     }
 }
 
-// MARK: - Header and labels
 
 /// Hold the header sentence's line while data loads so content below does not jump.
 struct AlivePageHeader: View {
@@ -53,7 +51,6 @@ struct AlivePageHeader: View {
     }
 }
 
-// MARK: - Cards
 
 extension View {
     func macContentCard() -> some View {

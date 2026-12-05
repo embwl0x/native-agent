@@ -6,7 +6,6 @@ import NativeAgentCore
 import NativeAgentShared
 // Blueprint: | `ChromeControlHandshake.swift` | `ChromeControlHandshake`; Authenticated relay identity and bounded hello. |
 
-/// Only an authenticated registered relay may replace the live channel.
 enum ChromeControlHandshake {
     /// One wall-clock deadline bounds the entire hello, across every read.
     static let helloSeconds = 5
@@ -87,7 +86,6 @@ enum ChromeControlHandshake {
         )
     }
 
-    /// Acknowledgement identifies the listener that accepted the authenticated peer.
     @discardableResult
     static func sendHelloAck(descriptor: Int32, generation: UInt64) -> Bool {
         do {

@@ -22,7 +22,8 @@ if ! [[ "$TIMEOUT_SECONDS" =~ ^[0-9]+$ ]] || (( TIMEOUT_SECONDS < 1 )); then
   exit 2
 fi
 
-EXECUTABLE="$APP_BUNDLE/Contents/MacOS/NativeAgentApp"
+EXECUTABLE_PATTERN="$(printf '%s' "$APP_BUNDLE/Contents/MacOS/NativeAgentApp" | sed 's/[][\.^$*+?(){}|]/\\&/g')"
+APP_PROCESS_PATTERN="$EXECUTABLE_PATTERN([[:space:]]+--nativeagent-launch-receipt[[:space:]].*)?"
 started=$SECONDS
 deadline=$((SECONDS + TIMEOUT_SECONDS))
 last_reason="runtime did not become ready"
@@ -30,7 +31,7 @@ state_file="$(mktemp)"
 trap 'rm -f "$state_file"' EXIT
 
 while (( SECONDS < deadline )); do
-  if ! pgrep -fx "$EXECUTABLE" >/dev/null 2>&1; then
+  if ! pgrep -fx "$APP_PROCESS_PATTERN" >/dev/null 2>&1; then
     last_reason="installed executable is not running"
     sleep 0.25
     continue

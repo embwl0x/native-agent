@@ -6,11 +6,6 @@ import SenseCore
 
 // Blueprint: | `PromptPrefixHealthCheck.swift` | `PromptPrefixHealthCheck`: measured prefix/cache health from turn and provider evidence |
 
-// MARK: - Prompt prefix health (Runtime)
-// Stable system material precedes a transcript whose cursor moves only at 1.15/0.70 hysteresis; changing context follows. Anthropic breakpoints and OpenAI
-// routing use this layout, but provider limits still govern cache hits. Silent cache misses cost full input reads, so measure from bounded traces only during
-// explicit Doctor runs. Read from this build's first launch, across its relaunches. Failed reads fail; no eligible turns stay unmeasured.
-// Name the window and uncached block to avoid misleading hit rates.
 
 public struct PromptPrefixHealthCheck: DoctorCheck {
     public let id: String = "prompt_prefix_health"
@@ -19,7 +14,6 @@ public struct PromptPrefixHealthCheck: DoctorCheck {
     private let root: URL
     private let cache: DoctorScanCache
 
-    /// The doors a person's turn comes through; each carries the same cached prefix.
     private static let personTurnSurfaces: Set<String> = ["chat", "ios", "telegram", "slack"]
     private let maximumNamedTurns = 5
     /// Allow one violation per session/day for model swaps, provider eviction or clock skew; repeated violations signal drift.
@@ -28,7 +22,6 @@ public struct PromptPrefixHealthCheck: DoctorCheck {
     /// Grade rates only with enough turns; show small-sample percentages without a health verdict. Deterministic per-turn violations still count against
     /// tolerance even with a small sample.
     private let minimumHitRateTurns = 10
-    // Headroom above the provider's 1,024-token caching minimum.
     private let minimumCacheInputTokens = 2_048
     /// Stable-block cache entries expire after the longest breakpoint TTL of one hour.
     private let cacheTTLSeconds: TimeInterval = 3_600
@@ -41,7 +34,6 @@ public struct PromptPrefixHealthCheck: DoctorCheck {
         self.cache = DoctorScanCache(ttl: cacheTTL)
     }
 
-    // MARK: - Turn model
 
     /// Only the first llm.call measures cross-turn reuse; later tool-loop calls would flatter the number.
     private struct TurnObservation {
@@ -81,7 +73,6 @@ public struct PromptPrefixHealthCheck: DoctorCheck {
         return result
     }
 
-    // MARK: - Measurement
 
     private func measure() async -> CheckResult {
         let scan = PrefixScan()
@@ -115,11 +106,8 @@ public struct PromptPrefixHealthCheck: DoctorCheck {
         return report(scan, summary: summary, window: window)
     }
 
-    // MARK: - Measurement stages
 
-    /// One measurement's evidence and tallies, shared by its stages.
     private final class PrefixScan {
-        // Evidence read from the window
         var v2FirstCalls: [String: TurnObservation] = [:]
         var callsByTurn: [String: [TurnObservation]] = [:]
         var toolFingerprints: [String: String] = [:]
@@ -128,10 +116,8 @@ public struct PromptPrefixHealthCheck: DoctorCheck {
         var ignoredSurfaces = 0
         var ignoredSmallCalls = 0
         var shapeLine = ""
-        // Mid-turn requests
         var providerTokens: [String: ProviderTokens] = [:]
         var explainedMidTurnMisses = 0
-        // Cross-turn reuse per session
         var sessions: [String: [TurnObservation]] = [:]
         var coldTurns: [String] = []
         var driftTurns: [String] = []
@@ -141,14 +127,12 @@ public struct PromptPrefixHealthCheck: DoctorCheck {
         var unmeasuredPrefixPairs = 0
         var exemptSlid = 0
         var exemptToolChange = 0
-        // Cache expiry and changed stable blocks exempt rebuilt turns from drift.
         var exemptExpired = 0
         var exemptStableChange = 0
         var violationsPerSessionDay: [String: Int] = [:]
         var volatileSamples: [Int] = []
     }
 
-    /// One trace row: a context snapshot's tool fingerprint, or a person-turn llm.call large enough to judge.
     private func observe(_ row: TurnTraceEvent, into scan: PrefixScan) {
         let payload = row.payload.objectValue ?? [:]
         switch row.kind {
@@ -218,7 +202,7 @@ public struct PromptPrefixHealthCheck: DoctorCheck {
 
         let shapeLine = shapeMixLine(
             v2: scan.v2CallCount, unshaped: scan.unshapedCallCount
-        ) + "; ignored \(scan.ignoredSurfaces) calls outside the person-turn doors and \(scan.ignoredSmallCalls) person-turn calls"
+        ) + "; ignored \(scan.ignoredSurfaces) calls outside the user-turn doors and \(scan.ignoredSmallCalls) user-turn calls"
             + " below \(minimumCacheInputTokens) input tokens (too small to judge cache reuse)"
         scan.shapeLine = shapeLine
 
@@ -289,7 +273,6 @@ public struct PromptPrefixHealthCheck: DoctorCheck {
         return nil
     }
 
-    /// Each session's non-first turns against the turn before: cold reads, prefix drift and rebuilds, less what expiry or changes explain.
     private func judgeSessions(_ scan: PrefixScan) {
         for observation in scan.v2FirstCalls.values {
             scan.sessions[observation.provider + "|" + observation.sessionId, default: []].append(observation)
@@ -320,7 +303,7 @@ public struct PromptPrefixHealthCheck: DoctorCheck {
                 // This turn can reuse the preceding turn's last request, not its first.
                 let previousLast = (scan.callsByTurn[previous.turnId] ?? [previous]).max { $0.at < $1.at } ?? previous
                 // Creation alone can be growth; rebuilding requires reading below the previous request's cached share.
-                // A turn that carries no history opens its own conversation (her queue wakes do): of the turn before, it shares that
+                // A turn that carries no history opens its own conversation (the agent's queue wakes do): of the turn before, it shares that
                 // turn's first request, never the tool rounds that followed it.
                 let shared = turn.prefixDigests?.isEmpty == true ? previous : previousLast
                 let cachedBefore = (shared.cacheRead ?? 0) + (shared.cacheCreation ?? 0)
@@ -375,7 +358,6 @@ public struct PromptPrefixHealthCheck: DoctorCheck {
         }
     }
 
-    /// The verdict: violations past tolerance fail, a thin Anthropic hit rate warns, incomplete evidence stays unmeasured.
     private func report(_ scan: PrefixScan, summary: TurnTraceScanSummary, window: DoctorMeasurementWindow) -> CheckResult {
         let v2FirstCalls = scan.v2FirstCalls, coldTurns = scan.coldTurns, driftTurns = scan.driftTurns
         let creationBreaks = scan.creationBreaks, unjudgedFirstCalls = scan.unjudgedFirstCalls
@@ -484,7 +466,6 @@ public struct PromptPrefixHealthCheck: DoctorCheck {
                 correct repeated prefix rebuilds.
                 """
         } else if !summary.coverageParts.isEmpty || unjudgedFirstCalls > 0 || unmeasuredPrefixPairs > 0 {
-            // Incomplete coverage or missing metrics cannot certify health.
             status = "unmeasured"
         }
 
@@ -498,7 +479,6 @@ public struct PromptPrefixHealthCheck: DoctorCheck {
         )
     }
 
-    // MARK: - Helpers
 
     private func nameTurns(_ turns: [String]) -> String {
         let named = turns.prefix(maximumNamedTurns).joined(separator: ", ")

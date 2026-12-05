@@ -1,8 +1,8 @@
 import Foundation
 import PersistenceCore
 import DeskCore
+// Blueprint: | `REMGrowthWriter.swift` | Write approved Growth passages under the owner lock |
 
-// Blueprint: | `REMGrowthWriter.swift` | REMGrowthWriter owner. |
 
 // Preserve approved text and authored headings; do not derive new headings from lesson prose.
 public enum REMGrowthWriter {

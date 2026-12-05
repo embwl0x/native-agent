@@ -4,7 +4,6 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `MacControlActionRoutes.swift` | Canonical MacControlResult dispatch receipts and bridge action paths |
 
-/// Bridge wire translation; the client owns execution gates and the receipt.
 public enum MacControlActionRoutes {
     @concurrent public static func run(path: String, bodyData: Data, dataRoot: URL, turn: Turn, context: MacOperationContext,
                                       makeClient: @Sendable (URL) -> any MacControlClient) async throws -> JSONValue {
@@ -34,9 +33,8 @@ public enum MacControlActionRoutes {
         ])
     }
 
-    /// Keep bridge paths aligned with native callers so wire translation cannot redirect an action.
     fileprivate static func macControlActionFromPath(_ path: String) -> String? {
-        let prefix = "/v1/mac_control/"
+        let prefix = PhoneMacControlAction.pathPrefix
         guard path.hasPrefix(prefix) else { return nil }
         let action = String(path.dropFirst(prefix.count))
         return action.isEmpty ? nil : action

@@ -1,6 +1,5 @@
 import Foundation
-
-// Blueprint: | `RequiredDocumentMirror.swift` | `RequiredDocumentMirror`, `StablePromptKernel`: required document and stable-prompt ownership |
+// Blueprint: | `RequiredDocumentMirror.swift` | Required documents, ordering, coverage and mirror validation |
 
 public struct RequiredDocumentID: RawRepresentable, Hashable, Comparable, Sendable, Codable {
     public let rawValue: String
@@ -38,17 +37,6 @@ public struct ContextSurfaceVariant: RawRepresentable, Hashable, Comparable, Sen
     }
 }
 
-/// Precoverage and stable-prefix rendering must share source identity, document lookup and surface permission checks so naming conventions cannot split their
-/// policy.
-public enum ContextPersonaSourceNaming {
-    public static let owner = "nativeagent.persona"
-
-    public static func locatorPrefix(for personaID: ContextPersonaID) -> String {
-        "persona/\(personaID.rawValue)/"
-    }
-
-}
-
 public enum RequiredDocumentMirrorError: Error, Equatable, Sendable {
     case emptyDocumentID
     case negativeCanonicalOrder(documentID: RequiredDocumentID)
@@ -66,7 +54,6 @@ public enum RequiredDocumentMirrorError: Error, Equatable, Sendable {
     case secretLikeContent
 }
 
-/// An exact, immutable RAM copy of one canonical document required in full.
 public struct RequiredDocument: Sendable, Equatable {
     public let id: RequiredDocumentID
     public let canonicalOrder: Int
@@ -114,63 +101,6 @@ public struct RequiredDocument: Sendable, Equatable {
 
 }
 
-public struct StablePromptKernelKey: Hashable, Comparable, Sendable {
-    public let personaID: ContextPersonaID
-    public let surfaceVariant: ContextSurfaceVariant
-    public let sourceFingerprint: String
-
-    public init(
-        personaID: ContextPersonaID,
-        surfaceVariant: ContextSurfaceVariant,
-        sourceFingerprint: String
-    ) throws {
-        guard !personaID.rawValue.isEmpty else {
-            throw RequiredDocumentMirrorError.emptyPersonaID
-        }
-        guard !surfaceVariant.rawValue.isEmpty else {
-            throw RequiredDocumentMirrorError.emptySurfaceVariant
-        }
-        guard !sourceFingerprint.isEmpty else {
-            throw RequiredDocumentMirrorError.emptySourceFingerprint
-        }
-        self.personaID = personaID
-        self.surfaceVariant = surfaceVariant
-        self.sourceFingerprint = sourceFingerprint
-    }
-
-    public static func < (lhs: Self, rhs: Self) -> Bool {
-        if lhs.personaID != rhs.personaID { return lhs.personaID < rhs.personaID }
-        if lhs.surfaceVariant != rhs.surfaceVariant { return lhs.surfaceVariant < rhs.surfaceVariant }
-        return lhs.sourceFingerprint < rhs.sourceFingerprint
-    }
-}
-
-/// Pre-rendered stable prompt bytes. Dynamic turn, runtime, and organism state must remain outside this value.
-public struct StablePromptKernel: Sendable, Equatable {
-    public let key: StablePromptKernelKey
-    /// Selection captured by the builder of this published kernel, not the preference observed after asynchronous compilation. Nil means default.
-    public let requestedPersonaOverride: String?
-    public let renderedPrompt: String
-    /// Surface instructions follow the permission-checked documents.
-    public let surfaceGuidance: String
-    public let includedDocumentIDs: [RequiredDocumentID]
-
-    public init(
-        key: StablePromptKernelKey,
-        renderedPrompt: String,
-        includedDocumentIDs: [RequiredDocumentID],
-        requestedPersonaOverride: String? = nil,
-        surfaceGuidance: String = ""
-    ) throws {
-        self.key = key
-        self.requestedPersonaOverride = requestedPersonaOverride
-        self.renderedPrompt = renderedPrompt
-        self.surfaceGuidance = surfaceGuidance
-        self.includedDocumentIDs = includedDocumentIDs
-    }
-}
-
-/// Store required documents in canonical order within one persona/source generation.
 public struct RequiredDocumentMirror: Sendable, Equatable {
     public let personaID: ContextPersonaID
     public let sourceFingerprint: String

@@ -7,7 +7,6 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import DeskCore
-// Read the page owners directly so quiet projections cannot drift into another store.
 import ProviderRouting
 import SwiftUI
 import MindCore
@@ -15,7 +14,6 @@ import MindCore
 
 @MainActor
 enum QuietSelfAdminRender {
-    /// Read through the page's owner.
     static func pageRead(for page: QuietPage, appModel: AppModel, turn: Turn? = nil, face: BodyFacePresentation? = nil) async -> [JSONValue] {
         let reading = await pageProjection(for: page, appModel: appModel, turn: turn, face: face)
         var content = reading.content
@@ -32,7 +30,6 @@ enum QuietSelfAdminRender {
         async -> (content: [JSONValue], boundaries: [String]) {
         if page.id == "chat" { return (await chatProjection(appModel: appModel, turn: turn, face: face), []) }
         guard page.item == .ownPage || QuietPages.shown(page.item)?.id == page.id else {
-            // An app whose access the person sets on Trust reads Trust's rows for it, as Trust draws them now.
             let access: DoorPageAccess
             if page.item == .trust { access = .trust(await appModel.engine.pages.refresh(page: "trust")) } else { access = .notOnTrust }
             return (AppToolExecutor.doorPageRead(page.value, access: access), [])
@@ -43,7 +40,8 @@ enum QuietSelfAdminRender {
         }
         guard let snapshot = await appModel.engine.pages.refresh(page: page.id) else {
             if page.id == "today" {
-                return ([.object(["heading": .string(page.title), "lines": .array([.string("Reading Today…")])])], [])
+                return ([.object(["heading": .string(page.title), "lines": .array([.string("Reading Today…")]),
+                    "status": .string("partial"), "detail": .string("Today has not published its page yet.")])], [])
             }
             return ([issue(page.title, reason: "page_unavailable", detail: "\(page.id) has not published its required face.",
                 instruction: "Read this page again after its owner publishes; preserve the owner's failure if it remains unavailable.",
@@ -84,15 +82,19 @@ enum QuietSelfAdminRender {
             if let heading { entry["heading"] = .string(heading) }
             sections.append(.object(entry))
         }
-        // A page whose drawer is not known yet says nothing about it rather than guess.
+        if drawn == nil {
+            var first = sections.first?.objectValue ?? [:]
+            first["status"] = .string("unavailable")
+            first["reason"] = .string(snapshot.error?.code ?? "page_unavailable")
+            first["detail"] = .string(snapshot.error?.message ?? "\(page.title) has no readable face.")
+            if sections.isEmpty { sections.append(.object(first)) } else { sections[0] = .object(first) }
+        }
         if let drawer = await appModel.engine.pages.drawer(page: page.id) {
             sections.append(.object(["heading": .string("How this page changes"), "lines": .array([.string(changeLine(drawer))])]))
         }
         return (sections, boundaries)
     }
 
-    /// One line on how the agent changes a shown page: the part that draws it and the calls that revise it, or that Swift draws it and what
-    /// is still the agent's to change there. Every page this reads is in the layout, so its place and its tabs' order are always the agent's.
     private static func changeLine(_ drawer: PartFaces.Drawer) -> String {
         let layout = "layout.read and layout.write move this page and order its tabs."
         switch drawer {
@@ -108,7 +110,6 @@ enum QuietSelfAdminRender {
         issue("Layout unavailable", reason: "invalid_file", detail: failure.localizedDescription, instruction: failure.instruction)
     }
 
-    // MARK: Sections
 
     private static func bounded(_ raw: String) -> String {
         let collapsed = raw
@@ -150,12 +151,12 @@ enum QuietSelfAdminRender {
         count == 1 ? "1 \(one)" : "\(count) \(many)"
     }
 
-    // MARK: Chat
 
     /// Include transcript folds and cards that the offscreen accessibility tree cannot expose.
     private static func chatProjection(appModel: AppModel, turn: Turn?, face: BodyFacePresentation?) async -> [JSONValue] {
         let composer: [String: JSONValue]
         let sessionID: String
+        let conversation: (id: String, title: String)?
         let paneRows: [String]
         var workPane: String?
         if let face {
@@ -165,8 +166,12 @@ enum QuietSelfAdminRender {
                 sessionID = selected
                 if case .array(let rows)? = composer["pane_rows"] { paneRows = rows.compactMap(\.scalarText) }
                 else { throw FaceWireError.invalidFeedOrder }
-                if !sessionID.isEmpty { _ = try await appModel.engine.transcripts.refreshMessages(sessionId: sessionID, cached: true) }
-                // The Work pane is the window's: its state is read from the window, as shown.
+                if sessionID.isEmpty { conversation = nil }
+                else {
+                    let selected = try await appModel.engine.transcripts.readSessionIdentity(sessionID)
+                    conversation = (id: sessionID, title: selected?.title ?? "")
+                    _ = try await appModel.engine.transcripts.refreshMessages(sessionId: sessionID, cached: true)
+                }
                 guard case .workPane(let pane) = try await face.call(.readWorkPane) else { throw FaceWireError.invalidFeedOrder }
                 workPane = pane.isVisible ? "open" + (pane.tab.map { " on \($0)" } ?? "") : "closed"
             } catch {
@@ -179,15 +184,17 @@ enum QuietSelfAdminRender {
                 instruction: "Open NativeAgent's window before reading its conversation.",
                 next: ["page": .string("chat")], error: FaceWireError.disconnected)]
         }
-        guard !sessionID.isEmpty else {
+        guard let conversation else {
             return [section("Chat", ["No conversation is open."])]
         }
         let messages = appModel.engine.transcripts.displayedTranscript(for: sessionID).messages
         await appModel.engine.transcripts.prepareGroups(for: sessionID)
         let groups = appModel.engine.transcripts.groups(for: sessionID)
-        var sections: [JSONValue] = [section("Chat", [
-            "Conversation: \(sessionID)",
-            countLine(messages.count, "message", "messages") + " loaded.",
+        var sections: [JSONValue] = [.object([
+            "heading": .string("Chat"),
+            "conversation": .object(["id": .string(conversation.id), "title": .string(conversation.title)]),
+            "lines": .array([.string(bounded("Conversation: \(conversation.title) (\(sessionID))")),
+                             .string(countLine(messages.count, "message", "messages") + " loaded.")]),
         ])]
 
         func line(_ label: String, _ key: String) -> String? {
@@ -230,7 +237,6 @@ enum QuietSelfAdminRender {
         return sections
     }
 
-    /// The cards in the open conversation, each with its id, state and what answering it takes.
     private static func chatCards(_ read: TranscriptReadout) -> [JSONValue] {
         var sections: [JSONValue] = []
         let pairs = read.messages.flatMap { message in
@@ -271,10 +277,9 @@ enum QuietSelfAdminRender {
         if !card.why.isEmpty { lines.append("Why: \(card.why)") }
         if let now = card.grantsNow { lines.append(now) }
         if card.state == .running, let note = card.busyNote { lines.append("Working: \(note)") }
-        if let restart = card.restartNote { lines.append("Restart: \(restart) Only the person's tap on the card restarts.") }
+        if let restart = card.restartNote { lines.append("Restart: \(restart) Only the user's tap on the card restarts.") }
         lines.append(contentsOf: card.scopeLines)
         if card.state == .failed && !card.canRetry {
-            // Never name controls this build cannot draw.
             lines.append("There is no control for this on this build, so it can't be answered here.")
         } else {
             lines.append("Do: \(card.state == .stopped ? "Resume" : card.state == .failed ? "Try again" : card.primaryLabel)")
@@ -289,7 +294,7 @@ enum QuietSelfAdminRender {
         if let signIn = card.signInLabel { lines.append("Offers: \(signIn)") }
         for field in card.fields {
             lines.append(
-                "Takes: \(field.label)\(field.isSecret ? " (secret — the person types it into the card, never into chat)" : "")"
+                "Takes: \(field.label)\(field.isSecret ? " (secret — the user types it into the card, never into chat)" : "")"
             )
         }
         for choice in card.choices {
@@ -311,7 +316,7 @@ enum QuietSelfAdminRender {
         if let outcome = card.outcome { face["outcome"] = .string(outcome) }
         if let meta = card.outcomeMeta { face["outcome_meta"] = .string(meta) }
         let unsupportedInstruction = """
-            Tell the person: this copy of NativeAgent has no control for card \(card.id) (\(card.title)). Preserve the card; no answer can run \
+            Tell the user: this copy of NativeAgent has no control for card \(card.id) (\(card.title)). Preserve the card; no answer can run \
             here.
             """
         let unsupported = Repair.remedy(owner: "NativeAgent card controls", nextCall: nil, tap: unsupportedInstruction,
@@ -321,7 +326,7 @@ enum QuietSelfAdminRender {
             face["reason"] = .string(DataRootLife.stoppedReason)
             face["remedy"] = Repair.remedy(owner: card.title, nextCall: nil,
                 tap: "Chat → \(card.title) [\(card.id)] → Resume",
-                instruction: "The person can use Resume to start this request fresh after the restore.")
+                instruction: "The user can use Resume to start this request fresh after the restore.")
         case .unknown:
             face["reason"] = .string("card_unsupported")
             face["detail"] = .string(card.outcome ?? "This build has no control for this card.")
@@ -333,7 +338,7 @@ enum QuietSelfAdminRender {
             face["remedy"] = card.canRetry
                 ? Repair.remedy(owner: card.title, nextCall: nil,
                     tap: "Chat → \(card.title) [\(card.id)] → Try again",
-                    instruction: "Resolve the reported cause; the owner can then use this card's Try again control.")
+                    instruction: "Resolve the reported cause; the user can then use this card's Try again control.")
                 : unsupported
         case .pending, .running, .settled, .declined, .superseded:
             break
@@ -342,14 +347,12 @@ enum QuietSelfAdminRender {
     }
 }
 
-// MARK: - Pages
 
 struct QuietPage: Sendable, Equatable {
     let value: QuietToolPage
     var id: String { value.id }
     var title: String { value.title }
     var summary: String { value.summary }
-    /// The rail item the window opens for this page: its own page, or for a door-only page the page where the person sees and sets it.
     var item: SidebarItem {
         switch id {
         case "chat", "make", "simple", "simple_settings_menu": .chat
@@ -375,7 +378,6 @@ struct QuietPage: Sendable, Equatable {
 enum QuietPages {
     static let all = QuietToolPage.all.map(QuietPage.init)
     static let drawOnly = QuietToolPage.drawOnly.map(QuietPage.init)
-    /// An app page by name or alias, or a page of the agent's own by its id.
     @MainActor static func page(named raw: String) -> QuietPage? {
         let key = AppDoorNames.resolve(raw)
         if key == "inbox" { return QuietPage(value: .inbox) }
@@ -384,8 +386,6 @@ enum QuietPages {
         return own(appModel, ids: [key]).first
     }
 
-    /// The page the window draws for a rail item, as the door names it (`SidebarItem.doorPage`); nil for a page of the agent's own,
-    /// which the selection names by its id.
     @MainActor static func shown(_ item: SidebarItem) -> QuietPage? {
         SidebarItem.doorPage(item).flatMap(page(named:))
     }
@@ -474,7 +474,6 @@ enum QuietPages {
         return result
     }
 
-    // MARK: - page.screenshot
 
     @MainActor
     func pageScreenshot(input: [String: JSONValue], imageSink: LocalToolImage.Sink?) async -> JSONValue {

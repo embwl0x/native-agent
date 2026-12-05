@@ -6,15 +6,10 @@ import Foundation
 /// answers live only in the owned-program journal's private replay entries. The journal publishes its ledger through `published`, and a reader
 /// of a row stored before this law reduces it the same way on the way out.
 public enum CallLedger {
-    /// Every field a published call row may carry. Anything else does not leave the journal.
     public static let kept: Set<String> = [
-        // Position and identity: call number, source line, step, the carrying run, the action's label, returned ids and versions.
         "n", "line", "step", "run", "call", "ids", "version", "card_id", "reason_given",
-        // Outcome: status and its reason, the failure's own words, expect_fail's match, execution and effects.
         "status", "reason", "detail", "expected", "execution", "effects", "changed", "side_effects",
-        // Structured remedy.
         "try_instead", "remedy", "argument_path", "argument_form", "understood", "next_call",
-        // Classes.
         "read_only", "irreversible", "effect", "captured", "would_card", "approver", "would_hand_back",
         // The raw result's measured identity, and the files and images the enclosing receipt may carry.
         "result_bytes", "result_digest", "artifacts",
@@ -48,7 +43,6 @@ public enum CallLedger {
         return fields.merging(identity) { own, _ in own }
     }
 
-    /// A result's measured identity: its encoded size and digest, never its content.
     public static func measured(_ result: JSONValue) throws -> [String: JSONValue] {
         let bytes = try result.serializedData(pretty: false)
         let digest = SHA256.hash(data: bytes).prefix(8).map { String(format: "%02x", $0) }.joined()
@@ -70,7 +64,6 @@ public enum CallLedger {
         return made.isEmpty ? nil : .object(made)
     }
 
-    /// Every text the enclosing output says (keys and string values), for naming what its nested calls made.
     public static func texts(_ output: JSONValue) -> [String] {
         switch output {
         case .string(let text): return [text]

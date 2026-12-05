@@ -1,0 +1,39 @@
+@_exported import SenseCore
+import Foundation
+import NativeAgentCore
+import PersistenceCore
+import DeskCore
+import NativeAgentShared
+import MacNerves
+// Blueprint: | `Parts+StoreSupport.swift` | Executable part store access and JSON support |
+
+extension Parts {
+    public struct Invocation: Sendable {
+        public let host: (any OwnedProgramToolHost)?
+        public var execution: OwnedProgramExecution
+        public let arrived: (@Sendable () -> Arrival?)?
+        public let progressed: (@Sendable () -> Void)?
+        public let openScreenWatch: (@Sendable (MacScreenWatch.Request, Bool) async throws -> MacScreenWatch)?
+        public init(host: (any OwnedProgramToolHost)?, execution: OwnedProgramExecution,
+                    arrived: (@Sendable () -> Arrival?)? = nil,
+                    progressed: (@Sendable () -> Void)? = nil,
+                    openScreenWatch: (@Sendable (MacScreenWatch.Request, Bool) async throws -> MacScreenWatch)? = nil) {
+            self.host = host; self.execution = execution; self.arrived = arrived
+            self.openScreenWatch = openScreenWatch
+            self.progressed = progressed
+        }
+    }
+    var store: OwnedProgramStore { OwnedProgramStore(root: root.appendingPathComponent("abilities")) }
+    var abilities: AbilityStore { AbilityStore(dataRoot: root) }
+
+    public static func fields(_ value: JSONValue) -> [String: JSONValue] { JSONValue.objectOrEmpty(value) }
+    public static func string(_ fields: [String: JSONValue], _ key: String) -> String? { fields[key]?.stringValue }
+    public static func declaredStrings(_ value: JSONValue?, name: String) throws -> [String] {
+        guard let value else { return [] }
+        guard case .array(let values) = value, values.allSatisfy({ if case .string = $0 { true } else { false } }) else {
+            throw PartError.invalid("\(name) must be an array of strings.")
+        }
+        return JSONValue.stringArray(value)
+    }
+    static func now() -> String { NativeTimestampFormat.fractionalUTCOffset(Date()) }
+}

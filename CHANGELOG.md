@@ -4,6 +4,17 @@ Reverse-chronological. Each phase: 1–2 lines.
 
 ---
 
+## 0.6.26 — two providers, sign-in abilities, a turn that comes back (2026-12-05)
+
+- Providers: Google Gemini and Amazon Bedrock by API key; a rate limit stops the turn and says when service resumes; a model switch keeps
+  Think and Fast only where the new model offers them
+- Abilities: the agent connects itself to a signed-in service; a handed-back credential goes to the keyring unseen; a 401 renews once and
+  resends; a fetch can be declared a read
+- Turns: quit, relaunch or install mid-turn is an interruption and the turn returns; a helper turn resumes; two asks to one helper in a turn
+- Time: the Mac's clock and zone, a zone move noted for twelve hours
+- Mac reach: window pictures, any Space, OCR for PDFs, on-device transcription, audio-playing and copied senses, Notes and Reminders, Chrome
+- Small models: markup-written calls run as calls; the agent's own pages and acts come to mind with each ask
+
 ## 0.6.25 — no phone, no phone door (2026-11-28)
 
 - Delivery: a Mac with no paired iPhone no longer owes a delivery to the phone, so a relaunch files no "Delivery needs repair"; the Mac keeps

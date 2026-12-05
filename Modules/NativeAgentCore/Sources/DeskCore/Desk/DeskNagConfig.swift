@@ -3,10 +3,7 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `DeskNagConfig.swift` | `DeskNagLane`, `DeskNagPanelModel`; canonical nag scope interpretation |
 
-// MARK: - DeskNagConfig — User's nag switch, persisted (default OFF)
-// Nagging is opt-in and scoped; disabled evaluation must not even write observations.
 // Preferences live outside work history so replay cannot resurrect an old mute.
-// Flocked atomic writes serialize the chat tool and background loop across processes.
 // Each deliberate unmute or enable opens one attention window: at most one nag per item.
 // Staleness alone cannot notify; muted evaluation freezes baselines so drift remains visible on unmute.
 
@@ -17,7 +14,6 @@ public enum DeskNagScopeKind: String, Sendable, CaseIterable, Equatable {
 /// Item scope wins over project scope so one card can be muted inside an enabled project.
 public struct DeskNagScope: Sendable, Equatable {
     public var kind: DeskNagScopeKind
-    /// Resolve visible aliases before storage because handles carry identity.
     public var id: String
     public var enabled: Bool
 
@@ -51,7 +47,6 @@ public struct DeskNagScope: Sendable, Equatable {
     }
 }
 
-/// Retain only the scalars needed to recognize content, blocker and defer deltas between ticks.
 public struct DeskNagObservation: Sendable, Equatable {
     public var updatedAt: String
     public var effectiveBlockerCount: Int
@@ -89,7 +84,6 @@ public struct DeskNagObservation: Sendable, Equatable {
     }
 }
 
-/// Diagnostics share the owner’s schema so unexpected writer fields cannot masquerade as preferences.
 public enum DeskNagConfigSchema {
     public static let version = 1
     public static let rootKeys: Set<String> = [
@@ -128,7 +122,7 @@ public enum DeskNagConfigSchema {
 }
 
 public struct DeskNagConfig: Sendable, Equatable {
-    /// Default off: nagging requires the person’s opt-in.
+    /// Default off: nagging requires the user’s opt-in.
     public var enabled: Bool
     public var scopes: [DeskNagScope]
     public var mutedUntil: String?
@@ -156,7 +150,6 @@ public struct DeskNagConfig: Sendable, Equatable {
         self.observed = observed
     }
 
-    // MARK: - Reads
 
     /// Treat malformed mute dates as unmuted so bad input cannot silently suppress notifications forever.
     public func isMuted(now: Date) -> Bool {
@@ -171,7 +164,6 @@ public struct DeskNagConfig: Sendable, Equatable {
         return !isMuted(now: now)
     }
 
-    /// Global enable alone cannot nag every item: an item or project scope must opt in.
     public func scopeEnabled(for item: DeskItem) -> Bool {
         if let entry = scopes.first(where: { $0.kind == .item && $0.id == item.handle }) {
             return entry.enabled
@@ -184,7 +176,6 @@ public struct DeskNagConfig: Sendable, Equatable {
         return false
     }
 
-    // MARK: - Transitions (value-returning; the store persists the result)
 
     /// Enabling opens a new window so prior nags do not consume the new attention budget.
     public func settingGlobal(_ on: Bool) -> DeskNagConfig {
@@ -223,7 +214,6 @@ public struct DeskNagConfig: Sendable, Equatable {
         return next
     }
 
-    // MARK: - Wire
 
     /// Omit empty collections so an untouched preference remains human-readable.
     public func toJSON() -> JSONValue {
@@ -240,7 +230,6 @@ public struct DeskNagConfig: Sendable, Equatable {
     }
 }
 
-// MARK: - Store
 
 /// Lock the preference file independently so config writes need not wait for Desk appends.
 /// A lost evaluation tick preserves its baseline, leaving the delta visible on the next read.
@@ -345,7 +334,6 @@ public struct DeskNagLane: Identifiable, Equatable, Sendable {
 }
 
 public enum DeskNagPanelModel {
-    /// Absence of project scope means off, matching the owner’s item-before-project decision.
     public static func lanes(items: [DeskItem], config: DeskNagConfig) -> [DeskNagLane] {
         let active = DeskBoardLayout.activeItems(items)
         let byProject = Dictionary(grouping: active, by: \.project)

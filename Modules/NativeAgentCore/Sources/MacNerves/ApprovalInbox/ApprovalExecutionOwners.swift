@@ -84,7 +84,6 @@ public final class ApprovalExecutionOwners: Sendable {
         else {
             let id = record.id
             do {
-                // Between the yes and the saved outcome the record reads running, not empty.
                 try? await inbox.markRunning(id)
                 guard let returned = try await operation() else {
                     await settle { _ = try? await inbox.markRunning(id, running: false) }

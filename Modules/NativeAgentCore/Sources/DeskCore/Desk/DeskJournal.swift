@@ -64,6 +64,7 @@ extension SwiftNativeDeskStore {
     func commitUnlocked(
         _ ops: [DeskOp],
         feed: DeskFeed,
+        atomicBatch: Bool = false,
         validateStamped: @Sendable (DeskOp) throws -> Void = { _ in }
     ) async throws -> (state: DeskState, feed: DeskFeed, ops: [DeskOp]) {
         precondition(!ops.isEmpty)
@@ -90,7 +91,7 @@ extension SwiftNativeDeskStore {
             }
         }
         try DeskOp.requireComplete(stamped)
-        try await appendOpsUnlocked(stamped)
+        try await appendOpsUnlocked(stamped, atomicBatch: atomicBatch, fileOpCount: feed.fileOpCount)
         changeBus.emit(StoreChange(store: .desk, path: opsPath))
         // Carry physical row accounting forward because every retained row passed admission.
         var next = DeskFeed(
@@ -104,11 +105,23 @@ extension SwiftNativeDeskStore {
         }
         return (state, next, stamped)
     }
-    private func appendOpsUnlocked(_ ops: [DeskOp]) async throws {
+    private func appendOpsUnlocked(_ ops: [DeskOp], atomicBatch: Bool, fileOpCount: Int) async throws {
         // Reject projections read before or during the awaited write, even if it throws.
         Self.truthRevision.withLock { $0 += 1 }
         defer { Self.truthRevision.withLock { $0 += 1 } }
-        try await SwiftNativePersistenceCore.appendJSONLDurable(ops.map { $0.toJSON() }, to: opsPath)
+        let rows = ops.map { $0.toJSON() }
+        guard atomicBatch else { return try await SwiftNativePersistenceCore.appendJSONLDurable(rows, to: opsPath) }
+        var tail: Data
+        do { tail = try Data(contentsOf: opsPath) }
+        catch CocoaError.fileReadNoSuchFile where fileOpCount == 0 { tail = Data() }
+        if let last = tail.last, last != 0x0A { tail.append(0x0A) }
+        tail.append(try SwiftNativePersistenceCore.serializeJSONL(rows))
+        try Task.checkCancellation()
+        do { try SwiftNativePersistenceCore.writeDataAtomicDurable(tail, to: opsPath) }
+        catch {
+            changeBus.emit(StoreChange(store: .desk, path: opsPath))
+            throw error
+        }
     }
     /// Require the complete retained feed before alias allocation, finding lookup, mutation or compaction.
     func readOpsWithIntegrityUnlocked() async throws -> (ops: [DeskOp], integrity: SnapshotTailOpLog.OpLogIntegrity) {
@@ -172,7 +185,7 @@ extension SwiftNativeDeskStore {
               let base = DeskCompactionBase.fromJSON(raw) else {
             throw DeskError.compactionBaseCorrupt(path: basePath.path)
         }
-        try Self.validateAliasDomain(base: base, ops: ops)
+        try Self.validateAliasDomain(base: base, ops: [])
         // An absent compacted-op ID leaves the tail intact to avoid dropping unseen work.
         let tail = SnapshotTailOpLog.dropCompactedPrefix(
             ops, lastCompactedOpId: base.lastCompactedOpId, id: { $0.opId }
@@ -202,7 +215,6 @@ extension SwiftNativeDeskStore {
             compactedAt: DeskClock.nowISO(),
             compactedOpCount: feed.fileOpCount
         )
-        // Locked reads and base-plus-following-ops replay require no retained tail.
         try await SnapshotTailOpLog.commitCompaction(
             baseJSON: base.toJSON(), tailRows: [],
             basePath: basePath, opsPath: opsPath
@@ -251,7 +263,6 @@ extension SwiftNativeDeskStore {
 }
 
 extension DeskOp {
-    /// Every op in a journal commit must round-trip before the commit can write.
     static func requireComplete(_ ops: [DeskOp]) throws {
         for op in ops {
             let encoded = op.toJSON()

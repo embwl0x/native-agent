@@ -2,12 +2,17 @@ import Foundation
 import NativeAgentShared
 // Blueprint: | `ContextSecretContentPolicy.swift` | Shared credential redaction and nested URL decoding |
 
-/// One shared secret-shape policy for derived context and attachment admission.
 public enum ContextSecretContentPolicy {
-    public static func containsSecretLikeContent(_ source: String) -> Bool {
+    private static let secretLikeMemo = TextMemo<Bool>(byteBound: 4 << 20) { _ in MemoryLayout<Bool>.size }
+
+    private static func matchesSecretPattern(_ candidate: String) -> Bool {
         secretPatterns.contains { pattern in
-            source.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+            candidate.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
         }
+    }
+
+    public static func containsSecretLikeContent(_ source: String) -> Bool {
+        secretLikeMemo.value(for: source, compute: matchesSecretPattern)
     }
 
     /// Inspect literal credential shapes without interpreting arbitrary binary bytes as URL escapes. Includes the shared token and assignment redactor. Callers
@@ -20,8 +25,13 @@ public enum ContextSecretContentPolicy {
     /// redaction shares a memo: nested links re-enter this policy for every component, and without it nested encoded URLs (a query value carrying a URL
     /// carrying a URL) repeat work exponentially. The policy is pure, so cached results are identical results.
     private final class Memo {
+        let useGlobalMemo: Bool
         // Byte-exact keys: String equality merges canonically equivalent spellings that the secret patterns can still tell apart.
         var fragments: [Data: String] = [:], urls: [Data: String] = [:], texts: [Data: String] = [:]
+
+        init(useGlobalMemo: Bool = true) {
+            self.useGlobalMemo = useGlobalMemo
+        }
     }
 
     private static func cached(_ table: ReferenceWritableKeyPath<Memo, [Data: String]>, _ source: String,
@@ -33,8 +43,14 @@ public enum ContextSecretContentPolicy {
         return result
     }
 
+    private static let fragmentMemo = TextMemo<String>(byteBound: 16 << 20)
+
     public static func redactedFragment(_ source: String) -> String {
-        redactedFragment(source, memo: Memo())
+        fragmentMemo.value(for: source) { redactedFragment($0, memo: Memo()) }
+    }
+
+    package static func redactedUncachedFragment(_ source: String) -> String {
+        uncachedFragment(source, memo: Memo(useGlobalMemo: false))
     }
 
     private static func redactedFragment(_ source: String, memo: Memo) -> String {
@@ -90,9 +106,10 @@ public enum ContextSecretContentPolicy {
     }
 
     private static func uncachedText(_ source: String, memo: Memo) -> String {
-        if containsSecretLikeContent(source) { return "[redacted]" }
-        let safe = TurnSecretRedactor.redactText(source)
-        return safe
+        if memo.useGlobalMemo ? containsSecretLikeContent(source) : matchesSecretPattern(source) { return "[redacted]" }
+        return memo.useGlobalMemo
+            ? TurnSecretRedactor.redactText(source)
+            : TurnSecretRedactor.redactText(source) { kind, _ in "[REDACTED_\(kind)]" }
     }
 
     /// Decode every valid escape run, including nested address/URL encoding. Each pass removes bytes, so completion needs no arbitrary depth cap. Invalid UTF-8
@@ -234,6 +251,7 @@ public enum ContextSecretContentPolicy {
         #"-----BEGIN(?: [A-Z0-9]+)? PRIVATE KEY-----"#,
         #"\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}\b"#,
         #"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"#,
+        #"\b(?:ABSK[A-Za-z0-9+/]{20,}={0,2}|bedrock-api-key-[A-Za-z0-9+/=%]{20,})"#,
         #"\bgh[pousr]_[A-Za-z0-9]{20,}\b"#,
         #"\bBearer[ \t]+[A-Za-z0-9._~+/=-]{20,}"#,
         #"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"#,

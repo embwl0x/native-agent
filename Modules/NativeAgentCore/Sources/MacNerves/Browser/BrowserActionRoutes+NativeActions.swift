@@ -34,7 +34,7 @@ extension BrowserActionRoutes {
                 captureSource: captureSource,
                 captureScreenshot: captureScreenshot,
                 dataRoot: dataRoot,
-                imageSink: imageSink
+                imageSink: imageSink, retainRead: captureSource || captureScreenshot ? nil : retainRead
             )
             // Core projects both aliases into one receipt; an app-owned append would duplicate browser.navigate.
             return NativeActionReceipt(

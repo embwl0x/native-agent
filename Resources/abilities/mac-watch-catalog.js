@@ -1,8 +1,7 @@
 /* NativeAgent ability
-{"id":"mac-watch-catalog","kind":"ability","version":2,"reach":{"capabilities":[]},"face":{"page":"mac"},"record":{"description":"Return inactive Mail, Calendar and Reminders watch recipes and the words for each Mac access row. Reading this catalog never schedules a job.","actions":[],"inputSchema":{"type":"object","readOnly":true,"properties":{},"additionalProperties":false}}}
+{"id":"mac-watch-catalog","kind":"ability","version":3,"reach":{"capabilities":[]},"face":{"page":"mac"},"record":{"description":"Return inactive Mail, Calendar and Reminders watch recipes and the words for each Mac access row. Reading this catalog never schedules a job.","actions":[],"inputSchema":{"type":"object","readOnly":true,"properties":{},"additionalProperties":false}}}
 */
 function run(input) {
-    // Once scheduled, each read is a watch: the rows new since its last read come to her as news.
     const recipes = [
         {id:"local_mail_watch", title:"Local Mail.app watch", summary:"Poll local Mail.app read-only via the app-owned dispatcher.",
          scheduleLabel:"Every 30 minutes", sources:["mail.app"],
@@ -10,22 +9,20 @@ function run(input) {
          jobPayload:{kind:"connector_action", schedule:{type:"every",minutes:30},
              payload:{actionId:"mail.recent",input:{limit:20,unread:true}}},
          displayTitle:"Mac Mail", sentence:"I check Mail for unread messages {when} (read only)."},
-        {id:"local_calendar_watch", title:"Local Calendar.app watch", summary:"Poll local Calendar.app read-only for the next day.",
-         scheduleLabel:"Every 30 minutes", sources:["calendar.app"],
+        {id:"local_calendar_watch", title:"Local Calendar.app watch", summary:"Read the next day in Calendar.app after edits and when an event enters that window.",
+         scheduleLabel:"When the calendar changes", sources:["calendar.app"],
          actionIds:["calendar.upcoming","schedule.create"],
-         jobPayload:{kind:"connector_action",schedule:{type:"every",minutes:30},
+         jobPayload:{id:"local_calendar_watch",kind:"connector_action",schedule:{type:"on_change"},
              payload:{actionId:"calendar.upcoming",input:{hours_ahead:24}}},
-         displayTitle:"Mac Calendar",sentence:"I check Calendar for the next day {when} (read only)."},
-        // Open reminders, dated or not, most recently made or edited first: a new or edited one is always on the page, and is news.
-        {id:"local_reminders_watch",title:"Local Reminders.app watch",summary:"Poll open Reminders.app items, dated or not, read-only.",
-         scheduleLabel:"Hourly",sources:["reminders.app"],
+         displayTitle:"Mac Calendar",sentence:"I check Calendar for the next day {when} or when an event enters that window (read only)."},
+        {id:"local_reminders_watch",title:"Local Reminders.app watch",summary:"Follow new and edited open Reminders.app items, dated or not, read-only.",
+         scheduleLabel:"When reminders change",sources:["reminders.app"],
          actionIds:["reminders.query","schedule.create"],
-         jobPayload:{kind:"connector_action",schedule:{type:"hourly",minute:5},
+         jobPayload:{id:"local_reminders_watch",kind:"connector_action",schedule:{type:"on_change"},
              payload:{actionId:"reminders.query",input:{limit:200,sort:"changed"}}},
          displayTitle:"Mac Reminders",sentence:"I check Reminders for new and edited open reminders {when} (read only)."}
     ];
     const grant = " Reads check the current grant; missing access returns a permission card for you to allow.";
-    // Each access row's words; the row's status, route and ids are the stem's verdict.
     const access = {
         mac_control:{title:"Mac control", detail:"Lets me run shortcuts, post notifications, read files and script apps on this Mac."},
         mac_notifications:{title:"Mac notifications", detail:"I post notifications on this Mac. Readiness uses policy, macOS authorization and a "
@@ -46,6 +43,6 @@ function run(input) {
             return recipe;
         }),
         access,
-        summary:"Watch recipes are inactive here. Reading this status creates no jobs; use an explicit schedule action to create a watch."
+        summary:"Use an explicit schedule action to start a watch."
     };
 }

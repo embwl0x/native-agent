@@ -9,11 +9,9 @@ public enum ContextSelectionError: Error, Equatable, Sendable {
     case mandatoryUnavailable([ContextAtomID])
     case mandatoryBudgetExceeded(required: Int, limit: Int)
 }
-/// Shipped ranking weights have one owner.
 public struct ContextScoreWeights: Equatable, Sendable {
     public let lexicalExact: Double = 2.4
     public let tokenOverlap: Double = 1.7
-    /// Scale meaning to lexical weight (exact 2.4 + overlap 1.7) from the model's floor.
     public let semanticCosine: Double = 4.0
     public let sharedIdentifiers: Double = 1.5
     public let activation: Double = 1.2
@@ -24,7 +22,6 @@ public struct ContextScoreWeights: Equatable, Sendable {
     public let decay: Double = 0.5
     public let redundancyPenalty: Double = 1.1
     public let characterCostPenaltyCap: Double = 0.35
-    /// Zero disables coverage contribution without removing its receipt.
     public let messageCoverage: Double = 1.5
     public let diversityNewSourceBonus: Double = 0.14
     public let diversityNewKindBonus: Double = 0.10

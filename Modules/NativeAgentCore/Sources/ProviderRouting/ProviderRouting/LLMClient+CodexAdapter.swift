@@ -145,7 +145,6 @@ private struct CodexProcessInvocation: Sendable {
     let call: LLMCall
     let images: [(fileExtension: String, data: Data)]
 
-    /// Spawn once, drain both pipes, and join shutdown before reporting exit.
     fileprivate func run(
         stdout: @escaping @Sendable (Data) -> Void,
         stdoutClosed: @escaping @Sendable (ProcessPipeDrain.End) -> Void,
@@ -263,11 +262,9 @@ private struct CodexProcessInvocation: Sendable {
     }
 }
 
-/// Buffered and incremental callers share one process lifecycle; delivery follows the CLI's stdout flushing.
 public final class CodexProcess: LLMTransport {
     public static let toolWire = ProviderToolWire.textMarkers
     public static let carriesImages = true
-    /// This transport has no output-cap field.
     public func requestOutputTokens(model: String, call: LLMCall) throws -> Int { 0 }
 
     public let providerId: String = "codex"
@@ -299,7 +296,6 @@ public final class CodexProcess: LLMTransport {
         )
     }
 
-    /// Classify nonzero exits from retained pipe evidence.
     static func classifyCodexFailure(exitCode: Int32, stdout: String, stderr: String) -> LLMError {
         let hay = (stderr + "\n" + stdout).lowercased()
         let detail = boundedCodexTail(stderr.isEmpty ? stdout : stderr)
@@ -443,7 +439,6 @@ public final class CodexProcess: LLMTransport {
         await settle { await TurnTracePersistLane(dataRootOverride: root).append(row) }
     }
 
-    /// Delivery follows stdout; silence also requires the process's successful exit.
     public func streamMessages(
         messages: [LLMMessage],
         system: String?,
@@ -497,7 +492,6 @@ public final class CodexProcess: LLMTransport {
         return AnthropicOAuthTransport.endingCallBlock(source, turn: call.turn)
     }
 
-    /// Piped non-interactive prompts must work from any app working directory.
     private func arguments(model: String, authPath: URL, call: LLMCall) throws -> [String] {
         var args: [String] = [
             "exec", "--color", "never", "--skip-git-repo-check",

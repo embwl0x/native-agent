@@ -2,13 +2,13 @@ import Observation
 import Foundation
 import AVFoundation
 import UIKit
+// Blueprint: | `VoiceOutputController.swift` | Phone speech playback and interruption |
 
 @MainActor
 @Observable
 final class VoiceOutputController: NSObject {
     var isSpeaking = false
     var error: String?
-    /// Spoken replies default to off; the person's saved choice takes precedence.
     private(set) var enabled = UserDefaults.standard.bool(forKey: "voiceOutputEnabled") {
         didSet { UserDefaults.standard.set(enabled, forKey: "voiceOutputEnabled") }
     }
@@ -60,7 +60,6 @@ final class VoiceOutputController: NSObject {
         }
     }
 
-    // MARK: - Public API
 
     func speak(_ text: String) {
         guard enabled, !text.isEmpty, !isSpeaking, preparationTask == nil,
@@ -112,7 +111,6 @@ final class VoiceOutputController: NSObject {
         finishPlayback()
     }
 
-    // MARK: - Lazy initializers
 
     private func ensureSynthesizer() -> AVSpeechSynthesizer {
         if let s = _synthesizer { return s }
@@ -147,7 +145,6 @@ final class VoiceOutputController: NSObject {
     }
 }
 
-// MARK: - AVSpeechSynthesizerDelegate
 
 extension VoiceOutputController: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {

@@ -53,12 +53,16 @@ public enum NativeAgentWorkspaceRoot {
         let entry = candidate.standardizedFileURL
         let resolved = followFinalLink || entry.path == "/" ? entry.resolvingSymlinksInPath()
             : entry.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent(entry.lastPathComponent)
+        return fixedAliasURL(resolved, includingFinalEntry: followFinalLink)
+    }
+
+    public static func fixedAliasURL(_ url: URL, includingFinalEntry: Bool = true) -> URL {
         for prefix in ["/etc", "/tmp", "/var"] {
-            if (followFinalLink && resolved.path == prefix) || resolved.path.hasPrefix(prefix + "/") {
-                return URL(fileURLWithPath: "/private" + resolved.path)
+            if (includingFinalEntry && url.path == prefix) || url.path.hasPrefix(prefix + "/") {
+                return URL(fileURLWithPath: "/private" + url.path)
             }
         }
-        return resolved
+        return url
     }
 
     public static func normalizeWorkspaceAlias(_ path: String, workspaceRoot: URL) -> String {

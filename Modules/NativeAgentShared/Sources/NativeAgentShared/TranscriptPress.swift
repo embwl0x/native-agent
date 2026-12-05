@@ -181,7 +181,6 @@ public actor TranscriptPress<Row: TranscriptRow> {
         var complete: Bool
     }
 
-    /// The press keeps the book when its window closes. A reader owns only its delivery and place.
     private final class Session {
         let cache = TranscriptBuildCache<Row>()
         var markdown = TranscriptLiveMarkdown()
@@ -421,7 +420,6 @@ public actor TranscriptPress<Row: TranscriptRow> {
         var prepared: [String: [TranscriptPiece]] = [:]
         var liveText: String?
         if let liveID = input.liveID, let row = input.groups.lazy.flatMap(\.messages).first(where: { $0.id == liveID }) {
-            // A cleared streaming tail reads the settled row's own words.
             let text = input.liveText ?? row.content
             let readable = ChatRichContentParser.visibleText(TranscriptGrouping.readableText(text))
             prepared[liveID] = session.markdown.pieces(rowID: liveID, text: readable)

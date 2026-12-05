@@ -37,12 +37,13 @@ extension AppModel {
     private func moveUnassignedDraft(to session: String) {
         guard !session.isEmpty else { return }
         if let source = chatComposerDrafts[""], !source.text.isEmpty {
-            let destination = composerDraft(for: session)
-            if destination.text.isEmpty {
-                destination.edit(source.text)
-                source.edit("")
+            if chatComposerDrafts[session]?.text.isEmpty ?? true {
+                source.adopt(session: session)
+                chatComposerDrafts[session] = source
+                chatComposerDrafts[""] = nil
             } else {
                 systemToasts.push(error: "An earlier unsent draft is kept separately. Start a new chat to move it into an empty composer.")
+                return
             }
         }
         if let attachments = chatPendingAttachments.removeValue(forKey: ""), !attachments.isEmpty {
@@ -71,7 +72,7 @@ extension AppModel {
     func selectChatSession(id: String, userInitiated: Bool) async -> Bool {
         chatSelectionGeneration = UUID()
         let generation = chatSelectionGeneration
-        // The chat shows as soon as it is chosen. Her side can take seconds re-reading it, and its transcript arrives by its own reader.
+        // The chat shows as soon as it is chosen. The agent's side can take seconds re-reading it, and its transcript arrives by its own reader.
         let previous = activeChatSessionId
         // What an unassigned composer holds moves with the selection; a refused selection gives it back.
         let unassignedText = chatComposerDrafts[""]?.text ?? ""
@@ -148,7 +149,7 @@ extension AppModel {
         try Task.checkCancellation()
         let before = readFaceComposer(session: session)
         guard before.text.isEmpty else {
-            throw PartCallError(code: "composer_draft_occupied", message: "Chat is open; the person's existing draft and attachments were preserved.")
+            throw PartCallError(code: "composer_draft_occupied", message: "Chat is open; the user's existing draft and attachments were preserved.")
         }
         return editFaceComposer(.init(session: session, text: text, attachments: before.attachments,
             expectedRevision: before.revision, expectedEditedAt: before.editedAt, existingAttachmentIDs: before.attachments.map(\.id)))

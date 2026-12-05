@@ -44,7 +44,6 @@ public enum WorkPaneFace {
                          alt: presentation.title ?? "Sense"))])
     }
 
-    /// The Steps page's one sentence: what she is doing now, or what the steps below are. Its own part, so its ticks redraw only it.
     public static func stepsLine(_ turn: TurnFace?) -> String {
         guard let turn else { return "Waiting for turn status…" }
         if turn.isRunning { return turn.liveLine ?? "Working" }
@@ -52,7 +51,6 @@ public enum WorkPaneFace {
         return turn.steps.isEmpty ? "When I'm working on something, my steps show up here." : "Here's what I did last time."
     }
 
-    /// Each step is its own row, by the step's identity, newest first; a running step's row is marked running until its result ends it.
     public static func steps(_ steps: [TurnFace.Step]) -> PartFace {
         let rows = steps.map { step in
             let symbol: String?

@@ -27,7 +27,6 @@ enum TranscriptInk {
     static var hairline: NSColor { NSColor(NativeAgentShell.hairline) }
 }
 
-/// ⌘+ and ⌘− scale every transcript's text; the scale persists and every open transcript follows it.
 @MainActor
 enum TranscriptTextScale {
     static let defaultsKey = "transcriptTextScale"
@@ -37,7 +36,6 @@ enum TranscriptTextScale {
     static let range: ClosedRange<Double> = 0.8...1.6
     static let step = 0.1
 
-    /// No stored value is the shipped scale, 1.
     static var value: CGFloat {
         let stored = UserDefaults.standard.double(forKey: defaultsKey)
         return CGFloat(stored == 0 ? 1 : min(max(stored, range.lowerBound), range.upperBound))

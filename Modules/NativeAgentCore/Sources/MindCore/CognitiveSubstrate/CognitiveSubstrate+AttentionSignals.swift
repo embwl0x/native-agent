@@ -1,6 +1,4 @@
 import NativeAgentShared
-// A bounded projection of resident attention for context selection. Publication compiles accepted state; cancellation belongs to the turn read. Empty attention
-// contributes no packet input.
 
 import Foundation
 import PersistenceCore
@@ -38,7 +36,6 @@ extension CognitiveSubstrate {
             guard let term = Self.lexicalTerm(from: item.node.subjectReference) else { continue }
             terms[term] = max(terms[term] ?? 0, (item.score).clamped01())
         }
-        // Summary keywords are score-weighted and discounted below subject-level topics.
         for item in hotItems.prefix(6) {
             // System nodes count toward the hot set but never mint attention terms from machine status text.
             guard item.node.turnKind == .live else { continue }
@@ -78,10 +75,7 @@ extension CognitiveSubstrate {
         )
     }
 
-    // MARK: - Unresolved question
 
-    /// Phrase the open completion as a short, human "what's unresolved" line. Returns nil when no slot is open, the slot has aged past
-    /// `pendingCompletionMaxAge` (a stale completion is no longer a live question), or the remembered node was evicted since it was recorded.
     private func unresolvedQuestionFromPendingCompletion(at now: Date) -> (question: String, window: OpenCompletionRead)? {
         guard let window = openCompletion(at: now), let pending = pendingCompletion,
               let node = field.node(forKey: pending.nodeKey) else { return nil }
@@ -93,7 +87,6 @@ extension CognitiveSubstrate {
         return ("Still waiting to see how this landed: \(snippet)", window)
     }
 
-    // MARK: - Subject → lexical term cleaning
 
     /// Opaque routing subjects cannot match human topics. Memory identities travel through `memoryActivation`; namespaced subjects are machine keys.
     static let machineSubjectTypes: Set<String> = [
@@ -122,7 +115,6 @@ extension CognitiveSubstrate {
             .filter { !$0.isEmpty }
             .joined(separator: " ")
         guard cleaned.count >= 2 else { return nil }
-        // Reject opaque ids: a uuid, or a token that is all hex/digits/dashes with no vowel-bearing word. Require at least two consecutive letters.
         if isOpaqueIdentifier(cleaned) { return nil }
         guard cleaned.range(of: "[a-z]{2,}", options: .regularExpression) != nil else { return nil }
         return cleaned
@@ -142,7 +134,6 @@ extension CognitiveSubstrate {
         "yeah", "yes", "okay", "hey", "well", "also", "really", "actually",
         "thing", "things", "today", "tonight", "day", "long", "via", "bridge",
         "assistant", "agent", "owner",
-        // Contractions, function verbs and evaluations do not name attention topics.
         "dont", "cant", "wont", "didnt", "isnt", "arent", "wasnt", "werent",
         "doesnt", "hasnt", "havent", "youre", "thats", "theyre", "whats",
         "wheres", "hows", "those", "these", "went", "goes", "going", "gone",
@@ -157,7 +148,6 @@ extension CognitiveSubstrate {
     /// Keep first-seen salient words because summaries usually lead with their subject; routing prefixes and opaque ids carry no topical signal.
     static func summaryKeywords(from summary: String, limit: Int = 4) -> [String] {
         var text = summary
-        // Routing prefixes describe transport, not the topic.
         if text.hasPrefix("["), let close = text.firstIndex(of: "]") {
             text = String(text[text.index(after: close)...])
         }
@@ -176,7 +166,6 @@ extension CognitiveSubstrate {
         return keywords
     }
 
-    /// A conservative opaque-id test: canonical uuid shape, or an all hex/digit/dash blob (a digest or numeric id) with no letters at all.
     static func isOpaqueIdentifier(_ value: String) -> Bool {
         if value.range(
             of: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -184,14 +173,12 @@ extension CognitiveSubstrate {
         ) != nil {
             return true
         }
-        // Long unbroken hex/digit run (>= 16) reads as a digest, never a topic.
         if value.range(of: "^[0-9a-f]{16,}$", options: .regularExpression) != nil {
             return true
         }
         return false
     }
 
-    // MARK: - Node → memory record ids
 
     /// Record references use `memoryRecordIds`, `memoryRecordId` or a memory subject's id; these are activation identities, never lexical topics.
     static func memoryRecordIDs(from node: CognitiveNode) -> [String] {

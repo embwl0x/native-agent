@@ -44,28 +44,27 @@ extension AppActions {
         "action": .object([:]), "say": .object([:]), "when": SchedulerJobNormalizer.intentionWhenSchema,
         "until": .object([:]), "wait_for": queueWaitSchema], required: ["id"])
 
-    /// AgentJobs.commission owns these shapes and refuses anything else.
     static let agentJobSchema = arguments("agent_job", [
         "agent": ToolSchema.strSchema("""
-            Who takes the job: a contact's name or peer:<id> from agent.contacts, or self for a line of your own: a turn of yours in its own work \
-            conversation, with your hand, Trust and present.
+            Who takes the job: a contact's name or peer:<id> from agent.contacts, or self for a line of my own: a turn of mine in its own work \
+            conversation, with my hand, Trust and present.
             """),
         "instructions": ToolSchema.strSchema("""
-            For agent self only: who this line is (a researcher, a critic, a specialist), in your words; they stand in place of your persona. Omit and \
-            the line is you.
+            For agent self only: who this line is (a researcher, a critic, a specialist), in your words; they stand in place of my persona. Omit and \
+            the line is the agent.
             """),
         "brief": ToolSchema.strSchema("The job in your words: what to make or change, and what done looks like."),
         "where": ToolSchema.strSchema("""
-            Another agent only: the one folder it works in, or a git repository's folder; omit for work that needs no place. It cannot overlap your \
+            Another agent only: the one folder it works in, or a git repository's folder; omit for work that needs no place. It cannot overlap my \
             data or credential roots, including their parents. A Git checkout is allowed; Git metadata directories are refused, including for linked \
-            worktrees. An omitted where's saved starting folder still passes the credential fence. Your own line has your hands.
+            worktrees. An omitted where's saved starting folder still passes the credential fence. A self line has my hands.
             """),
         "reach": .object(["type": .string("object"), "additionalProperties": .bool(false), "description": .string("""
             Another agent only: what it may touch within Trust and this turn's file access: writes default true with where, false under read_only; \
-            explicit writes under read_only and jobs under none are refused. Network (default false) needs Full Mac. Your own line has your Trust.
+            explicit writes under read_only and jobs under none are refused. Network (default false) needs Full Mac. A self line has my Trust.
             """), "properties": .object(["writes": ToolSchema.boolSchema(), "network": ToolSchema.boolSchema()])]),
         "done": .object(["type": .string("object"), "additionalProperties": .bool(false), "description": .string("""
-            Your check of the result, one of {command} (another agent only: a shell command run in where under reach; exit 0 passes), {file} (that \
+            The check of the result, one of {command} (another agent only: a shell command run in where under reach; exit 0 passes), {file} (that \
             path exists) or {grep, in} (the regex matches in that file). Without it the job ends delivered, unchecked, never done.
             """), "properties": .object(["command": ToolSchema.strSchema(), "file": ToolSchema.strSchema(), "grep": ToolSchema.strSchema(),
                 "in": ToolSchema.strSchema()])]),
@@ -116,8 +115,6 @@ extension AppActions {
         ([surface, about] + blocks.map { $0.name + " " + $0.shows }).joined(separator: " ")
     }.joined(separator: " ") + " " + SurfaceLayout.profilesAbout
 
-    /// What every agent's hand is born knowing. The agent's hand in `app`'s own description is these and everything the agent's own mind has done, a native
-    /// action and an ability the agent wrote alike, from the next turn on (`AppToolExecutor.Hand`).
     public static let bornKnowing = ["undo", "time.now", "context.expand", "mind.inner_state", "agent.introspect", "ability.list",
                              "ability.read", "trace.recent", "desk.read", "memory.recall", "memory.commit",
                              "bot.reply", "agent.contacts", "agent.message", "agent.read", "agent.connect",

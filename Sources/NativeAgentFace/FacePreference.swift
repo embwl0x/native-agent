@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `FacePreference.swift` | Preference leaf selections and explicit read availability; person edits reach the settings owner |
+// Blueprint: | `FacePreference.swift` | Preference leaf selections and explicit read availability; user edits reach the settings owner |
 
 protocol FacePreferenceScalar: Equatable, Sendable {
     static func read(_ value: PartFace.Value) -> Self?

@@ -3,14 +3,28 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
+import ProviderRouting
 import SenseCore
+import Synchronization
 // Blueprint: | `HumanConversationIndex.swift` | bounded human index; unavailable source/revision never invents provenance |
 
 package enum HumanConversationIndex {
+    private static let cachedRows = Mutex<[String: (stamp: SnapshotTailOpLog.FileStamp, rows: [[String: JSONValue]])]>([:])
+
     package static func rows(dataRoot: URL) throws -> [[String: JSONValue]] {
-        try ChatSessionIndexFile.loadObjectRowsForMutation(at: dataRoot.appendingPathComponent("chat/sessions.json"))
+        let path = dataRoot.appendingPathComponent("chat/sessions.json")
+        let key = dataRoot.standardizedFileURL.path
+        let snapshot = try ChatSessionIndexFile.snapshot(at: path)
+        if snapshot.stamp == .absent {
+            cachedRows.withLock { $0.removeValue(forKey: key) }
+            return []
+        }
+        if let presentStamp = snapshot.stamp, case .present = presentStamp,
+           let hit = cachedRows.withLock({ $0[key] }), hit.stamp == presentStamp {
+            return hit.rows
+        }
+        let filtered = snapshot.rows
             .filter { row in
-                // A human conversation arrives through a door the person messages from; one set, so every door has its evidence here.
                 guard let source = row["source"]?.stringValue else { return false }
                 return MyQueue.Door.allCases.contains { ChatThreadKind.transcriptSource(surface: $0.rawValue) == source }
                     && row["archived"] != .bool(true)
@@ -18,9 +32,17 @@ package enum HumanConversationIndex {
             }
             .sorted { ($0["updatedAt"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0 }) ?? "") > ($1["updatedAt"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0
                 }) ?? "") }
+        if let presentStamp = snapshot.stamp, case .present = presentStamp {
+            cachedRows.withLock { entries in
+                if entries.count >= 8 && entries[key] == nil, let evicted = entries.keys.first {
+                    entries.removeValue(forKey: evicted)
+                }
+                entries[key] = (presentStamp, filtered)
+            }
+        }
+        return filtered
     }
 
-    /// Bound conversation lists to 8 rows per page, at most 16; opening reads the selected canonical owner.
     package static func list(_ input: [String: JSONValue], dataRoot: URL) throws -> JSONValue {
         let limit = min(16, max(1, input["limit"]?.strictInt ?? 8))
         let rows = try rows(dataRoot: dataRoot)
@@ -41,15 +63,14 @@ package enum HumanConversationIndex {
             "note": .string("Open a conversation to read its current messages and available reply action.")])
     }
 
-    /// Keep the preview's source-row stamp; a preview without one is unverified.
     package static func previewStamp(_ row: [String: JSONValue]) -> TranscriptRowStamp? {
         TranscriptRowStamp(json: row[TranscriptRowStamp.previewKey])
     }
 
-    /// Only show previews with a valid saved stamp.
     package static func shownPreview(_ row: [String: JSONValue]) -> String? {
         guard let text = row["lastMessagePreview"]?.stringValue, !text.isEmpty, previewStamp(row) != nil else { return nil }
-        return text
+        let prose = ToolCallParser.stripProtocolDebris(text)
+        return prose.allSatisfy(\.isWhitespace) ? nil : prose
     }
 
 }

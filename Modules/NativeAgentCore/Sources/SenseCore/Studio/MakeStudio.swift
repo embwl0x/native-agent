@@ -4,30 +4,22 @@ import AppKit
 import Observation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MakeStudio.swift` | Root-scoped artifacts, versions and previews; LatestRead shelf; file/revision title feed slots; shutdown drain |
-
-/// Native receipts admitted for one registration operation. Parts cannot supply this evidence in their input.
-public struct MakeRegistration: Sendable {
-    public let generatedImagePaths: Set<String>
-    public init(generatedImagePaths: Set<String>) { self.generatedImagePaths = generatedImagePaths }
-}
+// Blueprint: | `MakeStudio.swift` | Artifact revisions, edit and dismissal settlement, and studio projection |
 
 /// Numbered copies keep each version and the user's comments tied to unchanged bytes. Store refs under make/, apart from the taste journal's studio/ directory
 /// to prevent identity collisions.
 public struct MakeStudio: Sendable {
-    /// The Desk's standing board in the Make store.
     public static let tableRef = BoardDocument.tableRef
     public struct Version: Codable, Sendable, Equatable {
         public let n: Int
         public let file: String
+        public let filename: String?
         public let prompt: String?
         public let model: String?
         public let created: String
         public var madeBy: String?
         public var jobID: String?
         public var peerID: String?
-        /// The version the person changed by hand to make this one (a table edited in the window). Absent on every other version; a build
-        /// without this field reads the record and drops it from the record when it next appends a version.
         public var personEditOf: Int?
     }
 
@@ -49,6 +41,10 @@ public struct MakeStudio: Sendable {
 
     public func folder(_ ref: String) -> URL { root.appendingPathComponent(ref, isDirectory: true) }
 
+    private func metadataWatchKey(_ ref: String) -> URL {
+        folder(ref).appendingPathComponent("meta.json").standardizedFileURL
+    }
+
     public func url(_ ref: String, _ version: Version) -> URL { folder(ref).appendingPathComponent(version.file) }
 
     package func version(at file: URL) throws -> Version? {
@@ -64,7 +60,6 @@ public struct MakeStudio: Sendable {
         }
     }
 
-    /// Reads a retained board within the Make document bound.
     public func board(_ ref: String, _ version: Version) throws -> BoardDocument {
         let file = url(ref, version)
         guard let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize else { throw CocoaError(.fileReadUnknown) }
@@ -112,12 +107,17 @@ public struct MakeStudio: Sendable {
             guard version.file == stem || (version.file.hasPrefix(stem + ".") && !version.file.hasSuffix(".")) else {
                 throw Refusal(reason: "invalid_metadata", message: "Make version filenames must name their version. Metadata was preserved.")
             }
+            if let name = version.filename {
+                guard !name.isEmpty, name != ".", name != "..", !name.contains("/"),
+                      (name as NSString).pathExtension.lowercased() == (version.file as NSString).pathExtension else {
+                    throw Refusal(reason: "invalid_metadata", message: "Make's recorded filename must be a file of the version's type.")
+                }
+            }
             _ = try checkedDestination(ref, file: version.file)
         }
         return meta
     }
 
-    /// Metadata with the newest version; nil for an empty store, unreadable folders or metadata throw. The Desk's table is not a made piece.
     public func newestMeta() throws -> Meta? {
         let refs: [String]
         do { refs = try FileManager.default.contentsOfDirectory(atPath: root.path) }
@@ -126,7 +126,6 @@ public struct MakeStudio: Sendable {
             .max { ($0.versions.last?.created ?? "") < ($1.versions.last?.created ?? "") }
     }
 
-    /// The page and make.read share the metadata owner and its exact version paths.
     public func receipt(_ meta: Meta) -> JSONValue {
         .object(["status": .string("ok"), "ref": .string(meta.ref),
             "versions": .array(meta.versions.map { version in
@@ -162,7 +161,7 @@ public struct MakeStudio: Sendable {
                 }
                 var row: [String: JSONValue] = ["ref": .string(ref), "version": .int(Int64(latest.n)),
                     "version_count": .int(Int64(meta.versions.count)), "created": .string(latest.created),
-                    "path": .string(url(ref, latest).path),
+                    "path": .string(url(ref, latest).path), "filename": .string(latest.filename ?? latest.file),
                     "next_call": .object(["page": .string("make"), "item": .string(ref)])]
                 if let madeBy = latest.madeBy { row["made_by"] = .string(madeBy) }
                 if let edited = latest.personEditOf { row["person_edit_of"] = .int(Int64(edited)) }
@@ -182,7 +181,20 @@ public struct MakeStudio: Sendable {
             }
         }
         let start = min(max(0, offset), rows.count), end = start + min(25, rows.count - start)
-        return .object(["status": .string("ok"), "page": .string("make"), "items": .array(rows[start..<end].map(\.value)),
+        let items = rows[start..<end].map { entry -> JSONValue in
+            guard entry.created != nil, case .object(var row) = entry.value,
+                  let path = row["path"]?.stringValue, Self.webTypes.contains((path as NSString).pathExtension.lowercased()) else { return entry.value }
+            let file = URL(fileURLWithPath: path)
+            do {
+                let html = try String(contentsOf: file, encoding: .utf8)
+                if let title = Self.title(in: html) { row["title"] = .string(title) }
+            } catch {
+                row["status"] = .string("unknown")
+                row["detail"] = .string("Title could not be read. " + error.localizedDescription)
+            }
+            return .object(row)
+        }
+        return .object(["status": .string("ok"), "page": .string("make"), "items": .array(items),
             "read_state": .string(readState),
             "total": .int(Int64(rows.count)), "count": .int(Int64(end - start)), "offset": .int(Int64(start)),
             "unavailable_count": .int(Int64(rows.filter { $0.created == nil }.count)),
@@ -190,7 +202,14 @@ public struct MakeStudio: Sendable {
             "next_call": end < rows.count ? .object(["page": .string("make"), "args": .object(["offset": .int(Int64(end))])]) : .null])
     }
 
-    /// `personEditOf` lays the person's edit of that version: it is appended only while that version is still the ref's newest, so an edit
+    private static func title(in html: String) -> String? {
+        guard let open = html.range(of: "<title>", options: .caseInsensitive),
+              let close = html.range(of: "</title>", options: .caseInsensitive, range: open.upperBound..<html.endIndex) else { return nil }
+        let title = html[open.upperBound..<close.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty ? nil : title
+    }
+
+    /// `personEditOf` lays the user's edit of that version: it is appended only while that version is still the ref's newest, so an edit
     /// never lands on top of newer work.
     @discardableResult
     public func add(_ file: URL, ref: String? = nil, prompt: String? = nil, model: String? = nil,
@@ -218,7 +237,19 @@ public struct MakeStudio: Sendable {
         }
     }
 
-    /// Applies one signed board change to the newest retained version under the Make lock.
+    public func remove(_ ref: String) throws -> Int {
+        try CredentialFileLock.withLock(root) {
+            guard ref != Self.tableRef else {
+                throw Refusal(reason: "table_actions_required", message: "The table is not a piece: change it with table.remove. Nothing was removed.")
+            }
+            guard let meta = try readMeta(ref) else {
+                throw Refusal(reason: "unknown_ref", message: "No Make ref is called \(ref). Nothing was removed.")
+            }
+            try FileManager.default.trashItem(at: folder(ref), resultingItemURL: nil)
+            return meta.versions.count
+        }
+    }
+
     public func change(_ ref: String, by: String, _ apply: (inout BoardDocument) throws -> Bool) throws -> Version? {
         try CredentialFileLock.withLock(root) {
             var meta = try readMeta(ref) ?? Meta(ref: ref, versions: [])
@@ -260,7 +291,8 @@ public struct MakeStudio: Sendable {
             throw Refusal(reason: "version_exhausted", message: "Make has no version numbers left for this ref. Nothing was written.")
         }
         let ext = file.pathExtension.lowercased()
-        let version = Version(n: n, file: ext.isEmpty ? "v\(n)" : "v\(n).\(ext)", prompt: prompt, model: model,
+        let version = Version(n: n, file: ext.isEmpty ? "v\(n)" : "v\(n).\(ext)", filename: file.lastPathComponent,
+                              prompt: prompt, model: model,
                               created: NativeTimestampFormat.sixDigitUTCOffset(Date()), madeBy: madeBy, jobID: jobID, peerID: peerID,
                               personEditOf: personEditOf)
         let dir = folder(meta.ref)
@@ -292,17 +324,6 @@ public struct MakeStudio: Sendable {
 
 }
 
-private enum PersonEditPart: TurnPart { static let unset: Int? = nil }
-
-extension Turn {
-    /// The Make version the person's own tap edited (a table saved from the window); make.add lays the edit as that version's successor.
-    /// Only the stem sets it, through `ToolsFacade.personTap`.
-    public var personEditOf: Int? {
-        get { self[PersonEditPart.self] }
-        set { self[PersonEditPart.self] = newValue }
-    }
-}
-
 extension MakeStudio {
     /// Prepare off-main without mutating the image handed to the renderer.
     public struct Preview: Sendable {
@@ -315,7 +336,6 @@ extension MakeStudio {
 
     public static let webTypes: Set = ["html", "htm", "xhtml", "svg"]
     public static let imageTypes: Set = ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff"]
-    /// Plain text, Markdown and delimited sheets: what a page can show as its own words.
     public static let textTypes: Set = ["txt", "text", "md", "markdown", "csv", "tsv"]
 
     public static func exportDestination(projectPath: String?, name: String) -> (project: URL?, target: URL?) {
@@ -437,10 +457,14 @@ extension MakeStudio {
             let file = file(ref, version)
             let read = Task.detached(priority: .userInitiated) { () -> (JSONValue, String?, NSImage?, String?) in
                 var html: JSONValue = .object(["state": .string("not_applicable")])
+                var title: JSONValue = .null
                 var unavailable: String?
                 if MakeStudio.webTypes.contains(file.pathExtension.lowercased()) {
-                    do { html = .object(["state": .string("available"), "text": .string(try String(contentsOf: file, encoding: .utf8))]) }
-                    catch { unavailable = "\(file.lastPathComponent) could not be decoded: \(error.localizedDescription)" }
+                    do {
+                        let text = try String(contentsOf: file, encoding: .utf8)
+                        html = .object(["state": .string("available"), "text": .string(text)])
+                        title = MakeStudio.title(in: text).map(JSONValue.string) ?? .null
+                    } catch { unavailable = "\(file.lastPathComponent) could not be decoded: \(error.localizedDescription)" }
                 }
                 var image: NSImage?
                 var imageFailure: String?
@@ -454,7 +478,7 @@ extension MakeStudio {
                     } catch { imageFailure = "Image preview unavailable: \(error.localizedDescription)" }
                 }
                 return (.object(["file": .string(file.path), "revision": .int(Int64(revision)),
-                    "filename": .string(file.lastPathComponent), "html": html,
+                    "filename": .string(file.lastPathComponent), "html": html, "title": title,
                     "prompt": version.prompt.map(JSONValue.string) ?? .null]), unavailable,
                     image, imageFailure)
             }
@@ -541,7 +565,7 @@ extension MakeStudio {
 
         private func changed(_ path: URL) {
             guard !stopped else { return }
-            pending.insert(path)
+            pending.insert(path.standardizedFileURL)
             guard refresh == nil else { return }
             let lifecycle = self.lifecycle
             refresh = Task {
@@ -555,7 +579,7 @@ extension MakeStudio {
                     await latest.read({
                         let read = Task.detached(priority: .utility) {
                             var refs = previousRefs, faults: [String] = []
-                            if changes.contains(studio.root) {
+                            if changes.contains(studio.root.standardizedFileURL) {
                                 do {
                                     try FileManager.default.createDirectory(at: studio.root, withIntermediateDirectories: true)
                                     refs = try FileManager.default.contentsOfDirectory(atPath: studio.root.path).filter(MakeStudio.isRef)
@@ -565,14 +589,16 @@ extension MakeStudio {
                             }
                             let membership = Set(refs)
                             var result = previous.filter { membership.contains($0.key) }
-                            for ref in refs where result[ref] == nil || changes.contains(studio.folder(ref).appendingPathComponent("meta.json")) {
+                            for ref in refs where result[ref] == nil || changes.contains(studio.metadataWatchKey(ref)) {
                                 if Task.isCancelled { break }
                                 do { result[ref] = try studio.readMeta(ref) } catch {
                                     faults.append("\(ref)/meta.json could not be read: \(error.localizedDescription)")
                                 }
                             }
-                            return (result, refs, refs.compactMap { result[$0] }.max { ($0.versions.last?.created ?? "") < ($1.versions.last?.created ?? "") },
-                                    faults.isEmpty ? nil : faults.joined(separator: "; "))
+                            let newest = result.values.lazy.filter { $0.ref != MakeStudio.tableRef }.max {
+                                ($0.versions.last?.created ?? "", $0.ref) < ($1.versions.last?.created ?? "", $1.ref)
+                            }
+                            return (result, refs, newest, faults.isEmpty ? nil : faults.joined(separator: "; "))
                         }
                         return await withTaskCancellationHandler { await read.value } onCancel: { read.cancel() }
                     }, publish: { fresh in
@@ -588,9 +614,8 @@ extension MakeStudio {
             }
         }
 
-        /// Watch every ref: any new version can become newest, and a new ref requires rearming membership observation.
         private func rearm(_ studio: MakeStudio) {
-            let paths = [studio.root] + refs.sorted().map { studio.folder($0).appendingPathComponent("meta.json") }
+            let paths = [studio.root.standardizedFileURL] + refs.sorted().map(studio.metadataWatchKey)
             guard paths != armed else { return }
             armed = paths
             watcher?.cancel()
@@ -598,7 +623,7 @@ extension MakeStudio {
             watcher = FileChangeWatcher(paths: paths) { [weak self] path in
                 Task { @MainActor in
                     guard let self, self.lifecycle == lifecycle else { return }
-                    self.changed(path.standardizedFileURL)
+                    self.changed(path)
                 }
             }
             // Close the registration race once, using the now-armed source.

@@ -7,13 +7,8 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import ProviderRouting
-// Blueprint: | `SwiftToolDispatcher.swift` | Dispatcher/catalog construction; checked registry revision and selected schema encoding |
+// Blueprint: | `SwiftToolDispatcher.swift` | Dispatcher construction, checked registry and schemas. Bundled seeds set the class, irreversibility and app switch floors for revisions. |
 
-public protocol ChatMacIntegrationToolBridge: MacIntegrationToolBridge, PureToolArgumentValidating {
-    func serving(turn: Turn, context: MacOperationContext) -> any MacIntegrationToolBridge
-}
-
-/// App actions share this catalog and dispatch routes; contributed executors retain their permission and availability checks.
 public struct SwiftToolDispatcher: ToolDispatchClient {
     /// Implementations that still own process-global credentials, app lifecycle, or another live-body singleton. Synthetic roots fail closed instead of
     /// reaching across bodies.
@@ -117,7 +112,6 @@ public struct SwiftToolDispatcher: ToolDispatchClient {
             default: return schema
             }
         }
-        // Authored rows cannot shadow a native route or one of its aliases.
         var names = records.filter { $0.fields["status"] == .string("active") }
             .map(\.id)
             .sorted().filter(Self.isAuthorableToolName)
@@ -135,7 +129,6 @@ public struct SwiftToolDispatcher: ToolDispatchClient {
         return (names, schemas, access)
     }
 
-    /// Assembly and authored admission reserve every executor-owned name. The schemas offered are the executor's as the model reads them now.
     private func withContributedSchemas(_ native: [LLMToolSchema], named names: Set<String>?) -> [LLMToolSchema] {
         guard let appTools else { return native }
         precondition(Set(native.map(\.name)).isDisjoint(with: contributedToolNames), "Tool ownership collision in catalog.")
@@ -147,7 +140,6 @@ public struct SwiftToolDispatcher: ToolDispatchClient {
         executorOwnedToolNames.subtracting(Self.nativeCanonicalToolNames)
     }
 
-    /// Every name an executor answers: its own tools and the Core tools it runs in their place.
     var executorOwnedToolNames: Set<String> {
         appTools == nil ? [] : Set(executorDescriptors.keys)
     }
@@ -193,7 +185,6 @@ public struct SwiftToolDispatcher: ToolDispatchClient {
 
     static let registryReservedNames: Set<String> = reservedBuiltInNames
 
-    /// A name a tool the agent writes may take: no built-in executor or current door binding.
     public static func isAuthorableToolName(_ id: String) -> Bool {
         !registryReservedNames.contains(id) && AppToolExecutor.buckets[id] == nil
             && CanonicalToolNameDispatcher.canonical(id) == id
@@ -208,12 +199,10 @@ public struct SwiftToolDispatcher: ToolDispatchClient {
         }
     }
 
-    /// Inventory readers retain the fault; execution discovery stays fail-closed.
     package static func checkedAuthoredTools(dataRoot: URL) -> Result<[AuthoredTool], any Error> {
         checkedAuthoredCatalog(dataRoot: dataRoot).map(\.tools)
     }
 
-    /// One checked source snapshot supplies callable contracts and exact stable IDs.
     package struct AuthoredCatalog: Sendable {
         package let tools: [AuthoredTool]
         package let aliases: [String: String]
@@ -230,6 +219,28 @@ public struct SwiftToolDispatcher: ToolDispatchClient {
                                """)
             return .failure(error)
         }
+        return checkedAuthoredCatalog(dataRoot: dataRoot, store: store, revision: revision, snapshotClean: nil)
+    }
+
+    package static func checkedAuthoredCatalog(dataRoot: URL, snapshot: AbilityStore.CatalogSnapshot) -> Result<AuthoredCatalog, any Error> {
+        let revision: [String]
+        do { revision = try snapshot.filesRevisionKeys() } catch {
+            RepairOwed.owe(dataRoot, id: UUID().uuidString, kind: .act, operation: "abilities.tool_registry", owner: "abilities",
+                           words: """
+                               The agent's tool registry's revision did not read (\(error.localizedDescription)); the agent's own tools are not offered \
+                               until it reads again.
+                               """)
+            return .failure(error)
+        }
+        return checkedAuthoredCatalog(dataRoot: dataRoot, store: AbilityStore(dataRoot: dataRoot), revision: revision, snapshotClean: snapshot.isClean)
+    }
+
+    private static func checkedAuthoredCatalog(
+        dataRoot: URL,
+        store: AbilityStore,
+        revision: [String],
+        snapshotClean: Bool?
+    ) -> Result<AuthoredCatalog, any Error> {
         let key = (dataRoot.path, revision)
         if let memo = authoredToolsMemo.withLock({ $0 }), memo.key == key { return .success(memo.catalog) }
         return authoredRegistry(dataRoot: dataRoot).flatMap { records in
@@ -237,21 +248,20 @@ public struct SwiftToolDispatcher: ToolDispatchClient {
                 var aliases: [String: String] = [:]
                 for record in records { aliases[record.id] = record.id }
                 let catalog = try AuthoredCatalog(tools: authoredTools(records: records), aliases: aliases)
-                if try store.revision() == revision, try store.inventory().damaged.isEmpty { authoredToolsMemo.withLock { $0 = (key, catalog) } }
+                let clean = try snapshotClean ?? store.inventory().damaged.isEmpty
+                if clean, try store.revision() == revision { authoredToolsMemo.withLock { $0 = (key, catalog) } }
                 return catalog
             }
         }
     }
     private static let authoredToolsMemo = Mutex<(key: (String, [String]), catalog: AuthoredCatalog)?>(nil)
 
-    /// One callable entry of the agent's parts: a part's own run, or a door verb its header answers.
     package struct AuthoredTool: Sendable {
         package let schema: LLMToolSchema
         package let permissions: [String]
         package let actions: [String]
         package let page: String?
         package let action: String?
-        /// The verb's declaration when this entry is a verb the part answers.
         package let answer: [String: JSONValue]?
         /// A part that answers verbs runs only through them; its own entry is the run target and admission schema, never an action of its own.
         package let answering: Bool
@@ -294,7 +304,6 @@ public struct SwiftToolDispatcher: ToolDispatchClient {
         return tools.sorted { ($0.schema.name, $0.action ?? "") < ($1.schema.name, $1.action ?? "") }
     }
 
-    /// A verb runs as its part, judged by its declared class; its Mac integration switch is the one owning the part's app reach.
     static func answeredTool(part: String, verb: String, entry: JSONValue, permissions: [String], actions: [String], page: String?,
                              reach: ToolReach, bundled: Bool = false) throws -> AuthoredTool {
         guard case .object(let declared) = entry, case .string(let effect)? = declared["class"], case .string(let description)? = declared["description"],
@@ -310,7 +319,6 @@ public struct SwiftToolDispatcher: ToolDispatchClient {
         if floor?.irreversible == true { answer["irreversible"] = .bool(true) }
         // A shipped seed's verb keeps the seed's app switch whatever reach a revision declares.
         let gate = (floor?.integration ?? integration(of: permissions)).map { MacIntegrationAccess($0, toolClass == .read ? .read : .write) }
-        // A verb's capabilities say what its class does where its part reaches: a person-side write changes data outside the app's own.
         let effects: CapabilitySet = switch toolClass {
         case .read: []
         case .write: reach == .person ? [.outsideAppDataWrite] : [.appDataWrite]
@@ -336,7 +344,6 @@ public struct SwiftToolDispatcher: ToolDispatchClient {
         }
     }
 
-    /// The one Mac integration a part's app reach names; none when it names no integration app or more than one.
     static func integration(of permissions: [String]) -> String? {
         let apps = Set(permissions.compactMap { permission -> String? in
             let pieces = permission.split(separator: ":", maxSplits: 1).map(String.init)
@@ -345,9 +352,6 @@ public struct SwiftToolDispatcher: ToolDispatchClient {
         return apps.count == 1 ? apps.first : nil
     }
 
-    /// A verb the app ships a part for keeps that seed's class, irreversibility and app switch as its floor: a revision may raise them, never lower
-    /// them below what the native verb was. Read once from the bundled seeds; an unreadable bundle fails the whole authored catalog, so none of the
-    /// agent's parts are offered until the app's own resources read.
     static let shippedAnswerFloor = Result<[String: (toolClass: ToolClass, irreversible: Bool, integration: String?)], any Error> {
         var floor: [String: (toolClass: ToolClass, irreversible: Bool, integration: String?)] = [:]
         for url in try AbilityStore.seedCatalog() {

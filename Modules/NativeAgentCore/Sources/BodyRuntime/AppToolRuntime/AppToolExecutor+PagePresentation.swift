@@ -3,18 +3,9 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `AppToolExecutor+PagePresentation.swift` | screenshot results, quiet page reads, and a door-only page's read (summary, actions, Trust's access rows) |
-
-/// Where a door-only page's access is set: on Trust (with Trust's snapshot as the door last read it, nil when Trust never published), or
-/// nowhere of its own.
-public enum DoorPageAccess {
-    case trust(PartFaceSnapshot?)
-    case notOnTrust
-}
+// Blueprint: | `AppToolExecutor+PagePresentation.swift` | Present held pages and their read evidence |
 
 extension AppToolExecutor {
-    /// A door-only page has no screen: it reads as its summary and, where access is set in Trust, Trust's own row with its inline
-    /// Read and Write switches. Trust's words for a face that did not draw stand in for that row; a page Trust draws no row for says so.
     @MainActor public static func doorPageRead(_ page: QuietToolPage, access: DoorPageAccess) -> [JSONValue] {
         func section(_ heading: String, _ lines: [String]) -> JSONValue {
             .object(["heading": .string(heading), "lines": .array(lines.map(JSONValue.string))])
@@ -22,7 +13,6 @@ extension AppToolExecutor {
         let content = [section(page.title, [page.summary])]
         guard case .trust(let trust) = access else { return content }
         guard let snapshot = trust else { return content + [section("Access in Trust", ["Trust has not published its page."])] }
-        // The app's own row, `integration.<page>`, holds its Read and Write switches inline.
         let rows = ((snapshot.levers ?? []) + (snapshot.drawnFace?.sections ?? [])).flatMap(\.rows).filter { $0.id == "integration." + page.id }
         func lines(_ words: String) -> [String] { words.components(separatedBy: "\n").filter { !$0.isEmpty } }
         if snapshot.drawnFace == nil, rows.isEmpty {
@@ -37,7 +27,6 @@ extension AppToolExecutor {
         page: QuietToolPage, tabKey: String, dataRoot: URL,
         rendered: (data: Data, width: Int, height: Int), imageSink: LocalToolImage.Sink?
     ) -> JSONValue {
-        // Every picture is also a file, so whoever asked can open the PNG.
         let folder = dataRoot
             .appendingPathComponent("diagnostics/page_shots", isDirectory: true)
         let stamp = ISO8601DateFormatter.string(
@@ -64,7 +53,6 @@ extension AppToolExecutor {
                     "next_call": .object(["tool": .string("app"), "input": .object(["action": .string("files.read"),
                         "args": .object(["path": .string(file.path)])])])])])
         }
-        // Text-only bridge calls have no image continuation, so return the file path.
         if imageSink == nil {
             return .object([
                 "status": .string("ok"), "page": .string(page.id), "title": .string(page.title),
@@ -93,9 +81,8 @@ extension AppToolExecutor {
         delivery["page"] = .string(page.id)
         delivery["title"] = .string(page.title)
         delivery["path"] = .string(file.path)
-        delivery["note"] = .string(
-            "An offscreen drawing of this page, not a capture of the screen. The app was not brought "
-            + "forward and nothing on screen changed.")
+        let description = "An offscreen drawing of this page. The app stayed in place and nothing on screen changed."
+        delivery["note"] = .string(delivery["note"]?.stringValue.map { description + " " + $0 } ?? description)
         return .object(delivery)
     }
 

@@ -1,0 +1,21 @@
+import Foundation
+// Blueprint: | `AgentJobService.swift` | Job store and transport runner selection. |
+
+public struct AgentJobService: Sendable {
+    public let store: AgentJobStore
+    let dataRoot: URL
+    let ownLine: OwnLineDoor
+    private let runners: [any JobRunner]
+
+    init(dataRoot: URL, store: AgentJobStore, own: OwnLineDoor, acpLaunch: @escaping @Sendable (String, [String], String, [String]) async throws -> [String]) {
+        self.dataRoot = dataRoot
+        self.store = store
+        self.ownLine = own
+        self.runners = [CodexJobDoor(dataRoot: dataRoot), ClaudeCodeJobDoor(dataRoot: dataRoot),
+                        ACPJobDoor(dataRoot: dataRoot, launch: acpLaunch), A2AJobDoor(dataRoot: dataRoot)]
+    }
+
+    func runner(for contact: AgentPeerContact) -> any JobRunner {
+        runners.first { $0.serves(contact) } ?? RefusingJobRunner()
+    }
+}

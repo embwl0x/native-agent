@@ -1,7 +1,6 @@
 import Foundation
 // Blueprint: | `LivingStatusRefreshCoalescer.swift` | `LivingStatusRefreshCoalescer` struct; `requestRefresh`, `completePass` |
 
-/// Coalesce invalidations while a read is running into one follow-up read.
 public struct LivingStatusRefreshCoalescer: Equatable, Sendable {
     public init() {}
 

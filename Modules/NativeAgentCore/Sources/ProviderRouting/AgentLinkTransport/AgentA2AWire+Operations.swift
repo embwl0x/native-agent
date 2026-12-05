@@ -3,7 +3,6 @@ import PersistenceCore
 // Blueprint: | `AgentA2AWire+Operations.swift` | `AgentA2AWire`: `operationRequest`, `operationResult`, `normalizeTaskList` |
 
 extension AgentA2AWire {
-    /// Operations share canonical ProtoJSON dictionaries so REST cannot diverge.
     public static func operationRequest(_ method: String, parameters: [String: JSONValue] = [:],
                                         interface: Interface, requestID: String = UUID().uuidString) throws -> Request {
         guard interface.version == "1.0", ["JSONRPC", "HTTP+JSON"].contains(interface.binding) else {

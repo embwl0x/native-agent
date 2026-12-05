@@ -39,7 +39,7 @@ public actor ContextSQLiteStore {
         configuration.foreignKeysEnabled = true
         configuration.busyMode = .timeout(2)
         configuration.prepareDatabase { db in
-            try db.execute(sql: "PRAGMA journal_size_limit = 4194304")
+            try db.execute(sql: "PRAGMA journal_size_limit = 4194304; PRAGMA temp_store = MEMORY")
         }
         // The WAL pool lets turn-path reads run beside publication, pruning and vacuum.
         self.dbPool = try DatabasePool(path: databaseURL.path, configuration: configuration)
@@ -318,7 +318,6 @@ public actor ContextSQLiteStore {
         return (sources, atoms)
     }
 
-    // MARK: - Validation
 
     private static func validate(_ draft: ContextGenerationDraft) throws {
         var sourceIDs = Set<ContextSourceID>()
@@ -344,7 +343,6 @@ public actor ContextSQLiteStore {
         }
     }
 
-    // MARK: - SQL helpers
 
     private static func generation(id: Int64, db: Database) throws -> ContextGenerationRecord? {
         guard let row = try Row.fetchOne(

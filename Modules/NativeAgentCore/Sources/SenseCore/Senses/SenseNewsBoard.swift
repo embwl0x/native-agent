@@ -138,9 +138,11 @@ public actor SenseNewsBoard {
         lastPresented.removeValue(forKey: selection)
         if let route = presentation?.route, route.selection == selection { present(nil, route: route) }
     }
-    /// Keep news for the next turn; each new item is posted to attention as a world happening, weighed by the agent's turn program.
     @discardableResult
-    public func post(_ news: SenseNews) async -> Bool {
+    public func post(_ news: SenseNews) async -> Bool { await store(news, notifyAttention: true) }
+    @discardableResult
+    public func keep(_ news: SenseNews) async -> Bool { await store(news, notifyAttention: false) }
+    private func store(_ news: SenseNews, notifyAttention: Bool) async -> Bool {
         guard !Task.isCancelled else { return false }
         let before = (items, recent, histories)
         let fresh: SenseNews?
@@ -159,7 +161,7 @@ public actor SenseNewsBoard {
         NotificationCenter.default.post(SenseNewsBoard.PresentationDidChange())
         await published(news)
         // Pruning alone changes retained state, but a repeat or expired item is no new occurrence.
-        guard let fresh, let dataRoot else { return true }
+        guard notifyAttention, let fresh, let dataRoot else { return true }
         // What it is about is the watched address (its private identity); the door is the sense, so its yield gathers per sense.
         let address = String((fresh.observationID ?? SHA256Hex.of(utf8: fresh.address)).prefix(16))
         Attention.post(Happening(.world, subject: "sense:" + fresh.senseID + ":" + address, door: "sense:" + fresh.senseID,
@@ -167,33 +169,11 @@ public actor SenseNewsBoard {
             once: "sense:" + fresh.senseID + ":" + fresh.id.uuidString.lowercased(), watch: fresh.watch), dataRoot: dataRoot)
         return true
     }
-    /// Keep a notice for the next turn without posting it to attention (a watch's own availability).
-    @discardableResult
-    public func keep(_ news: SenseNews) async -> Bool {
-        guard !Task.isCancelled else { return false }
-        let before = (items, recent, histories)
-        do {
-            _ = try checkedStorage()
-            try postCurrent(news)
-            guard items != before.0 || recent != before.1 || histories != before.2 else { return true }
-            try persist()
-        }
-        catch {
-            (items, recent, histories) = before
-            fail(error)
-            NotificationCenter.default.post(SenseNewsBoard.PresentationDidChange())
-            return false
-        }
-        NotificationCenter.default.post(SenseNewsBoard.PresentationDidChange())
-        await published(news)
-        return true
-    }
     private func published(_ news: SenseNews) async {
         await DerivedStateInvalidationCenter.shared.publish(DerivedSourceChange(
             namespace: "sense-news", stableID: news.senseID, operation: .changed,
             reason: "sense_news_posted", occurredAt: news.at))
     }
-    /// Nil means the news was a repeat or too old to retain.
     @discardableResult
     private func postCurrent(_ news: SenseNews) throws -> SenseNews? {
         // Sanitize visible fields before clipping while retaining exact private observation/change identities.

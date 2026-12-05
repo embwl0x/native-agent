@@ -4,7 +4,6 @@ import PersistenceCore
 
 // Blueprint: | `DeskSequencing.swift` | `DeskSequencing.compute`: blockedness derives from edges without unblocking writes |
 
-// MARK: - DeskSequencing — the "what's next" derivation (PURE, never stored)
 // Derive blockedness from stored edges so settlement releases dependents without a second writer.
 // Inject now so every projection uses the same instant.
 // Authored feeds can contain cycles despite write gates; bound both graph walks to keep reads responsive.
@@ -20,7 +19,6 @@ public enum DeskSequencing {
         public var effectiveBlockers: [String]
         public var isDeferred: Bool
         public var isReady: Bool
-        /// Cyclic work is unresolvable and must stay visibly unready.
         public var blockedByCycle: Bool
         public var doneCount: Int
         public var totalCount: Int
@@ -47,7 +45,6 @@ public enum DeskSequencing {
     public struct Plan: Sendable, Equatable {
         public var byHandle: [String: ItemPlan]
         public var children: [String?: [DeskItem]]
-        /// Dependency, status and creation time derive next-up order without a second persisted rank.
         public var nextUp: [String]
 
         public init(byHandle: [String: ItemPlan] = [:], nextUp: [String] = [], children: [String?: [DeskItem]] = [:]) {
@@ -91,7 +88,6 @@ public enum DeskSequencing {
         DeskClock.normalizedDay(raw.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    // MARK: - compute
 
     public static func compute(_ state: DeskState, now: Date = Date()) -> Plan {
         let items = state.items
@@ -200,7 +196,6 @@ public enum DeskSequencing {
         return Plan(byHandle: plans, nextUp: Array(ordered.prefix(nextUpCap).map(\.handle)), children: children)
     }
 
-    // MARK: - Graph internals
 
     /// Mark only the active-stack suffix when DFS closes a cycle.
     /// Visit each node once and cap depth so malformed graphs cannot hang a read.

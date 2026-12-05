@@ -7,9 +7,8 @@ import MindCore
 import ProviderRouting
 import MacNerves
 import SenseCore
-// Blueprint: | `ChatOrchestrationClient+Types.swift` | chat response, progress and enqueue receipt values |
+// Blueprint: | `ChatOrchestrationClient+Types.swift` | Chat response, orchestration errors, sink aliases and enqueue receipt |
 
-// MARK: - Public types
 
 public enum ChatOrchestrationError: Error, LocalizedError, Equatable {
     case emptyMessage
@@ -48,8 +47,6 @@ public struct ChatResponse: Sendable, Codable, Equatable {
     public var statusDetail: String? = nil
     /// Carry the exact waiting approval; only its canonical record determines whether waiting continues.
     public var pendingApprovalID: String? = nil
-    /// Leading characters of `output` spoken before tool rounds; kept on person-facing surfaces
-    /// (see `TurnEngineResult.workingCommentaryCharacters`).
     public var workingCommentaryCharacters: Int? = nil
 
     /// Completion is explicit; missing output alone never proves the agent's choice to say nothing.
@@ -58,8 +55,6 @@ public struct ChatResponse: Sendable, Codable, Equatable {
             && attachments?.isEmpty != false
     }
 
-    /// The final answer at the recorded boundary, including an empty suffix.
-    /// An absent boundary keeps the whole reply; an invalid one yields no answer.
     public static func answerOnly(_ reply: String, workingCommentaryCharacters: Int?) -> String {
         guard let cut = workingCommentaryCharacters else { return reply }
         guard cut >= 0, cut <= reply.count else { return "" }

@@ -7,7 +7,7 @@ import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import ProviderRouting
-// Blueprint: | `MacSyncActionRouter.swift` | Paired-phone routing, element-scoped Table taps, canonical mutation receipts and bounded readbacks |
+// Blueprint: | `MacSyncActionRouter.swift` | Signed paired-phone action dispatch, session control and selection responses. |
 
 @MainActor
 struct MacSyncActionRouter {
@@ -188,7 +188,6 @@ struct MacSyncActionRouter {
                                                       acceptance: payload[NAPairingConfirmation.acceptanceField] ?? "") else {
                     let reason = sync.pairedPhones.message ?? "The confirmation could not be saved."
                     sync.bridge.pairingConfirmationNote = "The iPhone's confirmation was not taken: \(reason)"
-                    // An answer to an earlier acceptance is met with the current one, now.
                     sync.bridge.deliverOwedPairingConfirmations()
                     return ["status": "error", "ok": "false", "message": reason]
                 }
@@ -215,7 +214,6 @@ struct MacSyncActionRouter {
             case "inboxAction":
                 return observed(try await phoneInboxResponse(action))
 
-            // The paired phone's tap answers the row's own action through the person's door.
             case "faceAction":
                 return observed(try await faceActionResponse(action))
 
@@ -247,7 +245,6 @@ struct MacSyncActionRouter {
                             eventID: eventID,
                             channel: channel
                         )
-                        // The phone's receipt is what settles an owed result.
                         await sync.retryRequestedResults()
                     }
                 ))
@@ -265,7 +262,6 @@ struct MacSyncActionRouter {
                 return observed(try await surfaceSelectionResponse(action))
 
             case "mac_control":
-                // A signed phone action starts its own act on the phone's verified door.
                 let request = TurnRequest(message: "", sessionID: nil, surface: "ios",
                     envelope: TurnEnvelope(surface: "ios", commandSignatureVerified: true), pinnedRunID: action.msgId)
                 return try await sync.owner.remoteMacControl(payload: payload, turn: request.turn(dataRoot: sync.dataRoot))
@@ -288,116 +284,6 @@ struct MacSyncActionRouter {
 }
 
 extension MacSyncActionRouter {
-    private func tableEditResponse(_ action: InboxAction) async -> [String: String] {
-        let payload = action.payload
-        let invalid = ["status": "error", "ok": "false", "code": "invalid_table_edit",
-                       "message": "A table edit needs one element ID and only the fields for its action."]
-        guard let verb = TableElementEdit.Verb(rawValue: action.action),
-              let id = payload["id"], PartFace.Block.isTableSliceID(id) else { return invalid }
-        var fields: [String: PartFace.Value]
-        if verb == .put {
-            let editable: Set<String> = ["type", "x", "y", "w", "h", "text", "color", "kind", "size",
-                                        "from", "to", "fromSide", "toSide", "points", "width", "item", "piece"]
-            guard let encoded = payload["fields"],
-                  let decoded = try? JSONDecoder().decode([String: PartFace.Value].self, from: Data(encoded.utf8)),
-                  !decoded.isEmpty, editable.isSuperset(of: decoded.keys) else { return invalid }
-            let replacingText = decoded["text"] != nil && decoded["type"] == nil
-            let opening = payload["openingText"]
-            guard replacingText == (opening != nil), payload.count == (replacingText ? 3 : 2) else { return invalid }
-            fields = decoded
-            fields["if_text"] = opening.map(PartFace.Value.string)
-        } else {
-            guard payload.count == 1 else { return invalid }
-            fields = [:]
-        }
-        let edit = TableElementEdit(verb, id, fields)
-        let call = PartFace.Call(verb.rawValue, edit.arguments)
-        let act = FaceAct.deskCommand(.init(command: verb.rawValue, handle: BoardDocument.tableRef, arguments: fields))
-        let outcome: FaceActOutcome
-        do {
-            outcome = try await sync.owner.tools.personTap(call, PartFaces.Tap(page: "desk", row: id,
-                action: call.action, door: "phone", device: action.clientId, chat: nil, decided: true))
-        } catch { outcome = .interrupted(error) }
-        if let failure = outcome.failure {
-            let safe = EngineFaceActs.redacted(failure, act: act)
-            return ["status": outcome.unresolved ? "outcome_unknown" : "error", "code": safe.code,
-                    "message": safe.message, "effects": safe.effects.rawValue]
-        }
-        guard outcome.accepted, !outcome.unresolved else {
-            return ["status": "outcome_unknown", "message": "The Mac has not confirmed this table edit.",
-                    "effects": outcome.effects.rawValue]
-        }
-        var settled = ["status": "ok", "ok": "true", "effects": outcome.effects.rawValue]
-        if case .int(let version)? = outcome.committed?.first(where: { $0.id == id })?.value {
-            settled["version"] = String(version)
-        }
-        return settled
-    }
-
-    /// Signed phone card actions retain the canonical approval and Inbox owners' authority and receipts.
-    func phoneApprovalResponse(id: String, decision: String, device: String, inboxItem: String? = nil) async throws -> [String: String] {
-        let owner = try sync.owner
-        let row = try await owner.decidePhoneApproval(id: id, decision: decision, device: device)
-        let accepted = row.decision != nil
-        var response: [String: String] = ["status": "ok", "ok": "true", "id": row.id, "approvalId": row.id,
-            "action": row.action, "title": row.title, "risk": row.risk, "createdAt": row.createdAt,
-            "decisionAccepted": accepted ? "true" : "false", "decisionStatus": row.status]
-        response["decision"] = row.decision
-        response["resolvedAt"] = row.resolvedAt
-        response["message"] = row.decisionWords
-        if row.decision == "approved" {
-            let verdict = row.executionResultClass
-            response["result_class"] = verdict.rawValue
-            response["status"] = verdict.receipt.status
-            response["ok"] = verdict.receipt.ok.map { String($0) }
-            response["executionStatus"] = verdict.receipt.status
-            if row.executedAction == nil, ["agent.acp.permission", "agent.acp.connect"].contains(row.action),
-               row.payload.objectValue?["kind"] == .string("agent_acp_live_approval") {
-                response["status"] = "pending_approval"
-            }
-        }
-        // A failed readback cannot undo the completed decision or be serialized as an absent row.
-        let projection = await owner.workOverview()
-        do {
-            let canonical = try projection.approvals.get().first { $0.id == id }
-            response["approvalJSON"] = String(decoding: try JSONEncoder().encode(canonical), as: UTF8.self)
-            response["approvalReadbackRevision"] = String(Date().timeIntervalSince1970)
-        } catch { response["approvalReadbackError"] = error.localizedDescription }
-        if let inboxItem {
-            do {
-                let canonical = try projection.inbox.get().first { $0.id == inboxItem }
-                response["inboxItemId"] = inboxItem
-                response["inboxItemJSON"] = String(decoding: try JSONEncoder().encode(canonical), as: UTF8.self)
-                response["inboxReadbackRevision"] = String(Date().timeIntervalSince1970)
-            } catch { response["inboxReadbackError"] = error.localizedDescription }
-        }
-        return response
-    }
-
-    func phoneInboxResponse(_ action: InboxAction) async throws -> [String: String] {
-        guard let id = action.payload["itemId"], !id.isEmpty,
-              let raw = action.payload["actionId"], let answer = InboxActionVocabulary.routedAction(raw, itemID: id) else {
-            throw PartCallError(code: "invalid_action", message: "inboxAction requires an itemId and one of its shown actionId values.")
-        }
-        if !id.hasPrefix("interaction:"), ["approve", "approve_task", "reject"].contains(answer) {
-            return try await phoneApprovalResponse(id: id, decision: answer, device: action.clientId, inboxItem: id)
-        }
-        let owner = try sync.owner
-        var response = ["status": "ok", "ok": "true", "itemId": id, "actionId": raw]
-        if id.hasPrefix("interaction:"), answer == "act" {
-            response.merge(try await owner.answerPhoneInteraction(["action": "open", "itemID": id], device: action.clientId)) { _, new in new }
-        } else {
-            response["message"] = try await owner.faceAction(page: "inbox", row: id, action: answer, value: nil, device: action.clientId)
-        }
-        do {
-            let projection = await owner.workOverview()
-            let canonical = try projection.inbox.get().first { $0.id == id }
-            response["inboxItemId"] = id
-            response["inboxItemJSON"] = String(decoding: try JSONEncoder().encode(canonical), as: UTF8.self)
-            response["inboxReadbackRevision"] = String(Date().timeIntervalSince1970)
-        } catch { response["inboxReadbackError"] = error.localizedDescription }
-        return response
-    }
 
     /// The current turn reads the arrival, or the phone retains ownership of its separate message.
     func steerChat(_ payload: [String: String]) async -> [String: String] {
@@ -464,165 +350,6 @@ extension MacSyncActionRouter {
         return ["status": "ok", "ok": "true", "steered": "true"]
     }
 
-    /// A paired phone's page read, bounded to one CloudKit action response.
-    func faceReadResponse(_ action: InboxAction) async throws -> [String: String] {
-        let payload = action.payload
-        let api = try sync.owner
-        guard let raw = payload["request"], let rawCursor = payload["cursor"], let cursor = Int(rawCursor) else {
-            throw PartCallError(code: "invalid_face_read", message: "faceRead requires a document request and cursor.")
-        }
-        let request = try JSONDecoder().decode(DocumentRequest.self, from: Data(raw.utf8))
-        let page = try await api.documentPage(request, cursor: cursor, revision: payload["revision"], device: action.clientId)
-        let response = ["status": "ok", "ok": "true", "page": String(decoding: try JSONEncoder().encode(page), as: UTF8.self)]
-        let body = try sync.engine.actionResponse(response, for: action)
-        let message = try sync.bridge.cloudKitActionResponseMessage(body, correlationID: action.msgId)
-        let bytes = try NAChatMessageCodec.recordValueBytes(NAChatMessageCodec.encode(message))
-        guard bytes <= Self.historyPageByteBudget else {
-            throw DeviceSyncError.payloadTooLarge(actualBytes: bytes, maximumBytes: Self.historyPageByteBudget)
-        }
-        return response
-    }
-
-    /// The paired phone's tap on a page row, answered through the row's own drawn call.
-    func faceActionResponse(_ action: InboxAction) async throws -> [String: String] {
-        let payload = action.payload
-        let api = try sync.owner
-        guard let page = payload["page"], !page.isEmpty,
-              let row = payload["row"], !row.isEmpty,
-              let faceAction = payload["action"], !faceAction.isEmpty else {
-            return ["status": "error", "ok": "false", "code": "invalid_face_action",
-                    "message": "faceAction requires page, row and action."]
-        }
-        do {
-            if payload["answers"] == "true" {
-                guard let encoded = payload["expectedCall"] else {
-                    throw PartCallError(code: "drawn_call_missing", message: "Read the page before acting.")
-                }
-                let call = try JSONDecoder().decode(PartFace.Call.self, from: Data(encoded.utf8))
-                guard let operation = payload["operation"].flatMap(UUID.init(uuidString:)) else {
-                    throw PartCallError(code: "operation_missing", message: "The page act needs its operation identity.")
-                }
-                let undoOf = try payload["undoOf"].map { text in
-                    guard let id = UUID(uuidString: text) else {
-                        throw PartCallError(code: "undo_invalid", message: "The inverse needs its original operation identity.")
-                    }
-                    return id
-                }
-                let values = try payload["values"].map { encoded in
-                    do { return try JSONDecoder().decode([String: PartFace.Value].self, from: Data(encoded.utf8)) }
-                    catch { throw PartCallError(code: "invalid_form_values", message: "Form values must be a JSON object of named fields.") }
-                }
-                let outcome = try await api.faceOutcome(page: page, row: row, action: faceAction,
-                    value: payload["value"], values: values, formRevision: payload["formRevision"],
-                    device: action.clientId, expecting: call, operation: operation,
-                    undoOf: undoOf, checking: payload["checking"] == "true", expectedPageRevision: payload["expectedPageRevision"])
-                var response = ["status": outcome.unresolved ? "outcome_unknown" : (outcome.accepted ? "ok" : "error"),
-                    "effects": outcome.effects.rawValue,
-                    "outcome": String(decoding: try JSONEncoder().encode(outcome), as: UTF8.self)]
-                if !outcome.unresolved { response["ok"] = outcome.failure == nil && outcome.accepted ? "true" : "false" }
-                if let words = outcome.failure?.localizedDescription ?? outcome.words { response["message"] = words }
-                return response
-            }
-            guard payload["values"] == nil, payload["formRevision"] == nil else {
-                throw PartCallError(code: "drawn_call_missing", message: "Submit forms through their drawn call and retained operation.")
-            }
-            let words = try await api.faceAction(page: page, row: row, action: faceAction, value: payload["value"],
-                device: action.clientId, expectedPageRevision: payload["expectedPageRevision"])
-            var response = ["status": "ok", "ok": "true"]
-            if let words { response["message"] = words }
-            return response
-        } catch let error as PartCallError {
-            return ["status": "error", "ok": "false", "code": error.code, "message": error.message]
-        }
-    }
-
-    /// Live Activity state for the phone's exact work identities.
-    func workActivityStateResponse(_ action: InboxAction) async throws -> [String: String] {
-        let payload = action.payload
-        guard let encoded = payload["workIds"] else {
-            return ["status": "error", "ok": "false", "message": "Work state needs its exact work identities."]
-        }
-        let root = sync.dataRoot
-        return try await Task.detached {
-            let ids = try JSONDecoder().decode([String].self, from: Data(encoded.utf8))
-            guard !ids.isEmpty, ids.count <= 64, ids.allSatisfy({ $0.hasPrefix("turn:") && $0.count > 5 && $0.count <= 512 }) else {
-                return ["status": "error", "ok": "false", "message": "Invalid work identities."]
-            }
-            var rows: [MobileWorkActivity] = []
-            for id in Set(ids).sorted() {
-                rows.append(try await MacSyncEngine.workActivity(id, dataRoot: root))
-            }
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            return ["status": "ok", "ok": "true", "activities": String(decoding: try encoder.encode(rows), as: UTF8.self)]
-        }.value
-    }
-
-    /// Stores the phone's Live Activity registration and inventory.
-    func registerWorkActivityResponse(_ action: InboxAction) async throws -> [String: String] {
-        let payload = action.payload
-        guard let deviceID = payload["deviceId"], !deviceID.isEmpty,
-              let enabled = payload["enabled"], ["true", "false"].contains(enabled),
-              let environment = payload["environment"],
-              let bundleID = payload["bundleId"], !bundleID.isEmpty else {
-            return ["status": "error", "message": "Invalid Live Activity registration"]
-        }
-        for key in ["startToken", "activityToken"] {
-            if let token = payload[key], !token.isEmpty,
-               (token.count > 512 || !token.allSatisfy(\.isHexDigit)) {
-                return ["status": "error", "message": "Invalid Live Activity token"]
-            }
-        }
-        let observedWorkIDs: Set<String>?
-        if let inventory = payload["observedWorkIds"] {
-            let ids = try JSONDecoder().decode([String].self, from: Data(inventory.utf8))
-            guard ids.count <= 64, ids.allSatisfy({ !$0.isEmpty && $0.count <= 512 }) else {
-                return ["status": "error", "message": "Invalid Live Activity inventory"]
-            }
-            observedWorkIDs = Set(ids)
-        } else { observedWorkIDs = nil }
-        try await MacSyncMobileNotificationRelay.storeWorkActivityRegistration(
-            deviceID: deviceID, enabled: enabled == "true", environment: environment, bundleID: bundleID,
-            startToken: payload["startToken"], workID: payload["workId"],
-            activityToken: payload["activityToken"].flatMap { $0.isEmpty ? nil : $0 },
-            observedWorkIDs: observedWorkIDs, dataRoot: sync.dataRoot)
-        sync.engine.requestWorkActivityPublication()
-        return ["status": "ok", "ok": "true"]
-    }
-
-    /// Stores the phone's push token under its paired device.
-    func registerPushTokenResponse(_ action: InboxAction) async throws -> [String: String] {
-        let payload = action.payload
-        let token = (payload["token"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty else {
-            return ["status": "error", "message": "Missing push device token"]
-        }
-        guard let deviceId = payload["deviceId"], !deviceId.isEmpty,
-              let environment = payload["environment"],
-              let bundleId = payload["bundleId"], !bundleId.isEmpty else {
-            return ["status": "error", "message": "Push registration requires deviceId, environment and bundleId"]
-        }
-        try await MacSyncMobileNotificationRelay.storePushToken(
-            deviceId: deviceId,
-            pairedDeviceID: action.clientId,
-            token: token,
-            environment: environment,
-            bundleId: bundleId,
-            dataRoot: sync.dataRoot
-        )
-        return [
-            "status": "ok",
-            "ok": "true",
-            "stored": "true",
-            "deviceId": deviceId,
-            "environment": environment,
-            "bundleId": bundleId,
-            "tokenSuffix": String(token.suffix(8)),
-            "tokenStore": "notifications/push_tokens.json",
-        ]
-    }
-
-    /// Stop for a named session and its exact runs; absent runs stay pending, never claimed stopped.
     func cancelChatResponse(_ action: InboxAction) async throws -> [String: String] {
         let payload = action.payload
         let api = try sync.owner
@@ -679,7 +406,6 @@ extension MacSyncActionRouter {
         ]
     }
 
-    /// Closes a pinned chat session and republishes the index when it changed.
     func unpinChatSessionResponse(_ action: InboxAction) async throws -> [String: String] {
         let payload = action.payload
         guard let sessionId = Self.unpinChatSessionID(from: payload) else {
@@ -708,7 +434,6 @@ extension MacSyncActionRouter {
         ]
     }
 
-    /// Saves a canonical surface tuple and answers with the Mac's recovered readback.
     func surfaceSelectionResponse(_ action: InboxAction) async throws -> [String: String] {
         let payload = action.payload
         let api = try sync.owner

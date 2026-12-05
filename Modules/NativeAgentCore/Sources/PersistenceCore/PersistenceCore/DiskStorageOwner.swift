@@ -2,7 +2,6 @@ import Foundation
 import CryptoKit
 // Blueprint: | `DiskStorageOwner.swift` | `DiskStorageOwner`; Contained retention moves preserve history in Trash. |
 
-/// Owners declare policy and execute only the candidates saved on the card.
 public struct DiskStorageOwner: Sendable {
     public struct Candidate: Codable, Equatable, Sendable {
         public let identity: String
@@ -72,7 +71,7 @@ public struct DiskStorageOwner: Sendable {
         return resolved
     }
 
-    /// Logical bytes leave app storage; Trash keeps them on the volume until the person empties it.
+    /// Logical bytes leave app storage; Trash keeps them on the volume until the user empties it.
     public static func trash(_ path: String, candidate expected: Candidate, dataRoot: URL) -> Outcome {
         do {
             let current = try snapshot(path, dataRoot: dataRoot)

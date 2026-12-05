@@ -16,7 +16,6 @@ struct AgentWorkspaceSavedReply: Sendable {
     var location: AgentWorkspaceLocation { .record(tool: "shelf_entry", input: input, title: title) }
     var agent: String { "bot:" + botID }
 
-    /// Omit age when `now` is nil so a list row retains its title and number as time passes.
     static func title(_ result: JSONValue, now: Date? = Date()) -> String {
         guard case .object(let row) = result else { return "Saved reply" }
         let name: String

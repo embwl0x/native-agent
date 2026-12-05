@@ -1,7 +1,8 @@
 import Foundation
 import CoreFoundation
+import MindCore
+// Blueprint: | `REMReport.swift` | Internal REM results and encoded run-report payloads |
 
-// MARK: - REMReport
 
 public struct REMReport: Sendable, Codable, Equatable {
     public var proposalsGenerated: Int
@@ -10,14 +11,11 @@ public struct REMReport: Sendable, Codable, Equatable {
     public var tombstoneSkips: Int
     public var growthMDEvicted: Int
     public var archivedEntries: Int
-    /// Name refused persona targets; omit the field only when none were refused.
     public var personaTargetDrops: [String: Int]?
-    /// Name passage-bound refusal reasons; absence means no such refusals.
     public var passageBoundDrops: [String: Int]?
     /// Distinguish skipped work from a quiet completed week.
     public var skipReason: String?
 
-    /// Share the terminal classification with REM's owner and callers.
     public var outcome: REMRunReportPayload.Outcome {
         if skipReason != nil { return .skipped }
         if let unavailableDreamSections, !unavailableDreamSections.isEmpty { return .failed }
@@ -25,7 +23,6 @@ public struct REMReport: Sendable, Codable, Equatable {
     }
     /// Count dwelling separately; repeated dreams of one occasion are not recurrence.
     public var dweltOnKept: Int?
-    /// Expose unknown provenance rather than infer recurrence.
     public var provenanceUnavailableKept: Int?
     /// Unreadable sections stay unconsumed while readable siblings proceed.
     public var unavailableDreamSections: [String]?
@@ -67,9 +64,7 @@ public struct REMRunReportPayload: Sendable, Codable, Equatable {
     public enum Outcome: String, Sendable, Codable, Equatable {
         /// Zero proposals still count as completion if every commit boundary was reached.
         case completed
-        /// A fresh weekly reservation prevents a second model pass.
         case skipped
-        /// Trust refusal must precede REM persistence.
         case disabled
         case failed
     }
@@ -138,5 +133,3 @@ extension REMRunReportPayload {
         return CFGetTypeID(number) == CFBooleanGetTypeID()
     }
 }
-import MindCore
-// Blueprint: | `REMReport.swift` | `REMReport`, `REMRunReportPayload`. |

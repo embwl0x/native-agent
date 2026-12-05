@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `SidebarItem.swift` | Shell places and their names, destinations, tab homes, door page names, labels and symbols |
+// Blueprint: | `SidebarItem.swift` | Shell places, destinations, tab homes, door names, labels, symbols, rail rows and ordered page tabs |
 
 public enum ShellSurface: String, CaseIterable, Identifiable, Sendable {
     case chat, desk, agent, control, diagnostics
@@ -46,6 +46,55 @@ public enum ShellSurface: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum ShellRailRow: Hashable, Sendable {
+    case item(SidebarItem)
+    case divider
+    case page(String)
+}
+
+public struct ShellTab<Key: Hashable>: Identifiable {
+    public let key: Key
+    public let title: String
+    public var identifier: String?
+    public var needsYou: Bool
+    public var id: Key { key }
+
+    public init(key: Key, title: String, identifier: String? = nil, needsYou: Bool = false) {
+        self.key = key
+        self.title = title
+        self.identifier = identifier
+        self.needsYou = needsYou
+    }
+}
+
+@MainActor
+public enum ShellRailTab {
+    private static let memories = [ShellTab(key: "memories", title: "Memories"), ShellTab(key: "knowledge", title: "Knowledge graph")]
+    public static let personality = [
+        ShellTab(key: "personality", title: "Personality"),
+        ShellTab(key: "documents", title: "Read or edit identity"),
+        ShellTab(key: "dreams", title: "Dreams")
+    ]
+    public static let diagnostics = [
+        ShellTab(key: "diagnostics", title: "Diagnostics"),
+        ShellTab(key: "Cognition", title: "Cognition"),
+        ShellTab(key: "Inspector", title: "Chat turn details")
+    ]
+
+    public static func all(_ layout: SurfaceLayoutAvailability, includeHidden: Bool = false) -> [(page: SidebarItem, tabs: [ShellTab<String>])] {
+        let destinations: [(SidebarItem, [ShellTab<String>])] = [(.memories, memories), (.personality, personality), (.diagnostics, diagnostics)]
+        return destinations.map { page, tabs in
+            let visible = shown(page, tabs, layout)
+            guard includeHidden else { return (page, visible) }
+            return (page, visible + tabs.filter { tab in !visible.contains { $0.key == tab.key } })
+        }
+    }
+
+    public static func shown(_ page: SidebarItem, _ tabs: [ShellTab<String>], _ layout: SurfaceLayoutAvailability) -> [ShellTab<String>] {
+        layout.arranged("tabs." + page.rawValue.lowercased(), profile: SimpleViewMode.advanced, tabs) { $0.key }
+    }
+}
+
 public enum SidebarItem: String, CaseIterable, Identifiable, Sendable {
     case chat = "Chat"
     case bots = "Bots" // Injected by BotsShelfPreference; absent from unflagged destination lists.
@@ -66,7 +115,6 @@ public enum SidebarItem: String, CaseIterable, Identifiable, Sendable {
     case inboxPolicy = "Inbox Policy"
     case inspector = "Inspector"
 
-    /// A page of the agent's own (a part whose face is `{projection:true, page:"<id>"}`); the shell holds which one beside the selection.
     case ownPage = "Own page"
 
     public var id: String { rawValue }
@@ -81,7 +129,6 @@ public enum SidebarItem: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// The door's name for the page the item draws. A page of the agent's own is named by the selection's id.
     public static func doorPage(_ item: SidebarItem) -> String? {
         switch shellHome(for: item)?.parent ?? item {
         case .chat: "chat"

@@ -6,9 +6,7 @@ import SenseCore
 import NativeAgentShared
 // Blueprint: | `PriorChatSession.swift` | Participant-bound previous conversation lookup for transcript recall. |
 
-// MARK: - PriorChatSession
 
-// Previous-conversation recall requires an ended, participant-bound transcript.
 /// Admit only ended sessions that strictly predate the current session, preventing interleaved windows from appearing previous.
 /// Require exact nonempty participant and project binding; unknown or mixed participants carry nothing.
 /// Archived sessions stay outside the implicit previous-conversation lookup.
@@ -31,13 +29,10 @@ package enum PriorChatSession {
         }
     }
 
-    /// Bound index size before reading it on a turn.
     private static let maxIndexBytes = 5 * 1024 * 1024
 
     package static func latest(excluding currentSessionId: String, dataRoot: URL) throws -> Resolved? {
-        let path = dataRoot
-            .appendingPathComponent("chat", isDirectory: true)
-            .appendingPathComponent("sessions.json")
+        let path = DataRootPaths.chatSessionIndex(in: dataRoot)
         let attrs: [FileAttributeKey: Any]
         do { attrs = try FileManager.default.attributesOfItem(atPath: path.path) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
@@ -51,7 +46,6 @@ package enum PriorChatSession {
         var current: [String: JSONValue]? = nil
         for obj in rows {
             guard obj["id"]?.stringValue == currentSessionId else { continue }
-            // An archived current thread has no implicit previous conversation.
             guard obj["archived"]?.boolValue != true else { return nil }
             anchor = parseTimestamp(obj["createdAt"]?.stringValue ?? obj["updatedAt"]?.stringValue ?? "")
             current = obj
@@ -93,7 +87,7 @@ package enum PriorChatSession {
     }
 
     package static func sameParticipant(sessionId: String, otherSessionId: String, dataRoot: URL) throws -> Bool {
-        let path = dataRoot.appendingPathComponent("chat/sessions.json")
+        let path = DataRootPaths.chatSessionIndex(in: dataRoot)
         let attrs = try FileManager.default.attributesOfItem(atPath: path.path)
         guard let size = (attrs[.size] as? NSNumber)?.intValue, size <= maxIndexBytes else {
             throw CocoaError(.fileReadTooLarge)
@@ -103,7 +97,6 @@ package enum PriorChatSession {
               let other = rows.first(where: { $0["id"]?.stringValue == otherSessionId }),
               current["archived"]?.boolValue != true, other["archived"]?.boolValue != true else { return false }
         guard sameParticipant(current, other) else { return false }
-        // Validate index participant binding against each transcript before selecting recall.
         for row in [current, other] {
             guard let id = row["id"]?.stringValue, let participant = row["continuityParticipant"]?.stringValue else { return false }
             let source = row["source"]?.stringValue
@@ -116,7 +109,6 @@ package enum PriorChatSession {
         return true
     }
 
-    // MARK: time helpers
 
     /// Normalize fractional seconds to milliseconds because ISO8601DateFormatter accepts only millisecond precision.
     static func parseTimestamp(_ raw: String) -> Date? {

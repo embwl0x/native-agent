@@ -2,7 +2,6 @@ import Foundation
 
 // Blueprint: | `OrganismResolutionFelt.swift` | `OrganismResolutionFelt`: bounded notable resolutions with aboutness |
 
-// Pure ledger differences yield notable relief and disappointment with aboutness and per-path rate bounds; OrganismKernel owns the state.
 
 public struct OrganismResolutionFeltEvent: Sendable, Equatable {
     public enum Kind: String, Sendable {
@@ -14,7 +13,6 @@ public struct OrganismResolutionFeltEvent: Sendable, Equatable {
     public let pathKind: OrganismPredictionKind
     /// Retain the resolved organ as the felt node's actual aboutness.
     public let sourceOrgan: String
-    /// Relief: how braced the body was (0…1). Disappointment: how far above even odds the expectation sat (0…0.5).
     public let magnitude: Double
     public let occurredAt: Date
     /// Semantic resolution provenance, nil for other path kinds. The runtime nests `sessionField` and `turnField` under
@@ -42,7 +40,6 @@ public enum OrganismResolutionFelt {
     /// Resolutions below these floors stay chemistry-only and never mint a memory.
     static let reliefBracingFloor = 0.35
     static let disappointmentExpectationFloor = 0.6
-    /// At most one felt resolution per path kind per hour.
     static let feltInterval: TimeInterval = 3600
 
     /// Diff against pre-application bracing so felt magnitude matches released chemistry; rate stamps travel in the returned ledger.

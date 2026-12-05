@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import MacNerves
 import MindCore
@@ -7,7 +8,7 @@ import PersistenceCore
 import SenseCore
 import NativeAgentShared
 import ProviderRouting
-// Blueprint: | `NativeCognitionRuntime.swift` | `NativeCognitionRuntime`. |
+// Blueprint: | `NativeCognitionRuntime.swift` | Hold injected cognition state and its runtime admission |
 
 public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     public let dataRoot: URL
@@ -23,15 +24,12 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     let configurationEnvironment: [String: String]
     let cognitiveStore: CognitiveSQLiteStore?
     public let substrate: CognitiveSubstrate
-    /// This mind's journal dependency, shared explicitly with its journal writer.
     public nonisolated let studioJournalBus: StudioJournalCognitiveBus
     public let organismKernel: OrganismKernel
     let somaticSignalBus: SomaticSignalBus
-    /// Feed passive vitals from real provider observations without more calls or turn-path I/O.
     let providerVitalsSensor = ProviderVitalsSensor()
     /// Publish after owner mutation so ordinary turns need no runtime, substrate or body actor hop.
     nonisolated let attentionProjection: ResidentAttention
-    /// Reentrant launch callers join one bootstrap task.
     var bootstrapTask: Task<Void, Never>?
     var bootstrapChoresTask: Task<Void, Never>?
     var bootstrapFailure: String?
@@ -40,15 +38,13 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     var eventReplayTask: Task<LoopTickOutcome, Never>?
     var eventReplayAgain = false
     var replayTask: Task<LoopTickOutcome, Never>?
-    /// Nil requests no automatic reflection; dream work retains its own authority.
-    var replayReflectionMaterial: [String: CognitiveReflectionCause]?
-    /// Share one canonical inbox subscription so request and decision retain correlated body identity.
+    typealias ReplayReflectionMaterial = (epoch: UInt64, causes: [String: CognitiveReflectionCause])
+    var replayReflectionMaterial: ReplayReflectionMaterial?
     var approvalLifecycleObservationTask: Task<Void, Never>?
     /// Routing authority failure closes only provider reflection; a later checked refresh can clear it independently of state restore.
     var providerRoutingFailure: String?
     /// The slot whose reflection failed, and why. The slot stays spent, so a later request in it repeats the failure and never reads as done.
     var failedReflection: (window: String, error: String)?
-    /// Mirror the last injection for display without affecting cadence.
     var lastInjectedCapsule: (capsule: CognitiveCapsule, userMessage: String)?
     var organismDebugBodyOverride: OrganismDebugBodyOverride?
     /// Suppress unchanged injected body lines until change or refresh so a steady mood cannot repeat every turn.
@@ -62,11 +58,9 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     /// Use committed dream/REM signals rather than an LLM heartbeat; runReflectionIfDue owns admission and reservation.
     var reflectionEventTask: Task<Void, Never>?
     var studioCanonTask: Task<Void, Never>?
-    /// Retain the horizon's source refresh until its settlement reanchors the residual deadline.
     var horizonRefreshTask: Task<Void, Never>?
     var sourceWakes = CognitiveSourceWakes()
     var rhythm = RhythmRuntimeState()
-    /// The intake's own state: where thoughts open, sleep, and one batch's admission through landing, recording and ignition.
     var attention = AttentionState()
     var lastStudioCanonTendingAt: Date?
     var lastStudioRelationAuditVerdict: String?
@@ -82,7 +76,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     public internal(set) var isFlushedForTermination = false
     var admissionClosed = false
     var isAdmissionClosed: Bool { admissionClosed || isFlushedForTermination }
-    /// Publish payload-free invalidations to mounted views instead of polling; canonical runtime state survives coalesced bursts.
     var changeContinuations: [UUID: AsyncStream<NativeCognitionRuntimeChange>.Continuation] = [:]
 
     /// Rebuild pursuit off-actor from exact-path invalidations so turns score bounded resident candidates without replaying Desk I/O.
@@ -90,6 +83,8 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     var pursuitCarriedContext: MyQueue.Context?
     let pursuitRead = LatestRead()
     var pursuitReadRevision: UInt64?
+    var queueFailures = 0
+    var queueUnsettled: Set<String> = ["causal", "expiry", "clock"]
     var pursuitRefreshInFlight = false
     var pursuitRefreshQueued = false
     var pursuitObservationTask: Task<Void, Never>?
@@ -104,13 +99,10 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     var organismContinuityRestored = false
     /// Block persistence until restore finishes, including absent or failed/frozen outcomes.
     var organismContinuityReadable = false
-    /// All quit paths join one sleep settlement.
     var admissionCloseTask: Task<Void, Never>?
     var sleepTask: Task<NativeCognitionSleepOutcome, Never>?
-    /// Serialize folds with Clear, Reset and restore through one door.
     var doorHeld = false
     var doorDone = ScopedWaiter()
-    /// A failed decode freezes continuity persistence.
     var organismRestoreFailedHard = false
     /// Serialize continuity writes through one drain; sensory acceptance advances desired generation without inline export or I/O.
     /// Coalesce arrivals to at most one follow-up snapshot per in-flight write.
@@ -124,7 +116,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     }
     var organismPersistenceWaiters: [UInt64: [UUID: OrganismPersistenceWait]] = [:]
     var organismPersistenceLastResult = true
-    /// Carry non-live classification through every event in the same run.
     var nonLiveTurnKindByRunId: [String: CognitiveTurnKind] = [:]
     private var nonLiveTurnKindRunOrder: [String] = []
     static let maximumNonLiveTurnKindRuns = 256
@@ -196,9 +187,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
             configuration: organismConfiguration,
             dependencies: OrganismDependencies(
                 now: now,
-                predictedToolGroupsSink: { groups in
-                    attentionProjection.replacePredictedToolGroups(groups)
-                },
                 repair: { reading, parent in
                     try await FieldRepairPart(reading).read(root: root, parent: parent)
                 }
@@ -302,7 +290,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         await bootstrap()
         let inherited = inheritNonLiveTurnKind(for: event)
         let admission = await substrate.ingestResident(inherited.event)
-        // Keep semantic consequences attached to their originating admission.
         var enriched = inherited.event
         for (key, value) in admission.semanticMetadata {
             enriched.metadata[key] = value
@@ -317,13 +304,11 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         }
         // Exact replay is inert in both owners; it creates no settlement, invalidation or telemetry.
         guard admission.accepted || somaticAccepted else { return }
-        // Completion and live-turn timing are in-memory sources.
         if inherited.event.kind == .userMessageReceived || inherited.event.kind == .assistantTurnCompleted || inherited.event.kind == .providerFailure {
             sourceWakes.horizonDirty = true
         }
         if somaticAccepted {
             bodyReadOrder.write { cachedBodyRead = nil }
-            // Drain felt resolutions from both kernel-feed paths into the substrate.
             await drainFeltResolutionsIntoSubstrate()
         }
         if admission.accepted {
@@ -341,7 +326,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
 
     /// Keep payload-free replay deduplication in cognition persistence, never as another memory or action authority.
     func admitMotorConsequenceForResident(_ model: MotorActionReadModel, at: Date) async -> Bool {
-        // Admit the saved replay guard only after opening.
         await bootstrap()
         guard let cognitiveStore else {
             deadlineLogger("motor consequence replay guard unavailable; resident observation skipped")
@@ -375,7 +359,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     private func clearTransientStateOnce() async -> CognitiveTransientStateClearOutcome {
         // Clear requires opened state or later restore could overwrite forgetting.
         await bootstrap()
-        // Clear and folds exclude each other through the door.
         await enterDoor()
         defer { leaveDoor() }
         guard cognitiveStore != nil else {
@@ -389,7 +372,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         }
         let selfFileDeletionError: String?
         do {
-            // Exclude store, forgetting epoch and resident state changes as one logical operation.
             selfFileDeletionError = try await substrate.forgetMind()
             bootstrapFailure = nil
         } catch {
@@ -403,7 +385,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
             publishRuntimeChange(reason: "transient_clear:failed")
             return .persistenceFailed(detail)
         }
-        // Keep four seeds after clearing; reread life on the next launch.
         await substrate.establishCares()
         persistedOrganismFile = nil
         await organismKernel.clearTransientState()
@@ -456,7 +437,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         ChatTurnSteering.hasOpenResidentTurn(dataRoot: dataRoot)
     }
 
-    /// A live turn other than the one that asked.
     func liveTurnInFlight(besides session: String?) -> Bool {
         ChatTurnSteering.hasOpenResidentTurn(dataRoot: dataRoot, besides: session)
     }

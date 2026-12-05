@@ -88,7 +88,6 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
     @ObservationIgnored private var reconcileAgain = false
     @ObservationIgnored private var publishing = false
 
-    /// Setup is read from the place owner, never a mirrored enabled/permission latch.
     var senseSetup: PhoneSenseEvent.Setup {
         let status = location.authorizationStatus
         let permission: String = switch status {

@@ -5,7 +5,6 @@ import PersistenceCore
 import ProviderRouting
 // Blueprint: | `InlineInteractionPlatformPort.swift` | `InlineInteractionPlatformPort`; Platform effects, resolver authority. |
 
-/// App/platform facts and effects; card authority stays with the resolver.
 @MainActor
 public protocol InlineInteractionPlatformPort: Sendable {
     func startLocalTurn(_ prompt: String, sessionID: String, hideUserBubble: Bool, turn: Turn) async throws -> Bool
@@ -28,7 +27,6 @@ public protocol InlineInteractionPlatformPort: Sendable {
     func interactionControls() -> (any InlineInteractionControlPort)?
 }
 
-/// Capture admitted controls across suspension without coupling transactions to app assembly.
 @MainActor
 public protocol InlineInteractionControlPort {
     var screenCaptureEnabled: Bool { get }

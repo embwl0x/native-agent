@@ -1,12 +1,10 @@
 import NativeAgentShared
 // Blueprint: | `RecallLexicalNormalization.swift` | `characterEditDistance`, `RecallLexicalNormalization`, and Core forwarding to Shared's `fnv1a64` |
 
-/// Forward Core's published hash function to the shared UTF-8 implementation.
 public func fnv1a64(_ text: String, seed: UInt64 = StableHash.fnv1a64OffsetBasis) -> UInt64 {
     StableHash.fnv1a64(text, seed: seed)
 }
 
-/// Character insertion, deletion and substitution distance; callers own normalization.
 public func characterEditDistance(_ a: [Character], _ b: [Character]) -> Int {
     var row = Array(0...b.count)
     for (i, character) in a.enumerated() {

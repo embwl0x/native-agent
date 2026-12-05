@@ -4,7 +4,6 @@ import PersistenceCore
 // Blueprint: | `MacFourVerbs+Wait.swift` | `MacFourVerbs.wait`: Required AX/app signals, bounded text rechecks and settling within one deadline |
 
 extension MacFourVerbs {
-    // MARK: 4 — PATIENCE
 
     /// Observer quiet misses in-window changes: settling needs two equal reads, while a text condition needs an observed match.
     @concurrent public func wait(until: String? = nil, seconds: Double? = nil, turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply {
@@ -98,7 +97,6 @@ extension MacFourVerbs {
                 remaining,
                 !waitingForText ? Self.settleQuietSeconds : Self.textRecheckSeconds
             )
-            // Rate-limit signal-driven renders to `settleQuietSeconds`, within the deadline.
             let fired = await awaitSignal(
                 signals,
                 window: window,
@@ -116,7 +114,6 @@ extension MacFourVerbs {
             if let needle, !needle.isEmpty, last.effectRender.lowercased().contains(needle) {
                 return matched(last, elapsed)
             }
-            // App switches invalidate both observation and the settling baseline.
             let needsReconciliation = last.pid != observedPID
             if needsReconciliation {
                 signals.stop()
@@ -157,7 +154,6 @@ extension MacFourVerbs {
 
     static let defaultWaitSeconds: Double = 10
     static let maxWaitSeconds: Double = 60
-    /// Bound capture bursts and allow quiet before checking for settlement.
     static let settleQuietSeconds: Double = 0.5
     /// Text conditions need bounded rechecks even while observation is installed.
     static let textRecheckSeconds: Double = 5.0

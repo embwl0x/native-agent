@@ -25,6 +25,6 @@ extension NativeAgentEngine {
 
 extension NativeCognitionRuntime {
     fileprivate var homeAttention: JSONValue {
-        .object(["state": .string(isAsleep ? "asleep" : "awake"), "at": .string(HomeFace.clock(Date()))])
+        .object(["state": .string(isAsleep ? "asleep" : "awake"), "at": .string(HomeFace.clock(attentionStateChangedAt))])
     }
 }

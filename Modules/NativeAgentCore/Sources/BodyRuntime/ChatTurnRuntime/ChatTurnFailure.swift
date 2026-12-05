@@ -43,7 +43,6 @@ public enum ChatTurnFailure: Equatable {
     case unknown
     case classificationFailed(String)
 
-    /// Only the same failed tail read by `consecutiveFailures` may drive this decision.
     public static func read<Message: ChatTurnFailureMessage>(_ messages: [Message]) -> (message: Message, failure: ChatTurnFailure)? {
         guard consecutiveFailures(messages) > 0,
               let index = messages.lastIndex(where: { role($0) == "assistant" }) else { return nil }
@@ -79,7 +78,6 @@ public enum ChatTurnFailure: Equatable {
         case ProviderFailure.WorkState.nothingRan.rawValue:
             return .stoppedNoActions
         default:
-            // No work state recorded: nothing proves no action ran.
             return .unknown
         }
     }
@@ -145,7 +143,6 @@ public enum ChatTurnFailure: Equatable {
         return ToolActivityPresentation.title(clippedActionID(json) ?? name)
     }
 
-    /// Extract only the action label from input that may be clipped.
     public static func clippedActionID(_ json: String) -> String? {
         guard let regex = try? NSRegularExpression(pattern: #""action"\s*:\s*"([^"\\]+)""#),
               let match = regex.firstMatch(in: json, range: NSRange(json.startIndex..., in: json)),
@@ -202,7 +199,6 @@ public enum ChatTurnFailure: Equatable {
 }
 
 public extension ChatTurnFailure {
-    /// All retry surfaces share this decision: nil permits retry; possible repeated effects require confirmation.
     static func retryNeedsConfirmation<Message: ChatTurnFailureMessage>(for message: Message, in messages: [Message]) -> ChatTurnFailure? {
         guard let tail = read(messages), tail.message.id == message.id,
               tail.failure.retryNeedsConfirmation else { return nil }

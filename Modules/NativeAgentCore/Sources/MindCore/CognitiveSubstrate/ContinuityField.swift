@@ -1,20 +1,21 @@
 import NativeAgentShared
 import Foundation
 import PersistenceCore
-
-// Blueprint: | `ContinuityField.swift` | `ContinuityField`: bounded nodes, associations, dedup, decay and emotion blending |
+import Synchronization
+// Blueprint: | `ContinuityField.swift` | Continuity field ingestion, affect, decay, restore and capacity |
 
 struct ContinuityField: Sendable {
-    private var nodesByKey: [String: CognitiveNode] = [:]
+    var nodesByKey: [String: CognitiveNode] = [:]
+    var claimedAttentionNodes: Set<String> = []
     private var decayAnchorsByKey: [String: Date] = [:]
     /// Keep lived and diagnostic partitions separate for spreading, decay and eviction.
-    private var nonLiveNodeKeys: Set<String> = []
+    private(set) var nonLiveNodeKeys: Set<String> = []
     private var seenEventKeys: Set<String> = []
-    /// FIFO insertion order bounds the dedup set by evicting oldest keys first.
     private var seenEventKeyOrder: [String] = []
-    private var associationWeights: [String: [String: Double]] = [:]
+    var associationWeights: [String: [String: Double]] = [:]
     /// Update the rebuildable lexical index with canonical nodes so sensory admission need not retokenize the entire field; restore discards the cache.
-    private var associationTokensByKey: [String: Set<String>] = [:]
+    private(set) var associationTokensByKey: [String: Set<String>] = [:]
+    static let significantTokensByText = Mutex<[String: Set<String>]>([:])
     /// Keep dedup identity beyond a day's traffic so eviction occurs long after its decay window.
     static let maximumSeenEventKeys = 4096
     /// Evicted in one batch when the cap is passed, keeping the eviction amortized O(1) per insert instead of a per-insert `removeFirst`.
@@ -29,7 +30,6 @@ struct ContinuityField: Sendable {
             && associationTokensByKey.isEmpty
     }
 
-    /// Return the exact touched node so emotion stamping cannot derive a different identity.
     struct IngestOutcome: Sendable, Equatable {
         var key: String
         var isNewNode: Bool
@@ -41,7 +41,6 @@ struct ContinuityField: Sendable {
         seenEventKeys.contains(event.deduplicationKey)
     }
 
-    /// Return creation/reactivation identity for tag stamping; duplicate events remain inert.
     @discardableResult
     mutating func ingest(
         _ event: CognitiveEvent,
@@ -108,7 +107,6 @@ struct ContinuityField: Sendable {
             nonLiveNodeKeys.insert(key)
         }
 
-        // Diagnostic prose cannot activate or spread into lived state.
         if contributesToLivedState {
             spreadActivation(from: key, event: event, input: input, configuration: configuration)
         }
@@ -118,9 +116,7 @@ struct ContinuityField: Sendable {
         return IngestOutcome(key: key, isNewNode: isNewNode)
     }
 
-    // MARK: - Attention
 
-    /// Where worth lands: a care's anchor, fading on that care's depth, or a happening's own subject.
     struct Landing: Sendable, Equatable {
         var kind: CognitiveNodeKind
         var subject: CognitiveSubjectReference
@@ -166,10 +162,10 @@ struct ContinuityField: Sendable {
         let drive = node.drive
         node.drive = 0
         nodesByKey[key] = node
+        claimedAttentionNodes.insert(key)
         return drive
     }
 
-    /// Drive returned to a node unattended; false when the node is gone.
     mutating func restore(_ drive: Double, to key: String, now: Date) throws -> Bool {
         guard drive.isFinite, drive >= 0 else { throw AttentionInputError.invalidDrive }
         guard var node = nodesByKey[key] else { return false }
@@ -180,10 +176,10 @@ struct ContinuityField: Sendable {
         node.drive = restored
         nodesByKey[key] = node
         decayAnchorsByKey[key] = now
+        claimedAttentionNodes.remove(key)
         return true
     }
 
-    /// Nodes whose unattended worth, projected to now, has reached one thought, most driven first.
     func igniting(at now: Date) -> [(key: String, node: CognitiveNode)] {
         nodesByKey.compactMap { key, node -> (key: String, node: CognitiveNode)? in
             let projected = decayedNode(node, forKey: key, at: now) ?? node
@@ -191,14 +187,12 @@ struct ContinuityField: Sendable {
         }.sorted { $0.node.drive > $1.node.drive }
     }
 
-    // MARK: - Emotional tag stamping
 
     /// Warm/positive reconsolidation moves faster than cooling so good re-encounters can soften memory; arousal has no positive direction.
     static let emotionBlendFastRate = 0.5
     static let emotionBlendSlowRate = 0.15
     static let emotionBlendArousalRate = 0.35
 
-    /// Select the warm-fast or cool-slow blend by incoming direction.
     private func asymmetricBlend(current: Double, incoming: Double) -> Double {
         let rate = incoming >= current ? Self.emotionBlendFastRate : Self.emotionBlendSlowRate
         return current + rate * (incoming - current)
@@ -226,26 +220,22 @@ struct ContinuityField: Sendable {
         return true
     }
 
-    /// Whether the lived moment `seq` already changed this node's feeling (its watermark is at or past it). A node evicted since reads false.
     func hasLived(_ seq: UInt64, key: String) -> Bool {
         guard let lived = nodesByKey[key]?.livedSeq else { return false }
         return lived >= seq
     }
 
-    /// Stamp the node's watermark: the lived moment `seq` changed its feeling. Never lowered.
     mutating func markLived(_ seq: UInt64, key: String) {
         guard var node = nodesByKey[key] else { return }
         node.livedSeq = max(node.livedSeq ?? 0, seq)
         nodesByKey[key] = node
     }
 
-    /// Reuse a completion's own arousal/warmth on reaction re-stamp so only valence changes; evicted nodes provide no evidence.
     func storedEmotionTag(forKey key: String) -> (valence: Double, arousal: Double, warmth: Double)? {
         guard let node = nodesByKey[key] else { return nil }
         return (node.emotionalValence, node.emotionalArousal, node.emotionalWarmth)
     }
 
-    /// Resolve pending-completion keys without mutation; an evicted node stays absent.
     func node(forKey key: String) -> CognitiveNode? {
         nodesByKey[key]
     }
@@ -262,7 +252,6 @@ struct ContinuityField: Sendable {
         return ids
     }
 
-    // MARK: - Overnight emotional consolidation
 
     /// Arousal-only consolidation keeps recurring feeling alive while softening stale charge without deleting memory.
     static let overnightRecurredWindow: TimeInterval = 24 * 60 * 60
@@ -271,12 +260,10 @@ struct ContinuityField: Sendable {
     static let overnightCalmFactor = 0.7
     static let overnightCalmArousalFloor = 0.35                      // Only a real charge warrants calming.
 
-    // MARK: - Affective spreading
 
     /// Felt congruence may add at most 25% activation, never suppress incongruent neighbors or change structural salience/weights.
     static let affectiveSpreadMaxWhisper = 0.25
 
-    /// Compare valence and warmth, not arousal; both nodes must be felt so neutral tags add no congruence.
     static func affectiveCongruence(_ source: CognitiveNode, _ target: CognitiveNode) -> Double {
         guard source.feltDirection != nil, target.feltDirection != nil else { return 0 }
         let valenceDistance = abs(source.emotionalValence - target.emotionalValence) / 2
@@ -284,7 +271,6 @@ struct ContinuityField: Sendable {
         return max(0, 1 - (valenceDistance * 0.6 + warmthDistance * 0.4))
     }
 
-    /// Consolidation changes arousal only: recurring felt nodes strengthen and stale strong charges soften.
     mutating func consolidateEmotionalArousal(at now: Date) -> (reinforced: Int, calmed: Int) {
         var reinforced = 0
         var calmed = 0
@@ -330,7 +316,6 @@ struct ContinuityField: Sendable {
         nodesByKey.values.contains(where: predicate)
     }
 
-    /// Reads raw nodes without decay, capacity enforcement or sorting; mood reads never advance field state.
     func peekNodes() -> [CognitiveNode] {
         Array(nodesByKey.values)
     }
@@ -367,7 +352,6 @@ struct ContinuityField: Sendable {
         seenEventKeyOrder.removeAll(keepingCapacity: true)
         associationTokensByKey.removeAll(keepingCapacity: true)
         for node in nodes {
-            // Restore the node's classification and lived/audit partition together.
             let turnKind = node.turnKind
             let key = nodeKey(
                 kind: node.kind,
@@ -411,6 +395,7 @@ struct ContinuityField: Sendable {
     }
 
     mutating func clear() {
+        claimedAttentionNodes.removeAll()
         nodesByKey.removeAll(keepingCapacity: false)
         decayAnchorsByKey.removeAll(keepingCapacity: false)
         nonLiveNodeKeys.removeAll(keepingCapacity: false)
@@ -480,6 +465,7 @@ struct ContinuityField: Sendable {
     }
 
     private mutating func removeNode(forKey key: String) {
+        claimedAttentionNodes.remove(key)
         nodesByKey.removeValue(forKey: key)
         decayAnchorsByKey.removeValue(forKey: key)
         nonLiveNodeKeys.remove(key)
@@ -495,7 +481,7 @@ struct ContinuityField: Sendable {
         guard nodesByKey.count > cap else { return }
         let hasNonLiveNodes = !nonLiveNodeKeys.isEmpty
         let victims = nodesByKey
-            .filter { $0.key != retainedKey && $0.value.drive == 0 && !Self.holdsToolFailure($0.value) }
+            .filter { $0.key != retainedKey && $0.value.drive == 0 && !claimedAttentionNodes.contains($0.key) && !Self.holdsToolFailure($0.value) }
             .sorted { lhs, rhs in
                 if hasNonLiveNodes {
                     let lhsLived = !nonLiveNodeKeys.contains(lhs.key)
@@ -527,119 +513,6 @@ struct ContinuityField: Sendable {
     private static func holdsToolFailure(_ node: CognitiveNode) -> Bool {
         node.kind == .toolObservation && node.turnKind.contributesToLivedState
             && node.metadata["eventKind"] == .string(CognitiveEventKind.toolFailed.rawValue)
-    }
-
-    private mutating func spreadActivation(
-        from key: String,
-        event: CognitiveEvent,
-        input: Double,
-        configuration: CognitiveConfiguration
-    ) {
-        guard nodesByKey.count > 1, let source = nodesByKey[key] else { return }
-        let sourceTokens = (associationTokensByKey[key] ?? associationTokens(for: source))
-            .union(significantTokens(in: event.summary))
-        var boosted: [(key: String, weight: Double)] = []
-        let hasNonLiveNodes = !nonLiveNodeKeys.isEmpty
-        for otherKey in Array(nodesByKey.keys) where otherKey != key {
-            guard var node = nodesByKey[otherKey] else { continue }
-            if hasNonLiveNodes, nonLiveNodeKeys.contains(otherKey) { continue }
-            let weight = associationWeight(
-                source: source,
-                target: node,
-                event: event,
-                sourceTokens: sourceTokens,
-                targetTokens: associationTokensByKey[otherKey] ?? associationTokens(for: node)
-            )
-            guard weight >= 0.15 else { continue }
-            let stored = max(associationWeights[key]?[otherKey] ?? 0, weight)
-            associationWeights[key, default: [:]][otherKey] = stored
-            associationWeights[otherKey, default: [:]][key] = stored
-            // With affect enabled, felt congruence can only increase neighboring activation.
-            let whisper = configuration.enabled
-                ? Self.affectiveSpreadMaxWhisper * Self.affectiveCongruence(source, node)
-                : 0
-            node.activation = (node.activation + input * stored * 0.18 * (1 + whisper)).clamped01()
-            node.salience = (node.salience + input * stored * 0.10).clamped01()
-            nodesByKey[otherKey] = node
-            boosted.append((otherKey, stored))
-        }
-        let workspaceItems = max(0, configuration.maximumWorkspaceItems)
-        let associationCap = workspaceItems > Int.max / 4 ? Int.max : workspaceItems * 4
-        if boosted.count > associationCap {
-            let keep = Set(boosted.sorted { lhs, rhs in
-                if lhs.weight != rhs.weight { return lhs.weight > rhs.weight }
-                return lhs.key < rhs.key
-            }
-            .prefix(associationCap)
-            .map(\.key))
-            for (otherKey, _) in boosted where !keep.contains(otherKey) {
-                associationWeights[key]?.removeValue(forKey: otherKey)
-                associationWeights[otherKey]?.removeValue(forKey: key)
-            }
-        }
-    }
-
-    private func associationWeight(
-        source: CognitiveNode,
-        target: CognitiveNode,
-        event: CognitiveEvent,
-        sourceTokens: Set<String>,
-        targetTokens: Set<String>
-    ) -> Double {
-        var weight = 0.0
-        if source.subjectReference.type == target.subjectReference.type {
-            weight += 0.12
-        }
-        let sharedMetadataKeys = ["sessionId", "runId", "executionId", "toolName", "surface"]
-        for key in sharedMetadataKeys {
-            if let lhs = event.metadata[key], let rhs = target.metadata[key], lhs == rhs {
-                weight += 0.22
-            }
-        }
-        if !sourceTokens.isEmpty, !targetTokens.isEmpty {
-            let overlap = sourceTokens.intersection(targetTokens)
-            let denominator = max(1, min(sourceTokens.count, targetTokens.count))
-            weight += min(0.5, Double(overlap.count) / Double(denominator) * 0.5)
-        }
-        return (weight).clamped01()
-    }
-
-    private func associationReasons(from: CognitiveNode, to: CognitiveNode) -> [String] {
-        var reasons: [String] = []
-        if from.subjectReference.type == to.subjectReference.type {
-            reasons.append("subject-type")
-        }
-        for key in ["sessionId", "runId", "executionId", "toolName", "surface"] {
-            if from.metadata[key] == to.metadata[key], from.metadata[key] != nil {
-                reasons.append(key)
-            }
-        }
-        if !significantTokens(in: from.summary).isDisjoint(with: significantTokens(in: to.summary)) {
-            reasons.append("summary-token-overlap")
-        }
-        return reasons
-    }
-
-    private func significantTokens(in text: String) -> Set<String> {
-        let stop: Set<String> = [
-            "about", "after", "also", "because", "from", "should", "that",
-            "this", "with", "will", "your", "nativeagent",
-        ]
-        let cleaned = text.lowercased().map { char -> Character in
-            char.isLetter || char.isNumber ? char : " "
-        }
-        return Set(String(cleaned)
-            .split(separator: " ")
-            .map(String.init)
-            .filter { $0.count >= 4 && !stop.contains($0) })
-    }
-
-    private func associationTokens(for node: CognitiveNode) -> Set<String> {
-        if node.subjectReference.isChatTurn { return significantTokens(in: node.summary) }
-        return significantTokens(in: [
-            node.summary,
-            node.subjectReference.label ?? node.subjectReference.id,
-        ].joined(separator: " "))
     }
 
     private func nodeKey(

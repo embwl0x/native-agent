@@ -29,7 +29,6 @@ enum PhoneSettingWrite: Sendable {
     }
 }
 
-/// Keep declarations beside owners; composition must read/write them without caching setting values.
 @MainActor
 struct PhoneLocalSetting {
     let id: String

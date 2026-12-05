@@ -3,7 +3,6 @@ import NativeAgentShared
 import NativeAgentCore
 // Blueprint: | `NativeOAuthFlow+Configs.swift` | ProviderOAuthConfig owns provider client identities and token endpoints; buildAuthURL, exchangeCode |
 
-// MARK: - Provider config
 
 public struct ProviderOAuthConfig: Sendable {
     public let clientId: String
@@ -13,9 +12,7 @@ public struct ProviderOAuthConfig: Sendable {
     /// Redirect URIs must match the pre-registered provider client.
     let redirectURI: String
     let extraAuthParams: [String: String]
-    /// Providers require distinct token-exchange encodings.
     let tokenBodyFormat: TokenBodyFormat
-    /// Persist the exact format the selected root's adapter reads.
     let persistTokens: @Sendable ([String: Any], URL) throws -> Void
     let extraTokenParams: @Sendable (_ state: String) -> [String: String]
 
@@ -53,7 +50,6 @@ public struct ProviderOAuthConfig: Sendable {
         return try await OAuthGrantOperations.postToken(tokenEndpoint, body, json: tokenBodyFormat == .json)
     }
 
-    // MARK: Provider catalog
 
     public static let openai = ProviderOAuthConfig(
         clientId:              "app_EMoamEEZ73f0CkXaXp7hrann",
@@ -70,7 +66,6 @@ public struct ProviderOAuthConfig: Sendable {
         tokenBodyFormat: .form,
         persistTokens: { tokens, dataRoot in
             let answer = try OAuthGrantOperations.validateTokenResponse(tokens, requiringRefreshToken: true)
-            // Sign-in writes the app-owned path, which precedes the shared CLI session in resolution.
             let authPath = NativeOAuthFlow.openAIAppOwnedAuthPath(dataRoot: dataRoot)
             guard !ChatGPTTransport.isUserCodexPath(authPath) else {
                 throw NSError(

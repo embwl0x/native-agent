@@ -91,7 +91,11 @@ extension NativeCognitionRuntime {
     }
 
     private func resumeAttentionIfEnabled() async {
-        guard backgroundThinkingEnabled, attention.opened, await substrate.hasRestoredAttention() else { return }
+        guard backgroundThinkingEnabled else {
+            _ = await drainAttentionAdmission()
+            return
+        }
+        guard attention.opened, await substrate.hasRestoredAttention() else { return }
         await igniteReady(mode: "awake")
         await weighWaiting(mode: "awake")
     }
@@ -130,7 +134,6 @@ extension NativeCognitionRuntime {
         publishRuntimeChange(reason: "configuration:reflection_budget")
     }
 
-    /// Compose the Subconscious preference transaction here so UI callers cannot omit an owner or trigger redundant reloads.
     public func setSubconsciousMasterEnabled(
         _ enabled: Bool,
         reflectionBudget: Int
@@ -192,7 +195,6 @@ extension NativeCognitionRuntime {
         return await subconsciousRuntimeState()
     }
 
-    /// Automatic setup shares the explicit preference transaction but cannot replace saved choice; the hour preference remains independent.
     nonisolated static func initializeMissingInnerLifePreferences(
         dataRoot: URL, defaults: UserDefaults
     ) {
@@ -235,12 +237,10 @@ extension NativeCognitionRuntime {
         let backgroundEnabled = enabled && (
             defaults.object(forKey: backgroundKey) as? Bool ?? true
         )
-        // Ship inner life and reflection enabled; disabling them is a saved choice.
         let reflectionEnabled = enabled && (
             defaults.object(forKey: reflectionKey) as? Bool ?? true
                 || env["NATIVE_AGENT_COGNITION_REFLECTION_ENABLED"] == "1"
         )
-        // Dream, replay and requested reflection share the rolling 24-hour cost ceiling.
         let budgetDefault = reflectionEnabled ? 2 : 0
         let storedBudget = defaults.object(forKey: reflectionBudgetKey) as? Int
         let budget = max(0, storedBudget ?? budgetDefault)

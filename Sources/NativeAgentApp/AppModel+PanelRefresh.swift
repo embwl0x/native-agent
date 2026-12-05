@@ -46,7 +46,6 @@ extension AppModel {
         var failedEndpoints: [String] = []
         // Branches that perform no read must not claim refreshed data.
         var performedRead = true
-        /// Retain displayed values while recording unavailable endpoints.
         func fresh(_ endpoint: String, _ failure: String?) -> Bool {
             if let failure { failedEndpoints.append(endpoint + ": " + failure) }
             return failure == nil
@@ -63,7 +62,6 @@ extension AppModel {
             let named = FileManager.default.fileExists(atPath: engine.dataRoot.appendingPathComponent("memory/profile.json").path)
             let documentsFailure = await panelRead { _ = try await persona.loadDocuments() }
             if named { _ = fresh("personality", documentsFailure) }
-            // Load the profile on Chat entry so names come from their owner.
             if persona.profile == nil {
                 let profileFailure = await panelRead { _ = try await persona.loadProfile() }
                 if named { _ = fresh("personality profile", profileFailure) }
@@ -72,7 +70,6 @@ extension AppModel {
         case .bots:
             if !(await engine.contactThreads.refreshHelpers()) { failedEndpoints.append("helpers") }
         case .desk:
-            // No read means no freshness claim.
             performedRead = false
             break
         case .memories, .knowledge:
@@ -103,7 +100,6 @@ extension AppModel {
             _ = fresh("connectors", await panelRead { _ = try await engine.connectors.refresh().get() })
             _ = fresh("shared folders", await panelRead { _ = try await engine.connectors.refreshWorkspaces() })
         case .providers:
-            // Arriving here asks only a connected provider with no list saved for its current credential.
             engine.providers.fetchMissingModelListsInBackground()
             switch await engine.providers.refreshSettings(refreshCatalog: false, cause: UserFacingError.cause) {
             case .loaded(let settings):
@@ -135,7 +131,7 @@ extension AppModel {
                 nextCatalog, nextNativePower, nextHardening, nextConnectorActions, nextTrust)
             failedEndpoints += engine.trust.catalogRefresh?.failedEndpoints ?? []
             failedEndpoints += toolStore.nativePowerRefresh?.failedEndpoints ?? []
-            failedEndpoints += engine.doctor.hardeningRefresh?.failedEndpoints ?? []
+            failedEndpoints += engine.doctor.productionExportRefresh?.failedEndpoints ?? []
             _ = fresh("connector actions", connectorFailure)
             _ = fresh("trust policy", trustFailure)
             await engine.pages.refresh(page: "capabilities")
@@ -143,7 +139,6 @@ extension AppModel {
             // Refresh Trust on Dreams entry so the REM switch reflects the saved policy; the tab owns its diary read.
             _ = fresh("trust policy", await panelRead { _ = try await engine.trust.load() })
         case .cognition, .inboxPolicy:
-            // The Inbox face reads its own owner through engine.pages.
             performedRead = false
         case .diagnostics:
             await refreshLiveDoctorCoverage()
@@ -182,14 +177,12 @@ extension AppModel {
         case .inspector:
             performedRead = false
         case .ownPage:
-            // A page of the agent's own reads itself through engine.pages when it is drawn or read.
             performedRead = false
         }
         return .init(failedEndpoints: failedEndpoints, performedRead: performedRead,
                      providerNeedsConnection: engine.providers.settings != nil && !engine.providers.hasReadyConnection)
     }
 
-    // MARK: - Panel staleness
 
     private func panelRead(_ operation: @MainActor () async throws -> Void) async -> String? {
         do { try await operation(); return nil }
@@ -219,7 +212,6 @@ extension AppModel {
             nextInbox,
             nextMemoryProposals
         )
-        // Approval, inbox and proposal reads must publish through their owners.
         var failed: [String] = []
         if let approvalFailure { failed.append("approvals: " + approvalFailure) }
         if let inboxFailure { failed.append("inbox: " + inboxFailure) }

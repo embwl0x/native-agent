@@ -198,7 +198,9 @@ enum AgentWorkspaceActivity {
                 actions.append(read("Delete this event", tool: "app", input: ["find": .string("mac_calendar_delete_event"), "args": .object([
                     "id": .string(id), "expected_title": .string(title), "expected_start": .string(start)])]))
             }
-            return .init(title: title, content: .object(row), actions: actions)
+            var content = row
+            if row["status"] == .string("canceled") { content["summary"] = .string("Canceled") }
+            return .init(title: title, content: .object(content), actions: actions)
         }
         if projection.items.isEmpty, ["completed", "ok"].contains(result.objectValue?["status"]?.stringValue ?? ""), case .object(var content) = projection
             .content {

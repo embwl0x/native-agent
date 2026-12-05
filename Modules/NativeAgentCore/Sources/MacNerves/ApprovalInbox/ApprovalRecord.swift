@@ -1,27 +1,24 @@
 import Foundation
+import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-import NativeAgentCore
 import DeskCore
-// Blueprint: | `ApprovalRecord.swift` | Approval substance, checked origin doors and decision faces; the person's resolution provenance owns authority. |
+// Blueprint: | `ApprovalRecord.swift` | Checked approval record and its stored fields, matter and receipt projections |
 
-/// Timestamps are ISO-8601; decision fields stay nil until resolution.
 public struct ApprovalRecord: Sendable, Equatable, Identifiable {
     public var id: String
     private var recordedTitle: String
-    /// The card's title: a tool call's act in words, a peer asker named first; otherwise the filer's own title.
     public var title: String {
         get {
-            guard let call else { return recordedTitle }
+            guard let fields = payload.objectValue, fields["kind"] == .string("chat_tool_approval"),
+                  let tool = fields["toolName"]?.stringValue else { return recordedTitle }
             let asker = recordedTitle.range(of: Self.askerSeparator, options: .backwards).map { String(recordedTitle[..<$0.upperBound]) } ?? ""
-            return asker + call.act
+            return asker + ApprovalWords.act(tool: tool, input: fields["input"])
         }
         set { recordedTitle = newValue }
     }
-    /// An ask raised for someone else (a peer, a part, a script) names its asker first: "<asker> asked: <act>".
     public static let askerSeparator = " asked: "
-    /// A tool call's ask in the person's words, read from the call itself; nil for asks a filer words itself.
     public var call: (act: String, says: String)? {
         guard let fields = payload.objectValue, fields["kind"] == .string("chat_tool_approval"),
               let tool = fields["toolName"]?.stringValue else { return nil }
@@ -33,7 +30,6 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
     public var status: String            // "pending" | "resolved"
     public var payload: JSONValue
     private var recordedPayloadPreview: String
-    /// Render retained history without rewriting it to add missing-history wording.
     public var payloadPreview: String {
         get {
             if let call { return call.says }
@@ -53,10 +49,9 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
         set { recordedPayloadPreview = newValue }
     }
     public var createdAt: String
-    /// When an identical pending request was last re-asked; nil until its first repeat.
     public var lastRequestedAt: String?
 
-    /// Shows the reason or owner-review preview, never serialized payload; surfaces apply redaction.
+    /// Shows the reason or the preview for user review, never serialized payload; surfaces apply redaction.
     public var readableAsk: String {
         let reason = self.reason.trimmingCharacters(in: .whitespacesAndNewlines)
         if !reason.isEmpty { return reason }
@@ -75,14 +70,12 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
     public var cause: String? = nil
     public var detail: String? {
         get {
-            // An approved action still running says so, not an empty outcome.
             if executedAction == nil, let running = runningWords { return running }
             return executedAction == nil ? executionDetail : decisionWords
         }
         set { executionDetail = newValue }
     }
 
-    /// An approved action still running, in the person's clock: "Running since 2:14 PM. The result shows here when it finishes."
     var runningWords: String? {
         guard let runningSince else { return nil }
         let at = NativeTimestampFormat.parseISO8601(runningSince)
@@ -139,7 +132,6 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
         public let session: String?
     }
 
-    /// Only the two live chat filers write this origin; malformed routes remain a named read failure.
     public var personOrigin: PersonOrigin? {
         get throws {
             guard let fields = payload.objectValue,
@@ -158,7 +150,7 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
             }
             switch surface {
             case "telegram", "slack":
-                // A surface without a destination names no thread; the person's known phone and Mac doors still belong to the ask.
+                // A surface without a destination names no thread; the user's known phone and Mac doors still belong to the ask.
                 guard let destination = try text("destinationId") else { return PersonOrigin(thread: nil, session: nil) }
                 let thread = try text("threadId")
                 return PersonOrigin(thread: surface == "telegram" ? .telegram(chat: destination, thread: thread)
@@ -169,7 +161,7 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
         }
     }
 
-    /// The person's doors for this ask: the phone, the thread it came from and the Mac, and the person's own conversation when the ask was
+    /// The user's doors for this ask: the phone, the thread it came from and the Mac, and the user's own conversation when the ask was
     /// raised anywhere else (a conversation that raised it already holds its card), the same door an interaction's matter names.
     func personDoors(dataRoot: URL, telegramDoor: () throws -> Door?) throws -> [Door] {
         let origin = try personOrigin
@@ -185,7 +177,6 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
 
     public var decisionWords: String {
         let fields = receiptFields
-        // What changed: the call's own result once it ran, or that nothing ran.
         let words: String
         if case .object(let execution)? = executedAction,
            execution["op"] == .string("chat_tool_approval_replay") {
@@ -202,12 +193,10 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
             words = executionDetail ?? (decision == nil ? payloadPreview
                 : decision == "approved" ? runningWords ?? "The result shows here when it finishes." : "Nothing ran.")
         }
-        // A saved decision is not proof of a successful effect. Lead its receipt with the execution owner's verdict.
         let outcomeLead: String?
         switch decision {
         case "denied": outcomeLead = "Declined"
         case "canceled": outcomeLead = decidedByPersonsWord ? "Decided by word" : "Not now"
-        // Approved and not yet settled reads as running, never as an unknown outcome.
         case "approved" where executedAction == nil: outcomeLead = runningSince == nil ? "Approved" : "Running"
         case "approved":
             switch executionResultClass {
@@ -220,7 +209,6 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
             }
         default: outcomeLead = nil
         }
-        // A settled card's record names the card, who decided it, and what changed, in that order, whoever reads it.
         var receipt: String
         if let outcomeLead {
             let detail = words.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -230,7 +218,6 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
         return NativeAppSecretRedactor.redactText(receipt)
     }
 
-    /// Every reader uses the inbox decision independently of execution attribution.
     public func decisionExperience(dataRoot: URL) -> Experience {
         let ref = Experience.Ref(source: Matter.approvals, id: id)
         var obligation = Experience.Obligation(to: "person")
@@ -239,7 +226,6 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
             obligation.evidence = ref
         }
         let fields = receiptFields
-        // Approval is not adoption; only completed application writes this receipt.
         let applied: Bool
         let reply = ToolResult(.object(fields))
         if action == "rem.proposal", decision == "approved",
@@ -259,30 +245,25 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
                           owes: ["decide": obligation],
                           claims: applied ? [.init(claim: "applied", evidence: [ref])] : [])
     }
-    /// Receipts address the person as "you" and name other deciders by their own labels.
     public var approvedBy: String? { decision == "approved" ? decider : nil }
-    /// The label a card settled by the person's own words carries: their word decided the call, which ran in its turn, not from the card.
-    public static let personsWordDecider = "the person's word in this conversation: "
-    /// Whether the person's own words, not a tap, decided this card.
+    public static let usersWordDecider = "the person's word in this conversation: "
     public var decidedByPersonsWord: Bool {
-        if case .local(let label)? = resolutionProvenance { return label.hasPrefix(Self.personsWordDecider) }
+        if case .local(let label)? = resolutionProvenance { return label.hasPrefix(Self.usersWordDecider) }
         return false
     }
-    /// Who decided this card, whatever the decision: the person by a tap and where, the person by their word (their message the agent
-    /// carried out, or their words that decided the call itself), or the agent; with the time. Nil while no one has decided it.
     public var decider: String? {
         guard decision != nil,
               let provenance = resolutionProvenance ?? decidedBy.map(ApprovalResolutionProvenance.local) else { return nil }
         let who = switch provenance {
         case .telegram: "you, by a tap in Telegram"
         case .signedIOS: "you, by a tap on your iPhone"
-        case .personMessage(let sessionID, let messageID, let door):
+        case .userMessage(let sessionID, let messageID, let door):
             "you, by your message \(messageID) in conversation \(sessionID) through \(door.messageDoorName), carried out by the agent"
         case .local(decidedBy: "mac_ui"), .local(decidedBy: "local_desk_click"): "you, by a tap in the Mac app"
         case .local(decidedBy: "agent_withdraw"): "the agent, withdrawing its own ask"
         case .local(decidedBy: "full_mac_yolo"): "the agent, under Full Mac"
-        case .local(let label) where label.hasPrefix(Self.personsWordDecider):
-            "you, by your own words in the conversation: " + String(label.dropFirst(Self.personsWordDecider.count))
+        case .local(let label) where label.hasPrefix(Self.usersWordDecider):
+            "you, by your own words in the conversation: " + String(label.dropFirst(Self.usersWordDecider.count))
         case .local(let label): isAgentsOwnDecision ? "the agent (\(label))" : label
         }
         guard let at = resolvedAt.flatMap(NativeTimestampFormat.parseISO8601FractionalFirst) else { return who }
@@ -291,7 +272,6 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
         return "\(who), \(clock.string(from: at))"
     }
     public var chatContinuation: JSONValue? = nil
-    /// Set while an approved action runs, from its start until its outcome is saved.
     public var runningSince: String? = nil
     /// The inline conversation card: `{sessionId, telegramChatId?, at}`. Display binding only; set once, so a request never posts two cards.
     public var chatCard: JSONValue? = nil
@@ -362,7 +342,6 @@ extension ApprovalRecord {
 }
 
 extension ApprovalRecord {
-    /// Decode the current stored record. Invalid evidence never becomes an invented empty field or a changed authority flag.
     public init?(json: JSONValue) {
         guard case .object(let obj) = json else { return nil }
         guard case .string(let savedID)? = obj["id"], !savedID.isEmpty,
@@ -428,7 +407,6 @@ extension ApprovalRecord {
         self.runningSince = obj["running_since"]?.stringValue
     }
 
-    /// Nullable decision fields are explicit null; execution and detail keys are omitted until present.
     public func toJSON(forStorage: Bool = false) -> JSONValue {
         var obj: [String: JSONValue] = [
             "id": .string(id),
@@ -466,181 +444,5 @@ extension ApprovalRecord {
         if let chatCard { obj["chatCard"] = chatCard }
         if let runningSince { obj["running_since"] = .string(runningSince) }
         return .object(obj)
-    }
-}
-
-public struct ApprovalFilter: Sendable, Equatable {
-    public var status: String?
-    /// If set, only records whose `action` matches, compared through `ExecutionEventVocabulary`.
-    public var action: String?
-
-    public init(status: String? = nil, action: String? = nil) {
-        self.status = status
-        self.action = action
-    }
-
-    public static let all = ApprovalFilter()
-    public static let pending = ApprovalFilter(status: "pending")
-    public static let resolved = ApprovalFilter(status: "resolved")
-}
-
-public enum ApprovalDecision: String, Sendable, Equatable {
-    case approved
-    case denied
-    case canceled
-}
-
-/// Distinct remote origins let the inbox bind transport authority under its decision-write lock; labels cannot confer it.
-public enum ApprovalResolutionProvenance: Sendable, Equatable {
-    case local(decidedBy: String)
-    case telegram(chatID: String, userID: String)
-    case signedIOS(clientID: String, decidedBy: String)
-    indirect case personMessage(sessionID: String, messageID: String, door: ApprovalResolutionProvenance)
-
-    public static let schema = "approval-resolution-provenance.v1"
-
-    public var decidedBy: String {
-        switch self {
-        case .local(let decidedBy), .signedIOS(_, let decidedBy):
-            return decidedBy
-        case .telegram:
-            return "telegram_verified_user"
-        case .personMessage:
-            return "agent_on_person_message"
-        }
-    }
-
-    /// Chat decisions retain the verifying transport without claiming the person tapped.
-    public var transport: ApprovalResolutionProvenance {
-        if case .personMessage(_, _, let door) = self { return door }
-        return self
-    }
-
-    fileprivate var messageDoorName: String {
-        switch self {
-        case .local: "Mac chat"
-        case .signedIOS: "your paired iPhone"
-        case .telegram: "Telegram"
-        case .personMessage: "a person-message decision"
-        }
-    }
-
-    public var messageAttribution: String? {
-        guard case .personMessage(_, _, let door) = self else { return nil }
-        return "Decided by the agent from your message, through \(door.messageDoorName)."
-    }
-
-    var isRemote: Bool {
-        switch self {
-        case .telegram, .signedIOS: true
-        case .local: false
-        case .personMessage(_, _, let door): door.isRemote
-        }
-    }
-
-    var channel: String {
-        switch self {
-        case .local: "local"
-        case .telegram: "telegram"
-        case .signedIOS: "ios_signed"
-        case .personMessage: "person_message"
-        }
-    }
-
-    init?(json: JSONValue) {
-        guard case .object(let object) = json,
-              object["schema"] == .string(Self.schema),
-              case .string(let channel)? = object["channel"],
-              case .string(let decidedBy)? = object["decidedBy"],
-              !decidedBy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return nil
-        }
-        switch channel {
-        case "person_message":
-            guard decidedBy == "agent_on_person_message",
-                  case .string(let sessionID)? = object["sessionID"],
-                  NativeAgentChatSessionID.normalizedPathComponent(sessionID) == sessionID,
-                  case .string(let messageID)? = object["messageID"], !messageID.isEmpty,
-                  case .object(let doorFields)? = object["door"], doorFields["channel"] != .string("person_message"),
-                  let door = Self(json: .object(doorFields)) else { return nil }
-            self = .personMessage(sessionID: sessionID, messageID: messageID, door: door)
-        case "local":
-            self = .local(decidedBy: decidedBy)
-        case "ios_signed":
-            guard case .string(let clientID)? = object["clientID"],
-                  !clientID.isEmpty else { return nil }
-            self = .signedIOS(clientID: clientID, decidedBy: decidedBy)
-        case "telegram":
-            guard case .string(let chatID)? = object["chatID"],
-                  case .string(let userID)? = object["userID"],
-                  !chatID.isEmpty, !userID.isEmpty else { return nil }
-            self = .telegram(chatID: chatID, userID: userID)
-        default:
-            return nil
-        }
-        guard object["remote"] == .bool(isRemote) else { return nil }
-    }
-
-    func toJSON() -> JSONValue {
-        var object: [String: JSONValue] = [
-            "schema": .string(Self.schema),
-            "channel": .string(channel),
-            "decidedBy": .string(decidedBy),
-            "remote": .bool(isRemote),
-        ]
-        if case .telegram(let chatID, let userID) = self {
-            object["chatID"] = .string(chatID)
-            object["userID"] = .string(userID)
-        }
-        if case .signedIOS(let clientID, _) = self {
-            object["clientID"] = .string(clientID)
-            // Preserve verified public-key fingerprints as explicit device identity.
-            if clientID.count == 64 {
-                object["deviceID"] = .string(clientID)
-            }
-        }
-        if case .personMessage(let sessionID, let messageID, let door) = self {
-            object["sessionID"] = .string(sessionID)
-            object["messageID"] = .string(messageID)
-            object["door"] = door.toJSON()
-        }
-        return .object(object)
-    }
-}
-
-extension ApprovalResolutionProvenance {
-    /// Who decided, read from the person's own act at the door the person tapped: the Mac, the paired phone its router verified, or Telegram's
-    /// verified sender in its chat. Nil when that door verified no one (a phone tap with no device, a Telegram tap with no sender or chat)
-    /// or the act was no tap: nothing is invented, so no approval is answered.
-    public init?(personAct: PersonAct) {
-        func named(_ value: String?) -> String? { value.flatMap { $0.isEmpty ? nil : $0 } }
-        switch personAct.door {
-        case "mac": self = .local(decidedBy: "mac_ui")
-        case "phone":
-            guard let device = named(personAct.device) else { return nil }
-            self = .signedIOS(clientID: device, decidedBy: "ios_signed_operator")
-        case "telegram":
-            guard let chat = named(personAct.chat), let sender = named(personAct.device) else { return nil }
-            self = .telegram(chatID: chat, userID: sender)
-        default: return nil
-        }
-    }
-}
-
-extension Door {
-    /// Every door an ask (an approval, a request) reaches the person by, whoever raised it: the phone, the Mac, the thread it came from, the
-    /// person's own Telegram chat while Telegram has its one owner, and the person's own conversation unless it was raised there.
-    public static func asking(thread: Door?, unless origin: String?, dataRoot: URL, telegramDoor: () throws -> Door?) throws -> [Door] {
-        let telegram = thread.map { if case .telegram = $0 { true } else { false } } == true ? nil : try telegramDoor()
-        return person(thread: thread) + [telegram, try personsConversation(unless: origin, dataRoot: dataRoot)].compactMap { $0 }
-    }
-
-    /// The person's own conversation as a matter's door: the anchored direct conversation, unless the matter was raised there (its own row
-    /// already holds the card). One rule for every ask that reaches the person, approvals and interactions alike.
-    public static func personsConversation(unless origin: String?, dataRoot: URL) throws -> Door? {
-        guard let anchor = try ConversationAnchor.checkedCurrent(dataRoot: dataRoot)?.sessionId,
-              NativeAgentChatSessionID.normalizedPathComponent(anchor) == anchor,
-              origin != anchor else { return nil }
-        return .conversation(anchor)
     }
 }

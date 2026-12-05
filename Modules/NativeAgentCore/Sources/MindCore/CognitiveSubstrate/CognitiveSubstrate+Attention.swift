@@ -3,8 +3,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `CognitiveSubstrate+Attention.swift` | Checked care identity, atomic worth landing, drive claims and returns |
 
-/// How a line touches the agent's cares: the nearest live care and how far it stands out from the others, against the chance bar for attention,
-/// and the care whose stated condition for changing its stance the line stands out against, if one does.
 public enum CareTouchReading: Sendable, Equatable {
     public struct Crossing: Sendable, Equatable {
         public let care: CognitiveCare
@@ -14,15 +12,12 @@ public enum CareTouchReading: Sendable, Equatable {
     case touches(care: CognitiveCare, standout: Double?, bar: Double, charge: Double, crossed: Crossing?)
     /// Nothing could judge it (the embedder is cold or failed): never a verdict that it does not matter.
     case unavailable(String)
-    /// The agent holds no live care, or inner life is off.
     case none
 }
 
-/// A node of the field worth gathers on: a care's anchor or a happening's own subject.
 public struct AttentionNode: Sendable, Equatable {
     public let key: String
     public let about: String
-    /// The care it anchors, when it is one.
     public let care: UUID?
 }
 
@@ -80,8 +75,6 @@ extension CognitiveSubstrate {
         persistenceRestored && !persistenceHealth.writesBlocked && !forgettingInFlight
     }
 
-    /// The nearest live care to `line`, its standing past chance and its charge, and any stance whose `wouldChangeMind` the line crosses. Seed cares
-    /// compare and may be nearest; what a seed or a crossing is worth is the weigher's to say.
     public func careTouch(by line: String) async -> CareTouchReading {
         guard configuration.enabled else { return .none }
         let terms = Self.associationTerms(in: line)
@@ -107,7 +100,7 @@ extension CognitiveSubstrate {
             guard lookup.cares.count == live.count, let nearest = best(lookup.cares) else {
                 return .unavailable("the care reading did not include every live care")
             }
-            // What would change her mind competes among everything the line could be about: every live care and every stated condition
+            // What would change the agent's mind competes among everything the line could be about: every live care and every stated condition
             // stand in one population, so a single stated condition can be crossed.
             var crossed: CareTouchReading.Crossing?
             let careScores = live.compactMap { care in lookup.cares[care.id].map { VectorMath.cosine(vector, $0) } }
@@ -128,7 +121,6 @@ extension CognitiveSubstrate {
         }
     }
 
-    /// The node worth lands on: the touched care's anchor, or else the happening's own subject.
     public func attentionNode(care: UUID?, subject: String, words: String) throws -> AttentionNode {
         let landing = try attentionLanding(care: care, subject: subject, words: words)
         return AttentionNode(key: field.key(of: landing), about: landing.summary, care: care)
@@ -145,9 +137,11 @@ extension CognitiveSubstrate {
 
     /// A batch applies atomically at one field clock reading; disabled background thinking leaves its inputs unweighed.
     public func land(
-        _ weights: [(worth: Double, care: UUID?, subject: String, words: String, happening: String, row: [String: JSONValue])]
+        _ weights: [(worth: Double, care: UUID?, subject: String, words: String, happening: String, row: [String: JSONValue])],
+        epoch: UInt64
     ) async throws -> (at: Date, landed: [(node: AttentionNode, drive: Double)])? {
         await waitForMaintenanceTransition()
+        try requireMindEpoch(epoch)
         let at = dependencies.now()
         guard attentionLanding == nil else { throw CognitivePersistenceError.storeUnavailable }
         guard configuration.enabled, configuration.backgroundMicrocyclesEnabled else { return nil }
@@ -178,7 +172,9 @@ extension CognitiveSubstrate {
         await waitForMaintenanceTransition()
         guard let landing = attentionLanding else { return nil }
         guard configuration.enabled, configuration.persistenceEnabled else { throw CognitivePersistenceError.storeUnavailable }
+        let epoch = mindEpoch
         try await persistAffectAndNodes()
+        try requireMindEpoch(epoch)
         return landing
     }
 
@@ -201,7 +197,10 @@ extension CognitiveSubstrate {
         return drive
     }
 
-    /// Return drive to its node without igniting it; zero preserves the field unchanged.
+    public func releaseAttentionClaim(_ node: String) {
+        field.claimedAttentionNodes.remove(node)
+    }
+
     public func restoreDrive(_ node: String, _ drive: Double) throws -> Bool {
         let now = dependencies.now()
         guard try field.restore(drive, to: node, now: now) else { return false }
@@ -209,7 +208,6 @@ extension CognitiveSubstrate {
         return true
     }
 
-    /// Nodes whose drive has reached one thought: what attention ignites when admission opens or the agent wakes.
     public func igniting() -> (at: Date, nodes: [(node: AttentionNode, drive: Double)]) {
         let at = dependencies.now()
         guard configuration.enabled, configuration.backgroundMicrocyclesEnabled else { return (at, []) }
@@ -220,14 +218,12 @@ extension CognitiveSubstrate {
         return (at, nodes)
     }
 
-    /// How the agent feels now, read without advancing anything: what the weigher is given.
     public func attentionAffect() -> (arousal: Double, taskPressure: Double, warmth: Double)? {
         guard configuration.enabled else { return nil }
         let affect = projectedAffect(at: dependencies.now())
         return (affect.arousal, affect.taskPressure, affect.socialWarmth)
     }
 
-    /// The care a movement is about, by id, for the `self` happening that carries it.
     public func liveCare(_ id: UUID) -> CognitiveCare? {
         cares[id].flatMap { $0.fadedAt == nil ? $0 : nil }
     }

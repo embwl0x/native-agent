@@ -5,9 +5,9 @@ import UniformTypeIdentifiers
 import PersistenceCore
 import NativeAgentCore
 import MacNerves
+import DeskCore
 // Blueprint: | `ChatWrittenFileArtifacts.swift` | `ChatWrittenFileArtifacts`: whole-file receipt selection and canonical recovery references |
 
-/// Live delivery and recovery share whole-file receipts so both report the same landed effects.
 public enum ChatWrittenFileArtifacts {
     public struct File {
         public let name: String
@@ -45,48 +45,58 @@ public enum ChatWrittenFileArtifacts {
         }
     }
 
+    static func fileChanges(in value: JSONValue, tool: String?) -> [(path: String?, directory: String?, action: String)] {
+        guard let receipt = value.objectValue, receipt["status"] != .string("preview"),
+              receipt["execution"] != .string("preview") else { return [] }
+        if let members = receipt["receipts"]?.arrayValue { return members.flatMap { fileChanges(in: $0, tool: nil) } }
+        if let calls = receipt["calls"]?.arrayValue {
+            return calls.compactMap { call in
+                guard let row = CallLedger.published(call).objectValue, row["status"] == .string("ok"),
+                      row["read_only"] == .bool(false), row["execution"] != .string("preview") else { return nil }
+                return fileChange(row, at: row["artifacts"]?.objectValue?["at"]?.objectValue ?? [:], tool: row["call"]?.stringValue)
+            }
+        }
+        let reply = ToolResult(value)
+        guard reply.outcome == .succeeded, !reply.isOpen,
+              receipt["ok"] == .bool(true) || reply.status != nil || receipt["execution"] == .string("executed") else { return [] }
+        guard receipt["read_only"] != .bool(true), reply.effects != ToolFailureError.Effects.none else { return [] }
+        let body = receipt["result"]?.objectValue ?? receipt
+        let action = receipt["action"]?.stringValue ?? tool
+        return fileChange(body, at: body, tool: action).map { [$0] } ?? []
+    }
+
+    private static func fileChange(_ receipt: [String: JSONValue], at location: [String: JSONValue], tool: String?)
+        -> (path: String?, directory: String?, action: String)? {
+        let action = tool.flatMap { ToolNameAliases.foldedTools[$0] } ?? tool ?? "file write"
+        guard receipt["effects"] != .string("none"), receipt["effects"] != .string("unknown"),
+              receipt["changed"] != .bool(false), receipt["status"] != .string("no_change"),
+              ["files.write", "files.copy", "files.move", "files.trash", "files.patch", "mail.save_attachment", "mac.screenshot_save"].contains(action)
+                || receipt["bytes_written"]?.exactIntegerValue != nil else { return nil }
+        let path = (location["destination"] ?? location["path"])?.nonblankString
+        return (path, location["cwd"]?.nonblankString, action)
+    }
+
     /// Capture files changed since turn acceptance beside landed writes, including renders produced by other apps.
     /// Admit only policy-reachable, resolved folders outside the data root; ignore hidden files and report unreadable or oversized folders.
     public static func world(from dispatches: [TurnEngineResult.ToolDispatchRecord], since: Date, dataRoot: URL, turn: Turn) async -> JSONValue? {
-        var folders: [String] = [], unlisted: [String] = []
+        var folders: [String] = [], notes: [JSONValue] = []
         func landed(_ folder: String) { if !folders.contains(folder) { folders.append(folder) } }
-        func place(_ fields: [String: JSONValue]) -> Bool {
-            if case .string(let path)? = fields["destination"] ?? fields["path"], path.hasPrefix("/") {
-                landed(URL(fileURLWithPath: path).deletingLastPathComponent().path)
-                return true
-            }
-            guard case .string(let cwd)? = fields["cwd"], cwd.hasPrefix("/") else { return false }
-            landed(cwd)
-            return true
-        }
-        /// Read each nested call's own receipt so unplaceable writes remain explicitly unknown.
-        func collect(_ value: JSONValue) {
-            guard case .object(let receipt) = value else { return }
-            if case .array(let members)? = receipt["receipts"] { return members.forEach(collect) }
-            let reply = ToolResult(value)
-            guard ChatToolOutcome.outputLooksSuccessful(reply.payload, verdict: reply.outcome) || receipt["calls"] != nil,
-                  !ChatToolOutcome.isWaitingOnPerson(reply.payload, verdict: reply.outcome),
-                  receipt["status"] != .string("preview"), receipt["execution"] != .string("preview") else { return }
-            if receipt["read_only"] == .bool(false), place(receipt) { return }
-            let run = if case .string(let skill)? = receipt["skill"] { skill + " run" } else { "a script run" }
-            guard case .array(let calls)? = receipt["calls"] else {
-                if receipt["run_id"] != nil, reply.effects != ToolFailureError.Effects.none {
-                    unlisted.append(run)
+        func note(_ path: String, _ words: String) { notes.append(.object(["path": .string(path), "note": .string(words)])) }
+        for dispatch in dispatches where dispatch.ranCall.input["preview"] != .bool(true) {
+            for change in fileChanges(in: dispatch.result, tool: dispatch.ranCall.tool) {
+                if let path = change.path {
+                    note(path, change.action)
+                    if path.hasPrefix("/") { landed(URL(fileURLWithPath: path).deletingLastPathComponent().path) }
+                } else if let cwd = change.directory, cwd.hasPrefix("/") {
+                    landed(cwd)
+                } else {
+                    note(change.action, "writes not listed")
                 }
-                return
-            }
-            // A nested call carries its destination or shell directory in artifacts, never its raw result; a stored older row is reduced first.
-            for case .object(let row) in calls.map(CallLedger.published) where row["status"] == .string("ok") && row["read_only"] == .bool(false) {
-                let reply = ToolResult(.object(row))
-                if case .object(let at)? = row["artifacts"]?.objectValue?["at"], place(at) { continue }
-                if reply.effects != ToolFailureError.Effects.none, !unlisted.contains(run) { unlisted.append(run) }
             }
         }
-        for dispatch in dispatches where dispatch.ranCall.input["preview"] != .bool(true) { collect(dispatch.result) }
         let policy = SwiftToolDispatcher(dataRoot: dataRoot, allowProcessGlobalTools: false)
         let own = dataRoot.standardizedFileURL.resolvingSymlinksInPath().path
-        var changed: [(Date, JSONValue)] = [], notes: [JSONValue] = []
-        func note(_ path: String, _ words: String) { notes.append(.object(["path": .string(path), "note": .string(words)])) }
+        var changed: [(Date, JSONValue)] = []
         // One shared budget charges folder opens, raw entries and metadata reads; report every unreached portion.
         var budget = captureBudget
         for written in folders {
@@ -132,7 +142,6 @@ public enum ChatWrittenFileArtifacts {
             }
             if errno != 0, budget > 0 { note(folder.path, "unavailable: " + (unsafe String(cString: strerror(errno)))) }
         }
-        for run in unlisted { note(run, "writes not listed") }
         let all = changed.sorted { $0.0 > $1.0 }.prefix(16).map(\.1) + notes
         return all.isEmpty ? nil : .array(all)
     }

@@ -22,7 +22,6 @@ public extension RepairingDoctorCheck {
 public actor SwiftNativeDoctorChecks: Sendable {
     private let checks: [DoctorCheck]
 
-    /// The production check list is shared by default and root-scoped Doctor runs.
     public static let defaultChecks: [DoctorCheck] = checks()
 
     public static func checks(root: URL? = nil) -> [DoctorCheck] {

@@ -43,12 +43,10 @@ public enum MemoryRecoveryReadout {
                     \(runtimeSnapshot?.lastLoadError ?? "Read Doctor for the model file and failure.")
                     """
             default:
-                // An unwired runtime is unavailable, never a healthy snapshot.
                 return "Semantic embedding runtime is unavailable"
             }
         }()
         return MemoryV2Status(
-            // Keep failed count provenance so unreadable storage cannot appear empty.
             status: storageReadable ? (memCount == 0 ? "empty" : "ready") : "unavailable",
             version: "swift-native",
             embedding: MemoryV2Embedding(
@@ -89,7 +87,6 @@ public enum MemoryRecoveryReadout {
             let m = occurrence.memory
             let week = isoWeek(occurrence.date)
             guard weeks.contains(week) else { continue }
-            // Archived and graduated misses stay in history; hidden rows contribute counts without exposing lesson names or words.
             let record = MemoryRecord(stored: m)
             let shown = surface == nil || MemoryRecordDisclosurePolicy.classify(
                 personaID: record.personaId, status: "active", lifecycle: nil, tags: record.tags, metadata: record.extras
@@ -149,12 +146,10 @@ public enum MemoryRecoveryReadout {
 }
 
 public struct MemoryV2NativeStackSnapshot: Sendable, Equatable {
-    /// `nil` before the direct store probe, `false` when it could not read.
     public var storageReadable: Bool?
     public var coreMLModelLabel: String
     public var embedderDimensions: Int
     public var runtimeEmbedderDimensions: Int? = nil
-    // Runtime state distinguishes an installed model from a working embedder.
     public var coreMLLoaded: Bool
     public var coreMLLastLoadError: String?
     public var coreMLLoadCount: Int

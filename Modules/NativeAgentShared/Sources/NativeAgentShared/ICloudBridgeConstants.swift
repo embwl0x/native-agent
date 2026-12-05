@@ -1,4 +1,3 @@
-// Shared wire/storage namespaces prevent the Mac and phone from drifting.
 import Foundation
 
 // Blueprint: | `ICloudBridgeConstants.swift` | Bundle-owned iCloud identity and shared wire/storage namespaces |

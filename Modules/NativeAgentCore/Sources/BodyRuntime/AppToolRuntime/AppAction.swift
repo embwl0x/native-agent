@@ -9,7 +9,6 @@ import MindCore
 import NativeAgentShared
 // Blueprint: | `AppAction.swift` | Action declarations, folded gates, argument policy and effect receipts |
 
-/// Action verbs retain their meaning on every page; admission classifies the action and folded calls re-enter their own gates.
 public struct AppAction: Sendable {
     /// An exact reference carries its namespace; contextual qualifiers cannot narrow its identity.
     public struct ArgumentReference: Sendable {
@@ -19,20 +18,17 @@ public struct AppAction: Sendable {
     }
     public enum Owner: Sendable {
         case agent
-        /// A lever: the person's authority over the agent. It names why it is theirs and an agent-safe alternative when one exists; `asks`
-        /// says whether a card can carry the agent's ask for it (false: it needs the person themself, so the agent's call is refused).
+        /// A lever: the user's authority over the agent. It names why it is theirs and an agent-safe alternative when one exists; `asks`
+        /// says whether a card can carry the agent's ask for it (false: it needs the user themself, so the agent's call is refused).
         /// `freely` names arguments under which the call only narrows what the agent has, so that call is the agent's own. `name` is the act
-        /// in the person's words: Trust's card lists it, and a refusal of the agent's call names it.
+        /// in the user's words: Trust's card lists it, and a refusal of the agent's call names it.
         case person(String, instead: String? = nil, asks: Bool = true, freely: [String: JSONValue] = [:], name: String)
     }
 
     public let id: String
-    /// "*" shares an action across all pages.
     public let page: String
     public let label: String
-    /// Complete search and catalog-version input, including schema words.
     public let scope: String
-    /// Model-facing scope; the schema is returned separately.
     let returnedScope: String
     public let schema: LLMToolSchema?
     public let partAction: Bool
@@ -50,14 +46,11 @@ public struct AppAction: Sendable {
     /// Irreversible effects remain irreversible under Full Mac.
     public let irreversible: Bool
     public let toolClass: ToolClass
-    /// Screen and sound effects require the user's attention fences.
     public let screen: Bool
     public let warn: String
     public let tool: String
     public let input: [String: JSONValue]
-    /// Door arg name → the host call's own input key, where the two differ.
     public let rename: [String: String]
-    /// Declared meanings for unique argument binding and refused-call advice; the receipt names every interpretation.
     public var argumentNames: [String: [String]] { arguments.names }
     public let argumentValues: [String: [String: JSONValue]]
     public var argumentReferences: [String: ArgumentReference] { arguments.references }
@@ -74,7 +67,7 @@ public struct AppAction: Sendable {
     public let reach: ToolReach
     public let capabilities: CapabilitySet
     public let resultSchema: JSONValue
-    /// The agent's own words to its own person (`AppActionBinding.voice`).
+    let proves: String?
     public let voice: Bool
 
     init(_ id: String, _ page: String, _ label: String, _ fields: [DoorActionArguments.Field] = [], subject: [String] = [], owner: Owner = .agent,
@@ -86,10 +79,8 @@ public struct AppAction: Sendable {
          versionExempt: Bool = false, revision: Int = 1, readWhen: [String: JSONValue] = [:], scope: String = "",
          advisory: Bool = false, resultSchema: JSONValue = AppActions.resultEnvelope,
          lifecycle: CapabilityLifecycle.Action? = nil, schema: LLMToolSchema? = nil, partAction: Bool = false,
-         part: String? = nil, folded: Bool = false, bundled: Bool = false, voice: Bool = false, declaredSecrets: [String] = []) {
-        // Without an explicit class, read declares a read; other actions write app-owned data by default.
+         part: String? = nil, folded: Bool = false, bundled: Bool = false, voice: Bool = false, declaredSecrets: [String] = [], proves: String? = nil) {
         let toolClass = toolClass ?? (read ? .read : .write)
-        // A folded action runs its host tool, so it answers to that tool's schema and door names unless it declares its own.
         let schema = schema ?? (folded ? AppActions.foldSchemas[tool] : nil)
         let hostNames = folded ? Dictionary(uniqueKeysWithValues: (ToolNameAliases.doorArgNames[tool] ?? [:]).map { ($0.value, $0.key) }) : [:]
         self.id = id; self.page = AppDoorNames.resolve(page); self.label = label; self.owner = owner
@@ -111,13 +102,13 @@ public struct AppAction: Sendable {
         self.bundled = bundled
         self.advisory = advisory
         self.resultSchema = resultSchema
+        self.proves = proves
         self.lifecycle = lifecycle
         self.reach = reach
         self.voice = voice
         self.capabilities = capabilities ?? (toolClass == .read ? toolClass.baseCapabilities : toolClass.baseCapabilities.union(.appDataWrite))
     }
 
-    /// A folded tool runs under its own gates and Trust key. Omitted label and args come from its schema.
     static func fold(_ tool: String, _ page: String, id: String? = nil, _ label: String? = nil, _ args: [DoorActionArguments.Field]? = nil,
                      subject: [String] = [], input: [String: JSONValue] = [:], read: Bool = false,
                      argumentNames: [String: [String]] = [:], argumentValues: [String: [String: JSONValue]] = [:],
@@ -126,7 +117,7 @@ public struct AppAction: Sendable {
                          screen: Bool = false,
                      warn: String = "", versionExempt: Bool = false,
                      readWhen: [String: JSONValue] = [:], advisory: Bool = false,
-                     resultSchema: JSONValue = AppActions.resultEnvelope, lifecycle: CapabilityLifecycle.Action? = nil) throws -> AppAction {
+                     resultSchema: JSONValue = AppActions.resultEnvelope, lifecycle: CapabilityLifecycle.Action? = nil, proves: String? = nil) throws -> AppAction {
         let schema = AppActions.foldSchemas[tool]
         // Declared args take the door's names; init's rename maps them back to the host call's.
         let names = ToolNameAliases.doorArgNames[tool] ?? [:]
@@ -149,7 +140,8 @@ public struct AppAction: Sendable {
                          read: read, argumentNames: hostNames.merging(argumentNames) { _, declared in declared }, argumentValues: argumentValues,
                          argumentReferences: hostReferences.merging(argumentReferences) { _, declared in declared },
                          versionExempt: versionExempt, readWhen: readWhen,
-                         advisory: advisory, resultSchema: resultSchema, lifecycle: lifecycle, schema: schema, folded: true, declaredSecrets: (contract?.secretArgs ?? []).map(door))
+                         advisory: advisory, resultSchema: resultSchema, lifecycle: lifecycle, schema: schema, folded: true,
+                         declaredSecrets: (contract?.secretArgs ?? []).map(door), proves: proves)
     }
 
     public var isPersonOwned: Bool { lever != nil }
@@ -159,11 +151,8 @@ public struct AppAction: Sendable {
         } else { nil }
     }
     var reaches: ToolClass { read ? .read : folded ? schema?.toolClass ?? toolClass : toolClass }
-    /// Parts retain their own identity when a row declares a tool call.
     public var isFold: Bool { folded || authored }
-    /// Authored tools run as programs, not native calls.
     public var authored: Bool { partAction || ToolNameAliases.authoredTool(id) == tool }
-    /// Inline card buttons use runCardAction, independently of the composer.
     public var isCard: Bool { tool == "interaction_act" && input["target"] == nil }
     var isItemRead: Bool { tool == "app_page_read" && input["item"] != nil }
 
@@ -190,8 +179,6 @@ public struct AppAction: Sendable {
         binding.readOnly(args: args) || AuthoredToolEffects.shellReadOnly(tool, input: args)
     }
 
-    /// Admission uses declared reach; a run's receipt uses its actual calls. The broker's per-call read class wins over broad ability permissions.
-    /// A verb a part answers: it reports like the native verb it is, by its declared class, not as an ability's run.
     var answersVerb: Bool { partAction && input["verb"] != nil }
 
     func effectFields(args: [String: JSONValue] = [:], result: [String: JSONValue] = [:]) -> [String: JSONValue] {
@@ -211,7 +198,6 @@ public struct AppAction: Sendable {
                 "effect": .string(id == "ability.validate" ? "none" : read ? "read" : ability ? "part" : irreversible ? "irreversible" : "write")]
     }
 
-    /// Compact rows show the id and argument names with the user's required context.
     public var signature: String { args.isEmpty ? id : "\(id)(\(args.joined(separator: ", ")))" }
 
     public var line: String {
@@ -220,11 +206,11 @@ public struct AppAction: Sendable {
         if irreversible { text += " · irreversible" }
         if !warn.isEmpty { text += " · \(warn)" }
         if case .person(let why, let instead, let asks, let freely, _) = owner {
-            text += (asks ? " · yours under Full Mac unless an untrusted voice steers; below it, the person's ask or card (Safe refuses): "
-                : " · the person's: ") + why
+            text += (asks ? " · mine under Full Mac unless an untrusted voice steers; below it, the user's ask or card (Safe refuses): "
+                : " · the user's: ") + why
                 + (instead.map { ". Instead: \($0)" } ?? "")
             if !freely.isEmpty {
-                text += ". Yours with " + freely.sorted { $0.key < $1.key }.map { $0.key + " " + ($0.value.scalarText ?? "") }
+                text += ". Mine with " + freely.sorted { $0.key < $1.key }.map { $0.key + " " + ($0.value.scalarText ?? "") }
                     .joined(separator: ", ")
             }
         }

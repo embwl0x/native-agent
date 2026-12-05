@@ -7,19 +7,15 @@ import NativeAgentShared
 public struct OrganismDependencies: Sendable {
     public var now: @Sendable () -> Date
     public var makeUUID: @Sendable () -> UUID
-    /// Bounded immutable projection of pending tool expectations. The kernel still owns the prediction ledger; readers receive no mutation handle.
-    public var predictedToolGroupsSink: @Sendable (Set<String>) -> Void
     let repair: @Sendable (OrganismDreamRepair.Reading, Turn?) async throws -> OrganismDreamRepair.Plan
 
     package init(
         now: @escaping @Sendable () -> Date = { Date() },
         makeUUID: @escaping @Sendable () -> UUID = { UUID() },
-        predictedToolGroupsSink: @escaping @Sendable (Set<String>) -> Void = { _ in },
         repair: @escaping @Sendable (OrganismDreamRepair.Reading, Turn?) async throws -> OrganismDreamRepair.Plan
     ) {
         self.now = now
         self.makeUUID = makeUUID
-        self.predictedToolGroupsSink = predictedToolGroupsSink
         self.repair = repair
     }
 }
@@ -29,7 +25,6 @@ public actor OrganismKernel {
     private var configuration: OrganismConfiguration { didSet { mutationRevision &+= 1 } }
     private let dependencies: OrganismDependencies
     private var body: OrganismPersistentState { didSet { mutationRevision &+= 1 } }
-    /// Felt resolutions awaiting the runtime's drain, capped by dropping the oldest.
     private static let pendingResolutionFeltCap = 8
     private var pendingResolutionFelt: [OrganismResolutionFeltEvent] = [] { didSet { mutationRevision &+= 1 } }
     /// When the canonical relational crossing last integrated tenderness. In-memory: a gap the process did not observe is missing evidence, so a restart
@@ -62,10 +57,8 @@ public actor OrganismKernel {
         settleElapsedTime(at: now)
         self.configuration = configuration
         body.savedAt = max(body.savedAt, now)
-        publishPredictedToolGroups()
     }
 
-    /// The person's reaction to the agent's last completion settles the expectation it answers (part of `foldTurn`).
     private func liveAfterTurnReaction(_ signal: SomaticSignal, correctionConfidence: Double) {
         guard signal.metadata[OrganismSemanticExpectation.reactionMetadataKey] != nil else { return }
         let before = body.predictionLedger
@@ -98,8 +91,8 @@ public actor OrganismKernel {
             metadata: signal.metadata,
             bounds: configuration.metadataBounds
         )
-        // Horizon refresh updates horizons without recording traffic or consuming quiet time.
         if bounded.kind == .horizonRefresh {
+            guard bounded.metadata[OrganismHorizonRegister.epochKey] == .string(String(body.epoch)) else { return }
             let refreshed = OrganismPredictiveBody.applyingHorizonRefresh(
                 signal: bounded,
                 to: body.predictionLedger,
@@ -132,18 +125,29 @@ public actor OrganismKernel {
         }
         var (updated, ledgerBefore, predicted, field) = derived()
         var repaired: OrganismDreamRepair.Plan?
+        var commitAt = ingestedAt
         if bounded.kind == .dreamCompleted || bounded.kind == .remIntegrated {
+            let epoch = body.epoch
             while true {
+                let generation = body.field.mutationGeneration
+                let receiptID = body.dreamRepairState.lastReceipt?.id
                 let plan = try await dependencies.repair(.init(field: field), parent)
                 try Task.checkCancellation()
+                guard configuration.enabled else { return }
+                guard body.epoch == epoch else {
+                    throw PartCallError(code: "field_changed", message: "The body epoch changed during field repair.")
+                }
                 if signal.kind == .dreamCompleted, body.dreamCompletions?.contains(signal.id) == true { return }
-                // Time passing only fades the field; a decision is stale when the field was written.
-                let decidedOn = field.mutationGeneration
+                commitAt = max(ingestedAt, dependencies.now())
+                settleElapsedTime(at: commitAt, deferringPredictionExpiry:
+                    OrganismPredictiveBody.resolvingPredictionIDs(signal: bounded, in: body.predictionLedger))
                 (updated, ledgerBefore, predicted, field) = derived()
-                if field.mutationGeneration == decidedOn { repaired = plan; break }
+                if body.field.mutationGeneration == generation, body.dreamRepairState.lastReceipt?.id == receiptID {
+                    repaired = plan
+                    break
+                }
             }
         }
-        // Notable resolutions carry aboutness into the substrate through a rate-stamped ledger diff and a bounded drain buffer.
         let felt = OrganismResolutionFelt.events(
             before: ledgerBefore,
             after: predicted.ledger,
@@ -156,22 +160,20 @@ public actor OrganismKernel {
         }
         if movesFeelings { body.chemicalState = predicted.chemicalState }
         body.bodySchema = updated.bodySchema
+        body.field = field
         if let repaired {
-            OrganismDreamRepair.record(repaired, into: &body, at: bounded.occurredAt, signal: bounded, makeUUID: dependencies.makeUUID)
-            // Dream completion resets the separately held wakefulness share as well as reducing total fatigue.
+            let operations = repaired.apply(to: &body.field)
+            OrganismDreamRepair.record(operations, into: &body, at: commitAt, signal: bounded, makeUUID: dependencies.makeUUID)
             wakefulnessFatigue = 0
             if bounded.kind == .dreamCompleted {
                 if body.dreamCompletions == nil { body.dreamCompletions = [] }
                 body.dreamCompletions?.insert(bounded.id)
             }
-        } else {
-            body.field = field
         }
         body.signalCount = min(body.signalCount, Int.max - 1) + 1
         // Quiet physiology follows when the signal reached this organism, not an untrusted/delayed source timestamp. The anchor is monotonic so an out-of-order
         // event can never make repair run early.
         body.lastSignalAt = max(body.lastSignalAt ?? .distantPast, ingestedAt)
-        publishPredictedToolGroups()
     }
 
     public func refreshBodySchema(
@@ -247,7 +249,6 @@ public actor OrganismKernel {
         return projection(chemicalState: body.chemicalState, ledger: body.predictionLedger, bodySchema: body.bodySchema, at: now)
     }
 
-    /// Anticipation and the clock color presentation without changing stored chemistry.
     private func projection(
         chemicalState: ChemicalState,
         ledger: OrganismPredictionLedger,
@@ -308,7 +309,6 @@ public actor OrganismKernel {
         return body.predictionLedger.predictions[id]
     }
 
-    /// Pure deadline read for event-driven repair. No timer is owned by the kernel and no state is changed beyond ordinary analytic settlement.
     public func residualRepairOpportunity() async -> OrganismResidualRepairOpportunity {
         guard configuration.enabled else { return .empty(at: dependencies.now()) }
         let now = dependencies.now()
@@ -320,28 +320,38 @@ public actor OrganismKernel {
     public func runResidualRepairIfDue(satisfyWait: Bool = false, parent: Turn? = nil,
         isAdmitted: @Sendable () async -> Bool) async throws -> Bool {
         guard configuration.enabled else { return false }
-        let now = dependencies.now()
-        settleElapsedTime(at: now)
-        let opportunity = currentResidualRepairOpportunity(at: now, satisfyWait: satisfyWait)
-        guard opportunity.ready else { return false }
-        var plan: OrganismDreamRepair.Plan
+        let epoch = body.epoch
         while true {
-            let decidedOn = body.field
-            plan = try await dependencies.repair(.init(field: decidedOn, opportunity: opportunity), parent)
+            let now = dependencies.now()
+            settleElapsedTime(at: now)
+            let opportunity = currentResidualRepairOpportunity(at: now, satisfyWait: satisfyWait)
+            guard opportunity.ready else { return false }
+            let generation = body.field.mutationGeneration
+            let lastReceiptID = body.dreamRepairState.lastReceipt?.id
+            let plan = try await dependencies.repair(.init(field: body.field, opportunity: opportunity), parent)
             try Task.checkCancellation()
-            guard await isAdmitted() else {
+            let admitted = await isAdmitted()
+            try Task.checkCancellation()
+            guard admitted else {
                 throw PartCallError(code: "field_changed", message: "Residual repair's admission changed while its part was deciding.")
             }
-            if body.field.mutationGeneration == decidedOn.mutationGeneration { break }
+            guard configuration.enabled, body.epoch == epoch else { return false }
+            guard body.field.mutationGeneration == generation,
+                  body.dreamRepairState.lastReceipt?.id == lastReceiptID else { continue }
+            let commitAt = max(now, dependencies.now())
+            settleElapsedTime(at: commitAt)
+            let current = currentResidualRepairOpportunity(at: commitAt, satisfyWait: satisfyWait)
+            guard current.ready else { return false }
+            var field = body.field
+            let operations = plan.apply(to: &field, within: current)
+            guard !operations.isEmpty else { return false }
+            body.field = field
+            OrganismDreamRepair.record(operations, into: &body, at: commitAt,
+                residualEvidenceCount: current.evidenceCount, makeUUID: dependencies.makeUUID)
+            return true
         }
-        guard plan.field != body.field else { return false }
-        OrganismDreamRepair.record(plan, into: &body, at: now,
-            residualEvidenceCount: opportunity.evidenceCount, makeUUID: dependencies.makeUUID)
-        return true
     }
 
-    /// Drains felt resolutions (relief / disappointment) minted since the last drain. The caller (NativeCognitionRuntime) turns each into a substrate event
-    /// with the resolved organ as aboutness.
     public func drainResolutionFelt() -> [OrganismResolutionFeltEvent] {
         let drained = pendingResolutionFelt
         pendingResolutionFelt.removeAll()
@@ -365,7 +375,6 @@ public actor OrganismKernel {
         return renderRead(from: frozen, at: fixedAt)
     }
 
-    /// The snapshot retains raw chemistry; its body line uses projected chemistry.
     private func renderRead(from state: OrganismPersistentState, at fixedAt: Date) -> OrganismFrozenRead {
         let enabled = configuration.enabled
         let projection = enabled
@@ -432,7 +441,6 @@ public actor OrganismKernel {
         body.schemaVersion = 1
         // Keep the future instant already settled through so runtime settlement never spends it twice.
         body.savedAt = max(now, state.savedAt)
-        publishPredictedToolGroups()
     }
 
     public func settleContinuity() {
@@ -444,7 +452,6 @@ public actor OrganismKernel {
         body.chemicalState = OrganismPersistentState.decayedChemistry(
             body.chemicalState, hours: 6, tendernessHours: 6, fatigueElapsed: 6 * 3_600)
         body.savedAt = now
-        publishPredictedToolGroups()
     }
 
     public func clearTransientState() {
@@ -452,7 +459,6 @@ public actor OrganismKernel {
         body = OrganismPersistentState(savedAt: dependencies.now(), epoch: body.epoch &+ 1, lived: body.lived)
         pendingResolutionFelt.removeAll()
         wakefulnessFatigue = 0
-        publishPredictedToolGroups()
     }
 
     public struct ContinuityMutation: Sendable {
@@ -460,7 +466,6 @@ public actor OrganismKernel {
         fileprivate let revision: UInt64
     }
 
-    /// Capture, mutate and claim the resulting revision in one actor turn.
     public func beginContinuityMutation(reset: Bool) -> ContinuityMutation? {
         guard let before = exportPersistentState() else { return nil }
         if reset { clearTransientState() } else { settleContinuity() }
@@ -477,9 +482,7 @@ public actor OrganismKernel {
     /// window; older caring turns cannot create a new encounter.
     public func foldTurn(_ fold: OrganismTurnFold) -> OrganismTurnFoldOutcome {
         guard configuration.enabled else { return .refused }
-        // A moment from before the body's last forgetting lives in a body that no longer exists.
         guard fold.epoch == body.epoch else { return .forgotten }
-        // Already lived: its whole share is in this body (and saved with it).
         if body.lived >= fold.seq { return .alreadyLived }
         settleElapsedTime(at: dependencies.now())
         var caring: OrganismCaringEventOutcome?
@@ -502,7 +505,6 @@ public actor OrganismKernel {
         return .lived(caring: caring)
     }
 
-    /// Actual doses remain in arrival order for relay judgment.
     public func recentDoses() -> [CaringAppraisalRequest.RecentEncounter] {
         body.caringEncounter.recentDoses ?? []
     }
@@ -516,7 +518,6 @@ public actor OrganismKernel {
         body.caringEncounter.recentDoses = doses
     }
 
-    /// Only human causes move curiosity, coherence, agency and confidence; positive doses saturate while negative doses lower.
     public func admitHumanCause(
         curiosity: Double = 0, coherence: Double = 0, agency: Double = 0, confidence: Double = 0
     ) {
@@ -532,24 +533,10 @@ public actor OrganismKernel {
         let elapsed = now.timeIntervalSince(body.savedAt)
         guard elapsed >= Self.minimumRuntimeDecayInterval else { return }
         var next = body.decayed(at: now, settleBodySchema: false, deferringPredictionExpiry: deferredIDs)
-        // Only observed wall time accrues the separately capped wakefulness share.
         let awake = OrganismChemistry.wakefulness(wakefulnessFatigue, elapsed: elapsed)
         next.chemicalState.fatigue = (next.chemicalState.fatigue + awake.gain).clamped01()
         wakefulnessFatigue = awake.share
         body = next
-        publishPredictedToolGroups()
-    }
-
-    private func publishPredictedToolGroups() {
-        guard configuration.enabled else {
-            dependencies.predictedToolGroupsSink([])
-            return
-        }
-        dependencies.predictedToolGroupsSink(
-            OrganismProspectiveAffect.predictedToolGroups(
-                ledger: body.predictionLedger
-            )
-        )
     }
 
     private func currentResidualRepairOpportunity(at now: Date, satisfyWait: Bool = false) -> OrganismResidualRepairOpportunity {

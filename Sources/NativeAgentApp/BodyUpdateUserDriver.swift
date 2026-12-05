@@ -4,7 +4,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import Sparkle
-// Blueprint: | `BodyUpdateUserDriver.swift` | Sparkle user-driver events and person replies held by their originating renderer |
+// Blueprint: | `BodyUpdateUserDriver.swift` | Sparkle user-driver events and user replies held by their originating renderer |
 
 @MainActor
 final class BodyUpdateUserDriver: NSObject, SPUUserDriver {

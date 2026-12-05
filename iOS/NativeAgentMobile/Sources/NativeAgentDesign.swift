@@ -5,7 +5,6 @@ import UIKit
 import NativeAgentShared
 // Blueprint: | `NativeAgentDesign.swift` | `NativeAgentAppearance` (the phone's color-scheme control), `AppFont` and `AppMotion` tokens |
 
-// MARK: - Appearance
 
 enum NativeAgentAppearance: String, CaseIterable, Identifiable {
     static let storageKey = "NativeAgentMobile.appearance"
@@ -44,13 +43,11 @@ enum NativeAgentAppearance: String, CaseIterable, Identifiable {
     }
 }
 
-// MARK: - Typography tokens
 
 enum AppFont {
     static let tag     = Font.system(.caption2,   design: .rounded, weight: .bold)
 }
 
-// MARK: - Motion tokens
 
 enum AppMotion {
     static let snappy = Animation.spring(response: 0.32, dampingFraction: 0.82)

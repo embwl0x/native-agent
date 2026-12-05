@@ -61,19 +61,16 @@ public struct NeedSignal: Codable, Equatable, Sendable {
     public let staleRuntimeAtomIDs: Set<ContextAtomID>
     public let secretBearingAtomIDs: Set<ContextAtomID>
     public let queryEmbedding: [Float]?
-    /// The question in the other voice, same vector space as `queryEmbedding`. See `ContextQueryEmbeddingValue.alternateValues`.
     public let alternateQueryEmbedding: [Float]?
     /// Score a follow-up's own words as separate readings; nil or empty when the query is the message itself.
     public let ownWordsQueryEmbeddings: [[Float]]?
     public let queryEmbeddingModelFingerprint: String?
-    /// Model ID selects the matching semantic floor.
     public let queryEmbeddingModelID: String?
     public let availableGenerationID: Int64?
     public let characterBudget: Int
     public let mandatoryCharacterBudget: Int
     /// Match expansion pointers to the caller's truncation threshold; zero renders whole bodies, while summaries stay independently expandable.
     public let packetAtomExpandThresholdChars: Int
-    /// Shared upper bound on nonmandatory memory and correction atoms. Mandatory atoms bypass this quota; `nil` uses the selector's quota.
     public let memoryAtomRowLimit: Int?
     public let selectionTimeBucket: Int64
     public let timeBucketSeconds: Int

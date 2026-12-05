@@ -2,11 +2,11 @@ import CryptoKit
 import Foundation
 import PersistenceCore
 import DeskCore
+import UniformTypeIdentifiers
 
 // Blueprint: | `ChatGeneratedImageArtifacts.swift` | `ChatGeneratedImageArtifacts`; Receipt-backed reply images |
 
 public enum ChatGeneratedImageArtifacts {
-    /// Use generation receipts and explicit reply choices so every surface renders the images selected for this reply.
     public static func attachments(
         from dispatches: [TurnEngineResult.ToolDispatchRecord],
         chosen: [String] = [],
@@ -23,7 +23,6 @@ public enum ChatGeneratedImageArtifacts {
         return out
     }
 
-    /// Pair action-list receipts by order; fan-out and script ledgers retain each call's action identity.
     private static func generations(_ tool: String, _ input: [String: JSONValue], _ result: JSONValue) -> [JSONValue] {
         guard case .object(let fields) = result else { return [] }
         // Preserve artifacts before bounding a saved receipt so recovery retains them.
@@ -65,10 +64,7 @@ public enum ChatGeneratedImageArtifacts {
     ) -> [MultimodalAttachment] {
         guard case .object(let object) = value else { return [] }
         guard case .array(let images)? = object["images"] else { return [] }
-        let generatedRoot = dataRoot
-            .appendingPathComponent("generated_images", isDirectory: true)
-            .standardizedFileURL
-            .path
+        let generatedRoot = generatedDirectory(dataRoot).path
 
         var out: [MultimodalAttachment] = []
         for image in images {
@@ -109,7 +105,28 @@ public enum ChatGeneratedImageArtifacts {
         )
     }
 
-    private static func imageMimeType(for url: URL) -> String? {
+    static func saveReplyImage(_ bytes: Data, mediaType: String, dataRoot: URL) throws -> URL {
+        guard let ext = UTType(mimeType: mediaType)?.preferredFilenameExtension else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let directory = generatedDirectory(NativeAgentWorkspaceRoot.canonicalFileURL(dataRoot))
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let file = directory.appendingPathComponent("reply-\(digest).\(ext)")
+        guard NativeAgentWorkspaceRoot.canonicalFileURL(file).path == file.path else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        if !FileManager.default.fileExists(atPath: file.path) {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try bytes.write(to: file, options: .atomic)
+        }
+        return file
+    }
+
+    private static func generatedDirectory(_ dataRoot: URL) -> URL {
+        dataRoot.appendingPathComponent("generated_images", isDirectory: true).standardizedFileURL
+    }
+
+    static func imageMimeType(for url: URL) -> String? {
         switch url.pathExtension.lowercased() {
         case "jpg", "jpeg": return "image/jpeg"
         case "png": return "image/png"

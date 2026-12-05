@@ -8,12 +8,10 @@ import DeskCore
 import SenseCore
 // Blueprint: | `ClaudeBridgeStateProjection.swift` | Bridge state; recent notes read ForPerson's in-memory inbox and retain read failures |
 
-/// Core chooses state fields from existing runtime owners; the app only encodes and writes the projection.
 public protocol ClaudeBridgeStatePort: Sendable {
     var startedAt: Date { get }
     var preferredPersona: String? { get }
     var preferredSessionID: String? { get }
-    /// The running mind; nil before setup has finished and after a reset closed it.
     var cognition: NativeCognitionRuntime? { get }
     var contextFlow: NativeContextFlowRuntime { get }
     func recentEventPayloads() -> [[String: Any]]
@@ -322,7 +320,6 @@ extension ClaudeBridgeReadout {
         let uptime = Int(Date().timeIntervalSince(port.startedAt))
         let buildIdentity = NativeAgentBuildIdentity.current
 
-        // Expose recent bridge activity from its existing ring without requiring a live SSE subscription.
         let recentToolCallsJSON = port.recentEventPayloads()
 
         var payload: [String: Any] = [
@@ -378,7 +375,6 @@ extension ClaudeBridgeReadout {
         ]
     }
 
-    /// Absent state stays silent; unreadable or undecodable state is published in `/claude/state`'s `readErrors`.
     final class BridgeReadErrors {
         private(set) var messages: [String] = []
         func note(_ url: URL, _ reason: String) {
@@ -425,7 +421,6 @@ extension ClaudeBridgeReadout {
            let selected = live.first(where: { ($0["id"] as? String) == preferred }) {
             return (selected["id"] as? String, selected["updatedAt"] as? String)
         }
-        // Selection belongs to the app. Activity elsewhere cannot select a chat.
         return (nil, nil)
     }
 

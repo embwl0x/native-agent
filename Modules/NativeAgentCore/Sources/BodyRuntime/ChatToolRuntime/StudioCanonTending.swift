@@ -5,30 +5,9 @@ import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-import DeskCore
-// Blueprint: | `StudioCanonTending.swift` | `StudioCanonTendingReport`, `StudioCanonTending`: Commit cards independently; retain evidence. |
-
-public struct StudioCanonTendingReport: Sendable, Equatable {
-    public var evaluatedWorks: Int
-    public var stagedApprovalIDs: [String]
-    public var duplicatesSkipped: Int
-    public var nextAt: Date?
-    public var audit: StudioRelationAuditReport
-    public var auditReadFailure: String? = nil
-    public var auditPersistenceFailure: String? = nil
-    public var stagingFailure: String? = nil
-    public var proposalFailures: [String] = []
-    public var savedCardGaps: [String] = []
-    var stagingCancelled = false
-
-    public var failures: [String] {
-        [auditReadFailure, auditPersistenceFailure, stagingFailure].compactMap { $0 }
-            + proposalFailures + savedCardGaps
-    }
-}
+// Blueprint: | `StudioCanonTending.swift` | Settle Studio canon cards independently |
 
 public enum StudioCanonTending {
-    /// Tending stages proposals only; canon membership, journal entries and graph edges require their deciding owners.
     public static func run(
         dataRoot: URL,
         now: Date = Date(),
@@ -45,7 +24,6 @@ public enum StudioCanonTending {
                 .standardizedFileURL
         )
 
-        // Audit the evidence edges first; report mismatches without blocking the pass.
         let audit: StudioRelationAuditReport
         var auditReadFailure: String?
         do {
@@ -91,7 +69,6 @@ public enum StudioCanonTending {
             for draft in drafts {
                 do {
                     guard !Task.isCancelled else { stagingCancelled = true; break }
-                    // Each candidate's fresh listing supplies both capacity and deduplication.
                     let records = try await inbox.list(filter: ApprovalFilter(
                         status: nil, action: StudioCanonProposal.approvalAction
                     ))
@@ -145,14 +122,12 @@ public enum StudioCanonTending {
         }
     }
 
-    /// The receipt links a local report without exposing Doctor content reads. Off-disk backup only; no local backup/export/phone sync; PrivacyMap: studio.
     public static func auditHealthPath(dataRoot: URL) -> URL {
         SwiftNativeStudioStore(dataRoot: dataRoot).studioRoot
             .appendingPathComponent("journal", isDirectory: true)
             .appendingPathComponent("relation_audit.json")
     }
 
-    /// Report mismatches through cognition's receipt without repairing or blocking journal and recall work.
     public static func recordAudit(
         _ report: StudioRelationAuditReport,
         failure: String? = nil,

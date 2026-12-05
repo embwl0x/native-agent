@@ -5,9 +5,6 @@ import NativeAgentShared
 import SenseCore
 // Blueprint: | `OwnLineDoor.swift` | `OwnLineDoor`: agent.job self runs a turn of the agent's in its own work conversation, admitted like any turn |
 
-/// The agent's own line is a turn like any other: admitted through TurnAdmission in its own work conversation (named by its job), on the chat surface,
-/// with the agent's turn part, tools, Trust and present. Written instructions, when the agent gave some, stand in place of its persona text. It carries the
-/// starting turn's limits (peer steering, file access) and raises the same cards the agent's turn would, naming its own conversation.
 public struct OwnLineDoor: Sendable {
     // One chat surface for the declaration and every turn, including a resumed line; .builder names the conversation kind.
     private static let surface = "chat"
@@ -67,7 +64,7 @@ public struct OwnLineDoor: Sendable {
         }
     }
 
-    /// How the turn ended, in the stem's terms. A turn waiting on the person ends this run; answering continues it in its own conversation.
+    /// How the turn ended, in the stem's terms. A turn waiting on the user ends this run; answering continues it in its own conversation.
     static func outcome(_ response: ChatResponse, conversation: String) -> JobOutcome {
         let detail = response.statusDetail.map { ": " + $0 } ?? ""
         switch response.terminalState {

@@ -65,26 +65,22 @@ extension LocalPIMConnectorActions {
         }
     }
 
-    // MARK: - TCC status (for Mac Integration permission wizard)
 
     /// Read wizard status without prompting; writeOnly is limited because it grants only partial access.
     public nonisolated static func currentCalendarAuthorizationStatus() -> String {
         ekStatusToWizardString(EKEventStore.authorizationStatus(for: .event))
     }
 
-    /// Read Reminders wizard status without prompting.
     public nonisolated static func currentReminderAuthorizationStatus() -> String {
         ekStatusToWizardString(EKEventStore.authorizationStatus(for: .reminder))
     }
 
-    /// Prompt only while undetermined; return the resulting wizard status.
     public static func requestCalendarAccess() async throws -> String {
         let store = EKEventStore()
         _ = try await requestCalendarReadAccess(store: store)
         return currentCalendarAuthorizationStatus()
     }
 
-    /// Prompt only while undetermined; return the resulting wizard status.
     public static func requestReminderAccess() async throws -> String {
         let store = EKEventStore()
         if EKEventStore.authorizationStatus(for: .reminder) == .notDetermined { _ = try await store.requestFullAccessToReminders() }

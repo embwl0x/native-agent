@@ -12,7 +12,7 @@ package struct ContextAssociationGraph: Sendable {
         case memory(ContextAtomID)
         case entity(String, source: ContextAtomID)
 
-        var source: ContextAtomID {
+        package var source: ContextAtomID {
             switch self {
             case .memory(let id), .entity(_, let id): id
             }
@@ -37,6 +37,7 @@ package struct ContextAssociationGraph: Sendable {
 
     package let records: [String: ContextAtomID]
     let edges: [Edge]
+    private let entityScents: [Node: String]
     private let nodes: [Node]
     private let indices: [Node: Int]
     private let offsets: [Int]
@@ -44,9 +45,10 @@ package struct ContextAssociationGraph: Sendable {
     private let weights: [Double]
     private let edgeIndices: [Int]
 
-    package init(_ edges: [Edge], records: [String: ContextAtomID] = [:]) {
+    package init(_ edges: [Edge], records: [String: ContextAtomID] = [:], entityScents: [Node: String] = [:]) {
         self.records = records
         self.edges = edges
+        self.entityScents = entityScents
         var nodes: [Node] = [], indices: [Node: Int] = [:]
         func index(_ node: Node) -> Int {
             if let i = indices[node] { return i }
@@ -80,7 +82,7 @@ package struct ContextAssociationGraph: Sendable {
     }
 
     func walk(seeds: [ContextAtomID], partitions: [ContextAtomID: Set<String>], relations: Set<ContextAtomID>, studio: Set<ContextAtomID>, indirect: [ContextAtomID])
-        -> [(atom: ContextAtomID, seed: ContextAtomID)] {
+        -> [(atom: ContextAtomID, seed: ContextAtomID, scent: String?)] {
         let starts = seeds.compactMap { id in partitions[id] == nil ? nil : indices[.memory(id)] }
         guard !starts.isEmpty, indirect.count >= 3 else { return [] }
         let zero = Array(repeating: 0.0, count: nodes.count)
@@ -140,7 +142,21 @@ package struct ContextAssociationGraph: Sendable {
         }.compactMap { i in
             guard let node = indices[.memory(indirect[i])],
                   let best = starts.indices.max(by: { ranks[$0][node] < ranks[$1][node] }) else { return nil }
-            return (indirect[i], nodes[starts[best]].source)
+            var top: (mass: Double, scent: String)?
+            for edge in offsets[node]..<offsets[node + 1] where transitions[edge] > 0 {
+                let from = columns[edge]
+                guard case .entity = nodes[from], let scent = entityScents[nodes[from]] else { continue }
+                let contribution = transitions[edge] * ranks[best][from]
+                guard contribution > 0 else { continue }
+                if let current = top {
+                    if contribution > current.mass || (contribution == current.mass && scent < current.scent) {
+                        top = (contribution, scent)
+                    }
+                } else {
+                    top = (contribution, scent)
+                }
+            }
+            return (indirect[i], nodes[starts[best]].source, top?.scent)
         }
     }
 }

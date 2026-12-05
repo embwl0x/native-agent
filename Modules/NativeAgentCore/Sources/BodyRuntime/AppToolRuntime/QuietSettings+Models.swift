@@ -10,7 +10,6 @@ import MindCore
 // Blueprint: | `QuietSettings+Models.swift` | Group model/account/effort transactions retain inheritance |
 
 extension QuietSettings {
-    /// Wait for the chat brain's saved outcome before reporting the setting as changed.
     @MainActor
     private static func settleChatBrain(_ appModel: any QuietSettingsHost, _ label: String) async throws {
         if let message = await appModel.saveChatBrainDefaultsFailure() {
@@ -105,7 +104,6 @@ extension QuietSettings {
             members: [.init(NativeCognitionRuntime.studioWanderSurface, "My hour")]),
     ]
 
-    /// Each provider group writes every surface it owns, matching the page's requestSetGroupSelection transaction.
     private static func providerGroupModel(_ group: ProviderSurfaceGroup) -> QuietSetting {
         QuietSetting(
             id: "providers.\(group.id)_model",
@@ -113,7 +111,6 @@ extension QuietSettings {
             label: "\(group.title) model",
             kind: .text,
             liveChoices: { host in
-                // The rows this slot may hold (`ModelSlot.mayHold`): offered ones, and the model it holds now.
                 let held = try await currentPreference(surface: group.surfaces.first ?? group.id)?.model
                 return try await offeredModels(host(), providerID: try await leadProvider(group))
                     .filter { ModelSlot.mayHold($0.id, rowOffered: $0.offered, savedInSlot: held) }.map(\.id)
@@ -205,7 +202,6 @@ extension QuietSettings {
         )
     }
 
-    /// Fast projects serviceTier == priority as a boolean so the agent and page use the same persisted choice.
     private static func providerGroupFast(_ group: ProviderSurfaceGroup) -> QuietSetting {
         QuietSetting(
             id: "providers.\(group.id)_fast",
@@ -261,7 +257,6 @@ extension QuietSettings {
             .map(\.id)
     }
 
-    /// Reconcile a group's connected account and served model in one transaction.
     private static func providerGroupAccount(_ group: ProviderSurfaceGroup) -> QuietSetting {
         QuietSetting(
             id: "providers.\(group.id)_account",
@@ -276,12 +271,11 @@ extension QuietSettings {
                 return .string(providers[group.surfaces.first ?? group.id] ?? "")
             },
             write: { appModel, value, context in
-                // Reject accounts the page does not offer.
                 let connected = try await connectedAccountIDs(appModel)
                 guard !connected.isEmpty else {
                     throw QuietSettingError.unavailable(
                         "No account is connected, so \(group.title) has nothing to run on. "
-                        + "The person connects one in Providers.")
+                        + "The user connects one in Providers.")
                 }
                 let account = try choiceValue(value, "\(group.title) account", connected)
                 let routing = SwiftNativeProviderRouting(dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot())
@@ -328,7 +322,6 @@ extension QuietSettings {
         return provider
     }
 
-    /// Model choices require the account's checked catalog.
     @MainActor
     private static func offeredModels(
         _ appModel: (any QuietSettingsHost)?, providerID: String
@@ -355,7 +348,6 @@ extension QuietSettings {
         return model.efforts
     }
 
-    /// Only the selected model's declared thinking levels may appear in the menu.
     @MainActor
     private static func chatEfforts(_ appModel: (any QuietSettingsHost)?) async throws -> [String] {
         guard let appModel else { throw QuietSettingError.unavailable("The chat settings owner is unavailable. Open Chat again.") }
@@ -366,7 +358,6 @@ extension QuietSettings {
         return model.efforts
     }
 
-    /// Thinking refusals name supported levels and the control for choosing another model.
     private static func effortValue(
         _ value: JSONValue, _ label: String, _ choices: [String], model: String, modelSetting: String
     ) throws -> String {
@@ -492,7 +483,6 @@ extension QuietSettings {
         read: { _ in
             let routing = SwiftNativeProviderRouting(dataRoot: PersistenceCore.defaultDataRoot())
             let active = try await routing.activeProvidersForSurfacesChecked()
-            // Work resolves its first account in the same order as image tools.
             let provider = ProviderSurfaceGroups.work.surfaces
                 .compactMap { active[$0] }
                 .first { !$0.isEmpty }

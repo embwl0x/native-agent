@@ -5,14 +5,8 @@ import SwiftUI
 
 @MainActor
 enum PersonalityFaceDestinations {
-    static let tabs = [
-        ShellTab(key: "personality", title: "Personality"),
-        ShellTab(key: "documents", title: "Read or edit identity"),
-        ShellTab(key: "dreams", title: "Dreams")
-    ]
-
     static func open(_ item: String) throws {
-        guard tabs.contains(where: { $0.key == item }) else {
+        guard ShellRailTab.personality.contains(where: { $0.key == item }) else {
             throw PartCallError(code: "personality_destination_unknown", message: "This Personality destination is unavailable.")
         }
         ShellRailTabStore.shared.set(item, for: .personality)
@@ -33,7 +27,7 @@ private struct PersonalityFaceDestinationModifier: ViewModifier {
 
     private var isPresented: Binding<Bool> {
         Binding(get: {
-            !offscreen && destination != "personality" && PersonalityFaceDestinations.tabs.contains { $0.key == destination }
+            !offscreen && destination != "personality" && ShellRailTab.personality.contains { $0.key == destination }
         }, set: { presented in
             if !presented { ShellRailTabStore.shared.set("personality", for: .personality) }
         })
@@ -52,7 +46,7 @@ private struct PersonalityFaceDestinationModifier: ViewModifier {
     private func detail(_ key: String) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text(PersonalityFaceDestinations.tabs.first { $0.key == key }?.title ?? "Personality").font(.title2)
+                Text(ShellRailTab.personality.first { $0.key == key }?.title ?? "Personality").font(.title2)
                 Spacer()
                 Button("Done") { ShellRailTabStore.shared.set("personality", for: .personality) }
                     .keyboardShortcut(.cancelAction)

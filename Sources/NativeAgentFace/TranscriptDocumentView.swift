@@ -5,15 +5,11 @@ import SwiftUI
 
 // Blueprint: | `TranscriptDocumentView.swift` | `TranscriptDocumentView`: any run of a conversation as one document; hover bar, sheets, host handle |
 
-/// Any run of a conversation as one selectable document: the main chat, the detached panel, Shotgun's last rows, a contact or crew thread.
-/// The host names the session and presentation; the view owns layout, place, folds, the live reply's reveal, the menu and find.
 struct TranscriptDocumentView: View {
     var sessionID: String
     var presentation = "conversation"
-    /// Room the host's chrome covers: the header above, the composer glass and working card below. The text scrolls under both.
     var topInset: CGFloat = 0
     var bottomInset: CGFloat = 0
-    /// Find, Latest, reveal and the at-end signal for the host's Latest pill.
     var handle: TranscriptDocumentHandle?
 
     @Environment(AppModel.self) private var appModel
@@ -70,10 +66,8 @@ struct TranscriptDocumentView: View {
 
 }
 
-/// The host's line to its transcript: find (⌘F, ⌘G, ⇧⌘G), Latest, reveal a message, and whether the reader is at the end.
 @MainActor @Observable
 final class TranscriptDocumentHandle {
-    /// The reader chooses to follow the end; the host's Latest pill shows while this is false.
     var isAtEnd = true
     @ObservationIgnored weak var controller: TranscriptDocumentController?
     /// A reveal asked before the view mounted; the view takes it when it does.
@@ -84,7 +78,6 @@ final class TranscriptDocumentHandle {
     func showFind() { controller?.find(.showFindInterface) }
     func findNext() { controller?.find(.nextMatch) }
     func findPrevious() { controller?.find(.previousMatch) }
-    /// Back to the end; the document follows from there.
     func goToLatest() { controller?.goToLatest() }
 
     /// Centres the message. One that is not in the document yet is revealed when it arrives, until another reveal replaces it.
@@ -97,7 +90,6 @@ final class TranscriptDocumentHandle {
     }
 }
 
-/// What the transcript shows over and beside its text: the hover bar, code copy, toasts and the sheets its menu opens.
 @MainActor @Observable
 final class TranscriptDocumentModel {
     var conversationIssue: String?
@@ -107,14 +99,12 @@ final class TranscriptDocumentModel {
     var waitingForCompleteDocument = false
     var hover: TranscriptHover?
     var codeCopy: TranscriptCodeCopy?
-    /// Each feedback occurrence displays for 2.5 seconds.
     let toasts = ChatToastQueue(displayDuration: 2.5)
     var dataMessage: TranscriptMessageReference?
     var revising: TranscriptRevision?
     var openedContact: String?
     var retryRequested = false
     @ObservationIgnored var retryMessage: String?
-    /// While the pointer is on the hover bar, the bar stays with its message.
     @ObservationIgnored var barHovered = false
     var speechOperation: UUID?
     @ObservationIgnored weak var controller: TranscriptDocumentController?
@@ -124,7 +114,6 @@ final class TranscriptDocumentModel {
     }
 }
 
-/// The hovered message and where its bar hangs: `anchor` is the bar's top at the message's leading (or, seated right, trailing) edge.
 struct TranscriptHover: Equatable {
     var message: TranscriptMessageReference
     var canRetry: Bool
@@ -132,7 +121,6 @@ struct TranscriptHover: Equatable {
     var anchor: CGPoint
 }
 
-/// A hovered code block's copy button; `anchor` is the button's trailing centre in its header strip.
 struct TranscriptCodeCopy: Equatable {
     var blockID: String
     var anchor: CGPoint
@@ -196,17 +184,20 @@ private struct TranscriptHoverLayer: View {
 private struct TranscriptToastLayer: View {
     let model: TranscriptDocumentModel
     let bottomInset: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let toast = model.toasts.current
         ZStack {
             if let toast {
-                NoticePill(text: toast)
-                    .padding(.bottom, bottomInset + NativeAgentSpacing.sm)
-                    .transition(NativeAgentMotion.reveal())
+                HouseGlassContainer(spacing: 0) {
+                    NoticePill(text: toast)
+                }
+                .padding(.bottom, bottomInset + NativeAgentSpacing.sm)
+                .transition(NativeAgentMotion.reveal(reduceMotion: reduceMotion, anchor: .bottom))
             }
         }
-        .animation(NativeAgentMotion.standard, value: toast)
+        .animation(Animation.respecting(NativeAgentMotion.crossfade, reduceMotion: reduceMotion), value: toast)
     }
 }
 
@@ -246,14 +237,12 @@ private struct TranscriptDocumentRepresentable: NSViewRepresentable {
 }
 
 /// A menu holds the identity and finished eligibility it draws; the body rechecks every act.
-/// Her message the user is revising, with the words the revision starts from.
 struct TranscriptRevision: Identifiable, Equatable {
     var session: String
     var id: String
     var text: String
 }
 
-/// The user's revision: her words, editable; their version is sent as their message and both are kept.
 struct TranscriptReviseSheet: View {
     let revision: TranscriptRevision
     let send: (String) async throws -> Void

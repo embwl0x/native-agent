@@ -12,7 +12,6 @@ public enum OpenAIExecutionControls {
         case chatGPTOAuth
         case codexCLI
 
-        /// The selected route owns the accepted controls.
         var route: String {
             switch self {
             case .publicAPI: "openai"
@@ -23,8 +22,6 @@ public enum OpenAIExecutionControls {
     }
 
 
-    /// The selected account's checked row for account transports; public API controls belong to the route's effective row (listed by OpenAI for this
-    /// key, else shipped). No row means unknown.
     public static func supportedReasoningEfforts(
         model: String,
         transport: Transport = .publicAPI,
@@ -72,7 +69,6 @@ public enum OpenAIExecutionControls {
                     level.
                     """)
         }
-        // "default" is the provider's own default: no effort field at all.
         return normalized == "default" ? nil : normalized
     }
 
@@ -94,7 +90,6 @@ public enum OpenAIExecutionControls {
         return selected
     }
 
-    /// Priority only where the model's row declares Fast: the account's own row when the caller has it, else the transport's shipped row.
     public static func serviceTier(
         model: String,
         requested: String?,

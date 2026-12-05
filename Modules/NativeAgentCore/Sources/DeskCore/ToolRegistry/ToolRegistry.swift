@@ -5,7 +5,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `ToolRegistry.swift` | `ToolRecord`, `keepReview`, `reviewedKeepDigest`: checked records; version-bound review |
 
-// MARK: - Errors
 
 public enum ToolRegistryError: Error, LocalizedError {
     case invalidRequest(String)
@@ -19,7 +18,6 @@ public enum ToolRegistryError: Error, LocalizedError {
     }
 }
 
-// MARK: - ToolRecord
 
 /// One checked object preserves unknown fields and explicit nulls.
 public struct ToolRecord: Sendable, Equatable, Identifiable {
@@ -83,7 +81,6 @@ public struct ToolRecord: Sendable, Equatable, Identifiable {
     }
 
 
-    /// Required descriptions and optional authored fields share the page's checked schema; malformed authority cannot render as a healthy row.
     public var authoredFieldProblem: String? {
         func isString(_ value: JSONValue) -> Bool { if case .string = value { return true }; return false }
         func isStrings(_ value: JSONValue) -> Bool {
@@ -107,16 +104,13 @@ public struct ToolRecord: Sendable, Equatable, Identifiable {
     }
 }
 
-// MARK: - SwiftNative impl
 
-/// Checked ability-file reads; mutations use the canonical storage owner.
 public actor SwiftNativeToolRegistry {
     private let root: URL
     public init(root: URL = PersistenceCore.defaultDataRoot()) {
         self.root = root
     }
 
-    // MARK: list / get
 
     public func listTools() async throws -> [ToolRecord] {
         let records = try AbilityStore(dataRoot: root).checkedToolRecords()
@@ -128,8 +122,8 @@ public actor SwiftNativeToolRegistry {
         return indexed.sorted { lhs, rhs in
             let lk = sortKey(lhs.rec)
             let rk = sortKey(rhs.rec)
-            if lk != rk { return lk > rk }   // primary: key DESC
-            return lhs.idx < rhs.idx         // tie-break: input order ASC (stable)
+            if lk != rk { return lk > rk }
+            return lhs.idx < rhs.idx
         }.map(\.rec)
     }
 

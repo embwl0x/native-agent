@@ -124,7 +124,6 @@ struct InspectorView: View {
         })
     }
 
-    // MARK: Content
 
     @ViewBuilder
     private var content: some View {

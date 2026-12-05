@@ -96,7 +96,6 @@ public enum LoopFailureReceipts {
 
 extension SwiftNativeLoopScheduler {
 
-    /// Only incident identity is retained; occurrence evidence is owned by the record.
     internal struct LastFailureReceipt: Sendable {
         let id: String
         let loopId: String
@@ -135,7 +134,6 @@ extension SwiftNativeLoopScheduler {
         return e.range(of: #"(server status|http) 5\d\d"#, options: .regularExpression) != nil
     }
 
-    /// Write each occurrence once; readers fold an incident without rewriting its earlier evidence.
     internal func appendFailureReceipt(loopId: String, error: String) async {
         guard !Self.isOfflineError(error) else { return }
         let trimmed = error.trimmingCharacters(in: .whitespacesAndNewlines)

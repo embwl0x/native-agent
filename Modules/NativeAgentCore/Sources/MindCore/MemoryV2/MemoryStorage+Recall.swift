@@ -69,7 +69,6 @@ extension MemoryStorage {
         let corpusGeneration: Int64
         let embeddingEpoch: String?
     }
-    // MARK: - Recall candidate cache
 
     public func recallJudgmentGeneration() async throws -> String {
         let generation = try await dbPool.read { db in
@@ -150,7 +149,6 @@ extension MemoryStorage {
         return snapshot
     }
 
-    // MARK: - Recall (hybrid dense + lexical sweep)
 
     static func rankedRecall(
         readings: [(embedding: [Float], text: String?)],
@@ -202,7 +200,6 @@ extension MemoryStorage {
             let lexicalBoost = (idx < lexicalScores.count)
                 ? lexicalWeight * lexicalScores[idx]
                 : 0
-            // Recency only breaks near-ties; kinds without decay retain full relevance.
             let decay = MemoryRecallScoring.recallRecencyFactor(
                 kind: MemoryRecallScoring.kind(of: m.metadata),
                 updatedAt: m.updatedAt,

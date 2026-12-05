@@ -149,7 +149,6 @@ extension QuietComposerCommands.Routing {
 
 
 
-    /// The provider save owner serializes the complete choice and returns its receipt.
     @discardableResult
     func select(model: ModelCatalogItem, provider: String) -> Task<String?, Never>? {
         guard residentPresentation != nil else {

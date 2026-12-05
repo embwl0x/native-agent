@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `AppModel+Refresh.swift` | Checked refresh replies and person-request feedback |
+// Blueprint: | `AppModel+Refresh.swift` | Checked refresh replies and user-request feedback |
 
 enum FaceActionFeedback {
     static func message(_ error: any Error, action: String) -> String {

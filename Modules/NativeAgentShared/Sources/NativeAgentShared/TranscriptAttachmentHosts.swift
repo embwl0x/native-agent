@@ -66,7 +66,6 @@ open class TranscriptAttachmentHosts<Box: AnyObject, Root: View> {
         return entry.attachment
     }
 
-    /// A fresh column width before every document edit. `refresh` brings one live box up to date and says whether what it shows changed.
     public func refresh(columnWidth: CGFloat, _ refresh: (_ entry: Entry, _ blockID: String) -> Bool) {
         let resized = columnWidth != self.columnWidth
         self.columnWidth = columnWidth
@@ -100,7 +99,6 @@ open class TranscriptAttachmentHosts<Box: AnyObject, Root: View> {
         return entries.values.contains { view.isDescendant(of: $0.host.view) }
     }
 
-    /// Blocks gone from the document.
     public func forget(_ blockIDs: Set<String>) {
         for blockID in blockIDs {
 #if canImport(AppKit)

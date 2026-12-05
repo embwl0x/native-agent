@@ -29,67 +29,69 @@ struct SimpleComposer: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                if let recipient { ComposerRecipientChip(name: recipient) }
-                TextField(recipient == nil ? placeholder : "Message…", text: text, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(ShellType.body)
-                    .lineLimit(1...8)
-                    .focused($focused)
-                    .onSubmit { submit() }
-                    .accessibilityLabel(placeholder)
-            }
-            HStack(alignment: .center, spacing: 10) {
-                Text(note ?? "")
-                    .font(ShellType.caption)
-                    .foregroundStyle(NativeAgentShell.secondary)
-                    .lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if sending {
-                    Button("Cancel waiting") { request?.cancel() }.buttonStyle(.plain)
-                }
-                if let alternate {
-                    Button(alternate.title) { submit(alternate.send) }
-                        .buttonStyle(.plain)
-                        .font(ShellType.captionMedium)
-                        .foregroundStyle(sendable ? NativeAgentShell.secondary : NativeAgentShell.tertiary)
-                        .disabled(!sendable)
-                }
-                Button(action: { submit() }) {
-                    Image(systemName: "arrow.right")
+        HouseGlassContainer {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    if let recipient { ComposerRecipientChip(name: recipient) }
+                    TextField(recipient == nil ? placeholder : "Message…", text: text, axis: .vertical)
+                        .textFieldStyle(.plain)
                         .font(ShellType.body)
-                        .frame(width: 36, height: 36)
-                        .background(
-                            sendable ? Color.primary.opacity(0.12) : NativeAgentShell.quietFill,
-                            in: Circle()
-                        )
-                        .foregroundStyle(sendable ? NativeAgentShell.text : NativeAgentShell.tertiary)
-                        .contentShape(Rectangle())
+                        .lineLimit(1...8)
+                        .focused($focused)
+                        .onSubmit { submit() }
+                        .accessibilityLabel(placeholder)
                 }
-                .buttonStyle(.plain)
-                .disabled(!sendable)
-                .help("Send")
-                .accessibilityLabel("Send")
+                HStack(alignment: .center, spacing: 10) {
+                    Text(note ?? "")
+                        .font(ShellType.caption)
+                        .foregroundStyle(NativeAgentShell.secondary)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if sending {
+                        Button("Cancel waiting") { request?.cancel() }.buttonStyle(.plain)
+                    }
+                    if let alternate {
+                        Button(alternate.title) { submit(alternate.send) }
+                            .buttonStyle(.plain)
+                            .font(ShellType.captionMedium)
+                            .foregroundStyle(sendable ? NativeAgentShell.secondary : NativeAgentShell.tertiary)
+                            .disabled(!sendable)
+                    }
+                    Button(action: { submit() }) {
+                        Image(systemName: "arrow.right")
+                            .font(ShellType.body)
+                            .frame(width: 36, height: 36)
+                            .background(
+                                sendable ? Color.primary.opacity(0.12) : NativeAgentShell.quietFill,
+                                in: Circle()
+                            )
+                            .foregroundStyle(sendable ? NativeAgentShell.text : NativeAgentShell.tertiary)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!sendable)
+                    .help("Send")
+                    .accessibilityLabel("Send")
+                }
+            }
+            .padding(.horizontal, NativeAgentShellLayout.roomGutter)
+            .padding(.top, 12)
+            .padding(.bottom, 11)
+            .background {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture { focused = true }
+                HazeBottomGlow(cornerRadius: NativeAgentShellLayout.composerRadius)
+            }
+            .houseSurface(in: shape, opaqueFill: Color(nsColor: .controlBackgroundColor))
+            .overlay {
+                shape
+                    .strokeBorder(NativeAgentShell.text, lineWidth: focused ? 2 : 0)
+                    .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: focused)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, NativeAgentShellLayout.roomGutter)
-        .padding(.top, 12)
-        .padding(.bottom, 11)
-        .background {
-            Color.clear
-                .contentShape(Rectangle())
-                .onTapGesture { focused = true }
-            HazeBottomGlow(cornerRadius: NativeAgentShellLayout.composerRadius)
-        }
-        .houseSurface(in: shape, opaqueFill: Color(nsColor: .controlBackgroundColor))
-        .overlay {
-            shape
-                .strokeBorder(NativeAgentShell.text, lineWidth: focused ? 2 : 0)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        }
-        .animation(reduceMotion ? nil : NativeAgentMotion.quick, value: focused)
         .simpleRoomColumn(gutter: 0)
         .padding(.bottom, 24)
     }

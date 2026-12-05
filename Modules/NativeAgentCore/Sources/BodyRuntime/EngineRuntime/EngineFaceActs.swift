@@ -108,7 +108,11 @@ public actor EngineFaceActs: FaceActHandler {
         } catch let failure as WireFailure {
             throw Self.redacted(failure, act: act)
         } catch is CancellationError { throw CancellationError() }
-        catch {
+        catch let refusal as ProviderRoutingError {
+            throw Self.redacted(WireFailure(code: "provider_routing_refused", message: refusal.localizedDescription,
+                cause: nil, effects: .unknown), act: act)
+        } catch {
+            nativeLog("face act failed: %@", NativeAppSecretRedactor.redactText(error.localizedDescription))
             throw Self.redacted(WireFailure(code: "body_act_failed", message: "The requested action could not finish.",
                 cause: error.localizedDescription, effects: .unknown), act: act)
         }
@@ -242,9 +246,7 @@ public actor EngineFaceActs: FaceActHandler {
         }
     }
 
-    // MARK: - Observations
 
-    /// Opens a feed observation: the platform's own, or one shared engine projection per key with this id as a reader.
     private func openObservation(_ act: FaceAct, id: UUID, demand: FaceDemand) async throws -> FaceActReply {
         guard !disconnecting else { throw FaceWireError.disconnected }
         let connection = sink
@@ -294,7 +296,6 @@ public actor EngineFaceActs: FaceActHandler {
         return .observation(id: id)
     }
 
-    /// Releases a reader; the last reader ends the shared projection, and a platform observation is closed by its owner.
     private func closeObservation(_ act: FaceAct, id: UUID) async throws -> FaceActReply {
         if let key = observationKeys.removeValue(forKey: id), var observation = observations[key] {
             observation.readers.remove(id)
@@ -316,7 +317,6 @@ public actor EngineFaceActs: FaceActHandler {
         return .acknowledged
     }
 
-    // MARK: - Domain acts
 
     private func savePageSecret(_ request: PageActRequest, secret: Data) async throws -> FaceActReply {
         guard let expected = request.expectedCall, let text = try Self.secret(secret), !text.isEmpty else {
@@ -330,7 +330,6 @@ public actor EngineFaceActs: FaceActHandler {
         return .result(try outcome.wireValue())
     }
 
-    /// Page reads that answer here, then a drawn call's checked outcome or a plain page act.
     private func actOnPage(_ act: FaceAct, request: PageActRequest) async throws -> FaceActReply {
         if request.page == "providers", request.action == "read_chat_choice" {
             guard request.value == nil, request.expectedRevision == nil, request.expectedCall == nil else {
@@ -384,7 +383,7 @@ public actor EngineFaceActs: FaceActHandler {
             if let renderer, renderer != sink { await engine.pages.releaseRenderer(renderer) }
             var clean = outcome
             clean.failure = outcome.failure.map { Self.redacted($0, act: act) }
-            return .result(try clean.wireValue())
+            return .pageOutcome(clean)
         }
         do {
             let words = try await engine.pages.act(page: request.page, row: request.row, action: request.action, value: value,

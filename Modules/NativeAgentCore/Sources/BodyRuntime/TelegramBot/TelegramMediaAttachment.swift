@@ -4,7 +4,6 @@ import PersistenceCore
 
 // Blueprint: | `TelegramMediaAttachment.swift` | `TelegramMediaDownloader`: bound declared and actual bytes |
 
-// MARK: - TelegramMediaAttachment
 
 public struct TelegramMediaAttachment: Sendable, Codable {
     public let kind: String
@@ -49,7 +48,6 @@ public struct TelegramMediaAttachment: Sendable, Codable {
     }
 }
 
-// MARK: - TelegramMediaDownloadError
 
 public enum TelegramMediaDownloadError: Error, Equatable {
     case oversized(reportedBytes: Int, capBytes: Int)
@@ -58,7 +56,6 @@ public enum TelegramMediaDownloadError: Error, Equatable {
     case malformedResponse
 }
 
-// MARK: - TelegramMediaDownloader
 
 /// Reject declared oversize before transfer and bound actual bytes too, since Telegram may omit or misstate the size.
 public actor TelegramMediaDownloader {

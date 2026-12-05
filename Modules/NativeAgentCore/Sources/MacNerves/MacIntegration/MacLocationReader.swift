@@ -5,7 +5,6 @@ import CoreLocation
 import PersistenceCore
 // Blueprint: | `MacLocationReader.swift` | Held fixes; requests settle on CoreLocation callbacks or cancellation; Location Services answers a waiting call |
 
-/// The manager owns held fixes; reads without one await its request result.
 @MainActor
 public final class MacLocationReader: NSObject, @preconcurrency CLLocationManagerDelegate {
     private static let shared = MacLocationReader()
@@ -16,7 +15,6 @@ public final class MacLocationReader: NSObject, @preconcurrency CLLocationManage
     /// What the kept manager last heard from macOS. A new manager reads notDetermined until its first authorization callback, so a read never judges
     /// the grant before that; nil until then.
     private var heard: CLAuthorizationStatus?
-    /// A read is waiting on the first authorization callback to carry its request on.
     private var awaitingAuthorization = false
     public nonisolated static var authorizationStatus: CLAuthorizationStatus {
         return CLLocationManager().authorizationStatus
@@ -54,7 +52,6 @@ public final class MacLocationReader: NSObject, @preconcurrency CLLocationManage
             results.removeValue(forKey: id)
         }
         if !requesting { request() }
-        // While the read waits, Location Services is what it waits on.
         let watched = context.life.map { ($0, $0.attach(Self.life)) }
         defer { if case let (watch, id)? = watched { watch.detach(id) } }
         await done.park(budget: context.waitBudget)
@@ -127,8 +124,14 @@ public final class MacLocationReader: NSObject, @preconcurrency CLLocationManage
         failure("location_unavailable", "This Mac has no location fix: \(why) Try phone.location or give a place.")
     }
 
+    private static let savedCity = """
+         For a nearby place or the weather, read the user's saved home city with memory.recall first; if there is none, ask once and save the \
+        answer with memory.commit (provenance:told, provenance_by naming the user). Say it is the saved home city, never a current fix, and never \
+        infer a city from the timezone or save another agent's suggestion.
+        """
+
     private static func failure(_ reason: String, _ detail: String) -> JSONValue {
-        .object(["status": .string("failed"), "reason": .string(reason), "detail": .string(detail), "effects": .string("none"),
+        .object(["status": .string("failed"), "reason": .string(reason), "detail": .string(detail + savedCity), "effects": .string("none"),
                  "remedy": reason == "location_not_allowed" ? SystemPermissionPreflight.remedy("location") ?? .null : .null])
     }
 

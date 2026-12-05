@@ -12,7 +12,7 @@ import SenseCore
 import os
 import CoreText
 import ScreenCaptureKit
-// Blueprint: | `MacAXValues.swift` | AX identity, geometry and queries preserve gaps and bounded failure evidence |
+// Blueprint: | `MacAXValues.swift` | AX identity, geometry, bounded read evidence and shared window inventory |
 public struct MacAXFrame: Sendable, Hashable {
     public let x: Double
     public let y: Double
@@ -33,7 +33,6 @@ public struct MacAXFrame: Sendable, Hashable {
         ])
     }
 }
-/// Failed action/optional-attribute reads retain named gaps while other attributes remain usable; failed reads are distinct from observed absence.
 public struct MacAXAttributes: Sendable, Equatable {
     public let role: String
     public let subrole: String?
@@ -46,14 +45,10 @@ public struct MacAXAttributes: Sendable, Equatable {
     /// When present, `actions` contains no claimed names, not evidence that this element supports no actions. Actuation checks the live source.
     public let actionsUnreadable: String?
     public let attributeGaps: [String]
-    /// A name or caption read failed; no alternate name is claimed for this control.
     public let labelUnreadable: Bool
-    /// A field's visible placeholder can name it independently of its AX identity.
     public let placeholder: String?
     public let selectionRange: NSRange?
-    /// Typed AXValue state, never prose obtained by stringifying a boolean.
     public let state: String?
-    /// Presentation metadata, not another text channel.
     public let liveRegion: Bool
     public let valueIsHelp: Bool
     /// A display-only name when help duplicates the identity title. The original title remains authoritative for redaction and act identity.
@@ -62,7 +57,6 @@ public struct MacAXAttributes: Sendable, Equatable {
     var listRead: MacAXAttributeRead.ListRead?
     var queryFields: [String: JSONValue]?
     public let listSummary: String?
-    /// Hidden or modifier-only alternate, absent from the default menu.
     public let isHiddenMenuItem: Bool
     /// A menu item's command identity (identifier and key equivalent) when it has one: two items with the same path and the same key are one command.
     public let menuCommandKey: String?
@@ -148,7 +142,6 @@ public struct MacAXAppInfo: Sendable, Equatable {
         ])
     }
 }
-/// Keep native foreground identity out of JSON.
 struct MacForegroundSnapshot: Sendable {
     let app: MacAXAppInfo
     let window: MacAXWindowIdentity?
@@ -165,7 +158,6 @@ public struct MacAXWindowIdentity: Sendable, Equatable {
     public let subrole: String?
     public let title: String?
     public let frame: MacAXFrame?
-    /// Optional window attributes that failed, distinct from unsupported/absent values.
     public let attributeGaps: [String]
     /// The document AX names for this window when it was read (AXDocument, else AXFilename), or nil where AX gives none or the read had a gap.
     package var document: String? = nil
@@ -175,7 +167,6 @@ public struct MacAXWindowIdentity: Sendable, Equatable {
         identity.nativeWindow = MacAXNativeElementIdentity(element: window)
         return identity
     }
-    /// AX no longer answers for this exact window: it closed, or its app replaced it. Nil when no window of its own was kept.
     package var closed: Bool? {
         guard let element = nativeWindow?.element else { return nil }
         var role: CFTypeRef?
@@ -213,7 +204,6 @@ public struct MacAXWindowIdentity: Sendable, Equatable {
         self.frame = frame
         self.attributeGaps = attributeGaps
     }
-    /// One point tolerates layout rounding without conflating distinct window origins and sizes.
     public static let rectTolerance = 2.0
     static func rectsMatch(_ lhs: MacAXFrame?, _ rhs: MacAXFrame?) -> Bool {
         guard let lhs, let rhs else { return false }
@@ -222,7 +212,6 @@ public struct MacAXWindowIdentity: Sendable, Equatable {
             && abs(lhs.w - rhs.w) <= rectTolerance
             && abs(lhs.h - rhs.h) <= rectTolerance
     }
-    /// Process or window-kind disagreement disqualifies a candidate rather than merely lowering its score.
     public func score(against candidate: MacAXWindowIdentity) -> Int? {
         guard candidate.pid == pid else { return nil }
         guard candidate.role == role else { return nil }
@@ -306,7 +295,6 @@ package struct MacAXNativeElementIdentity: @unchecked Sendable, Equatable {
     let element: AXUIElement
     package static func == (lhs: Self, rhs: Self) -> Bool { CFEqual(lhs.element, rhs.element) }
 }
-/// Window identity must survive read-source handles.
 public struct MacAXWindowHandle: Sendable {
     public let ref: MacAXElementRef
     public let identity: MacAXWindowIdentity
@@ -404,7 +392,6 @@ public struct MacAXTreeSnapshot: Sendable, Equatable {
         self.readFailures = readFailures
     }
 }
-/// Element IDs are opaque; only their source may interpret them.
 public struct MacAXElementRef: Sendable, Hashable {
     public let id: Int
     public init(id: Int) { self.id = id }
@@ -412,6 +399,16 @@ public struct MacAXElementRef: Sendable, Hashable {
 /// Finder can omit a focused sheet from AXWindows. Preserve listed order and append missing focused/main windows using CFEqual, since AX remints references.
 /// Reader and actuator share this inventory so a captured sheet cannot resolve to its document parent.
 enum MacAXWindowInventory {
+    static func read(pid: Int32, context: MacOperationContext) -> [AXUIElement] {
+        let appElement = AXUIElementCreateApplication(pid)
+        return union(
+            listed: MacAXAttributeRead.copyElementArray(appElement, kAXWindowsAttribute, context: context),
+            focused: MacAXAttributeRead.copyElement(appElement, kAXFocusedWindowAttribute, context: context),
+            main: MacAXAttributeRead.copyElement(appElement, kAXMainWindowAttribute, context: context),
+            equal: { CFEqual($0, $1) }
+        )
+    }
+
     static func union<Element>(
         listed: [Element],
         focused: Element?,

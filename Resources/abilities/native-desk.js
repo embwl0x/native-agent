@@ -97,7 +97,7 @@ function face(input) {
             + ". make.read " + JSON.stringify({ref: piece.ref}) + " gives its file path and versions; make.add "
             + JSON.stringify({path: "<file>", ref: piece.ref}) + " lays a new version.";
     }
-    // A table reads as its size and its first rows; the person changes its cells in the window, each change a new version.
+    // A table reads as its size and its first rows; the user changes its cells in the window, each change a new version.
     const counted = (n, one) => (n === 1 ? "one " + one : spelled(n) + " " + one + "s");
     function sheetDoor(piece) {
         const t = piece.table;
@@ -108,7 +108,7 @@ function face(input) {
             + " lays a new version; a version the person changed by hand reads person_edit_of there."
             + (t === undefined ? " " + piece.reason : " Its first rows:\n" + utf8Fit(t.first, 4096).text);
     }
-    // A whiteboard reads as its document; the person moves, sizes, writes on, joins and adds its cards in the window, each change a new version.
+    // A whiteboard reads as its document; the user moves, sizes, writes on, joins and adds its cards in the window, each change a new version.
     function boardDoor(piece) {
         return pieceTitle(piece) + " is a whiteboard I made, " + versionsLine(piece.versions) + ", in Make as " + piece.ref
             + ". make.add " + JSON.stringify({content: "<the whole board>", name: "board.board", ref: piece.ref})
@@ -192,7 +192,7 @@ function face(input) {
             const id = "item-action:" + a.id, words = ACTION[a.id] ? ACTION[a.id](s) : a.id;
             if (keys[id]) acts.push({id, title: words, actions: keyActions(id, () => words, a.id === "reply" ? () => ({role: "primary"}) : null)});
         }
-        // The person's Veto rides this row; the stem draws its action.
+        // The user's Veto rides this row; the stem draws its action.
         if (s.vetoable) rows.push({id: "item-action:veto", title: "Veto"});
         const DEFER = {tomorrow: "Defer to tomorrow", nextWeek: "Defer a week"};
         for (const preset of input.deferPresets) {

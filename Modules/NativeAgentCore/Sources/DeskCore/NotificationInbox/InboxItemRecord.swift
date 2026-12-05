@@ -59,15 +59,12 @@ extension InboxItemRecord {
         normalizedStatus == "unread" || normalizedStatus == "active"
     }
 
-    /// Every projection asks the same owner whether this card needs the person.
     public var requiresOwnerInput: Bool {
         OwnerAttentionPolicy.inboxAsks(pending: ["unread", "active", "read"].contains(normalizedStatus), systemLane: isSystemLane,
             severity: severity, linkedApproval: !(related_approval_id ?? "").isEmpty, actionIDs: actions.map(\.id))
     }
 
-    // MARK: - "For you" vs "System"
 
-    /// Operational sources describe the app's own machinery.
     public static let systemLaneSources: Set<String> = [
         "background_loop",
         "disk_hygiene",

@@ -36,7 +36,6 @@ public struct ContactCaller: Sendable, Hashable {
 
     public var headerValue: String { "\(pid).\(seconds).\(microseconds)" }
 
-    /// The host that started this process: the connector's caller, read once when it starts.
     public static func parent() throws -> ContactCaller {
         let pid = getppid()
         guard let start = try started(pid: pid),
@@ -77,7 +76,6 @@ public struct ContactCaller: Sendable, Hashable {
         }
     }
 
-    /// The start time of the process with this id; nil when no process has it.
     private static func started(pid: Int32) throws -> timeval? {
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride
@@ -102,7 +100,6 @@ public struct ContactCaller: Sendable, Hashable {
         return "mcp-" + groups.joined(separator: "-")
     }
 
-    /// The caller a conversation of this contact belongs to; nil for the contact's own conversation and for every other id.
     public init?(conversation: String, peer: String) {
         guard conversation != Self.shared(peer: peer), conversation.hasPrefix("mcp-"),
               let uuid = UUID(uuidString: String(conversation.dropFirst(4))) else { return nil }
@@ -115,14 +112,12 @@ public struct ContactCaller: Sendable, Hashable {
         self = caller
     }
 
-    /// The conversation, spelled as its owner writes it, when the contact opened it by calling in: its own, or one of its callers'. Nil for any other id.
     public static func held(_ conversation: String?, peer: String) -> String? {
         guard let conversation else { return nil }
         if conversation == shared(peer: peer) { return conversation }
         return ContactCaller(conversation: conversation, peer: peer)?.conversation(peer: peer)
     }
 
-    /// The conversation's name, in words a person reads: the contact, when its caller opened on this Mac's clock, and that caller's process.
     public func name(contact: String) -> String {
         let clock = DateFormatter()
         clock.locale = Locale(identifier: "en_US_POSIX")

@@ -23,9 +23,7 @@ public struct TranscriptBlock: Equatable, Sendable, Codable, Identifiable {
     public var kind: Kind
     /// The markdown this block came from. Copy as Markdown joins the sources of the selected blocks.
     public var source: String
-    /// The space above the block.
     public var lead: Lead
-    /// The tool-run group this block folds into: hidden while that group is closed. Nil when the block always shows.
     public var foldGroup: String?
 
     public init(id: String, messageID: String, role: String, kind: Kind, source: String, lead: Lead, foldGroup: String?) {
@@ -39,28 +37,23 @@ public struct TranscriptBlock: Equatable, Sendable, Codable, Identifiable {
     }
 
     public enum Kind: Equatable, Sendable, Codable {
-        /// Right-seated bubble. The tag is the provenance or bridge line drawn above it.
         case user(runs: [TranscriptRun], tag: Tag?)
         case reply(runs: [TranscriptRun], ink: Ink)
         case heading(runs: [TranscriptRun])
         case quote(runs: [TranscriptRun])
         case listItem(marker: String, depth: Int, runs: [TranscriptRun])
         case code(language: String, text: String)
-        /// A tool run's one line ("shell.run ×3 · mac.look · 1 failed · 18s"); its detail lines carry `foldGroup`.
         case foldHeadline(text: String, failed: Bool)
         case foldDetail(text: String, failed: Bool)
-        /// "Today 3:04 PM" after an hour of quiet.
         case gap(Date)
         case attachment(TranscriptAttachmentRef)
     }
 
-    /// Quiet ink is a peer bridge, a system row or a status line: secondary colour, label size.
     public enum Ink: Equatable, Sendable, Codable { case primary, quiet }
 
     public struct Tag: Equatable, Sendable, Codable {
         public var symbol: String
         public var label: String
-        /// Automated provenance draws in the trouble colour.
         public var automated: Bool
 
         public init(symbol: String, label: String, automated: Bool) {
@@ -96,12 +89,9 @@ public struct TranscriptRun: Equatable, Sendable, Codable {
 /// What an attachment block shows, as ids and values both platforms carry. Live state (an answered card, a playing note) lives in
 /// the platform's model keyed by the block id, never in the view.
 public enum TranscriptAttachmentRef: Equatable, Sendable, Codable {
-    /// A card on a row: the Mac's mounted card, the iPhone's inline interaction or mirrored inbox card.
     case card(rowID: String, cardID: String)
-    /// The Mac's pending-approval row, or the iPhone's approval request by its id.
     case approval(rowID: String)
     case table(ChatMarkdownTable)
-    /// Image, voice and file indexes count into the message's attachments.
     case image(messageID: String, index: Int)
     case voice(messageID: String, index: Int)
     case file(messageID: String, index: Int)
@@ -117,11 +107,9 @@ public enum TranscriptBlockID {
     public static func words(_ messageID: String, _ index: Int) -> String { "\(messageID)#\(index)" }
     public static func card(_ cardID: String) -> String { "card-" + cardID }
     public static func approval(_ rowID: String) -> String { "approval-" + rowID }
-    /// The turn-failure line after the last row.
     public static let trouble = "trouble"
 }
 
-/// What a row's attached file draws as, read from its type: audio a voice note, image an image, anything else a file.
 public enum TranscriptAttachmentKind: String, Sendable {
     case image, voice, file
 
@@ -133,7 +121,6 @@ public enum TranscriptAttachmentKind: String, Sendable {
         }
     }
 
-    /// "<messageID>@<kind>-<index>", the index counting into the row's attachments.
     public func blockID(messageID: String, index: Int) -> String { "\(messageID)@\(rawValue)-\(index)" }
 }
 

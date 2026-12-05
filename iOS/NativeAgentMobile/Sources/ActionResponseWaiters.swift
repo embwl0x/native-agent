@@ -1,5 +1,6 @@
 import Foundation
 import NativeAgentShared
+// Blueprint: | `ActionResponseWaiters.swift` | Signed action-response wait, arrival and settlement |
 
 /// MainActor owns the rendezvous; record the durable response outcome before waking its ScopedWaiter.
 @MainActor

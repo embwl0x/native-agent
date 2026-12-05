@@ -1,4 +1,5 @@
 import Darwin
+import Dispatch
 import Foundation
 import Synchronization
 import NativeAgentChromeRelayCore
@@ -194,7 +195,7 @@ actor ChromeControlChannel {
     }
 
     func request(action: ChromeControlEffect, payload: [String: JSONValue], context: MacOperationContext) async throws -> JSONValue {
-        // Tab ownership yields only to explicit takeover, so the person's input does not release it.
+        // Tab ownership yields only to explicit takeover, so the user's input does not release it.
         if action.requiresDriver, context.driver?.allowsBackgroundEmission(context: context) != true {
             return Self.driverTakeoverResult(action: action, payload: payload, dispatched: false, context: context)
         }
@@ -214,7 +215,6 @@ actor ChromeControlChannel {
         let data = try envelope.serializedData(pretty: false)
         let dispatch = ChromeRequestDispatch()
         let response = Response()
-        // While the call waits on Chrome, the extension is what it waits on.
         let watched = context.life.map { ($0, $0.attach(life)) }
         defer { if case let (watch, id)? = watched { watch.detach(id) } }
         return try await withTaskCancellationHandler {
@@ -506,11 +506,11 @@ actor ChromeControlChannel {
                 "at": object["occurredAt"] ?? .null, "url": payload["url"] ?? ownTabs[tabID]?.url.map(JSONValue.string) ?? .null])
             ownTabs.removeValue(forKey: tabID)
             let message = switch reason {
-            case "tab_active": "The person selected this tab, so it is theirs now (tab_active)."
+            case "tab_active": "The user selected this tab, so it is theirs now (tab_active)."
             case "tab_missing": "No tab \(tabID) exists any more (tab_missing)."
             case "tab_closed": "The tab was closed."
             case "outside_group", "group_changed": "The tab left the NativeAgent group (\(reason))."
-            default: "This tab is the person's own now (\(reason)); use another NativeAgent tab."
+            default: "This tab is the user's own now (\(reason)); use another NativeAgent tab."
             }
             let error = ChromeControlRuntimeError.extensionRejected(code: "tab_not_owned", message: message)
             endPageObservers(tabID: tabID, error: error)
@@ -633,7 +633,6 @@ actor ChromeControlChannel {
     }
 }
 
-/// A conversation remembers its last tab; Chrome's group owns the authority.
 struct ChromeConversationTab: Sendable {
     let tabID: Int64
     let userSequence: JSONValue

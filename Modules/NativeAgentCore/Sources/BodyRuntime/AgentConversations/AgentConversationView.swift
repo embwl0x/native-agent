@@ -4,7 +4,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `AgentConversationView.swift` | Retained send evidence, live progress, queues and conversation presentation. |
 
-/// Presentation consumes authorized reads; session state transitions remain with the session owner.
 public enum AgentConversationView {
     public static func claudeWorklogTail(_ url: URL) throws -> [[String: Any]] {
         guard let read = try SwiftNativePersistenceCore.tailPhysicalLines(url, limit: .max, maxBytes: 65_536)
@@ -36,9 +35,9 @@ public enum AgentConversationView {
     @concurrent public static func claudeWorklog(input: [String: JSONValue] = [:]) async -> JSONValue {
         var since: Date?
         if case .string(let text)? = input["since"], !text.isEmpty {
-            since = text == "today" ? Calendar.current.startOfDay(for: Date()) : NativeTimestampFormat.parseISO8601(text)
+            since = NativeTimestampFormat.parseISO8601(text)
             guard since != nil else {
-                return .object(["status": .string("failed"), "detail": .string("since must be today or an ISO 8601 timestamp with timezone.")])
+                return .object(["status": .string("failed"), "detail": .string("since must be a local date word or an ISO 8601 timestamp with timezone.")])
             }
         }
         var limit = 10
@@ -63,7 +62,7 @@ public enum AgentConversationView {
         } catch {
             let remedy: JSONValue = .object(["kind": .string("inspect"),
                     "instruction": .string("""
-                        Inspect the path with next_call to identify the failed read's cause. If macOS denies access, the person must grant it in \
+                        Inspect the path with next_call to identify the failed read's cause. If macOS denies access, the user must grant it in \
                         System Settings > Privacy & Security > Full Disk Access > NativeAgent switch. Inspection alone changes nothing.
                         """),
                     "next_call": .object(["tool": .string("app"),
@@ -89,7 +88,6 @@ public enum AgentConversationView {
             "detail": .string(entries.isEmpty ? "No recent worklog entries match this read." : "Claude's recorded work; not independently verified.")])
     }
 
-    /// An available outbound transport can owe a reply until its owner settles or the caller cancels.
     public static func dotReply(_ receipt: JSONValue, sentAt: Date?, available: Bool) -> JSONValue {
         guard sentAt != nil, available, case .object(var fields) = receipt else { return receipt }
         fields["status"] = .string("waiting")
@@ -119,7 +117,6 @@ public enum AgentConversationView {
         return .object(fields)
     }
 
-    /// Compact results keep the exchange and summary without duplicating retained history.
     static func compact(_ result: JSONValue, row: AgentConversationRecord?) -> JSONValue {
         guard let row, case .object(var fields) = result else { return result }
         fields.removeValue(forKey: "session_history")
@@ -129,8 +126,6 @@ public enum AgentConversationView {
         var thread: [String: JSONValue] = ["conversation": .string(row.label), "exchanges": .int(Int64(row.exchanges?.count ?? 0)),
             "state": .string(row.phase), "history": .string("agent_read shows the conversation, both directions.")]
         if let id = AgentConversationSession.threadID(row) { thread["thread_id"] = .string(id) }
-        // An unanswered send is a condition the Desk can wait on: its record settles when the answer lands, fails or expires. A held send's
-        // settles when the message naming it by its reply_to answers it, or when the agent withdraws it.
         if fields["reply"] == nil, row.awaitsReply {
             thread["wait_on"] = .string(row.operationID)
         }
@@ -147,14 +142,11 @@ public enum AgentConversationView {
         return fields
     }
 
-    /// `sendPrefix` overrides where the retained send's own outcome goes (a read and a stop both keep it under "last_send_").
     package static func view(_ row: AgentConversationRecord, details: Bool, read: Bool = false, dataRoot: URL,
                      historyBefore: String? = nil, historyExchange: String? = nil, includeHistory: Bool = true,
                      historyLimit: Int = 8, sendPrefix: String? = nil) -> JSONValue {
         // A held send's answer is read from its record, never copied onto the row: the view shows it as the send's reply.
         var row = row
-        // It names the send (`held_answer`): the turn that takes this result in records the answer delivered (`HeldSends.delivered`), and one
-        // already delivered says so.
         if AgentConversationSession.heldSend(row), let answer = heldAnswer(row.operationID, agent: row.agent, dataRoot: dataRoot),
            case .object(var fields)? = row.receipt {
             fields["reply_from"] = answer["reply_from"]
@@ -167,9 +159,13 @@ public enum AgentConversationView {
         let peers: [AgentPeerContact]
         do { peers = try AgentPeerStore(dataRoot: dataRoot).list() }
         catch {
-            return .object(["status": .string("unavailable"), "detail": .string("Contact identity could not be read: " + error.localizedDescription),
+            var fields: [String: JSONValue] = ["status": .string("unavailable"), "detail": .string("Contact identity could not be read: " + error.localizedDescription),
                 "retained_send": receipt, "effects": .string("none"),
-                "remedy": Repair.remedy(owner: "agents/peers.json", nextCall: nil, tap: "Repair the contact address book before resolving this conversation.")])
+                "remedy": Repair.remedy(owner: "agents/peers.json", nextCall: nil, tap: "Repair the contact address book before resolving this conversation.")]
+            if row.exchanges?.contains(where: { $0.id == row.operationID }) == true {
+                addMessageFacts(to: &fields, row: row, id: row.operationID, dataRoot: dataRoot)
+            }
+            return .object(fields)
         }
         let peer = peers.first { "peer:" + $0.id == row.agent }
         let history = !details && includeHistory
@@ -180,8 +176,12 @@ public enum AgentConversationView {
         }
         result = withLive(result, row: row, dataRoot: dataRoot)
         guard case .object(var shown) = result else { return result }
+        if row.exchanges?.contains(where: { $0.id == row.operationID }) == true {
+            addMessageFacts(to: &shown, row: row, id: row.operationID, dataRoot: dataRoot)
+            result = .object(shown)
+        }
         // Most producers set `untrusted_remote_data` for any peer's words (it marks them as data, not instructions), so it cannot tell a trusted
-        // contact from an untrusted one; the person's trust in this contact is given beside it.
+        // contact from an untrusted one; the user's trust in this contact is given beside it.
         if shown["untrusted_remote_data"] != nil {
             shown["trusted"] = .bool(PeerTrust.ownerTrusts(row.agent, dataRoot: dataRoot))
             result = .object(shown)
@@ -204,7 +204,6 @@ public enum AgentConversationView {
             if case .object(let history)? = shown["session_history"], history["status"] == .string("unavailable") {
                 shown["status"] = .string("unavailable")
             } else {
-                // A successful read retains the send's saved error and execution as send evidence.
                 shown["execution"] = .string("executed")
                 shown["effect"] = .string("none")
             }
@@ -231,15 +230,12 @@ public enum AgentConversationView {
         return .object(fields)
     }
 
-    /// `prefix`: a read passes "last_send_" so the retained send never reads as the read's own outcome; a send keeps its own fields at top level.
     package static func conversationPresentation(_ row: AgentConversationRecord, transport: AgentPeerTransport? = nil, prefix: String = "") -> JSONValue {
         let receipt = row.receipt ?? .object(["status": .string("unknown")])
         guard case .object(let root) = receipt else { return receipt }
         let value = row.sendEvidence
         let status = row.sendStatus
-        // Unavailable continuation means its backing session is gone.
         let deadThread = (value["reason"]?.nonblankString ?? value["execution_error"]?.nonblankString) == "continuation_unavailable"
-        // Terminal attention can be superseded; otherwise explain when a new send can proceed.
         var canReply = !["sending", "waiting"].contains(row.phase)
         var replyDetail: String?
         if row.queued?.contains(where: { $0.waitingForMac == true }) == true {
@@ -252,7 +248,7 @@ public enum AgentConversationView {
             replyDetail = "In a new conversation only (new_conversation: true): the \(row.name) session behind “\(row.label)” no longer exists."
         } else if row.phase == "attention", AgentConversationRecord.approvalWaits(status), AgentConversationSession.unsettledAttention(row) {
             canReply = false
-            replyDetail = "After the person decides on the approval for the previous message; a message sent now waits in the queue and goes by itself then."
+            replyDetail = "After the user decides on the approval for the previous message; a message sent now waits in the queue and goes by itself then."
         } else if AgentConversationSession.unsettledAttention(row) {
             canReply = false
             replyDetail = """
@@ -284,6 +280,7 @@ public enum AgentConversationView {
         }
         if let current = row.exchanges?.last(where: { $0.id == row.operationID }) {
             lastSend.merge(current.timing) { _, timing in timing }
+            lastSend["delivered_at"] = AgentConversationDelivery.deliveredAt(current, in: row).map(JSONValue.string)
         }
         if let text = reply(value) { result["reply"] = .string(text) }
         for key in ["untrusted_remote_data", "source_availability", "read_error", "retention_error", "reply_truncated", "reply_location",
@@ -327,7 +324,6 @@ public enum AgentConversationView {
                 """)
         }
         if row.phase == "sending" {
-            // The retained receipt routes task resumption until dispatch settles; its answer is not this turn's.
             for key in ["reply", "reply_truncated", "artifacts", "parts"] { result.removeValue(forKey: key) }
             for key in ["completed", "terminal", "sent"] { lastSend.removeValue(forKey: key) }
             result["status"] = .string("sending")
@@ -347,7 +343,6 @@ public enum AgentConversationView {
                 : transport == .grokBot ? "; agent_cancel stops waiting on it." : "; agent_cancel stops it."
             lastSend["detail"] = .string(detail + " A follow-up queues behind it" + cancel)
         }
-        // Prefix outcome and timing together so neither describes the read showing this retained send.
         for (key, field) in lastSend { result[prefix + key] = field }
         result["evidence"] = .string("Latest retained conversation result; an agent's answer is not independent verification of its work.")
         return .object(result)
@@ -359,7 +354,6 @@ public enum AgentConversationView {
 
     public static func read(_ receipt: JSONValue, agent: String, input: [String: JSONValue]) -> JSONValue {
         guard input["details"] != .bool(true), case .object(let raw) = receipt else { return receipt }
-        // Preserve refusals and desktop interaction instructions verbatim.
         if raw["status"] == .string("requires_interaction") || raw["error"] != nil { return receipt }
         let rows: [[String: JSONValue]]
         let kind: String
@@ -417,7 +411,6 @@ public enum AgentConversationView {
                 : "reply_received"),
             "execution_state": evidence["original_status"] ?? row["run_status"] ?? row["status"] ?? row["state"] ?? .string("unknown")
         ]
-        // Show the ask before its answer so the thread reads in conversational order.
         if let ask = row["request_text_head"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0 }) { value["you_asked"] = .string(ask) }
         if let body {
             value["text"] = .string(body)

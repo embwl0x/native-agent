@@ -70,7 +70,7 @@ public enum DoctorLoopRecovery {
                 }) { pending.insert(id) }
             }
         } catch {
-            // A stopped run read nothing: that says nothing about the store's health, so it owes the person no repair.
+            // A stopped run read nothing: that says nothing about the store's health, so it owes the user no repair.
             if error is CancellationError { return [] }
             return [CheckResult(source: "experiences/experiences.sqlite",
                 id: "doctor.repair_store", title: "Repairs owed", status: "fail",
@@ -85,7 +85,6 @@ public enum DoctorLoopRecovery {
             let status = byID[id]
             let verdict = verdictByID[id]
             let level = verdict?.level ?? .fail
-            // Off-by-config and not-needed are deliberate states, not missing registrations or owed repairs.
             let off = level == .off || level == .notNeeded
             let waiting = pending.contains(id) && !off
             let state = (verdict?.detail ?? "The app-owned loop is absent from the live manager.")
@@ -107,7 +106,6 @@ public enum DoctorLoopRecovery {
             let failure = [status?.lastError, status?.lastResult].compactMap { $0 }.joined(separator: " ")
             let action = MaintenanceBackgroundWork.loopSettingFix(loopId: id, error: failure)
             let missingRegistration = !off && reading.managerRunning && configured[id] != nil && status?.running != true
-            // Offline state has no faulty owner; unexplained persistent failure belongs to the loop’s code.
             let offline = ["network", "offline", "timed out", "not connected to the internet"].contains { failure.lowercased().contains($0) }
             let durable = missingRegistration || (level.isFault && action?.ask != nil) || (level == .fail && !offline)
             return CheckResult(source: action?.step ?? "Background loop registration: " + id,

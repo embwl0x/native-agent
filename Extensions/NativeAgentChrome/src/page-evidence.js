@@ -1,4 +1,6 @@
-import { ProtocolError } from "./protocol.js";
+import { ProtocolError } from "./protocol-error.js";
+// Blueprint: | `page-evidence.js` | Bounded page snapshots and action receipts for transport |
+
 // Reserve response-envelope headroom within the relay's 1,048,576-byte UTF-8 limit.
 export const MAX_SNAPSHOT_RESULT_BYTES = 1_000_000;
 export const utf8Encoder = new TextEncoder();
@@ -79,7 +81,6 @@ export function boundSnapshotForTransport(snapshot, routes, byteLimit = MAX_SNAP
   }
   for (const frame of snapshot.frames) frame.nodeCount = frameCounts.get(frame.frameId) ?? 0;
   snapshot.summary.nodeCount = snapshot.nodes.length;
-  // A folded snapshot summarizes only its retained evidence.
   snapshot.summary.text = [...snapshot.nodes].sort((a, b) => Number(a.overlay === true) - Number(b.overlay === true))
     .filter(node => !node.inlineProof)
     .map(node => node.text || node.name).filter(Boolean).join("\n");

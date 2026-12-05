@@ -1,0 +1,132 @@
+import NativeAgentShared
+import PhotosUI
+import SwiftUI
+// Blueprint: | `PhoneRequestSheet.swift` | Consent and input presentation for phone requests |
+
+struct PhoneRequestSheet: View {
+    private enum SettingTarget {
+        case loading
+        case named(String)
+        case unavailable
+    }
+
+    let request: PhoneRequest
+    let coordinator = PhoneRequests.shared
+    @State private var photo: PhotosPickerItem?
+    @State private var working = false
+    @State private var camera = false
+    @State private var settingTarget: SettingTarget = .loading
+
+    private var hasNamedSetting: Bool {
+        if case .named = settingTarget { true } else { false }
+    }
+
+    private var settingQuestion: String {
+        switch settingTarget {
+        case .loading: "Loading iPhone setting…"
+        case .named(let label): "Turn on \(label)?"
+        case .unavailable: "This iPhone setting is unavailable."
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 24) {
+                Text(iCloudSyncEngine.shared.agentDisplayName)
+                    .font(.system(.title, design: .serif))
+                    .foregroundStyle(AlivePalette.text)
+                    .accessibilityAddTraits(.isHeader)
+                Text(request.kind.isSettings ? settingQuestion
+                     : request.kind == .currentLocation ? "Share your current location?"
+                     : request.kind == .capturePhoto ? "Take a photo to share." : "Choose a photo to share.")
+                    .font(.body)
+                    .foregroundStyle(AlivePalette.text)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                if coordinator.isInterrupted(request) {
+                    Text("This request was running when the app closed, and it may not have finished. Cancel clears it without running it again.")
+                        .font(.callout)
+                        .foregroundStyle(AlivePalette.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    if request.kind.isSettings {
+                        Text("This changes the setting on this iPhone. Any iOS permission prompt is still yours to answer.")
+                            .font(.callout)
+                            .foregroundStyle(AlivePalette.secondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Group {
+                        if request.kind.isSettings {
+                            Button {
+                                working = true
+                                Task { await coordinator.applySetting(request, approved: true); working = false }
+                            } label: { Self.consentLabel("Allow change") }
+                        } else if request.kind == .currentLocation {
+                            Button {
+                                working = true
+                                Task { working = await coordinator.locate(request) }
+                            } label: { Self.consentLabel("Share location") }
+                        } else if request.kind == .capturePhoto {
+                            Button {
+                                working = true
+                                Task { camera = await coordinator.openCamera(request); working = camera }
+                            } label: { Self.consentLabel("Open camera") }
+                        } else {
+                            PhotosPicker(selection: $photo, matching: .images) { Self.consentLabel("Choose photo") }
+                                .onChange(of: photo) { _, item in
+                                    guard let item else { return }
+                                    working = true
+                                    Task { await coordinator.picked(item, request: request); working = false }
+                                }
+                        }
+                    }
+                    .alivePrimaryButton()
+                    .disabled(working || (request.kind.isSettings && !hasNamedSetting))
+                }
+                if working { ProgressView() }
+                Button(role: .cancel) {
+                    Task { await coordinator.complete(request.id, status: .cancelled) }
+                } label: {
+                    Text("Cancel")
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+            }
+            .padding(32)
+            .frame(maxWidth: 480)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .mobileReadingScreen()
+        .fullScreenCover(isPresented: $camera) {
+            PhoneCamera { image in
+                camera = false
+                Task {
+                    guard let image else { await coordinator.complete(request.id, status: .cancelled); return }
+                    await coordinator.finishPhoto(.image(image), request: request)
+                }
+            }.ignoresSafeArea()
+        }
+        .interactiveDismissDisabled()
+        .task(id: request.id) {
+            settingTarget = .loading
+            guard request.kind.isSettings else { return }
+            guard let id = request.params["id"] else {
+                settingTarget = .unavailable
+                return
+            }
+            let control = await PhoneLocalSettings.controls().first(where: { $0.id == id })
+            guard !Task.isCancelled else { return }
+            settingTarget = control.map { .named($0.label) } ?? .unavailable
+        }
+    }
+
+    nonisolated private static func consentLabel(_ title: LocalizedStringKey) -> some View {
+        Text(title)
+            .font(.body.weight(.semibold))
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
+    }
+}

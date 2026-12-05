@@ -31,7 +31,7 @@ public actor GraphUpkeepOwner {
         } else if let anchor = request.anchor, let index = ids.firstIndex(of: anchor) { cursor = index }
         else { cursor = 0 }
         let rows = preview.candidates.dropFirst(cursor).prefix(256).map {
-            PartFace.Row(id: $0.id, title: NativeAppSecretRedactor.redactText($0.name))
+            PartFace.Row(id: $0.id, title: $0.type == "fact" ? "Memory fact" : "Graph entity", detail: $0.id)
         }
         let next = cursor + rows.count
         let call = PartFace.Call("graph.apply", ["previewToken": .string(preview.token), "expectedIDs": .array(ids.map(PartFace.Value.string))])

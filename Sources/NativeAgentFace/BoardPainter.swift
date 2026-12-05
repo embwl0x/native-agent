@@ -5,8 +5,6 @@ import NativeAgentShared
 import SwiftUI
 // Blueprint: | `BoardPainter.swift` | `BoardPalette`: the Mac board's native appearance colours |
 
-/// The board's quiet colours: a card is content, a pale fill of its colour in light and a deep one in dark, its words in the ink that
-/// reads on it; lines (pen strokes, a section's edge, a card's own outline) are the colour itself.
 enum BoardPalette {
     static let names = ["white", "yellow", "green", "blue", "purple", "peach", "ink"]
 
@@ -30,7 +28,6 @@ enum BoardPalette {
         }
     }
 
-    /// The words on a card of this colour.
     static func words(_ name: String?, table: Bool = false) -> Color {
         name == "ink" ? dynamic(light: 0xF6F3EE, dark: 0x1C1D20) : table ? dynamic(light: 0x1C1D20, dark: 0xF6F3EE) : .primary
     }

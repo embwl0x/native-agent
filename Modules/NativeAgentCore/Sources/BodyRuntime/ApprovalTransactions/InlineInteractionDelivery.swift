@@ -5,7 +5,6 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `InlineInteractionDelivery.swift` | Transcript-owned asks file one matter with origin doors; inbox pointers read ForPerson |
 
-/// Inbox rows are pointers. The originating transcript still owns the card, its revision, verification and continuation, on every surface.
 public enum InlineInteractionDelivery {
     public static let source = "interaction"
 
@@ -78,7 +77,6 @@ public enum InlineInteractionDelivery {
                     includingPropertiesForKeys: nil).filter { $0.pathExtension == "jsonl" }
                     .filter { url in
                         guard !Task.isCancelled else { return false }
-                        // An unreadable one is still handed on, so its read failure is logged.
                         return autoreleasepool {
                             (try? Data(contentsOf: url, options: .alwaysMapped)).map { $0.range(of: marker) != nil } ?? true
                         }
@@ -131,8 +129,11 @@ public enum InlineInteractionDelivery {
                     _ = await interactions.completeIfVerified(id: pair.interaction.id, sessionID: sessionID,
                         expectedRevision: pair.interaction.revision, checkMail: false)
                 }
-                // Verification awaits owners and may lose a revision race. File only committed readback, including a competing person's decision.
-                let card = try await interactions.require(id: pair.interaction.id, sessionID: sessionID)
+                // Verification awaits owners and may lose a revision race. File only committed readback, including a concurrent user decision.
+                let read = try await interactions.checkedRows(sessionID)
+                guard let card = try await interactions.interaction(id: pair.interaction.id, in: read) else {
+                    throw InlineInteractionCoordinator.ResolveError.notFound
+                }
                 guard !Task.isCancelled else { return }
                 if case .superseded = card.state {
                     try await ForPerson.at(dataRoot).answered("interaction:" + card.id, evidence: nil, letGo: .expired)
@@ -141,7 +142,9 @@ public enum InlineInteractionDelivery {
                 }
                 let descriptor = await InlineInteractionCoordinator.descriptor(for: card, dataRoot: dataRoot)
                 let needs = InlineCards.model(card, descriptor: descriptor).needsAttention
-                let filed = try await interactions.fileMatter(card, sessionID: sessionID)
+                let filed = try await interactions.fileMatter(card, sessionID: sessionID, descriptor: descriptor) {
+                    try await interactions.continuationOrigin(of: card.id, in: read)?.envelope
+                }
                 guard !Task.isCancelled else { return }
                 changed = filed == .born || filed == .refreshed || changed
                 if needs, case .posted = await ApprovalChatCards.postInteraction(
@@ -157,7 +160,6 @@ public enum InlineInteractionDelivery {
         if notify, !Task.isCancelled { await interactions.platform.writeInteractionSnapshots() }
     }
 
-    /// The same signed inbox-action transport the phone already uses. Opening a Mac-owned permission/OAuth control never pretends to grant access.
     @MainActor
     public static func act(interactions: InlineInteractionCoordinator, id: String, action: String, quiet: Bool = false, turn: Turn?,
         open: @MainActor (Pointer) async throws -> Void
@@ -168,7 +170,7 @@ public enum InlineInteractionDelivery {
            let card = try await interactions.interaction(id: pointer.interactionID,
                 sessionID: pointer.sessionID),
            card.kind == .choose, card.options.indices.contains(index) {
-            // Quiet inbox actions are agent-initiated; a signed phone tap carries the person's authority.
+            // Quiet inbox actions are agent-initiated; a signed phone tap carries the user's authority.
             _ = try await interactions.complete(id: card.id, sessionID: pointer.sessionID,
                 selection: card.options[index].id, expectedRevision: card.revision, byAgent: quiet, door: turn?.personAct?.door,
                 turn: turn)

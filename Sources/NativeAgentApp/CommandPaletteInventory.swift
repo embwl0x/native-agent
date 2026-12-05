@@ -76,7 +76,6 @@ enum CommandPaletteRecentAction: String, CaseIterable, Sendable {
     }
 }
 
-/// Share the palette's pool and ranking across presentation states.
 enum CommandPalettePresentation {
     /// Index-confirmed chat matches keep their rank without rematching display text.
     static func filteredItems(pool: [PaletteItem], query: String, confirmed: [PaletteItem], rail: [SidebarItem],
@@ -107,7 +106,6 @@ enum CommandPalettePresentation {
                     systemImage: "bubble.left.and.bubble.right", kind: .chatSession(id)), rank, scored.count))
             }
         }
-        // Do not duplicate a chat already matched by title.
         var chats = Set<String>()
         return (scored.sorted {
             if $0.1 != $1.1 { return $0.1 < $1.1 }

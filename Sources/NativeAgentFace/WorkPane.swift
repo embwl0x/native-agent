@@ -3,7 +3,6 @@ import NativeAgentShared
 
 // Blueprint: | `WorkPane.swift` | Pane state and native Make/Sense hosts; shared Steps, Screen facts and read documents |
 
-// Pane visibility must never change the work it observes.
 
 /// Carry Make identity so opening the tab reaches the same artifact.
 enum WorkPaneTab: Hashable {
@@ -24,8 +23,6 @@ enum WorkPaneTab: Hashable {
     }
 }
 
-/// Share pane ownership across controls and actions; persist visibility across launches.
-/// Keep tab selection and user-closed turn identities local to this owner.
 @MainActor
 @Observable
 final class WorkPaneState {
@@ -109,7 +106,6 @@ final class WorkPaneState {
         turnID.map(closedByUser.contains) ?? false
     }
 
-    /// The composer already refuses reopening a pane the user closed during this turn.
     func agentShow(_ tab: WorkPaneTab) {
         self.tab = tab
         if !isOpen || transient { transient = tab.kind != .make }
@@ -124,8 +120,6 @@ final class WorkPaneState {
     /// Choosing a tab makes an auto-opened pane user-owned so settlement cannot close it.
     func keep() { transient = false }
 
-    /// Auto-open once for a first screen or new Make artifact unless the user closed this turn.
-    /// Preserve the selected tab when the pane is already open.
     func autoOpenMake(turnID: String) {
         guard !pendingUserClose, !closedByUser.contains(turnID) else { return }
         tab = .make(ref: nil)
@@ -151,7 +145,6 @@ final class WorkPaneState {
     }
 }
 
-// MARK: - The pane
 
 struct WorkPane: View {
     static let defaultWidth = 420.0
@@ -244,7 +237,6 @@ struct WorkPane: View {
                             .onChanged { value in
                                 let start = dragStart ?? width
                                 dragStart = start
-                                // As wide as the person drags it, short of the reading room's column.
                                 let lower = min(Self.minimumWidth, maximumWidth)
                                 dragWidth = min(max(start - value.translation.width, lower), maximumWidth)
                             }
@@ -260,7 +252,6 @@ struct WorkPane: View {
     }
 }
 
-// MARK: - Steps
 
 /// Derive step outcomes from tool results, not terminal reasons; an approval draws only as its conversation's row, never here.
 /// The line and the rows each read their own part of the turn, so a tick of the line never redraws a row.
@@ -283,7 +274,7 @@ struct WorkPaneSteps: View {
     }
 }
 
-/// What she is doing now, read alone: it changes as often as she moves.
+/// What the agent is doing now, read alone: it changes as often as the agent moves.
 private struct WorkPaneStepsLine: View {
     private struct LineState: Equatable {
         let text: String
@@ -320,9 +311,7 @@ private struct WorkPaneStepRows: View {
     }
 }
 
-// MARK: - Screen
 
-/// Draw the source's masked picture or bounded returned read from this conversation's slot.
 struct WorkPaneScreen: View {
     let sessionId: String
     @Environment(AppModel.self) private var appModel
@@ -330,7 +319,8 @@ struct WorkPaneScreen: View {
     @State private var session = FacePageSession()
 
     var body: some View {
-        if let preview = appModel.turnFace(for: sessionId)?.preview, !preview.caption.isEmpty || preview.imageError != nil {
+        let preview = appModel.turnPart("screenPreview", for: sessionId) { $0?.preview }
+        if let preview, !preview.caption.isEmpty || preview.imageError != nil {
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     if let image = preview.imageData {
@@ -368,26 +358,35 @@ struct WorkPaneScreen: View {
     }
 }
 
-// MARK: - Header button
 
 /// Observe busy state in this leaf so Work status cannot invalidate the header or ChatView.
 struct WorkPaneHeaderButton: View {
     @Environment(AppModel.self) private var appModel
+    @Environment(\.chatPageIsVisible) private var chatPageIsVisible
     @AppStorage(WorkPaneState.openKey) private var isOpen = false
 
+    private struct PillState: Equatable {
+        let isWorking: Bool
+        let workPill: String?
+    }
+
     var body: some View {
-        preferenceContent
+        HouseGlassContainer {
+            preferenceContent
+        }
     }
 
     @ViewBuilder private var preferenceContent: some View {
         let sessionId = appModel.activeChatSessionId
-        let turn = appModel.turnFace(for: sessionId)
-        let working = !isOpen && turn?.isWorking == true
+        let pill = appModel.turnPart("workPill", for: sessionId) {
+            PillState(isWorking: $0?.isWorking == true, workPill: $0?.workPill)
+        }
+        let working = !isOpen && pill.isWorking
         Button { WorkPaneState.shared.userToggle(appModel: appModel) } label: {
             HStack(spacing: 6) {
-                if working, let turn {
-                    PulsingDot(color: NativeAgentShell.secondary, size: 6, animates: true)
-                    Text(turn.workPill ?? "Working")
+                if working {
+                    PulsingDot(color: NativeAgentShell.secondary, size: 6, animates: chatPageIsVisible)
+                    Text(pill.workPill ?? "Working")
                 } else {
                     Text("Work")
                 }
@@ -408,9 +407,7 @@ struct WorkPaneHeaderButton: View {
 
 }
 
-// MARK: - Auto-open
 
-/// Open only when a turn produces a screen; ordinary chat must not open the pane.
 struct WorkPaneAutoOpen: View {
     @Environment(AppModel.self) private var appModel
     /// Start at none so the first artifact in an empty studio still counts as new.
@@ -423,19 +420,22 @@ struct WorkPaneAutoOpen: View {
     }
 
     var body: some View {
-        let roster = appModel.turnSessionsFace
+        let activeTurnIDs = appModel.face.slot(.turns).select("activeTurnIDs", as: TurnSessionsFace.self) {
+            $0?.activeTurnIDs
+        }
         let sessionId = appModel.activeChatSessionId
-        let turn = appModel.turnFace(for: sessionId)
-        let showing = turn?.preview?.isShowable == true ? turn?.activeTurnID : nil
+        let showing = appModel.turnPart("autoOpenScreen", for: sessionId) {
+            $0?.preview?.isShowable == true ? $0?.activeTurnID : nil
+        }
         Color.clear
             .frame(width: 0, height: 0)
             .accessibilityHidden(true)
-            .onChange(of: roster?.activeTurnIDs, initial: true) { _, active in
+            .onChange(of: activeTurnIDs, initial: true) { _, active in
                 if let active { WorkPaneState.shared.receiveActiveTurns(active) }
             }
             .onChange(of: showing) { _, turnID in
                 guard let turnID else { return }
-                WorkPaneState.shared.autoOpen(turnID: turnID, running: roster?.activeTurnIDs.values.map { $0 } ?? [])
+                WorkPaneState.shared.autoOpen(turnID: turnID, running: activeTurnIDs?.values.map { $0 } ?? [])
             }
             .modifier(FaceObservation(demand: .key(.makeShelf)))
             .onChange(of: makeSignal, initial: true) { _, signal in
@@ -449,13 +449,12 @@ struct WorkPaneAutoOpen: View {
     }
 }
 
-// MARK: - Menu
 
 struct ShellViewCommands: Commands {
     let appModel: AppModel
     private var sidebarsHidden: Bool? { appModel.facePreference(WorkPaneState.sidebarsHiddenKey, as: Bool.self) }
     @AppStorage(WorkPaneState.openKey) private var workPaneOpen = false
-    private var viewMode: String? { appModel.facePreference(ShellViewMode.key, as: String.self) }
+    private var viewMode: String? { appModel.facePreference(SimpleViewMode.key, as: String.self) }
     private var shotgunShortcut: String? { appModel.facePreference(ShotgunShortcut.storageKey, as: String.self) }
     private var warmth: Bool? { appModel.facePreference("uiMoodTint", as: Bool.self) }
 
@@ -472,7 +471,7 @@ struct ShellViewCommands: Commands {
             }
             .keyboardShortcut("0", modifiers: [.command, .option])
             // Offer Work only in Advanced, matching the agent action's visibility rule.
-            .disabled(viewMode != ShellViewMode.advanced)
+            .disabled(viewMode != SimpleViewMode.advanced)
             // Keep the menu action usable even if another app owns the configured shortcut.
             Button(ShotgunController.shared.isShown ? "Hide Shotgun" : "Show Shotgun") {
                 ShotgunController.shared.toggle()

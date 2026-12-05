@@ -7,32 +7,23 @@ import PersistenceCore
 // Blueprint: | `CognitiveSubstrate+GrowthWeek.swift` | `growthWeek`: frozen evidence for `growth-week.js` |
 
 public enum CognitiveGrowthOutcome: String, Sendable, Equatable, CaseIterable {
-    /// An unanswered proposal is not a change.
     case proposed
-    /// Adoption is self-directed, never reported as person-approved.
     case held
-    /// Approval requires the person's decision.
     case approved
-    /// Release requires an explicit decision.
     case letGo
-    /// Decline requires the person's decision.
     case declined
     /// Expiry is unanswered, never release or adoption.
     case expiredUnresolved
     case unavailable
-    /// Replay alone attests no proposal or resolution.
     case replayed
 
 }
 
 public struct CognitiveDispositionTransition: Sendable, Equatable {
     public var before: Double
-    /// Decay records elapsed time alone.
     public var afterDecay: Double
-    /// Movement records the added experience.
     public var afterContribution: Double
     public var at: Date
-    /// Source identity distinguishes reflection from dream contribution.
     public var source: String
 
     public init(before: Double, afterDecay: Double, afterContribution: Double, at: Date, source: String) {
@@ -55,7 +46,6 @@ public struct CognitiveDispositionTransition: Sendable, Equatable {
 }
 
 
-/// One authored face includes the stem's availability evidence.
 public struct CognitiveGrowthWeek: Sendable, Equatable {
     public let projection: PartFaceSnapshot
     public var lines: [String] {

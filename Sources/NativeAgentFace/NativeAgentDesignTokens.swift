@@ -22,7 +22,6 @@ enum NativeAgentTheme {
 
 }
 
-// MARK: - Brand palette — teal identity
 enum NativeAgentBrand {
     static let accent       = Color(hex: 0x06B6D4)
     /// Deep cyan-700 keeps white text readable at the filled gradient's end.

@@ -4,7 +4,6 @@ import PersistenceCore
 // Blueprint: | `CognitiveSQLiteStore+Reads.swift` | `CognitiveSQLiteStore`: `loadRestoreBundle`, `loadReceiptRecords` |
 
 extension CognitiveSQLiteStore {
-    /// Read recorded choices from their existing artifact owner; history has no resident cache or separate store.
     @concurrent nonisolated func loadRegisterChoices(limit: Int) async throws -> [CognitiveChosenRegister] {
         let payloads = try await dbPool.read { db in
             try Self.fetchArtifacts(db, kindPrefix: "register_choice", whole: false, limit: limit)
@@ -113,22 +112,26 @@ extension CognitiveSQLiteStore {
         whole: Bool,
         limit: Int
     ) throws -> [JSONValue] {
-        // SQLite reads a negative LIMIT as none.
-        let bounded = whole ? -1 : max(0, min(limit, 500))
-        let rows = try Row.fetchAll(
-            db,
-            sql: """
-            SELECT id, payload_json FROM cognitive_artifacts
-            WHERE kind LIKE ? AND (
-                (kind = 'reflection_receipt' AND status = 'owed') OR id IN (
-                    SELECT id FROM cognitive_artifacts WHERE kind LIKE ?
-                    ORDER BY updated_at DESC, id ASC LIMIT ?
+        let rows: [Row]
+        if whole {
+            rows = try Row.fetchAll(db, sql: """
+                SELECT id, payload_json FROM cognitive_artifacts
+                WHERE kind LIKE ? AND (id IS NOT NULL OR (kind = 'reflection_receipt' AND status = 'owed'))
+                ORDER BY updated_at DESC, id ASC
+                """, arguments: [kindPrefix])
+        } else {
+            let pattern = "\(kindPrefix)%"
+            rows = try Row.fetchAll(db, sql: """
+                SELECT id, payload_json FROM cognitive_artifacts
+                WHERE kind LIKE ? AND (
+                    (kind = 'reflection_receipt' AND status = 'owed') OR id IN (
+                        SELECT id FROM cognitive_artifacts WHERE kind LIKE ?
+                        ORDER BY updated_at DESC, id ASC LIMIT ?
+                    )
                 )
-            )
-            ORDER BY updated_at DESC, id ASC
-            """,
-            arguments: [whole ? kindPrefix : "\(kindPrefix)%", whole ? kindPrefix : "\(kindPrefix)%", bounded]
-        )
+                ORDER BY updated_at DESC, id ASC
+                """, arguments: [pattern, pattern, max(0, min(limit, 500))])
+        }
         return try rows.map { row in
             let id: String = try row.decode(forColumn: "id") ?? "<unknown>"
             guard let raw: String = try row.decode(forColumn: "payload_json") else {

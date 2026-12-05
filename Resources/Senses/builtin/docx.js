@@ -10,7 +10,7 @@ var read = (() => {
         return node.children.map(wordText).join("");
     }
     function docx(zip, base) {
-        const body = X.all(X.parse(zip.text("word/document.xml")), "body")[0];
+        const body = X.all(X.parse(zip.text("word/document.xml"), "word"), "body")[0];
         if (!body) K.fail("DOCX has no document body");
         const rows = []; let paragraph = 0, table = 0;
         function block(node, parent) {
@@ -23,6 +23,9 @@ var read = (() => {
                     styleName && /heading|title/i.test(styleName) ? "heading" : "paragraph", K.address(parent, "paragraph", id), value));
             } else if (node.name === "tbl") {
                 const at = K.address(parent, "table", ++table), trs = X.children(node, "tr");
+                trs.forEach((tr, index) => {
+                    if (X.children(tr, "trPr").some(props => X.children(props, "del").length)) delete trs[index];
+                });
                 addTable(rows, "Table " + table, at, trs.map(tr => X.children(tr, "tc").map(tc => {
                     const value = X.children(tc, "p").map(wordText).join("\n");
                     const span = X.all(tc, "gridSpan")[0], merge = X.all(tc, "vMerge")[0];
@@ -40,7 +43,7 @@ var read = (() => {
         }
         X.children(body).forEach(node => block(node, base));
         for (const part of zip.names.filter(n => /^word\/(header\d+|footer\d+|footnotes|endnotes)\.xml$/.test(n)).sort()) {
-            const at = K.address(base, "part", part), root = X.children(X.parse(zip.text(part)))[0];
+            const at = K.address(base, "part", part), root = X.children(X.parse(zip.text(part), "word"))[0];
             rows.push(K.thing(part.slice(5, -4), "section", at));
             const containers = ["footnotes", "endnotes"].includes(root.name) ? X.children(root) : [root];
             containers.forEach(container => X.children(container).forEach(node => block(node, at)));

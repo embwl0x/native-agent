@@ -2,10 +2,8 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-
 // Blueprint: | `SessionIdentityCheck.swift` | `SessionIdentityCheck.run`: session mint-site counts and source/row disagreement diagnostics |
 
-// MARK: - One Thread, Many Surfaces — Phase 0 Doctor row
 // An unreadable index fails; a valid empty or archived index can have zero hot sessions. Unscanned transcripts remain unreadable rather than clean
 // disagreements; an empty identity feed remains uninstrumented. This row only observes: it must neither mutate history nor infer unmeasured health.
 
@@ -66,12 +64,10 @@ public struct SessionIdentityCheck: DoctorCheck {
         } else if tally.totalRows > 0 {
             parts.append("0 minted in 24h across \(tally.totalRows) identity row(s)")
         } else {
-            // Distinguish "instrumented and quiet" from "not instrumented".
             parts.append("no session.identity details recorded in 24h, so minting is UNMEASURED")
         }
 
         parts.append("\(report.mixedSourceSessionCount) mixed-source transcript(s)")
-        // Continuing a conversation on another surface is informational, never a warning.
         if report.continuedElsewhereSessionCount > 0 {
             parts.append(
                 "\(report.continuedElsewhereSessionCount) session(s) continued mostly"
@@ -99,7 +95,6 @@ public struct SessionIdentityCheck: DoctorCheck {
             parts.append("0 source disagreements")
         }
 
-        // Never let an unmeasured transcript hide inside a clean number.
         if report.creationUnmeasuredSessionCount > 0 {
             parts.append(
                 "\(report.creationUnmeasuredSessionCount) session(s) whose creation row was"
@@ -107,7 +102,6 @@ public struct SessionIdentityCheck: DoctorCheck {
                     + " was judged for nothing"
             )
         }
-        // Never let an unmeasured transcript hide inside a clean number.
         if report.unreadableSessionCount > 0 {
             parts.append(
                 "\(report.unreadableSessionCount) transcript(s) UNREAD (missing, empty,"

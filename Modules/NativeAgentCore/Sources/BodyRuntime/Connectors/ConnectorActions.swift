@@ -7,7 +7,6 @@ import PersistenceCore
 import DeskCore
 // Blueprint: | `ConnectorActions.swift` | `ConnectorActions`: shared admission; CodexHandoff identity; redacted native reads; journal gaps |
 
-/// Host adapters supply effects; connector policy and receipts stay here.
 public struct ConnectorActions: Sendable {
     private let platform: any ConnectorActionPlatform
 
@@ -108,7 +107,6 @@ public struct ConnectorActions: Sendable {
             ])
         }
         let result = try await platform.spotlight(input: input, turn: turn)
-        // A connector's search runs outside any owned program: there is no read capture to record into.
         return NativeAppSecretRedactor.redactValue(result.toJSON(readContent: nil))
     }
 

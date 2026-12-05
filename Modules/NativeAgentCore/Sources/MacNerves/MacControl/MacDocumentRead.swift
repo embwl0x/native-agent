@@ -1,6 +1,7 @@
 // Saved files and live AX accumulation share redaction and spill retention; full AXTextArea values need no scroll. Report every cut so partial text cannot
 // masquerade as a whole document.
 
+import CoreFoundation
 import Foundation
 import NativeAgentShared
 import NativeAgentCore
@@ -12,11 +13,9 @@ import ApplicationServices
 import CoreGraphics
 import AppKit
 import Carbon
-
 // Blueprint: | `MacDocumentRead.swift` | `MacDocumentRead`: Bounded extraction, accumulation and observed scroll restoration |
 
 public enum MacDocumentRead {
-    // MARK: - Bounds, and why each one
 
     /// Forty viewports bound a book-chapter-sized read; report remaining content instead of driving the scroll wheel indefinitely.
     public static let maxFrames = 40
@@ -36,7 +35,6 @@ public enum MacDocumentRead {
     public static let minScrollOverlapPoints = 40.0
     public static let maxScrollOverlapPoints = 200.0
 
-    // MARK: - The clock
     // Live reads bypass replayable operation records because documents can change between calls. Bound both per-app AX round trips and total wall time: one
     // catches unanswered calls, the other slow cumulative progress. Report partial text as clock-truncated and refuse empty deadline-exhausted reads.
 
@@ -44,25 +42,20 @@ public enum MacDocumentRead {
     public static let axMessagingTimeoutSeconds: Float = 2.0
     /// Bound total accumulation so individually responsive AX calls cannot prolong the turn indefinitely.
     public static let deadlineSeconds: Double = 20.0
-    /// Share the clock failure slug between refusals and partial-read truncation.
     public static let timedOutReason = "read_timed_out"
     public static let deadlineTruncationReason = "deadline"
 
-    /// Collect document text roles only; control labels are not document prose, and secure fields never enter this channel.
     public static let textRoles: Set<String> = [
         "AXStaticText", "AXHeading", "AXTextArea", "AXTextField",
         "AXLink", "AXParagraph", "AXCell", "AXListMarker",
     ]
 
-    /// Roles that hold a SECRET. Reused from the closed loop rather than re-listed, so one edit covers both.
     public static var secureFieldRoles: Set<String> { MacActClosedLoop.secureFieldRoles }
 
-    // MARK: - What the target IS
 
     public enum DocumentKind: Sendable, Equatable {
         case pdf
         case text
-        /// Retain unsupported extensions so the refusal can name the format it cannot extract.
         case unsupported(String)
     }
 
@@ -81,7 +74,6 @@ public enum MacDocumentRead {
         return .unsupported(ext.isEmpty ? "no extension" : ext)
     }
 
-    // MARK: - One frame of the screen, in text
 
     fileprivate struct LineAnchor: Sendable, Equatable {
         let element: MacAXElementRef?
@@ -92,7 +84,6 @@ public enum MacDocumentRead {
 
     public struct Frame: Sendable, Equatable {
         public let lines: [String]
-        /// True when a bound cut the walk, so "the document ends here" is never claimed by a walk that simply stopped.
         public let truncated: Bool
         /// Every kept line came from an AXTextArea value, and no bound cut the frame. Those values contain the whole text, beyond the viewport.
         public let wholeText: Bool
@@ -110,7 +101,6 @@ public enum MacDocumentRead {
         }
     }
 
-    /// Prune secure subtrees before collecting text so credentials never enter a read frame.
     public static func frameLines(
         source: any MacAXElementSource,
         root: MacAXElementRef,
@@ -122,7 +112,7 @@ public enum MacDocumentRead {
         var secure = Set<Int>()
         let snapshot = MacAccessibilityReader.walk(source: source, root: root, limits: .document, read: { ref, context in
                 guard let a = source.attributes(of: ref, context: context) else { return nil }
-                if secureFieldRoles.contains(a.role) || a.subrole.map(secureFieldRoles.contains) == true {
+                if MacActClosedLoop.isSecureField(role: a.role, subrole: a.subrole) {
                     secure.insert(ref.id)
                 }
                 return a
@@ -192,7 +182,6 @@ public enum MacDocumentRead {
         return frame
     }
 
-    // MARK: - Cross-frame identity: the merge
 
     /// A moving AX run must contain a distinct readable line. Recycled cells can keep their AX identity even when they hold different rows.
     public struct Accumulator: Sendable {
@@ -260,7 +249,6 @@ public enum MacDocumentRead {
                 let count = oldBodyEnd - start
                 if start >= head, count <= newBodyEnd - head,
                    (0..<count).allSatisfy({ matches(start + $0, head + $0, moved: true) }) {
-                    // Re-seat the fixed footer after the new document lines.
                     characters -= lines.suffix(tail).reduce(0) { $0 + $1.count + 1 }
                     lines.removeLast(tail)
                     append(frame.lines[(head + count)...])
@@ -273,7 +261,6 @@ public enum MacDocumentRead {
         }
     }
 
-    // MARK: - The scroll step
 
     /// Retain the overlap band in every scroll step so accumulation has a merge seam.
     public static func scrollStepPoints(viewportHeight: Double) -> Int32 {
@@ -283,25 +270,23 @@ public enum MacDocumentRead {
         return Int32(min(step, 4_000).rounded())
     }
 
-    // MARK: - Extraction (route a)
 
     public struct Extracted: Sendable, Equatable {
         public let text: String
         public let pages: Int?
-        /// Keep incomplete extraction explicit when caps or textless pages omit content.
         public let truncated: Bool
-        /// Retain one-based omitted page numbers so textless gaps are identifiable.
         public let pagesWithoutText: [Int]
+        public let pageReadings: [String]
 
-        public init(text: String, pages: Int?, truncated: Bool, pagesWithoutText: [Int] = []) {
+        public init(text: String, pages: Int?, truncated: Bool, pagesWithoutText: [Int] = [], pageReadings: [String] = []) {
             self.text = text
             self.pages = pages
             self.truncated = truncated
             self.pagesWithoutText = pagesWithoutText
+            self.pageReadings = pageReadings
         }
     }
 
-    /// Map extraction failures to actionable words rather than bare codes.
     public enum ExtractionFailure: String, Sendable, Equatable, Error {
         case fileTooLarge = "file_too_large"
         case unreadableDocument = "unreadable_document"
@@ -316,7 +301,9 @@ public enum MacDocumentRead {
 
     public static func extract(
         data: Data,
-        kind: DocumentKind
+        kind: DocumentKind,
+        emptyPageOCR: VisionKitTextRecognizer? = nil,
+        wholeText: Bool = false
     ) -> Result<Extracted, ExtractionFailure> {
         guard data.count <= maxFileBytes else { return .failure(.fileTooLarge) }
         switch kind {
@@ -324,7 +311,7 @@ public enum MacDocumentRead {
             return .failure(.unsupportedType)
         case .text:
             guard let decoded = decodeText(data) else { return .failure(.unreadableTextEncoding) }
-            let cut = String(decoded.prefix(maxAccumulatedChars))
+            let cut = wholeText ? decoded : String(decoded.prefix(maxAccumulatedChars))
             guard !cut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return .failure(.noTextInDocument)
             }
@@ -334,7 +321,7 @@ public enum MacDocumentRead {
                 truncated: cut.count < decoded.count
             ))
         case .pdf:
-            return extractPDF(data)
+            return extractPDF(data, emptyPageOCR: emptyPageOCR)
         }
     }
 
@@ -354,7 +341,7 @@ public enum MacDocumentRead {
         return decoded
     }
 
-    static func extractPDF(_ data: Data) -> Result<Extracted, ExtractionFailure> {
+    static func extractPDF(_ data: Data, emptyPageOCR: VisionKitTextRecognizer?) -> Result<Extracted, ExtractionFailure> {
         guard let document = PDFDocument(data: data) else {
             return .failure(.unreadableDocument)
         }
@@ -367,8 +354,31 @@ public enum MacDocumentRead {
         var characters = 0
         var truncated = total > maxPDFPages
         var pagesWithoutText: [Int] = []
+        var readings: [String] = []
+        var ocrPages = 0
         for index in 0..<min(total, maxPDFPages) {
-            let trimmed = document.page(at: index)?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if emptyPageOCR != nil && Task.isCancelled { break }
+            if emptyPageOCR != nil && characters + 2 >= maxAccumulatedChars { truncated = true; break }
+            let page = document.page(at: index)
+            var trimmed = page?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if let emptyPageOCR {
+                var reading = trimmed.isEmpty ? "incomplete" : "embedded text"
+                if trimmed.isEmpty, let page, ocrPages < 8 {
+                    ocrPages += 1
+                    do {
+                        if let result = try recognizePage(page, using: emptyPageOCR) {
+                            trimmed = result.boxes.map(\.text).joined(separator: "\n")
+                            if result.tileFailures == 0 { reading = trimmed.isEmpty ? "no recognized text" : "Vision OCR" }
+                        }
+                    } catch {
+                        if Task.isCancelled { break }
+                    }
+                }
+                if !pieces.isEmpty && !trimmed.isEmpty { characters += 2 }
+                if characters + trimmed.count > maxAccumulatedChars { reading = "incomplete" }
+                readings.append(reading)
+                if reading == "incomplete" { truncated = true }
+            }
             guard !trimmed.isEmpty else {
                 pagesWithoutText.append(index + 1)
                 truncated = true
@@ -383,16 +393,30 @@ public enum MacDocumentRead {
             characters += trimmed.count
         }
         let joined = pieces.joined(separator: "\n\n")
-        guard !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            // Scanned PDFs may have no text layer; report that format limit rather than claim an empty document or silently switch to OCR.
+        guard emptyPageOCR != nil || !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .failure(.noTextInDocument)
         }
-        return .success(Extracted(text: joined, pages: total, truncated: truncated, pagesWithoutText: pagesWithoutText))
+        return .success(Extracted(text: joined, pages: total, truncated: truncated, pagesWithoutText: pagesWithoutText,
+                                  pageReadings: readings))
     }
 
-    // MARK: - Words
+    private static func recognizePage(_ page: PDFPage, using recognizer: VisionKitTextRecognizer) throws -> VisionTextLayerResult? {
+        try Task.checkCancellation()
+        let bounds = page.bounds(for: .cropBox)
+        let side = 1536
+        let scale = CGFloat(side) / max(bounds.width, bounds.height)
+        guard bounds.width > 0, bounds.height > 0, scale.isFinite, scale > 0,
+              let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: side, height: side))
+        context.scaleBy(x: scale, y: scale)
+        page.draw(with: .cropBox, to: context)
+        guard let image = context.makeImage() else { return nil }
+        return try VisionTextLayer.recognize(image: image, using: recognizer)
+    }
 
-    /// Keep refusal wording at one owner so all callers receive the same recovery direction.
+
     public static func words(for failure: ExtractionFailure, path: String) -> String {
         let name = (path as NSString).lastPathComponent
         switch failure {
@@ -436,7 +460,6 @@ public enum MacDocumentRead {
     public static let scrollUnavailableWords =
         "I can read what is on screen but I cannot scroll it, so this is only the first screenful."
 
-    /// No text before deadline means unresponsive, which is distinct from a readable window with no text.
     public static func timedOutWords(app: String) -> String {
         "\(app) stopped answering while I was reading it — I waited "
             + "\(Int(deadlineSeconds)) seconds and got nothing back, so I stopped rather than "
@@ -444,7 +467,6 @@ public enum MacDocumentRead {
             + "balling; try again once it is responding."
     }
 
-    /// Retain text read before the deadline and report incompleteness rather than discard the partial answer.
     public static func deadlineWords(app: String) -> String {
         "\(app) was answering too slowly to finish the document inside "
             + "\(Int(deadlineSeconds)) seconds, so this is what I had read when I stopped — the "

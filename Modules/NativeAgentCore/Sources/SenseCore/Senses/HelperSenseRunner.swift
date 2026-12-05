@@ -336,10 +336,10 @@ public actor HelperSenseRunner: SenseWatchReporting {
 
     private func requireHelper() throws {
         guard FileManager.default.fileExists(atPath: helperURL.path) else {
-            throw SenseFailure(code: "helper_missing", message: "Tell the person: this copy of NativeAgent is missing its sense helper at \(helperURL.path).")
+            throw SenseFailure(code: "helper_missing", message: "Tell the user: this copy of NativeAgent is missing its sense helper at \(helperURL.path).")
         }
         guard FileManager.default.isExecutableFile(atPath: helperURL.path) else {
-            throw SenseFailure(code: "helper_not_executable", message: "Tell the person: NativeAgent's sense helper is not executable at \(helperURL.path).")
+            throw SenseFailure(code: "helper_not_executable", message: "Tell the user: NativeAgent's sense helper is not executable at \(helperURL.path).")
         }
     }
 

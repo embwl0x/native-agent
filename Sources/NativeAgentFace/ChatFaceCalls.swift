@@ -7,7 +7,6 @@ import NativeAgentShared
 extension AppModel {
     func installChatFaceCalls(on router: FaceCallRouter) {
         DetachedChatWindowController.shared.attach(appModel: self)
-        // Detached chats reopen in the window that owns them; her body draws none.
         DetachedChatWindowController.shared.restoreFromPersist()
         router.register({ [weak self] call in
             guard let self else { throw FaceWireError.disconnected }

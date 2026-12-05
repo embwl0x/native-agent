@@ -1,7 +1,6 @@
 import Foundation
 // Blueprint: | `ChatAttachmentTypeResolver.swift` | Chat file types and byte limits, speech correction in attachments, and voice-draft joining |
 
-/// Supported chat files have the same type and byte ceiling on every door.
 public enum ChatAttachmentTypeResolver {
     public static let fileByteLimit = 10_000_000
 

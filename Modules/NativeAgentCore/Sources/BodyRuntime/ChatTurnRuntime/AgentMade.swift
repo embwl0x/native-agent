@@ -9,7 +9,6 @@ import Synchronization
 /// receipt declares. It is kept in `trust/made.json`, a protected store the agent's file reach never writes, so it outlives the turn and the
 /// app: a later turn removing one of these is still the agent undoing its own act. A successful removal (`LLMToolSchema.removes`) forgets it.
 public enum AgentMade {
-    /// One thing the agent made: its id, the create that made it, and when.
     public struct Thing: Sendable {
         public let id: String
         public let madeBy: String
@@ -22,7 +21,6 @@ public enum AgentMade {
         root.appendingPathComponent("trust", isDirectory: true).appendingPathComponent("made.json")
     }
 
-    /// The thing the agent made with this id, if it made it and has not removed it.
     public static func thing(_ id: String, root: URL) throws -> Thing? {
         try lock.withLock { _ in
             guard let row = try read(root: root)[id]?.objectValue else { return nil }
@@ -30,7 +28,6 @@ public enum AgentMade {
         }
     }
 
-    /// The agent's own create made this id.
     public static func note(_ id: String, madeBy tool: String, root: URL) throws {
         try lock.withLock { _ in
             var made = try read(root: root)
@@ -39,7 +36,6 @@ public enum AgentMade {
         }
     }
 
-    /// A removal took this id away; whoever removed it, it is no longer the agent's to undo.
     public static func forget(_ id: String, root: URL) throws {
         try lock.withLock { _ in
             var made = try read(root: root)

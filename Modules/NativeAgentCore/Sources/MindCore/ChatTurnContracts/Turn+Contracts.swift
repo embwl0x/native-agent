@@ -15,21 +15,16 @@ package final class MessageDecisionCalls: Sendable {
     package init() {}
 }
 
-/// The transcript rows a turn writes as its own, decided by its ingress.
 public struct TurnRows: Sendable, Equatable {
     /// Only an explicitly hidden arrival supplies this; a missing transcript row never does.
     public var hiddenInput: TurnCheckpoint.HiddenInput?
     /// What the creating ingress declares its session is; continuations keep the row's kind.
     public var threadKind: ChatThreadKind?
-    /// The exact session the ingress owns for kind assignment.
     public var ownedSessionID: String?
-    /// The assistant row a regenerate replaces on success.
     public var replacementAssistantMessageID: String?
     /// The question a regenerate updates in place and history excludes.
     public var replacementUserMessageID: String?
-    /// Crash-recoverable completion identity stamped on the canonical assistant row.
     public var codexCompletion: CodexCompletionTranscriptBinding?
-    /// The id the surface already shows for this turn's user row.
     public var pinnedUserMessageID: String?
     /// A room import keeps its source timestamp.
     public var importedMessageCreatedAt: String?
@@ -66,7 +61,6 @@ public func holding<Value, Result>(_ value: Value,
 ) rethrows -> Result { try operation(value) }
 
 extension Turn {
-    /// Bound before chat dispatch and carried through derived turns, independently of model execution ledgers.
     package var messageDecisionCalls: MessageDecisionCalls? {
         get { self[MessageDecisionCallsPart.self] }
         set { self[MessageDecisionCallsPart.self] = newValue }
@@ -87,31 +81,28 @@ extension Turn {
             }
         }
     }
-    /// The route the reply goes to: the envelope's delivery projection.
     public var replyRoute: TurnEnvelope.DeliveryRoute? { envelope?.deliveryRoute }
     /// The current request's words only; history and tool results never fill it.
     public var userText: String? {
         get { self[UserTextPart.self] }
         set { self[UserTextPart.self] = newValue }
     }
-    /// True while a chat UI that draws inline cards consumes the turn as a stream.
     public var replyStreamRendersCards: Bool {
         get { self[RendersCardsPart.self] }
         set { self[RendersCardsPart.self] = newValue }
     }
-    /// Whether a quoted setting request is the person's own; nil rejects the quote.
+    /// Whether a quoted setting request is the user's own; nil rejects the quote.
     public var settingRequestEvidence: (@Sendable (String, JSONValue, JSONValue, String) async -> Bool?)? {
         get { self[SettingEvidencePart.self] }
         set { self[SettingEvidencePart.self] = newValue }
     }
-    /// The person's own ask this turn acts on, when the person started it at a door that is theirs and no untrusted agent steers it: the
-    /// person's own message (and any of theirs that joined it while it ran, or the one a card's answer continues). Every lever, raise and
-    /// owner-only change the agent calls in such a turn runs on it, as the person's act. Nil on any other turn.
+    /// The user's own ask this turn acts on, when the user started it at a door that is theirs and no untrusted agent steers it: the
+    /// user's own message (and any of theirs that joined it while it ran, or the one a card's answer continues). Every lever, raise and
+    /// change reserved for the user that the agent calls in such a turn runs on it, as the user's act. Nil on any other turn.
     public var personsAsk: (@Sendable () async -> String?)? {
         get { self[PersonsAskPart.self] }
         set { self[PersonsAskPart.self] = newValue }
     }
-    /// Who authored the incoming row, stamped on user rows only.
     public var origin: ChatMessageOrigin? {
         get { self[OriginPart.self] }
         set { self[OriginPart.self] = newValue }
@@ -120,27 +111,22 @@ extension Turn {
     /// a phone row's `ios` carries. A recorded origin names it, since a trusted bridge authorizes through `chat` yet arrived on `agent-bridge`;
     /// an ingress that records no origin (this Mac's chat, the phone, Telegram) arrived on the surface it authorizes through.
     public func arrivalSurface(authorizing surface: String) -> String { origin?.surface ?? surface }
-    /// The rows this turn writes as its own.
     public var rows: TurnRows {
         get { self[RowsPart.self] }
         set { self[RowsPart.self] = newValue }
     }
-    /// The live model/provider/surface/persona facts while a tool dispatch runs.
     public var runtime: ChatTurnRuntimeContext.Active? {
         get { self[RuntimePart.self] }
         set { self[RuntimePart.self] = newValue }
     }
-    /// The reply's explicit artifact choices.
     public var replyChoices: ReplyChoices? {
         get { self[ReplyChoicesPart.self] }
         set { self[ReplyChoicesPart.self] = newValue }
     }
-    /// The turn's running ledger: approvals, cards, tool records, attached pixels.
     package var execution: ChatTurnExecution? {
         get { self[ExecutionPart.self] }
         set { self[ExecutionPart.self] = newValue }
     }
-    /// The peers steering this turn and the lines they said.
     public var peerSteering: PeerDataTaint? {
         get { self[PeerSteeringPart.self] }
         set { self[PeerSteeringPart.self] = newValue }
@@ -151,7 +137,7 @@ extension Turn {
     }
 
     private static func traceSteering(_ turn: Turn) -> String? {
-        if let taint = turn.peerSteering, taint.isTainted(dataRoot: turn.dataRoot) { return taint.sourceDescription(dataRoot: turn.dataRoot) }
+        if let source = turn.peerSteering?.sourceDescription(dataRoot: turn.dataRoot), !source.isEmpty { return source }
         let envelope = TurnEnvelope.current(turn: turn, surface: "")
         guard PeerTurnEffectPolicy.isPeerBridge(surface: envelope.surface), !PeerDataTaint.trustedTurn(turn) else { return nil }
         return PeerDataTaint.attestedPeerID(turn: turn).map { "peer:" + $0 } ?? "another agent"
@@ -162,12 +148,22 @@ extension Turn {
         let agents = [origin?.agent, envelope?.agent].compactMap { $0 }.filter { $0 != "self" }
         sources += agents.map { $0.isEmpty ? "another agent" : $0 }
         if originPrincipal.hasPrefix("agent:") { sources.append(String(originPrincipal.dropFirst(6))) }
-        if [origin?.surface, envelope?.surface].compactMap({ $0 }).contains(where: { $0.hasSuffix("-bridge") }) {
+        if [origin?.surface, envelope?.surface].compactMap({ $0 }).contains(where: { PeerTurnEffectPolicy.isPeerBridge(surface: $0) }) {
             sources.append(PeerDataTaint.attestedPeerID(turn: self).map { "peer:" + $0 } ?? agents.first ?? "another agent")
         }
         return Array(Set(sources.map { $0.isEmpty ? "unknown" : $0 })).sorted()
     }
-    /// Where the turn's tool notices go.
+    public var untrustedSteering: Bool {
+        guard !steeringStamp().isEmpty else { return false }
+        if peerSteering?.hasUntrustedSteering(dataRoot: dataRoot) == true { return true }
+        let carried = (origin?.peerSources ?? []) + (origin?.elevatedPeerSources ?? [])
+        let read = PeerDataTaint.readTrust(dataRoot, carried)
+        if carried.contains(where: { !read.ownerTrusts($0) }) { return true }
+        let surfaces = [origin?.surface, envelope?.surface].compactMap { $0 }
+        let agentCaller = [origin?.agent, envelope?.agent].contains { $0 != nil && $0 != "self" }
+            || originPrincipal.hasPrefix("agent:") || surfaces.contains { PeerTurnEffectPolicy.isPeerBridge(surface: $0) }
+        return agentCaller && !PeerDataTaint.trustedTurn(self)
+    }
     public var notices: (@Sendable (String, String) async -> Void)? {
         get { self[NoticesPart.self] }
         set { self[NoticesPart.self] = newValue }

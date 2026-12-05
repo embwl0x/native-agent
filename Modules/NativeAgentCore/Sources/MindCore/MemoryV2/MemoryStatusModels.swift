@@ -23,7 +23,6 @@ public struct MemoryV2Status: Codable, Hashable {
 
 public struct AfterTurnMemoryRecoveryStatus: Codable, Hashable, Sendable {
     public let status: String
-    /// Recorded, not yet lived; nil when no journal is open for this data root.
     public let owedCount: Int?
 
     public var lines: [String] {
@@ -64,7 +63,6 @@ public struct MemoryMiss: Codable, Hashable, Sendable, Identifiable {
     public var at: String
     public var week: String
     public var sessionId: String?
-    /// Missing kept-turn evidence has no transcript locator.
     public var history: String?
     public var id: String { "\(memoryId.utf8.count):\(memoryId)" + originId }
 }

@@ -20,7 +20,6 @@ final class FaceCallRouter {
         self.client = client; self.pageImage = pageImage; self.showWindow = showWindow
     }
 
-    /// Each presentation owner registers its calls and releases its local resources on disconnection.
     func register(_ handler: @escaping Handler, disconnect: @escaping @MainActor () -> Void) {
         handlers.append(handler)
         disconnectHandlers.append(disconnect)

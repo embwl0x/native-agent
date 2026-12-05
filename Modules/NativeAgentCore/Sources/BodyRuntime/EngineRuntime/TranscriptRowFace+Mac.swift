@@ -55,7 +55,6 @@ extension TranscriptRowFace {
         return face
     }
 
-    /// A tool row's line before the agent's words for it are prepared: the tool's title, then its target.
     public static func toolLine(_ metadata: ChatMessageMetadata?) -> String {
         let name = metadata?.toolName ?? "tool"
         guard let json = metadata?.inputJSON else { return ToolActivityPresentation.title(name) }
@@ -74,7 +73,6 @@ extension TranscriptRowFace {
         return target.isEmpty ? title : title + " · " + target
     }
 
-    /// What a tool call works on, from its input's naming fields and its children's titles.
     public static func toolTarget(_ input: JSONValue?) -> String {
         guard case .object(let fields)? = input else { return "" }
         var values = ["path", "file", "file_path", "target", "task", "task_id", "parent", "title", "query", "id"]

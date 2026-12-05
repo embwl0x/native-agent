@@ -70,7 +70,6 @@ final class CardControls {
         }
     }
 
-    /// A setup page opens in place, as every page does; the card is verified when its chat shows again.
     func openPage(_ item: SidebarItem, for id: String? = nil, sessionID: String = "", revision: Int? = nil) {
         if let id, let revision { awaitingReturn[id] = .init(card: id, session: sessionID, revision: revision) }
         _ = ApplicationLifetime.shared.request(.sidebar(item))

@@ -4,7 +4,6 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `Pursuit.swift` | Durable work attempts and pursuit accounting values |
 
-// MARK: - Durable work attempts
 
 public enum DeskWorkDisposition: String, Sendable, Equatable {
     case unstarted
@@ -109,7 +108,6 @@ public struct DeskWorkAttempt: Sendable, Equatable {
     }
 }
 
-// MARK: - Pursuit (the origin=agent, kind=project payload — carried on create)
 // Required evidence rides the create op so a pursuit cannot exist without its admission proof.
 // Read and write gates enforce lifetime bounds; attempts and daily counts preserve spent budget.
 
@@ -120,7 +118,7 @@ public struct Pursuit: Sendable, Equatable {
     public static let maxMaxDays = 21
 
     public var why: String
-    public var evidence: PromotionDossier   // required, source-mix enforced
+    public var evidence: PromotionDossier
     public var doneLooksLike: String
     public var maxSessions: Int
     public var maxDays: Int

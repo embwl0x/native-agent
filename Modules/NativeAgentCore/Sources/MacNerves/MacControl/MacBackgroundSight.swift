@@ -1,4 +1,3 @@
-// Resolve without activation so missing, ambiguous and self-process targets can refuse without walking a guessed or unsafe tree.
 
 import Foundation
 import NativeAgentShared
@@ -7,14 +6,12 @@ import NativeAgentCore
 // Blueprint: | `MacBackgroundSight.swift` | `MacBackgroundSight.resolve`: Exact identities precede partial names; preserve ambiguity and source failures |
 
 public enum MacBackgroundSight {
-    /// Keep nonmatches distinct so callers can choose between launching, disambiguating and refusing.
     public enum Resolution: Sendable, Equatable {
         case matched(MacAXAppInfo)
-        /// Retain running candidates so a missing-target reply can offer real alternatives.
         case notRunning(candidates: [String])
         case ambiguous(candidates: [String])
         case indexUnavailable
-        /// The agent reads her own state through app pages, never person-only UI.
+        /// The agent reads its own state through app pages, never person-only UI.
         case selfProcess
 
         var failureCode: String? {
@@ -98,7 +95,6 @@ public enum MacBackgroundSight {
         return Array(names.prefix(maxCandidates)) + ["and \(names.count - maxCandidates) more"]
     }
 
-    /// The resolution, in words. A stopped app is an empty look observation; a caller that needs a running app still treats it as a precondition failure.
     public static func words(for resolution: Resolution, requested name: String) -> String? {
         switch resolution {
         case .matched:
@@ -107,9 +103,8 @@ public enum MacBackgroundSight {
             return "The installed-app index is not ready or the matching app's classification is unavailable, so I can't resolve \"\(name)\" without guessing. "
                 + "Use the running app's exact name or bundle identifier, or try again once Spotlight has gathered the apps."
         case .selfProcess:
-            // Match the AX path's `selfInspectionNote` refusal and recovery direction.
             return "\"\(name)\" is NativeAgent itself, and this app's own window can never be "
-                + "captured through Mac control: its UI is person-only. "
+                + "captured through Mac control: its UI is for the user only. "
                 + "Use app (desk.read, mind.inner_state, agent.introspect) for our own state, and "
                 + "screen only for another app's window."
         case .notRunning(let candidates):

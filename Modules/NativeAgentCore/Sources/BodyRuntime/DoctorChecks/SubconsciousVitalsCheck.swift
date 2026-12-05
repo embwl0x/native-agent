@@ -4,10 +4,6 @@ import PersistenceCore
 
 // Blueprint: | `SubconsciousVitalsCheck.swift` | `SubconsciousVitalsCheck`: measured capsule, felt vocabulary and chemistry |
 
-// MARK: - Subconscious vitals (Cognition)
-// Capsule drift may leave chat looking normal; measure bounded context snapshots and chemistry explicitly in Doctor since this build first launched;
-// rates and variety describe observations without grading the agent's health. The full feelingFrame and bounded cognitiveCue are measured independently;
-// missing or clipped wording cannot be measured.
 
 public struct SubconsciousVitalsCheck: DoctorCheck {
     public let id: String = "subconscious_vitals"
@@ -39,7 +35,6 @@ public struct SubconsciousVitalsCheck: DoctorCheck {
         return result
     }
 
-    // MARK: - Measurement
 
     private func measure() async -> CheckResult {
         var eligibleTurns = Set<String>()
@@ -73,7 +68,6 @@ public struct SubconsciousVitalsCheck: DoctorCheck {
             ) { row in
                 let payload = row.payload.objectValue ?? [:]
                 guard let surface = row.surface, capsuleSurfaces.contains(surface) else { return }
-                // Count each turn once even when its snapshot is reassembled.
                 let key = row.turnId.isEmpty ? UUID().uuidString : row.turnId
                 guard seenTurns.insert(key).inserted else { return }
                 eligibleTurns.insert(key)
@@ -83,7 +77,6 @@ public struct SubconsciousVitalsCheck: DoctorCheck {
                 if flag == true || (capsuleBytes ?? 0) > 0 {
                     capsulePresent.insert(key)
                 } else if flag == nil && capsuleBytes == nil {
-                    // Nothing in this row can speak to the capsule either way.
                     capsuleUnjudged.insert(key)
                 }
 
@@ -234,7 +227,6 @@ public struct SubconsciousVitalsCheck: DoctorCheck {
         )
     }
 
-    // MARK: - Organism chemistry
 
     private enum Chemistry {
         case unmeasured(String)

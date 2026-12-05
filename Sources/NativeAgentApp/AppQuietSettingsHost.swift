@@ -8,7 +8,6 @@ import ProviderRouting
 import DeskCore
 // Blueprint: | `AppQuietSettingsHost.swift` | Owner-declared settings; phone rows use signed requests, with no Mac copies |
 
-/// Settings adapters must share the UI's observed model actions.
 @MainActor
 class AppQuietSettingsHost: QuietLowerOnlySettingsHost {
     let appModel: AppModel
@@ -58,7 +57,6 @@ class AppQuietSettingsHost: QuietLowerOnlySettingsHost {
                             "The phone returned no settings directory. Reopen NativeAgent on the paired iPhone and read phone.settings again."
                         )
                     }
-                    // Validate the current wire shape before presenting it.
                     _ = try self.decodePhoneSettings([MobileAppSetting].self, from: rows)
                     return .string(rows)
                 }
@@ -364,7 +362,6 @@ class AppQuietSettingsHost: QuietLowerOnlySettingsHost {
         await appModel.setInnerLifeEnabled(enabled)
     }
 
-    /// Use the same runtime setters as Settings and Cognition.
     func setCognitionLane(_ lane: QuietCognitionLane, enabled: Bool) async {
         guard let runtime = NativeAgentEngine.liveCognition else { return }
         await lane.setEnabled(enabled, runtime: runtime)
@@ -411,7 +408,6 @@ class AppQuietSettingsHost: QuietLowerOnlySettingsHost {
         }
     }
 
-    // Activity capture's breadth and keeping, read and saved through the one activity owner; each save is read back.
     var activityTitleCapture: String {
         get async throws {
             let policy = try await appModel.engine.activityWatch.checkedPolicy()

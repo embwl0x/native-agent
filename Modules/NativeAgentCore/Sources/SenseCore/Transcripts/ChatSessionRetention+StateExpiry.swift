@@ -13,7 +13,6 @@ extension ChatSessionRetention {
     /// Bound each prune pass to this many orphan state dirs while holding the sessions lock.
     public static let sessionStatePruneMaxPerPass = 200
 
-    /// Archive changes trigger disposable-state cleanup; canonical history never expires.
     static func pruneArchive(dataRoot: URL, now: Date, rows: [[String: JSONValue]]) {
         let archiveDir = DataRootPaths.chatDirectory(in: dataRoot)
             .appendingPathComponent("archive", isDirectory: true)
@@ -78,7 +77,6 @@ extension ChatSessionRetention {
     }
 
     private static let pruneMarks = Mutex([String: PruneMark]())
-    /// At the cap, inserting a new root evicts only the stalest mark.
     private static let pruneMarksMax = 16
 
     /// Record only admitted passes, preserving skipped deadlines and the pre-scan stamp so mid-pass archivals remain visible to the next pass.

@@ -2,7 +2,6 @@ import SwiftUI
 import Foundation
 // Blueprint: | `FaceFormView.swift` | Shared public and protected field drawing, validation and retained form settlement |
 
-/// The one on-colour of a switch on the Mac: a quiet neutral that follows light and dark. The app's shell uses it for its own switches too.
 public enum FaceSwitchTint {
     public static let on = Color.primary.opacity(0.5)
 }
@@ -28,7 +27,6 @@ public enum FaceSwitchTint {
             .tint(FaceSwitchTint.on)
         #endif
     }
-    /// A long list whose options carry a `path` nests into submenus, as Chat's model menu does; a short flat one stays one menu.
     @ViewBuilder static func choice(_ label: String, options: [PartFace.Control.Option], value: Binding<String>, allowsEmpty: Bool) -> some View {
         #if os(macOS)
         let usesMenu = true
@@ -114,7 +112,7 @@ extension FacePageSession {
         guard errors.isEmpty else { return }
         var edits: [String: String] = [:]
         for field in block.fields ?? [] { edits[field.id] = formKey(block, field: field.id, section: section) }
-        submit(.init(section: section, row: block.key), row: block.key, action: action.id, value: nil, call: action.call, door: door,
+        submit(.init(section: section, row: block.key, block: true), row: block.key, action: action.id, value: nil, call: action.call, door: door,
                values: values, formRevision: block.revision, formEdits: edits, expectedPageRevision: block.pageRevision)
     }
 }
@@ -128,7 +126,7 @@ struct FaceFormBlock: View {
     @Environment(\.faceSecretForm) private var secretForm
     @Environment(\.faceProtectedEntry) private var protectedEntry
     @State private var confirming: (action: PartFace.Action, block: PartFace.Block?)?
-    private var item: FaceItemID { .init(section: section, row: block.key) }
+    private var item: FaceItemID { .init(section: section, row: block.key, block: true) }
     private var protected: Bool { block.protected == true || block.fields?.contains(where: { $0.kind == "secret" }) == true }
     private var unsupported: Bool {
         block.fields?.contains(where: { !["line", "lines", "choice", "switch", "number", "date", "secret"].contains($0.kind) }) == true
@@ -308,7 +306,6 @@ private struct FaceFormField: View {
     }
 }
 
-/// One level of a nested choice: the options that end here (checked when chosen), then a submenu per group, in the order the options came.
 struct FaceChoiceMenu: View {
     let options: [PartFace.Control.Option]
     let depth: Int

@@ -7,28 +7,23 @@ import SenseCore
 import Darwin
 // Blueprint: | `ContactConversationReads.swift` | Canonical contact history, helper results and isolated live flights |
 
-/// Use the same `peer:<id>` identity as conversation records.
 public struct AgentContactPresentation: Identifiable, Equatable, Sendable {
     public let id: String
     public let name: String
     public let via: String
     /// A saved connection stays visible even when it cannot initiate a turn.
     public var sendRestriction: String? = nil
-    /// The connection's program waits on the person's approval before it can start a turn.
     public var needsYou = false
     /// Retain proven traffic counts independently of transcript retention.
     public var lastActivityAt: Date? = nil
     public var appBundleID: String? = nil
-    /// Distinguish desktop and routine connections that share one app.
     public var link: Link? = nil
-    /// Use the chat session for direct chat contacts.
     public var dot = false
     public var health: AgentLocalHealth? = nil
     public var recoveredFailure = false
     public var owedExperiences: [Experience] = []
     public var initial: String { name.first.map { String($0).uppercased() } ?? "?" }
 
-    /// Share precedence across doors; leave dates and clipping to renderers.
     public func status(flight: AgentContactFlight?, waiting: Bool, delivery: AgentConversationDelivery?) -> String? {
         if let flight, !flight.inFlight, flight.queued.contains(where: { $0.waitingForMac }) {
             return "Waiting for the Mac to be free"
@@ -76,9 +71,7 @@ public struct AgentContactThreadLine: Identifiable, Equatable, Sendable {
     public let id: String
     public let fromAgent: Bool
     public let text: String
-    /// Nil when this retained helper reply has no recorded completion time.
     public let at: Date?
-    /// Distinguish the person’s typed message from the agent’s send.
     public var byPerson = false
     public var door: String? = nil
     public var fetched = false
@@ -93,7 +86,6 @@ public struct AgentContactFlight: Equatable, Sendable {
     public let inFlight: Bool
     public var live: AgentConversationLive?
     public var queued: [Queued]
-    /// Stop applies only to this send.
     public var stop: AgentConversationStop?
 
     public struct Queued: Identifiable, Equatable, Sendable {
@@ -129,7 +121,6 @@ public struct AgentContactFlight: Equatable, Sendable {
     }
 }
 
-/// Scope shared desktop and phone reads to one root.
 public enum AgentContactThreads {
     public struct HelperResult: Identifiable, Equatable, Sendable {
         public let entry: ShelfEntry
@@ -154,7 +145,6 @@ public enum AgentContactThreads {
         public let latestCompleted: HelperResult?
     }
 
-    /// Select by shelf identity; share Experience wording across doors.
     public static func helperResults(_ helper: BotsShelfRecord, root: URL, historyLimit: Int = 40,
                                      representedResults: Set<UUID> = []) async throws -> HelperResults {
         let history = Array(helper.sortedEntries.filter { !representedResults.contains($0.id) }.prefix(historyLimit))
@@ -189,7 +179,6 @@ public enum AgentContactThreads {
         }
     }
 
-    /// Compute changes off the main actor; nil means unchanged.
     public struct Delta: Sendable {
         public var otherRooms: [OtherRoomExchange]?
         public var contacts: [AgentContactPresentation]?
@@ -215,7 +204,6 @@ public enum AgentContactThreads {
         return unchanged ? nil : delta
     }
 
-    /// Include mode changes when comparing file status.
     private static func stamp(_ path: String) throws -> SnapshotTailOpLog.FileStamp {
         var info = stat()
         guard unsafe lstat(path, &info) == 0 else {
@@ -226,34 +214,37 @@ public enum AgentContactThreads {
         return SnapshotTailOpLog.FileStamp(info)
     }
 
-    /// Use the same `bot:<id>` identity in conversation lines and waiting state.
     public static func key(_ helper: UUID) -> String { "bot:" + helper.uuidString }
 
-    private static func appBundleID(_ row: AgentContactRow) -> String? {
+    private static func appBundleID(_ row: AgentContactRow, recipes: AgentRecipeStore.Snapshot) -> String? {
         if row.contact?.transport == .grokBot {
             return NSWorkspace.shared.urlForApplication(withBundleIdentifier: GrokBotRoute.bundleID) == nil
                 ? nil : GrokBotRoute.bundleID
         }
-        let host = row.contact.flatMap { AgentPeerStore.hostRowID($0.endpoint) } ?? row.id
+        let host = row.contact.flatMap { AgentPeerStore.hostRowID($0.endpoint, recipes: recipes) } ?? row.id
         let bundle = row.contact.flatMap { AgentPeerStore.desktopBundleID($0.endpoint) }
-            ?? AgentHostDirectory.rows.first { $0.id == host }?.bundleIDs.first
+            ?? recipes.hostsByID[host]?.bundleIDs.first
         return bundle.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) == nil ? nil : $0 }
     }
 
-    private static func sendRestriction(_ row: AgentContactRow, dot: ChatGPTDotIPCTransport.Snapshot) -> String? {
+    private static func sendRestriction(_ row: AgentContactRow, dot: ChatGPTDotIPCTransport.Snapshot,
+                                        recipes: AgentRecipeStore.Snapshot) -> String? {
         guard let contact = row.contact else { return nil }
-        if ChatGPTDotIPCTransport.owns(contact), !dot.available { return dot.detail }
-        if needsApproval(row) { return "Reconnect to approve its program before sending a message." }
-        if !contact.canStartTurn(dotAvailable: dot.available) { return "Replies only" }
+        if ChatGPTDotIPCTransport.owns(contact, recipes: recipes), !dot.available { return dot.detail }
+        if needsApproval(row, dot: dot, recipes: recipes) { return "Reconnect to approve its program before sending a message." }
+        if !contact.canStartTurn(dotAvailable: dot.available, recipes: recipes) { return "Replies only" }
         if !row.credentialAvailable { return "This connection is unavailable for sending." }
         return contact.unavailableAt == nil ? nil : contact.unavailableStep ?? "This connection is unavailable for sending."
     }
 
-    /// A connection that cannot start a turn until the person approves its program: neither Dot, whose readiness is its own, nor an MCP
+    /// A connection that cannot start a turn until the user approves its program: neither Dot, whose readiness is its own, nor an MCP
     /// host, which only replies.
-    private static func needsApproval(_ row: AgentContactRow) -> Bool {
+    private static func needsApproval(_ row: AgentContactRow, dot: ChatGPTDotIPCTransport.Snapshot,
+                                      recipes: AgentRecipeStore.Snapshot) -> Bool {
         guard let contact = row.contact else { return false }
-        return contact.transport != .mcpHost && !ChatGPTDotIPCTransport.owns(contact) && !contact.canStartTurn
+        return contact.transport != .mcpHost
+            && !ChatGPTDotIPCTransport.owns(contact, recipes: recipes)
+            && !contact.canStartTurn(dotAvailable: dot.available, recipes: recipes)
     }
 
     public static func mobileThreads(root: URL, contacts: ContactListFacade) async throws -> [MobileAgentThread] {
@@ -306,6 +297,30 @@ public enum AgentContactThreads {
         }
     }
 
+    public static func otherRooms(root: URL, contacts contactOwner: ContactListFacade) async throws -> [OtherRoomExchange] {
+        let doors: [AgentContactRow]
+        if await contactOwner.loaded, await contactOwner.loadError == nil {
+            doors = await contactOwner.doors
+        } else {
+            (doors, _) = try await contactOwner.refreshDoors()
+        }
+        let primaryIDs = doors.filter { $0.primary && $0.contact != nil }.map(\.id)
+        let identity = try AgentContactIdentity(dataRoot: root)
+        let displayed = Dictionary(primaryIDs.map { (identity.canonical($0), $0) }, uniquingKeysWith: { first, _ in first })
+        let ids = Set(primaryIDs)
+        func owner(_ agent: String) -> String? {
+            if ids.contains(agent) { return agent }
+            if let id = displayed[identity.canonical(agent)] { return id }
+            if agent.hasPrefix("bot:") { return UUID(uuidString: String(agent.dropFirst(4))).map(key) }
+            return nil
+        }
+        return try AgentScreen.otherRoomExchanges(dataRoot: root, identity: identity, since: .distantPast).map {
+            var event = $0
+            event.contactID = owner(event.contactID) ?? event.contactID
+            return event
+        }
+    }
+
     public static func read(root: URL, contacts contactOwner: ContactListFacade,
                             refreshDoors: Bool = true) async throws -> Snapshot {
         let recordsStamp = try threadStamp(root: root)
@@ -319,7 +334,8 @@ public enum AgentContactThreads {
         }
         let rows = doors.filter { $0.primary && $0.contact != nil }
         let dot = ChatGPTDotIPCTransport.snapshot(at: root)
-        let restrictions = rows.map { sendRestriction($0, dot: dot) }
+        let recipes = AgentRecipeStore.snapshot()
+        let restrictions = rows.map { sendRestriction($0, dot: dot, recipes: recipes) }
         let grouped = rows.indices.sorted { a, b in
             return restrictions[a] == nil && restrictions[b] != nil
         }
@@ -327,14 +343,14 @@ public enum AgentContactThreads {
             let row = rows[index]
             return AgentContactPresentation(id: row.id,
                                  name: row.name,
-                                 via: via(row, dot: dot),
+                                 via: via(row, dot: dot, recipes: recipes),
                                  sendRestriction: restrictions[index],
-                                 needsYou: needsApproval(row),
+                                 needsYou: needsApproval(row, dot: dot, recipes: recipes),
                                  lastActivityAt: [row.contact?.provenInboundAt, row.contact?.provenOutboundAt]
                                    .compactMap { $0.flatMap(NativeTimestampFormat.parseISO8601) }.max(),
-                                 appBundleID: appBundleID(row),
+                                 appBundleID: appBundleID(row, recipes: recipes),
                                  link: link(row),
-                                 dot: row.contact.map(ChatGPTDotIPCTransport.owns) ?? false,
+                                 dot: row.contact.map { ChatGPTDotIPCTransport.owns($0, recipes: recipes) } ?? false,
                                  health: row.health)
         }
         let identity = try AgentContactIdentity(dataRoot: root)
@@ -357,7 +373,6 @@ public enum AgentContactThreads {
             contact.lastActivityAt.map { (contact.id, $0) }
         }, uniquingKeysWith: { first, _ in first })
         for record in records {
-            // Direct chat contacts use their session rather than conversation records.
             guard let id = owner(record.agent), !dots.contains(id) else { continue }
             lastActive[id] = max(lastActive[id] ?? .distantPast, record.updatedAt)
             if record.updatedAt >= (latest[id]?.updatedAt ?? .distantPast) { latest[id] = record }
@@ -476,7 +491,7 @@ public enum AgentContactThreads {
 
     private static func threadStamp(root: URL) throws -> [SnapshotTailOpLog.FileStamp?] {
         [try stamp(root.appendingPathComponent("agents/conversations.json").path),
-         try stamp(root.appendingPathComponent("chat/sessions.json").path)]
+         try stamp(DataRootPaths.chatSessionIndex(in: root).path)]
     }
 
     /// Live-only reads require unchanged records and chat index; nil requests a full read.
@@ -494,9 +509,10 @@ public enum AgentContactThreads {
         return flights
     }
 
-    private static func via(_ row: AgentContactRow, dot: ChatGPTDotIPCTransport.Snapshot) -> String {
+    private static func via(_ row: AgentContactRow, dot: ChatGPTDotIPCTransport.Snapshot,
+                            recipes: AgentRecipeStore.Snapshot) -> String {
         guard let contact = row.contact else { return "On this Mac" }
-        if ChatGPTDotIPCTransport.owns(contact) { return dot.detail }
+        if ChatGPTDotIPCTransport.owns(contact, recipes: recipes) { return dot.detail }
         switch contact.transport {
         case .grokBot: return "Routine · replies come back here"
         case .acp: return "Runs on this Mac"
@@ -504,7 +520,10 @@ public enum AgentContactThreads {
         case .nativeAgent: return "Another NativeAgent"
         case .desktop: return "Desktop app on this Mac"
         case .desktopChat: return "Desktop app · through its chat window"
-        case .mcpHost: return contact.canStartTurn ? "Through its settings on this Mac (MCP)" : "Replies only · Through its settings on this Mac (MCP)"
+        case .mcpHost:
+            return contact.canStartTurn(dotAvailable: dot.available, recipes: recipes)
+                ? "Through its settings on this Mac (MCP)"
+                : "Replies only · Through its settings on this Mac (MCP)"
         }
     }
 

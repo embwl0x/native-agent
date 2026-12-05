@@ -48,7 +48,6 @@ public enum MemoryApprovalTransactions {
         }
     }
 
-    /// Stage kind-less rows only once through this root's canonical inbox, including automatic Full Mac applications.
     public static func stageKindBackfillIfNeeded(
         dataRoot: URL = PersistenceCore.defaultDataRoot(),
         makeLLMClient: @Sendable () -> any LLMClient
@@ -72,7 +71,6 @@ public enum MemoryApprovalTransactions {
             return
         }
         let inbox = SwiftNativeApprovalInbox(root: dataRoot)
-        // Prefer on-device classification; remote classification uses the resolved Memory route. Both accept only an exact supplied category.
         let llm = makeLLMClient()
         let classifier: @Sendable (String, [String]) async throws -> String = { content, taxonomy in
             if OnDeviceClassification.isAvailable {

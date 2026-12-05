@@ -164,7 +164,7 @@ public enum DeskContinuationError: Error, LocalizedError {
         case .unsafe: return "An earlier effect is unresolved. Verify it through its domain before continuing; do not repeat it."
         case .full: return "The task checkpoint is full. Automatic work is paused; inspect the retained receipts before continuing."
         case .unavailable: return "A durable task continuation requires an accepted turn and an exact reply route."
-        case .parked: return "This task, or a task above it, is deferred, blocked or waiting on its owner. Nothing ran."
+        case .parked: return "This task, or a task above it, is deferred, blocked or waiting on the user. Nothing ran."
         }
     }
 }

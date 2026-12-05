@@ -1,6 +1,6 @@
 import NativeAgentShared
 import NativeAgentCore
-// Blueprint: | `SlackTurnContracts.swift` | `SlackInboundFile` struct |
+// Blueprint: | `SlackTurnContracts.swift` | Slack inbound messages and files, socket replies, progress sinks, helper-event intake and handler contract. |
 
 struct SlackInboundFile: Sendable, Codable, Equatable {
     let downloadURL: String?
@@ -101,7 +101,6 @@ struct SlackInboundMessage: Sendable, Codable, Equatable {
 struct SlackSocketModeReply: Sendable, Equatable {
     var text: String
     var attachments: [MultimodalAttachment]
-    /// The agent's turn in progress read this message: that turn's reply in the thread answers it, so nothing of its own is posted.
     var readBy: String?
 
     init(
@@ -116,10 +115,8 @@ struct SlackSocketModeReply: Sendable, Equatable {
 }
 
 
-/// Visible prose and notices share the turn's progress lane.
 typealias SlackChatProgressSink = @Sendable (TurnStreamEvent) async -> Void
 
-/// Wakes standing bots on a message the runner accepted. The host owns the bot router and the autonomy switch it admits runs under.
 public typealias SlackBotEventIntake = @Sendable (_ channelId: String, _ text: String, _ userId: String, _ eventId: String) async throws -> Void
 
 typealias SlackProgressChat = @Sendable (
@@ -129,7 +126,6 @@ typealias SlackProgressChat = @Sendable (
     _ handler: SlackHandler
 ) async throws -> SlackSocketModeReply
 
-/// One accepted handler's turn.
 public struct SlackHandler: Sendable {
     public let turn: Turn
     public init(turn: Turn) {

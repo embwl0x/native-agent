@@ -20,20 +20,37 @@ public enum PhoneSenseHistory {
         }
         return events
     }
+    public static func freshLocation(_ root: URL, now: Date = Date()) throws -> JSONValue? {
+        let events = try read(root).filter { $0.source == .location }
+        guard let setup = events.filter(\.isSetup).max(by: { $0.timestamp < $1.timestamp })?.setup,
+              setup.enabled == true, ["always", "while using the app"].contains(setup.permission),
+              let fix = events.filter({ !$0.isSetup }).max(by: { $0.timestamp < $1.timestamp }),
+              fix.value == "known", (0...freshFor).contains(now.timeIntervalSince(fix.timestamp)) else { return nil }
+        guard let words = fix.summary?.split(separator: " "), words.count == 7,
+              words[0] == "latitude", words[1].hasSuffix(","), words[2] == "longitude", words[3].hasSuffix(","),
+              words[4] == "within", words[6] == "m",
+              let latitude = Double(words[1].dropLast()), (-90...90).contains(latitude),
+              let longitude = Double(words[3].dropLast()), (-180...180).contains(longitude),
+              let accuracy = Double(words[5]), accuracy.isFinite, accuracy >= 0 else {
+            throw PersistenceCoreError.ioFailure("The phone's latest location has no readable coordinates.")
+        }
+        return .object(["status": .string("ok"), "effects": .string("none"), "source": .string("iPhone Location sense"),
+            "latitude": .double(latitude), "longitude": .double(longitude), "accuracy_m": .double(accuracy),
+            "at": .string(fix.timestamp.formatted(.iso8601)), "age_seconds": .int(Int64(now.timeIntervalSince(fix.timestamp)))])
+    }
     public static func observationLine(_ event: PhoneSenseEvent, now: Date = Date()) -> String {
         let fresh = (0...freshFor).contains(now.timeIntervalSince(event.timestamp))
         return "phone \(event.source.title) \(event.value)"
             + (event.confidence.map { " (\($0) confidence)" } ?? "")
-            + (event.activityStartedAt.map { "; activity began \($0.formatted(.iso8601))" } ?? "")
+            + (event.activityStartedAt.map { "; activity began \(local($0))" } ?? "")
             + (event.summary.map { "; \($0)" } ?? "")
-            + " at \(event.timestamp.formatted(.iso8601)) (phone \(event.source.title)"
+            + " at \(local(event.timestamp)) (phone \(event.source.title)"
             + (event.source == .focus && event.value == "on" ? ", kind not shared by iOS" : "")
             + (event.source == .battery && Int(event.value) != nil ? ", percent" : "")
             + (fresh ? "" : ", current unknown") + ")"
     }
-    /// A message from the phone door proves the phone is in hand; what its turned-on senses just read comes with it. Off or quiet stays unseen.
     public static func inHand(_ root: URL, now: Date = Date()) -> String {
-        let opening = "The person is on the phone app right now."
+        let opening = "The user is on the phone app right now."
         do {
             let events = try read(root)
             func on(_ source: PhoneSenseEvent.Source) -> Bool {
@@ -48,7 +65,7 @@ public enum PhoneSenseHistory {
             // A place is a standing fact until the next crossing, so it keeps its own time instead of going stale.
             if on(.places), let place = try PhonePlaceHistory.read(root).max(by: { $0.timestamp < $1.timestamp }) {
                 let crossing = place.transition == .left ? "left" : "at"
-                readings.append("phone \(crossing) \(String(reflecting: place.name)) at \(place.timestamp.formatted(.iso8601))")
+                readings.append("phone \(crossing) \(String(reflecting: place.name)) at \(local(place.timestamp))")
             }
             let more = "app {page:\"pairing\",item:\"phone-senses\"} reads older readings and what is off."
             guard !readings.isEmpty else { return "\(opening) No fresh phone readings came with this message; \(more)" }
@@ -57,6 +74,11 @@ public enum PhoneSenseHistory {
             return "\(opening) Its readings could not be read: \(error.localizedDescription)"
         }
     }
+
+    private static func local(_ date: Date) -> String {
+        NativeTimestampFormat.localInstant(NativeTimestampFormat.plainZulu(date), in: .current)
+    }
+
     public static func setupLines(_ root: URL, now: Date = Date()) throws -> [String] {
         let events = try read(root)
         return PhoneSenseEvent.Source.allCases.flatMap { source -> [String] in
@@ -96,7 +118,6 @@ public enum PhoneSenseHistory {
         if let firstMovement, !kept.contains(where: { $0.id == firstMovement.id }) { kept.append(firstMovement) }
         let ids = Set(kept.map(\.id))
         events = Array(events.filter { !ids.contains($0.id) }.sorted { $0.timestamp < $1.timestamp }.suffix(64 - kept.count)) + kept
-        // A late reading the cap drops at once leaves the history as it was.
         guard events.contains(where: { $0.id == event.id }) else { return }
         let file = url(dataRoot)
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)

@@ -14,10 +14,8 @@ import SenseCore
 public struct HeldSend: Sendable {
     public struct Line: Codable, Sendable {
         public var event: String
-        /// The process life that wrote the line (`ExperienceStore.processID`).
         public var life: String
         public var at: Date
-        // sent: who it went to, where, and where its answer's news goes.
         public var contact: String?
         public var conversation: String?
         public var row: String?
@@ -41,7 +39,6 @@ public struct HeldSend: Sendable {
     public private(set) var withdrawn: Line?
     public private(set) var delivered: Line?
     public private(set) var outcome: Line?
-    /// Why the record cannot be read; such a send is owed.
     public private(set) var unreadable: String?
     public private(set) var missing = false
 
@@ -78,7 +75,6 @@ public struct HeldSend: Sendable {
     init(id: String, unreadable: String) { self.id = id; self.unreadable = unreadable }
 }
 
-/// The held sends' records, one file per send under its own lock.
 public struct HeldSends: Sendable {
     public let folder: URL
     private var archive: URL { folder.appendingPathComponent("archive", isDirectory: true) }
@@ -106,7 +102,6 @@ public struct HeldSends: Sendable {
         catch { return HeldSend(id: id, unreadable: "its record \(url.path) cannot be read: \(error.localizedDescription)") }
     }
 
-    /// Append one line under the send's lock, after `decide` reads the record as it is then; nil from `decide` appends nothing.
     @discardableResult
     func append<T>(_ id: String, _ decide: (HeldSend) throws -> (HeldSend.Line?, T)) throws -> T {
         guard let url = file(id) else { throw AgentConversationStore.Failure(message: "\(id) is not a send id; nothing was recorded.") }
@@ -132,7 +127,6 @@ public struct HeldSends: Sendable {
         }
     }
 
-    /// The send is held for its contact and owed its answer: its record begins. A repeat leaves the record as it is.
     func send(_ row: AgentConversationRecord, conversation: String, task: String?) throws {
         try append(row.operationID) { record in
             guard record.missing else { return (nil, ()) }
@@ -144,11 +138,8 @@ public struct HeldSends: Sendable {
     }
 
     public enum Claim: Sendable, Equatable {
-        /// The message is the send's answer: now, or already (the same message claiming again).
         case answered
-        /// Another message answered first, or the agent withdrew the send: this one is an ordinary message.
         case taken
-        /// It names a send of another contact's: an ordinary message.
         case unmatched
     }
 
@@ -188,26 +179,64 @@ public struct HeldSends: Sendable {
         return withdrew
     }
 
-    /// The note an answering message's task completes with.
     public static func answeredNote(_ id: String) -> String {
         "This message is your answer to the held message \(id); it reached its sender. Nothing else ran."
     }
 
-    // MARK: Delivery: `delivered` is appended only once a turn has taken the answer into its input
 
-    /// Answers a wait is returning in its tool result, in this process: the news waits for that result to reach its turn. A stop before it does
-    /// leaves the answer undelivered for the next launch's publication.
-    private static let carrying = Mutex(Set<String>())
+    final class Carries: NativeAgentCore.TurnPart, Sendable {
+        static let unset: Carries? = nil
+        private struct Slot {
+            let owner: Carries
+            var open = true
+            var sends = Set<String>()
+        }
+        private static let slots = Mutex([String: Slot]())
+        let root: URL
+        let turnID: String
+        init(turn: inout Turn) {
+            root = turn.dataRoot.standardizedFileURL.resolvingSymlinksInPath()
+            turnID = turn.id
+            turn[Self.self] = self
+        }
 
-    /// A wait returning the send's answer in its result says so while it still watches the send; the turn's tool-result append delivers it.
-    func carry(_ id: String) {
-        let record = read(id)
-        guard record.answered != nil, record.delivered == nil else { return }
-        _ = Self.carrying.withLock { $0.insert(id) }
+        func admit(_ id: String) { Self.slots.withLock { $0[id] = Slot(owner: self) } }
+
+        func take(_ send: String, turn: Turn, dataRoot: URL) {
+            guard turn.id == turnID, let invocation = turn.invocationID,
+                  root.path == dataRoot.standardizedFileURL.resolvingSymlinksInPath().path else { return }
+            Self.slots.withLock { slots in
+                guard slots[invocation]?.owner === self, slots[invocation]?.open == true else { return }
+                slots[invocation]?.sends.insert(send.lowercased())
+            }
+        }
+
+        func finish(_ invocation: String, result: JSONValue? = nil) {
+            let held = Self.slots.withLock { slots in
+                slots[invocation]?.open = false
+                return slots[invocation]?.sends.isEmpty == false
+            }
+            let keeping = held ? (result.map(HeldSends.answers(in:)) ?? []).map { $0.lowercased() } : []
+            let publish = Self.slots.withLock { slots in
+                guard var slot = slots[invocation] else { return false }
+                let released = slot.sends.subtracting(keeping)
+                slot.sends.formIntersection(keeping)
+                slots[invocation] = slot.sends.isEmpty ? nil : slot
+                return released.contains { send in !slots.values.contains { $0.owner.root.path == root.path && $0.sends.contains(send) } }
+            }
+            if publish { HeldSends.publish(dataRoot: root) }
+        }
+
+        func finish() {
+            let invocations = Self.slots.withLock { slots in slots.compactMap { $0.value.owner === self ? $0.key : nil } }
+            for id in invocations { finish(id) }
+        }
+
+        static func holds(_ id: String, root: String) -> Bool {
+            slots.withLock { $0.values.contains { $0.owner.root.path == root && $0.sends.contains(id) } }
+        }
     }
 
-    /// The one append of `delivered`, made where a turn takes an answer into its input: the turn's tool-result append (`via: tool`, the ids its
-    /// results carry as `held_answer`) and the news's intake into a turn (`via: news`). Delivery lands first; the first delivery wins.
     public static func delivered(_ ids: [String], via: String, dataRoot: URL) async {
         await delivered(ids, via: via, dataRoot: dataRoot) { try await ContactThread.attempt($0, dataRoot: dataRoot) }
     }
@@ -228,16 +257,13 @@ public struct HeldSends: Sendable {
             } catch { nativeLog("Held send %@'s answer was taken in but not recorded delivered: %@", id, error.localizedDescription) }
             do { try await sends.outcome(record, write: write) }
             catch { nativeLog("Held send %@'s answer is delivered; its thread row or settlement waits for the next pass: %@", id, error.localizedDescription) }
-            _ = carrying.withLock { $0.remove(id) }
         }
     }
 
-    /// The held sends whose answers these happenings are the news of (`reply:<send>`).
     public static func answers(inNews happenings: [Experience]) -> [String] {
         happenings.compactMap { $0.happening?.once }.filter { $0.hasPrefix("reply:") }.map { String($0.dropFirst(6)) }
     }
 
-    /// The held sends whose answers a tool result carries.
     public static func answers(in result: JSONValue) -> [String] {
         switch result {
         case .object(let fields):
@@ -287,20 +313,30 @@ public struct HeldSends: Sendable {
         }
     }
 
-    private static let publication = Mutex<Task<Void, Never>?>(nil)
+    typealias Writer = @Sendable (ContactThread.Entry) async throws -> Void
+    private struct Drain { var next: Writer? }
+    private static let publication = Mutex([String: Drain]())
 
-    /// "Answered and not delivered" is the agent's news, read from the records: after each claim, after a wait ends, on attention's wake and at launch,
-    /// one pass at a time. A stop anywhere between the answer and `delivered` delivers it again, once.
     package static func publish(dataRoot: URL) {
         publish(dataRoot: dataRoot) { try await ContactThread.attempt($0, dataRoot: dataRoot) }
     }
 
     static func publish(dataRoot: URL, write: @escaping @Sendable (ContactThread.Entry) async throws -> Void) {
-        publication.withLock { last in
-            let previous = last
-            last = Task.detached {
-                await previous?.value
-                await HeldSends(dataRoot: dataRoot).publish(write: write)
+        let root = dataRoot.standardizedFileURL.resolvingSymlinksInPath()
+        guard publication.withLock({ drains in
+            if drains[root.path] != nil { drains[root.path]?.next = write; return false }
+            drains[root.path] = Drain()
+            return true
+        }) else { return }
+        Task.detached {
+            var next: Writer? = write
+            while let writer = next {
+                await HeldSends(dataRoot: root).publish(write: writer)
+                next = publication.withLock { drains in
+                    guard let writer = drains[root.path]?.next else { drains[root.path] = nil; return nil }
+                    drains[root.path]?.next = nil
+                    return writer
+                }
             }
         }
     }
@@ -310,6 +346,7 @@ public struct HeldSends: Sendable {
     /// delivers it, and publication runs again when the wait ends.
     private func publish(write: @Sendable (ContactThread.Entry) async throws -> Void) async {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        let store = AgentConversationStore(dataRoot: dataRoot)
         for name in names where name.hasSuffix(".jsonl") {
             let record = read(String(name.dropLast(6)))
             guard record.answered != nil, let sent = record.sent, let contact = sent.contact, contact.hasPrefix("peer:") else { continue }
@@ -319,15 +356,16 @@ public struct HeldSends: Sendable {
             catch { nativeLog("Held send %@'s outcome is still owed; its news is not held for it: %@", record.id, error.localizedDescription) }
             do {
                 if record.delivered != nil { continue }
-                let current = try AgentConversationStore(dataRoot: dataRoot).records().first { $0.id == row }?.operationID
-                // The person's own send's answer is theirs, in its thread: it reaches them there.
+                // The user's own send's answer is theirs, in its thread: it reaches them there.
                 if sent.byPerson == true { await Self.delivered([record.id], via: "person", dataRoot: dataRoot, write: write); continue }
-                guard !(AgentConversationRunning.shared.watched(row) && current == record.id),
-                      !Self.carrying.withLock({ $0.contains(record.id) }) else { continue }
+                if AgentConversationRunning.shared.watched(row),
+                   try store.records(reconcilingApprovals: false).first(where: { $0.id == row })?.operationID == record.id { continue }
+                guard !Carries.holds(record.id, root: dataRoot.path) else { continue }
+                let latest = read(record.id)
+                guard latest.answered != nil, latest.delivered == nil else { continue }
                 await ContactReturns.shared.post(Happening(.returned, subject: "conversation:" + row, door: "contact:" + owner,
                     words: (sent.name ?? owner) + " replied in \"" + String((sent.label ?? "").prefix(60)) + "\"", once: once,
                     route: sent.scope), dataRoot: dataRoot)
-                // The news owner keeps its failures to itself; only its record proves the news is out.
                 guard try await ExperienceStore.at(dataRoot).experience("happening:" + once) != nil else {
                     throw AgentConversationStore.Failure(message: "its news was not recorded")
                 }
@@ -338,7 +376,6 @@ public struct HeldSends: Sendable {
         }
     }
 
-    /// Settle the send's experience from its record, in order with the conversations' other experience writes.
     static func settle(_ id: String, dataRoot: URL) async {
         await ExperienceStore.record(dataRoot, "agent-conversations") { store in
             if let experience = try await store.experience(id) { try await Self.settle(experience, in: store, dataRoot: dataRoot) }
@@ -357,7 +394,6 @@ public struct HeldSends: Sendable {
         if !changes.isEmpty { try await store.append(changes, to: experience.id) }
     }
 
-    /// The mark a held send's experience carries for life: its obligations move only by its record.
     static func evidence(_ id: String) -> Experience.Ref { .init(source: "agents/held", id: id) }
 }
 

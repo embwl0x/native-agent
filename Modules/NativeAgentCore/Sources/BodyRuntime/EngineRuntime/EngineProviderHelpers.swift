@@ -66,7 +66,6 @@ extension ProvidersFacade {
             let providers = try await Task.detached(priority: .userInitiated) {
                 try ProvidersFacade.connections(from: snapshot)
             }.value.map { account in
-                // An account whose provider is being asked says so, in place of why it has nothing offered yet.
                 var account = account
                 if asking.contains(account.provider_id), account.offeredModels.isEmpty {
                     account.models_note = FirstPartyModelDiscovery.askingSentence(route: account.provider_id)
@@ -182,7 +181,6 @@ extension ProvidersFacade {
     /// Only a complete fresh or compiled-in catalog proves absence; Moonshot completeness is unknown, so retain unknown choices.
     private nonisolated static func savedModelIsKnownAbsent(providerId: String, model: String, providers: [ProviderInfo], dataRoot: URL) -> Bool {
         if providerId == "openrouter" {
-            // Scope availability to this settings read’s root.
             return OpenRouterModelCatalog.cachedAvailability(
                 of: model,
                 dataRoot: dataRoot
@@ -206,7 +204,6 @@ extension ProvidersFacade {
 extension ProvidersFacade {
     private nonisolated static let emptySelection = ProviderTurnChoice(provider: "codex", model: "", reasoningEffort: "", fast: false)
 
-    /// Use the most common group choice with first-surface tie breaking; Chat remains its own root.
     public nonisolated static func leadSurface(_ group: ProviderSurfaceGroup, selections: [String: ProviderTurnChoice]) -> String {
         // Chat is the inheritance root, so its group shows Chat’s choice.
         if group.surfaces.contains("chat") { return "chat" }
@@ -301,7 +298,6 @@ extension ChatComposerModelGroup {
     public static func groups(
         connections: [ProviderInfo], catalog: ModelCatalogResponse?, providerID: String, selectedModel: String? = nil
     ) -> [Self] {
-        // Provider-scoped contracts and catalog descriptions form one finished menu.
         var catalogById: [String: ModelCatalogItem] = [:]
         for model in catalog?.models ?? [] where catalogById[model.id] == nil {
             catalogById[model.id] = model
@@ -354,11 +350,8 @@ extension ChatComposerModelGroup {
     }
 }
 
-// MARK: - provider
 
-/// Provider actions share page operations while preserving the saved sign-in method and keeping keys out of results.
 extension ProvidersFacade {
-    /// The account a provider verb names by `provider`, or the refusal that lists the ones there are: a lookup of `prepareQuietProvider`.
     public static func quietProviderAccount(_ input: [String: JSONValue], in accounts: [ProviderInfo]) -> Result<ProviderInfo, QuietArgumentRefusal> {
         let id = input["provider"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard let account = accounts.first(where: { $0.provider_id == id }) else {
@@ -370,16 +363,13 @@ extension ProvidersFacade {
         return .success(account)
     }
 
-    /// `provider.set_fallback_model`'s checks of what it names: a connected account, and a model it offers or already holds as its default:
-    /// lookups of `prepareQuietProvider`.
     public static func quietFallbackModelRefusal(_ account: ProviderInfo, _ input: [String: JSONValue]) -> QuietArgumentRefusal? {
         let name = account.display_name
         guard account.auth_status.eligible else {
             return QuietArgumentRefusal(AppToolExecutor.failure(
                 "not_connected",
-                "\(name) is not connected, so it has no fallback model to set. Connecting it is the owner's: ask them to sign in on Providers."))
+                "\(name) is not connected, so it has no fallback model to set. Ask the user to connect it by signing in on Providers."))
         }
-        // A model choice: offered, or the default already saved here (`ModelSlot.mayHold`).
         let offered = account.offeredModels.map(\.id)
         let model = input["model"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let row = account.models.first { $0.id == model }
@@ -397,8 +387,6 @@ extension ProvidersFacade {
         return nil
     }
 
-    /// A provider verb's one switch: the accounts read now, the account `provider` names and what it sets there (the lookups) throw the
-    /// owner's refusal, or the verb's effect comes back to run. The gate's check before any card and the run make the same lookups.
     @MainActor
     public static func prepareQuietProvider(
         verb: String, input: [String: JSONValue], dataRoot: URL, turn: Turn,
@@ -419,8 +407,6 @@ extension ProvidersFacade {
             return {
                 let refreshed = await refresh()
                 if let detail = refreshed.failure {
-                    // Each account's own result stays readable: its row's models_note is the text beside its list (why it is the
-                    // floor, or when it was fetched).
                     guard !refreshed.accounts.isEmpty else {
                         return AppToolExecutor.failure("refresh_failed", "The model lists did not refresh: \(detail)." + retry,
                             extra: ["effects": .string("unknown")])
@@ -430,7 +416,6 @@ extension ProvidersFacade {
                         extra: ["effects": .string("partial"), "accounts": .array(refreshed.accounts.map { Self.quietProviderRow($0) })])
                 }
                 await reload()
-                // The answer names each connected account and how many models its provider now lists.
                 let asked = refreshed.accounts.filter { $0.auth_status.eligible }.map { "\($0.display_name) \($0.offeredModels.count)" }
                 let listed = asked.isEmpty ? "No account is connected, so no provider was asked."
                     : "Refreshed. Connected accounts now list: " + asked.joined(separator: ", ") + "."
@@ -464,7 +449,7 @@ extension ProvidersFacade {
                 let detail = works
                     ? "\(name) works: it answered\(result.model_used.map { " on \($0)" } ?? "")."
                     : result.tested
-                        ? "\(name) did not work: \(problem). A rejected key or expired sign-in is the owner's to fix: "
+                        ? "\(name) did not work: \(problem). A rejected key or expired sign-in is for the user to fix: "
                             + "ask them to reconnect \(name) in Providers."
                         : "\(name) has no connection test, so nothing was checked. \(result.detail ?? "")"
                 var body: [String: JSONValue] = [
@@ -478,13 +463,12 @@ extension ProvidersFacade {
         case "set_default_model":
             if let refusal = quietFallbackModelRefusal(account, input) { throw refusal }
             let model = input["model"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            // Preserve the sheet’s saved sign-in method.
             let mode = authMode(account)
             guard mode.canSave else {
                 throw QuietArgumentRefusal(AppToolExecutor.failure(
                     "sign_in_method_unclear",
                     """
-                        \(name)'s saved sign-in method isn't one its sheet can keep, so nothing was changed. That's the owner's: ask them to open \(name) in \
+                        \(name)'s saved sign-in method isn't one its sheet can keep, so nothing was changed. Ask the user to open \(name) in \
                         Providers.
                         """))
             }
@@ -505,7 +489,6 @@ extension ProvidersFacade {
             }
         case "disconnect":
             return {
-                // Credential removal requires Full Mac at this door.
                 let outcome = await disconnect(id)
                 guard outcome.ok else {
                     return AppToolExecutor.failure("disconnect_failed",
@@ -523,7 +506,6 @@ extension ProvidersFacade {
         }
     }
 
-    /// Share the page row’s eligibility and credential-proof wording.
     private static func quietProviderRow(_ account: ProviderInfo) -> JSONValue {
         var row: [String: JSONValue] = [
             "id": .string(account.provider_id),

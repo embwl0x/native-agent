@@ -1,21 +1,6 @@
 import Foundation
-import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `AppToolExecutor+UpkeepTarget.swift` | backup restore target validation; `QuietArgumentRefusal` |
-
-/// An owner's refusal of a call's arguments, in its own words: what its run returns, and what the gate's check before any card returns.
-public struct QuietArgumentRefusal: Error {
-    public let json: JSONValue
-    public init(_ json: JSONValue) { self.json = json }
-}
-
-public struct QuietBackupRestoreFailure: Error {
-    public let detail: String
-    public let fields: [String: JSONValue]
-    public var refusal: JSONValue {
-        .object(fields.merging(["status": .string("failed"), "detail": .string(detail), "effects": .string("none")]) { $1 })
-    }
-}
+// Blueprint: | `AppToolExecutor+UpkeepTarget.swift` | Read and check the target for app upkeep |
 
 extension AppToolExecutor {
     public static func quietBackupRestoreTarget(_ input: [String: JSONValue], dataRoot: URL) async -> Result<BackupRecord, QuietBackupRestoreFailure> {

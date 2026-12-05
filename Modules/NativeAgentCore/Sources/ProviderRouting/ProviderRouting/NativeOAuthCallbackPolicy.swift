@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `NativeOAuthCallbackPolicy.swift` | exact callback state |
+// Blueprint: | `NativeOAuthCallbackPolicy.swift` | NativeOAuthFlow callback query parsing, provider errors and exact state validation |
 
 extension NativeOAuthFlow {
     public enum CallbackValidation {
@@ -19,10 +19,14 @@ extension NativeOAuthFlow {
         guard let code = code, !code.isEmpty else {
             return .failure(missingCodeMessage)
         }
-        guard !expectedState.isEmpty, returnedState == expectedState else {
+        guard callbackMatchesState(returnedState, expectedState: expectedState) else {
             return .failure("OAuth state mismatch — possible CSRF; aborting.")
         }
         return .code(code)
+    }
+
+    static func callbackMatchesState(_ state: @autoclosure () -> String?, expectedState: String) -> Bool {
+        !expectedState.isEmpty && state() == expectedState
     }
 
     public static func parseCallback(_ url: URL)

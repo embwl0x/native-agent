@@ -7,7 +7,6 @@ extension MacSyncEngine {
         helpersSnapshotWatcher?.cancel()
         let root = PersistenceCore.defaultDataRoot()
         let generation = snapshotLifecycleGeneration
-        // Publish layout with helpers so phone navigation follows the write immediately.
         let paths = ["bots/definitions", "bots/shelf-index.json", "bots/run-queue.json",
                      "agents/peers.json", "agents/conversations.json", "agents/grok-requests", "agents/conversation-live.json",
                      "ui/layout.json"]

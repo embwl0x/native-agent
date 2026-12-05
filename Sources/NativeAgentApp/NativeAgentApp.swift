@@ -10,7 +10,6 @@ import SwiftUI
 import UserNotifications
 import ServiceManagement
 import NativeAgentShared
-// Unwired runtime subsystems must fail closed.
 import NativeAgentCore
 import OSLog
 @_exported import BodyRuntime
@@ -44,7 +43,6 @@ final class NativeAgentHotkeyBootstrap {
                 stopCapture: { await voice.stopListeningResult() },
                 discardCapture: { voice.discardListening() },
                 submitTurn: { transcript in
-                    // The spoken turn goes to the conversation the window shows.
                     let shown = (try? BodyFacePresentation.current(model: appModel))?.scene?.selectedSession
                     return await appModel.sendChat(transcript, attachments: voice.attachment.map { [$0] } ?? [], sessionId: shown)
                 },
@@ -213,7 +211,6 @@ struct NativeAgentApp: App {
             appModel.setFailureStatus(error, action: "install the body settings owner")
             return false
         }
-        // The window is its own process; her body never draws one.
         do {
             try AppDelegate.installFaceProcess(dataRoot: dataRoot, source: appModel.engine.face,
                 handler: appModel.engine.faceActs, services: settingsActs)
@@ -325,7 +322,6 @@ private struct ActivityCaptureMenuBarContent: View {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     var approvalNotificationTask: Task<Void, Never>?
-    @MainActor var previousWorkApp: NSRunningApplication?
 
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,

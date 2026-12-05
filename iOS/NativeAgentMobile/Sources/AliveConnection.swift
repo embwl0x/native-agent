@@ -37,7 +37,6 @@ struct AliveConnectionFactLine: View {
     }
 }
 
-/// Unavailable controls share dimming and guidance; never display a value the Mac has not sent.
 struct AliveUnpairedReason: View {
     @State private var showsPairing = false
 

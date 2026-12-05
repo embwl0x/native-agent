@@ -4,7 +4,6 @@ import AppKit
 import NativeAgentShared
 // Blueprint: | `ComposerShellState.swift` | Mounted menus, context receipt, Trust confirmation and ordered composer control requests |
 
-/// Quiet reads must use the person's open menu.
 struct ComposerShellRow: Identifiable, Hashable {
     let id: String
     let label: String

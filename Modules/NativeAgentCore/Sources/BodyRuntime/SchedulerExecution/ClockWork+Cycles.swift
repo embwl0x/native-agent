@@ -7,7 +7,7 @@ import DeskCore
 // Blueprint: | `ClockWork+Cycles.swift` | The dream and REM cards' wording and today's diary entries |
 
 extension ClockWork {
-    static func dreamEntriesForToday(dataRoot: URL, dateKey: String) throws -> [DreamDiarySnippet] {
+    static func dreamEntriesForToday(dataRoot: URL, dateKey: String, written: Int) throws -> [DreamDiarySnippet] {
         let files = try FileBackedDreamDiary(dataRoot: dataRoot).discover(in: .active, matching: .markdown)
         let newest = try files
             .filter { $0.name == "\(dateKey).md" || $0.name.hasPrefix("\(dateKey)_") }
@@ -19,10 +19,11 @@ extension ClockWork {
                 return (file.url, modified)
             }
             .sorted { $0.1 > $1.1 }
-        return try newest.prefix(5).map { url, _ in
+        return try newest.prefix(5).flatMap { url, _ in
             let text = try String(contentsOf: url, encoding: .utf8)
-            let dream = DreamNight(text).latest
-            return DreamDiarySnippet(path: url.path, title: dream?.title ?? "", summary: dream?.summary ?? "")
+            let dreams = DreamNight(text).dreams.suffix(max(1, written)).reversed()
+            guard !dreams.isEmpty else { return [DreamDiarySnippet(path: url.path, title: "", summary: "")] }
+            return dreams.map { DreamDiarySnippet(path: url.path, title: $0.title ?? "", summary: $0.summary) }
         }
     }
 

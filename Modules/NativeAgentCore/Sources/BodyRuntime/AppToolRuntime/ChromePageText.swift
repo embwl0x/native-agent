@@ -6,7 +6,6 @@ import PersistenceCore
 import SenseCore
 // Blueprint: | `ChromePageText.swift` | `ChromePageText`, `VisiblePageText`, `project`, `rows`, `next`, `contentVersion`; shared text, rows and versions |
 
-/// Raw and sense-served reads share receipts; continuations retain positions in the rendered page and the explicit turn's conversation.
 enum ChromePageText {
     struct VisiblePageText {
         let text: String?
@@ -218,7 +217,6 @@ enum ChromePageText {
         return SHA256Hex.of(Data(encoded.utf8))
     }
 
-    /// Mirror and label lookup share the same row projection.
     static func rows(_ snapshot: JSONValue) -> [ChromePageMirror.Row] {
         guard case .object(let page) = snapshot, case .array(let nodes)? = page["nodes"] else { return [] }
         return rows(nodes, visible: renderedRows(nodes))
@@ -242,7 +240,6 @@ enum ChromePageText {
         }
     }
 
-    /// The displayed row and source-grounded site act explain the same captured state.
     static func actionBlock(_ node: [String: JSONValue]) -> ChromePageMirror.ActionBlock? {
         let states = node["states"]?.objectValue
         if states?["blockedByModal"] == .bool(true) {
@@ -273,7 +270,6 @@ enum ChromePageText {
             label = body.contains(label) ? body : label + " — " + body
         }
         if label.isEmpty, role == "link", let url = node["url"]?.stringValue { label = safe(url) }
-        // Prose keeps a paragraph; a control's name stays short.
         return (role, label)
     }
 
@@ -285,7 +281,6 @@ enum ChromePageText {
         var repeatedBlock: String? = nil
     }
 
-    /// Repeat a block by reference while preserving each row's control identity and inline link targets.
     private static func lines(_ visible: [Line]) -> [String] {
         var first: [String: String] = [:]
         return visible.map { original in
@@ -347,7 +342,6 @@ enum ChromePageText {
                   let target = (blocks.first { $0["role"]?.stringValue == "heading" } ?? blocks.first).flatMap({ $0["nodeId"]?.stringValue }) else { continue }
             contentLinks[id] = target
         }
-        // A heading and wrappers containing only that heading share one visible heading.
         var headingNames = Set<String>(), headingChild: [String: String] = [:], linkPaths = Set<String>()
         for case .object(let node) in nodes where node["role"]?.stringValue == "link" { if let path = node["elementPath"]?.stringValue { linkPaths.insert(
             path) } }
@@ -366,13 +360,11 @@ enum ChromePageText {
             if contentLinks[id] != nil { continue }
             let ownActs = !Set(JSONValue.stringArray(node["actions"])).isDisjoint(with: ["click", "fill", "type", "select", "set_checked", "keypress"])
             if role == "landmark", !ownActs, headingNames.contains(safe(node["name"]?.stringValue ?? "")) {
-                // Only a region that holds nothing but its name repeats the heading.
                 let whole = safe(node["text"]?.stringValue ?? "")
                 if whole.isEmpty || whole == safe(node["name"]?.stringValue ?? "") { continue }
             }
             if !role.hasPrefix("h"), !ownActs, let heading = headingChild[id],
                case .array(let parts)? = node["inlineText"], !parts.isEmpty {
-                // Only heading links may remain outside a wrapper's repeated heading.
                 let prose = parts.compactMap { value -> String? in
                     guard case .object(let part) = value, !linkPaths.contains(part["elementPath"]?.stringValue ?? "") else { return nil }
                     return part["text"]?.stringValue
@@ -448,7 +440,6 @@ enum ChromePageText {
                     && byID[$0.id].flatMap { $0["sectionControlHeadingPath"]?.stringValue } == nil
             }
         }.map(\.element)
-        // Section actions keep their exact node number when folded.
         let headingIDs = Set(kept.filter(\.heading).map(\.id))
         var folded = Set<String>()
         for index in kept.indices where kept[index].heading {
@@ -635,7 +626,6 @@ enum ChromePageText {
                 let mark = option["selected"] == .bool(true) ? "*" : ""
                 return mark + (shown == optionValue ? optionValue : shown + "=" + optionValue)
             }
-            // Folded controls expose every option in this window. Ordinary controls retain the existing compact presentation.
             let shown = select["optionOffset"] == nil ? 30 : labels.count
             state.append("options: " + labels.prefix(shown).joined(separator: " | ")
                 + (labels.count > shown ? " | +\(labels.count - shown)" : ""))
@@ -647,6 +637,11 @@ enum ChromePageText {
             if flags["editable"] == .bool(true) { state.append("editable") }
             if flags["disabled"] == .bool(true) { state.append("disabled") }
             if flags["checked"] == .bool(true) { state.append("checked") }
+            if flags["checked"] == .bool(false),
+               JSONValue.stringArray(node["actions"]).contains("set_checked")
+                || ["checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"].contains(node["role"]?.stringValue ?? "") {
+                state.append("unchecked")
+            }
             if flags["selected"] == .bool(true) { state.append("selected") }
             if flags["expanded"] == .bool(true) { state.append("expanded") }
             if flags["expanded"] == .bool(false) { state.append("collapsed") }

@@ -18,7 +18,6 @@ public struct AgentHostACP: Sendable, Equatable, Codable {
     public var modes: [String]? = nil
     public var supportsLoad: Bool? = nil
     public var supportsResume: Bool? = nil
-    /// What the person does once to sign the agent in to its own service, in plain words (its login command).
     public var signIn: String? = nil
 
     /// Exact installed version whose sandbox launcher was inspected. Do not infer compatibility for neighbouring releases or bypass its sandbox.

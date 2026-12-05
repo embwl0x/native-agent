@@ -5,7 +5,6 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `PresentationFaces.swift` | Root-scoped authored copy from frozen inputs; each copy key posts its finished snapshot to the face feed |
 
-/// Root-scoped authored copy: owners and view tasks feed frozen inputs; rendering reads only the face feed.
 @MainActor
 public final class PresentationFaces {
     private let faces: PartFaces

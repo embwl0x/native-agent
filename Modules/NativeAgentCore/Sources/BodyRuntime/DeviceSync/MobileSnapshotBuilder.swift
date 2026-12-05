@@ -9,95 +9,21 @@ import SenseCore
 import ProviderRouting
 import CommonCrypto
 import AppKit
-// Blueprint: | `MobileSnapshotBuilder.swift` | Snapshot integrity, bounded mobile projections and the signed Desk table drawing |
-
-/// Cached digests cannot prove file integrity after external replacement; reconcile exact phone-readable files on observation and repair.
-struct SnapshotFileDigest: Codable, Equatable, Sendable {
-    let payload: String
-    let wire: String
-}
-
-enum MacSyncSnapshotIntegrity {
-    static let maximumSnapshotBytes = 8 * 1024 * 1024
-
-    struct Report: Equatable {
-        let retainedDigests: [String: SnapshotFileDigest]
-        let missingManagedFiles: [String]
-        let mismatchedManagedFiles: [String]
-        let unreadableManagedFiles: [String]
-
-        var requiresRepair: Bool {
-            !missingManagedFiles.isEmpty
-                || !mismatchedManagedFiles.isEmpty
-                || !unreadableManagedFiles.isEmpty
-        }
-
-        var integrityFailures: [String] {
-            (missingManagedFiles.map { "\($0) is missing" }
-                + mismatchedManagedFiles.map { "\($0) digest mismatch" }
-                + unreadableManagedFiles.map { "\($0) unreadable" })
-                .sorted()
-        }
-    }
-
-    /// Repair only current manifest files; stale digest keys cannot justify rebuilding files outside the phone contract.
-    static func reconcile(
-        digests: [String: SnapshotFileDigest],
-        in directory: URL
-    ) -> Report {
-        let managedFilenames = Set(NAMobileSnapshotGroup.allCases.flatMap(\.filenames))
-        let fileManager = FileManager.default
-        var retained: [String: SnapshotFileDigest] = [:]
-        var missing: [String] = []
-        var mismatched: [String] = []
-        var unreadable: [String] = []
-
-        for (filename, expectedDigest) in digests {
-            let isManaged = managedFilenames.contains(filename)
-            let url = directory.appendingPathComponent(filename)
-            guard fileManager.fileExists(atPath: url.path) else {
-                if isManaged { missing.append(filename) }
-                continue
-            }
-            guard isManaged else {
-                // A stale digest cannot claim a file outside the mobile contract, even when a same-name artifact remains.
-                continue
-            }
-            do {
-                let attributes = try fileManager.attributesOfItem(atPath: url.path)
-                guard attributes[.type] as? FileAttributeType == .typeRegular,
-                      let byteCount = attributes[.size] as? NSNumber,
-                      byteCount.intValue >= 0,
-                      byteCount.intValue <= maximumSnapshotBytes else {
-                    unreadable.append(filename)
-                    continue
-                }
-                let actualDigest = digest(try VolumeIO.contents(of: url))
-                guard actualDigest == expectedDigest.wire else {
-                    mismatched.append(filename)
-                    continue
-                }
-                retained[filename] = expectedDigest
-            } catch {
-                unreadable.append(filename)
-            }
-        }
-        return Report(
-            retainedDigests: retained,
-            missingManagedFiles: missing.sorted(),
-            mismatchedManagedFiles: mismatched.sorted(),
-            unreadableManagedFiles: unreadable.sorted()
-        )
-    }
-
-    static func digest(_ data: Data) -> String {
-        SHA256Hex.of(data)
-    }
-}
+// Blueprint: | `MobileSnapshotBuilder.swift` | Bounded mobile projection encoding and signed Desk Table drawings. |
 
 /// Synchronous actor jobs serialize off-main snapshot CPU work; demand, fences and publication stay with the engine.
 actor MobileSnapshotBuilder {
     static let shared = MobileSnapshotBuilder()
+
+    private var statusEncodings: [NAMobileSnapshotGroup: (files: [String: Data], value: String)] = [:]
+    private var statusReads: [NAMobileSnapshotGroup: (
+        directory: URL, committed: [String: Data], stamps: [SnapshotTailOpLog.FileStamp?], value: String
+    )] = [:]
+    private var overviewEncoding: (input: WorkOverview, data: Data)?
+    private var deskEncoding: (items: [DeskItem], evidence: [DeskExecutionEvidence], data: Data, included: Int)?
+    private var deskReadingEncoding: (items: [DeskItem], data: Data, included: Int)?
+    private var modelPreferencesEncoding: (input: ProviderRoutingSnapshot, data: Data)?
+    private var facePageEncodings: [String: (revision: String?, snapshot: PartFaceSnapshot, key: Data, data: Data)] = [:]
 
     struct CapturedClock: Decodable, Sendable {
         let capturedAt: String
@@ -113,6 +39,31 @@ actor MobileSnapshotBuilder {
 
     func encode<Value: Encodable & Sendable>(_ value: Value) throws -> Data {
         try TurnSummaryComputer.makeEncoder().encode(value)
+    }
+
+    func encodeOverview(_ value: WorkOverview) -> SnapshotGroupBuild {
+        if let overviewEncoding, overviewEncoding.input == value { return .built(overviewEncoding.data) }
+        do {
+            let data = try encode(value)
+            overviewEncoding = (value, data)
+            return .built(data)
+        } catch { return .skipped("encoding failed: \(error.localizedDescription)") }
+    }
+
+    func modelPreferences(_ routing: ProviderRoutingSnapshot) throws -> Data {
+        if let modelPreferencesEncoding, modelPreferencesEncoding.input == routing { return modelPreferencesEncoding.data }
+        let rows = iCloudBridge.providerSurfaceSelections(from: routing).mapValues { selection in
+            var row = ["model": selection.model]
+            if let provider = selection.providerID { row["providerId"] = provider }
+            if let effort = selection.reasoningEffort { row["reasoningEffort"] = effort }
+            if let tier = selection.serviceTier, !tier.isEmpty { row["serviceTier"] = tier }
+            return row
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try MacSyncEngine.revisionedSnapshotData(encoder.encode(rows), revision: routing.revision)
+        modelPreferencesEncoding = (routing, data)
+        return data
     }
 
     /// Health contains launch facts. The committed elapsed sample required by installed phones changes only with those facts.
@@ -195,22 +146,43 @@ actor MobileSnapshotBuilder {
         try MobileInbox.data(from: items, encoder: TurnSummaryComputer.makeEncoder(), alreadyNewestFirst: true)
     }
 
-    /// The jobs carrying Desk items are their movement on the phone, as on the Mac.
     func desk(_ items: [DeskItem], evidence: [DeskExecutionEvidence]?) throws -> (data: Data, included: Int) {
-        try MobileDesk.data(from: items, evidence: evidence ?? [], encoder: TurnSummaryComputer.makeEncoder())
+        let evidence = evidence ?? []
+        if let deskEncoding, deskEncoding.items == items, deskEncoding.evidence == evidence {
+            return (deskEncoding.data, deskEncoding.included)
+        }
+        let encoded = try MobileDesk.data(from: items, evidence: evidence, encoder: TurnSummaryComputer.makeEncoder())
+        deskEncoding = (items, evidence, encoded.data, encoded.included)
+        return encoded
     }
 
     func deskReadingCopies(_ items: [DeskItem]) throws -> (data: Data, included: Int) {
-        try MobileDeskReadingCopy.data(from: items, encoder: TurnSummaryComputer.makeEncoder())
+        if let deskReadingEncoding, deskReadingEncoding.items == items {
+            return (deskReadingEncoding.data, deskReadingEncoding.included)
+        }
+        let encoded = try MobileDeskReadingCopy.data(from: items, encoder: TurnSummaryComputer.makeEncoder())
+        deskReadingEncoding = (items, encoded.data, encoded.included)
+        return encoded
     }
 
     /// Whole pages share the phone's file budget; a page that cannot fit carries its own unavailable cause.
     func faces(_ snapshots: [String: PartFaceSnapshot], studio: MakeStudio) throws -> Data {
         let encoder = TurnSummaryComputer.makeEncoder()
-        var pages = try snapshots.map { id, snapshot in
+        var nextEncodings: [String: (revision: String?, snapshot: PartFaceSnapshot, key: Data, data: Data)] = [:]
+        nextEncodings.reserveCapacity(snapshots.count)
+        var pages = try snapshots.map { id, snapshot -> (id: String, key: Data, snapshot: PartFaceSnapshot, data: Data) in
             let page = id == "desk" ? Self.withTableText(snapshot, text: nil) : snapshot
-            return (id: id, key: try encoder.encode(id), snapshot: page, data: try encoder.encode(page))
+            if let cached = facePageEncodings[id],
+               page.pageRevision != nil ? cached.revision == page.pageRevision : cached.snapshot == page {
+                nextEncodings[id] = cached
+                return (id: id, key: cached.key, snapshot: page, data: cached.data)
+            }
+            let key = try encoder.encode(id)
+            let encoded = try encoder.encode(page)
+            nextEncodings[id] = (page.pageRevision, page, key, encoded)
+            return (id: id, key: key, snapshot: page, data: encoded)
         }.sorted { $0.id < $1.id }
+        facePageEncodings = nextEncodings
         func file() -> Data {
             var data = Data("{".utf8)
             for page in pages {
@@ -250,13 +222,15 @@ actor MobileSnapshotBuilder {
             let drawn = file()
             if drawn.count <= maximumFileBytes {
                 do {
-                    _ = try NAMobileSnapshotStatusCodec.encode(group: .faces, files: ["faces.json": try Self.wireBytes(drawn)])
-                    return drawn
+                    let wire = try Self.wireBytes(drawn)
+                    _ = try encodeStatus(group: .faces, files: ["faces.json": wire])
+                    return wire
                 } catch DeviceSyncError.payloadTooLarge { }
             }
         }
-        _ = try NAMobileSnapshotStatusCodec.encode(group: .faces, files: ["faces.json": try Self.wireBytes(data)])
-        return data
+        let wire = try Self.wireBytes(data)
+        _ = try encodeStatus(group: .faces, files: ["faces.json": wire])
+        return wire
     }
 
     private static func isTable(_ block: PartFace.Block) -> Bool {
@@ -308,158 +282,76 @@ actor MobileSnapshotBuilder {
         return String(decoding: try encoder.encode(drawing), as: UTF8.self)
     }
 
+    func chatWithinStatusBudget(_ snapshots: [ChatTranscriptSnapshot]) throws -> Data {
+        func join(_ slices: ArraySlice<Data>) -> Data {
+            var out = Data("[".utf8)
+            for (offset, slice) in slices.enumerated() {
+                if offset > 0 { out.append(contentsOf: ",".utf8) }
+                out.append(slice)
+            }
+            out.append(contentsOf: "]".utf8)
+            return out
+        }
+        func encodeSlices(_ rows: [ChatTranscriptSnapshot]) throws -> [Data] {
+            try rows.map { try Self.wireBytes(encode($0)) }
+        }
+        func check(_ slices: ArraySlice<Data>) throws -> Data {
+            let data = join(slices)
+            _ = try encodeStatus(group: .chat, files: ["chat_transcripts.json": data])
+            return data
+        }
+        let fullSlices = try encodeSlices(snapshots)
+        // Apply preview reduction against the compressed envelope budget before dropping sessions.
+        do {
+            return try check(fullSlices[...])
+        } catch DeviceSyncError.payloadTooLarge {
+        } catch {
+            return join(fullSlices[...])
+        }
+        let strippedSlices = try encodeSlices(snapshots.map { $0.omittingAttachmentPreviews() })
+        var count = strippedSlices.count
+        while count > 0 {
+            do {
+                return try check(strippedSlices.prefix(count))
+            } catch DeviceSyncError.payloadTooLarge {
+                count -= 1
+            } catch {
+                // Other codec failures remain publication errors; they cannot justify dropping history.
+                return join(strippedSlices.prefix(count))
+            }
+        }
+        return Data("[]".utf8)
+    }
+
+    private func encodeStatus(group: NAMobileSnapshotGroup, files: [String: Data]) throws -> String {
+        if let previous = statusEncodings[group], previous.files == files { return previous.value }
+        let value = try NAMobileSnapshotStatusCodec.encode(group: group, files: files)
+        statusEncodings[group] = (files, value)
+        return value
+    }
+
     func status(group: NAMobileSnapshotGroup, directory: URL, committed: [String: Data]) async throws -> String? {
-        let files = try await VolumeIO.run {
-            var files = committed.filter { group.filenames.contains($0.key) }
-            for filename in group.filenames where files[filename] == nil {
-                let url = directory.appendingPathComponent(filename)
+        let committed = committed.filter { group.filenames.contains($0.key) }
+        let paths = group.filenames.filter { committed[$0] == nil }.map { ($0, directory.appendingPathComponent($0)) }
+        let previous = statusReads[group]
+        let (files, stamps) = try await VolumeIO.run { () -> ([String: Data]?, [SnapshotTailOpLog.FileStamp?]?) in
+            let stamps = paths.map { SnapshotTailOpLog.fileStamp($0.1) }
+            if let previous, previous.directory == directory, previous.committed == committed, previous.stamps == stamps {
+                return (nil, nil)
+            }
+            var files = committed
+            for (filename, url) in paths {
                 // Missing is optional; unreadable must fail and retain retry demand.
                 guard FileManager.default.fileExists(atPath: url.path) else { continue }
-                files[filename] = try VolumeIO.contents(of: url, options: [.mappedIfSafe])
+                files[filename] = try VolumeIO.contents(of: url)
             }
-            return files
+            let stable = stamps.allSatisfy { $0 != nil } && stamps == paths.map { SnapshotTailOpLog.fileStamp($0.1) }
+            return (files, stable ? stamps : nil)
         }
+        guard let files else { return previous?.value }
         guard !files.isEmpty else { return nil }
-        return try NAMobileSnapshotStatusCodec.encode(group: group, files: files)
+        let value = try encodeStatus(group: group, files: files)
+        if let stamps { statusReads[group] = (directory, committed, stamps, value) }
+        return value
     }
-}
-
-enum MobileInbox {
-    static let maximumRows = 300
-    static let maximumActiveRows = 200
-    static let maximumEncodedBytes = 384 * 1024
-
-    static func data(
-        from items: [InboxItemRecord],
-        encoder: JSONEncoder,
-        alreadyNewestFirst: Bool = false
-    ) throws -> (data: Data, included: Int) {
-        let sorted = alreadyNewestFirst ? items : items.sorted {
-            if $0.created_at != $1.created_at { return $0.created_at > $1.created_at }
-            return $0.id > $1.id
-        }
-
-        var active: [InboxItemRecord] = []
-        var resolved: [InboxItemRecord] = []
-        active.reserveCapacity(min(maximumActiveRows, sorted.count))
-        resolved.reserveCapacity(min(maximumRows, sorted.count))
-        for item in sorted {
-            if item.isActivityPending {
-                if active.count < maximumActiveRows { active.append(item) }
-            } else if resolved.count < maximumRows {
-                resolved.append(item)
-            }
-        }
-        resolved = Array(resolved.prefix(max(0, maximumRows - active.count)))
-        let projection = active + resolved
-        return try EncodedPrefix.largestPrefix(
-            count: projection.count, maximumEncodedBytes: maximumEncodedBytes
-        ) { try encoder.encode(Array(projection.prefix($0))) }
-    }
-}
-
-enum MobileDesk {
-    static let maximumRows = MobileDeskProjectionBounds.maximumRows
-    static let maximumNotesPerItem = 5
-    static let maximumEncodedBytes = 512 * 1024
-
-    static func data(from items: [DeskItem], evidence: [DeskExecutionEvidence], encoder: JSONEncoder) throws -> (data: Data, included: Int) {
-        let latest = Dictionary(grouping: evidence.compactMap { row in
-            row.deskHandle.map { ($0, row) }
-        }, by: { $0.0 }).compactMapValues {
-            $0.map(\.1).max { ($0.updatedAt ?? "") < ($1.updatedAt ?? "") }
-        }
-        let records = items.sorted {
-            if $0.status.isTerminal != $1.status.isTerminal { return !$0.status.isTerminal }
-            if $0.pinned != $1.pinned { return $0.pinned }
-            return $0.updatedAt > $1.updatedAt
-        }.prefix(maximumRows).map { item in
-            MobileDeskItem(
-                handle: item.handle,
-                alias: item.alias,
-                parent: item.parent,
-                kind: item.kind.rawValue,
-                status: item.status.rawValue,
-                project: String(item.project.prefix(200)),
-                title: String(item.title.prefix(500)),
-                summary: item.summary.map {
-                    MobileDeskProjectionBounds.clipped(
-                        $0, to: MobileDeskProjectionBounds.maximumSummaryCharacters)
-                },
-                openedAt: item.openedAt,
-                updatedAt: item.updatedAt,
-                closedAt: item.closedAt,
-                pinned: item.pinned,
-                blockedReason: item.blockedReason.map { String($0.prefix(1_000)) },
-                waitingOn: item.waitingOn.map { String($0.prefix(200)) },
-                blockedOn: Array(item.blockedOn.prefix(25)),
-                deferUntil: item.deferUntil,
-                origin: item.origin.rawValue,
-                requiresOwnerInput: item.requiresOwnerInput,
-                recentNotes: item.notes.suffix(maximumNotesPerItem).map {
-                    MobileDeskNote(
-                        timestamp: $0.ts,
-                        text: MobileDeskProjectionBounds.clipped(
-                            $0.text, to: MobileDeskProjectionBounds.maximumNoteCharacters))
-                },
-                executionEvidence: latest[item.handle]
-            )
-        }
-        return try EncodedPrefix.largestPrefix(
-            count: records.count, maximumEncodedBytes: maximumEncodedBytes
-        ) { try encoder.encode(Array(records.prefix($0))) }
-    }
-}
-
-/// Carry full priority-item text beside the compact board for offline reading; priority encoding drops least-needed copies first.
-enum MobileDeskReadingCopy {
-    static let maximumItems = 25
-    static let maximumNotesPerItem = 60
-    /// Reserve half the board budget: desk.json, bounds and copies share an 800 KiB envelope and need compression headroom.
-    static let maximumEncodedBytes = 256 * 1024
-    /// Per-string ceilings keep one pathological item from consuming the whole reading-copy file.
-    static let maximumTextCharacters = 20_000
-
-    static func priorityRank(requiresOwnerInput: Bool, pinned: Bool) -> Int {
-        if requiresOwnerInput { return 0 }
-        if pinned { return 1 }
-        return 2
-    }
-
-    static func data(from items: [DeskItem], encoder: JSONEncoder) throws -> (data: Data, included: Int) {
-        let records = items
-            .filter { !$0.status.isTerminal }
-            .sorted { lhs, rhs in
-                let lhsRank = priorityRank(requiresOwnerInput: lhs.requiresOwnerInput, pinned: lhs.pinned)
-                let rhsRank = priorityRank(requiresOwnerInput: rhs.requiresOwnerInput, pinned: rhs.pinned)
-                if lhsRank != rhsRank { return lhsRank < rhsRank }
-                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
-                return lhs.handle < rhs.handle
-            }
-            .prefix(maximumItems)
-            .map { item in
-                MobileDeskItemReadingCopy(
-                    handle: item.handle,
-                    // Source timestamps expose copy age so offline material cannot appear live.
-                    capturedAt: item.updatedAt,
-                    summary: item.summary.map { String($0.prefix(maximumTextCharacters)) },
-                    blockedReason: item.blockedReason.map { String($0.prefix(maximumTextCharacters)) },
-                    notes: item.notes.suffix(maximumNotesPerItem).map {
-                        MobileDeskNote(
-                            timestamp: $0.ts,
-                            text: String($0.text.prefix(maximumTextCharacters))
-                        )
-                    }
-                )
-            }
-        return try EncodedPrefix.largestPrefix(
-            count: records.count, maximumEncodedBytes: maximumEncodedBytes
-        ) { try encoder.encode(Array(records.prefix($0))) }
-    }
-}
-
-enum SnapshotFileWriteResult: Equatable {
-    case unchanged
-    case changed(Data)
-    case failed(String)
 }

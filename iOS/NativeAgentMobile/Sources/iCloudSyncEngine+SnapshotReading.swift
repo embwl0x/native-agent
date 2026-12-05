@@ -6,7 +6,6 @@ import SwiftUI
 import Observation
 // Blueprint: | `iCloudSyncEngine+SnapshotReading.swift` | Local CloudKit cache reads, strict document decoding and per-file read health |
 
-/// Keep health with the read that produced it.
 enum SnapshotReadHealth: Equatable, Sendable {
     case fine
     case readFailed(reason: String)

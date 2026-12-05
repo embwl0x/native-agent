@@ -124,7 +124,6 @@ public final class VoiceInputCapture {
     private var stopResults: [UUID: VoiceInputStopResult] = [:]
     private var stopInFlight = false
     public var isStopping: Bool { stopInFlight }
-    // A queued UI stop reads the completed capture's terminal quality.
     private var latestStopResult: VoiceInputStopResult?
     private var recognitionGeneration: UInt64 = 0
 

@@ -5,35 +5,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-import DeskCore
-
-// Blueprint: | `QuietComposerCommands.swift` | `QuietComposerCommands`; Composer commands share preview and execution fences |
-
-public protocol QuietComposerModel: Identifiable where ID == String {
-    var displayName: String { get }
-}
-
-public protocol QuietComposerEffort: Identifiable where ID == String {
-    var label: String { get }
-}
-
-@MainActor
-public protocol QuietComposerCommandPort: QuietChatSessionCommandPort {
-    associatedtype ComposerModel: QuietComposerModel
-    associatedtype ComposerEffort: QuietComposerEffort
-    var chatPersona: String { get set }
-    var chatReasoningEffort: String { get set }
-    var chatFastMode: Bool { get set }
-    var isSavingChatBrain: Bool { get }
-    var quietComposerProviderGroups: [(id: String, provider: String, models: [ComposerModel])] { get }
-    var quietComposerEfforts: [ComposerEffort] { get }
-    var quietComposerSupportsFast: Bool { get }
-    func quietComposerPresentation(verb: String) async -> QuietComposerOutcome
-    func selectQuietComposerModel(_ model: ComposerModel, provider: String) -> Task<String?, Never>?
-    func saveQuietChatBrain() async -> (succeeded: Bool, agentMessage: String, reasoningEffort: String)
-    func startQuietSpeech(_ text: String) async -> String?
-    func writeQuietScratch(key: String, value: String, sessionId: String) async -> (succeeded: Bool, agentMessage: String)
-}
+// Blueprint: | `QuietComposerCommands.swift` | Inspect and act on a mounted chat composer |
 
 public enum QuietComposerCommands {
     public typealias Outcome = QuietComposerOutcome
@@ -48,7 +20,6 @@ public enum QuietComposerCommands {
         "set_page", "open_card", "close_card", "show_browser", "show_pane", "hide_pane", "set_persona",
     ]
 
-    /// The same effect-free fences admit both preview and execution.
     @MainActor
     public static func fence<Host: QuietComposerCommandPort>(
         verb: String, value: String, sessionId: String, reachesUser: Bool, turnSessionId: String, appModel: Host, turn: Turn,
@@ -57,14 +28,14 @@ public enum QuietComposerCommands {
         if !reachesUser, usersScreenVerbs.contains(verb) {
             return ("", .refuse(
                 verb, "owners_screen",
-                "That moves the person's screen, and they did not start this turn. Ask them, or tell them "
+                "That moves the user's screen, and they did not start this turn. Ask them, or tell them "
                 + "where it is (app {page} reads any page without showing it)."
             ))
         }
         if !reachesUser, verb == "speak" {
             return ("", .refuse(
                 "read aloud", "owners_ears",
-                "Speaking out loud interrupts the person, and they did not start this turn. Ask them, "
+                "Speaking out loud interrupts the user, and they did not start this turn. Ask them, "
                 + "or say it in your reply."
             ))
         }
@@ -91,12 +62,12 @@ public enum QuietComposerCommands {
             if !reachesUser, verb == "set_draft" || value.isEmpty {
                 guard let scope else {
                     return (sessionID, .refuse(element, "window_scope_unavailable",
-                        "The person's visible conversations have not been read. Their draft was not changed."))
+                        "The user's visible conversations have not been read. Their draft was not changed."))
                 }
                 if QuietChatSessionCommands.userIsIn(sessionID, scope: scope) {
                 return (sessionID, .refuse(
                     element, "owners_draft",
-                    "The person is in that conversation, so its draft and attached files are theirs. "
+                    "The user is in that conversation, so its draft and attached files are theirs. "
                     + (verb == "send" ? "Pass your own text in value." : "Ask them first, or send your own text with send and value.")
                 ))
                 }
@@ -118,12 +89,12 @@ public enum QuietComposerCommands {
             if !reachesUser {
                 guard let scope else {
                     return (sessionID, .refuse("/scratch", "window_scope_unavailable",
-                        "The person's visible conversations have not been read. Their scratch was not changed."))
+                        "The user's visible conversations have not been read. Their scratch was not changed."))
                 }
                 if QuietChatSessionCommands.userIsIn(sessionID, scope: scope) {
                 return (sessionID, .refuse(
                     "/scratch", "owners_draft",
-                    "The person is in that conversation, so its scratch is theirs. Ask them first, or write in a conversation they are not in."
+                    "The user is in that conversation, so its scratch is theirs. Ask them first, or write in a conversation they are not in."
                 ))
                 }
             }
@@ -230,7 +201,6 @@ public enum QuietComposerCommands {
             return .refuse("model card", "model_saving", "Another model change is still saving.")
         }
         let before = "\(appModel.chatProvider) · \(appModel.chatModel)"
-        // Receipts wait for the canonical selection to land.
         guard let write = appModel.selectQuietComposerModel(item, provider: provider) else {
             return .refuse(
                 "model pane", "model_saving",
@@ -242,7 +212,6 @@ public enum QuietComposerCommands {
                 "model pane row \"\(item.displayName)\" under \(group.provider)", "model_write_failed", failure,
                 instruction: "Read the saved Chat model selection and resolve the save error before changing it again.", next: ["page": .string("providers")])
         }
-        // Receipt the canonical landed tuple, not merely the requested selection.
         let after = "\(appModel.chatProvider) · \(appModel.chatModel)"
         return .done(
             "model pane row \"\(item.displayName)\" under \(group.provider)",
@@ -317,7 +286,7 @@ public enum QuietComposerCommands {
     private static func writeScratch<Host: QuietComposerCommandPort>(key: String, value: String, sessionID: String, appModel: Host) async -> Outcome {
         let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty, !key.contains(" "), !value.isEmpty else {
-            return .refuse("/scratch", "missing_scratch", "Pass the key (one word) in choice and the text in value.")
+            return .refuse("/scratch", "missing_scratch", "Pass key as one word (no spaces, e.g. working_context) and the text in value.")
         }
         let result = await appModel.writeQuietScratch(key: key, value: value, sessionId: sessionID)
         guard result.succeeded else { return reconcileFailure("/scratch", "scratch_write_failed", result.agentMessage,

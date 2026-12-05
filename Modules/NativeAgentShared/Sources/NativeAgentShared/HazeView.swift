@@ -15,7 +15,6 @@ public typealias HazeNativeView = NSView
 public typealias HazeNativeView = UIView
 #endif
 
-/// Three drifting discs share one tempo; their outer weight can fade while paused.
 @MainActor
 public final class HazeView: HazeNativeView {
     /// 1 − (1 − busy·core)³ ≤ 0.44 at the brightest overlap.
@@ -251,7 +250,6 @@ public final class HazeView: HazeNativeView {
         stopRamp()
         guard start != target else { return }
 #if !canImport(AppKit)
-        // Phone pauses immediately; active tempo changes ease.
         if target == 0 { setSpeed(0); return }
 #endif
         rampStart = (CACurrentMediaTime(), start, target)

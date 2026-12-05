@@ -5,13 +5,9 @@ import PersistenceCore
 // Blueprint: | `CognitiveSubstrate+CapsuleSoundEcho.swift` | `CognitiveSubstrate`: `soundEchoRegisterScore`, `soundEchoLandingFactor`, `soundEchoShouldSpeak` |
 
 extension CognitiveSubstrate {
-    // MARK: - Self-exemplar voice echo
 
-    /// Shared felt-layer baseline; live selection uses the frozen read's dynamics.
     public static let defaultDynamics = PersonalityDynamicsConfiguration.default
 
-    /// Match the room by raw Euclidean (warmth, valence) distance, scaled by tolerance. Age decay lets older exemplars yield to recent voice within the
-    /// exemplar window.
     static func soundEchoRegisterScore(
         warmth: Double,
         valence: Double,
@@ -21,7 +17,6 @@ extension CognitiveSubstrate {
         tolerance: Double = defaultDynamics.soundEchoRegisterTolerance,
         halfLife: TimeInterval = defaultDynamics.soundEchoRecencyHalfLife
     ) -> Double {
-        // Smooth decay preserves closeness ordering even when no exemplar is a close match.
         let dw = warmth - targetWarmth
         let dv = valence - targetValence
         let distance = (dw * dw + dv * dv).squareRoot()
@@ -30,12 +25,10 @@ extension CognitiveSubstrate {
         return fit * pow(0.5, age / halfLife)
     }
 
-    /// Multiply register fit and age decay by (1 + λ·landing), bounded to 1 ± λ with λ in 0…0.5.
     static func soundEchoLandingFactor(landing: Double, weight: Double) -> Double {
         1 + max(0, min(0.5, weight)) * landing.clampedSigned()
     }
 
-    // MARK: - Sound echo cadence
 
     /// Occasional cues carry information; an every-turn cue becomes a standing instruction. Pure, state-free cadence seeded from newest activity reproduces
     /// frozen reads.
@@ -52,17 +45,13 @@ extension CognitiveSubstrate {
         return Int(truncatingIfNeeded: x % UInt64(dutyCycle)) == 0
     }
 
-    // MARK: - Felt-mode register target
 
-    /// Mode nudges the room's warmth target without naming a behavior or rewriting exemplars. Play and care lean warmer; repair, bracing and frustration lean
-    /// toward working voice. Grief and seeking leave room warmth alone; play's lean follows persona humor.
     static func soundEchoRegisterTarget(
         roomWarmth: Double,
         mode: FeltMode?,
         dynamics: PersonalityDynamicsConfiguration
     ) -> Double? {
         guard let mode else { return roomWarmth }
-        // Bound the mode's influence so room warmth stays the anchor.
         let maximumNudge = 0.20
         let nudge: Double
         switch mode {
@@ -79,7 +68,6 @@ extension CognitiveSubstrate {
     }
 
     struct SoundEchoSelection: Sendable, Equatable {
-        /// Exemplar only; the capsule assembler owns the rut line's single cadence gate.
         var line: String?
         var wornSignature: String?
         /// The one line that NAMES the rut, spoken through the same cadence gate as the signature. Nil exactly when `wornSignature` is nil.
@@ -89,7 +77,6 @@ extension CognitiveSubstrate {
         static let silent = SoundEchoSelection(line: nil, wornSignature: nil)
     }
 
-    /// Only attested voice may exemplify the frozen turn's register.
     func soundEchoSelection(
         from read: CognitiveFrozenRead,
         mode: FeltMode?,
@@ -106,19 +93,35 @@ extension CognitiveSubstrate {
         let fieldNodes = read.snapshot.nodes
         // Only the assistant's live prose may exemplify its voice; cross-conversation echoes require a private surface.
         let crossesSessions = surface.map(dependencies.surfaceIsPrivate) ?? false
-        let agentTurns = fieldNodes.filter { node in
-            // Owner conversations remain the agent's own sources. Peer replies may echo only in that conversation or after an explicit Trust grant.
-            let sameSession = Self.cleanedSessionId(currentSessionId).map {
-                $0 == Self.cleanedSessionId(node.metadata["sessionId"]?.trimmedString)
-            } ?? false
-            let peer = Self.peerIdentity(metadata: node.metadata, dataRoot: conversationDataRoot)
-            let sourceAllowed = sameSession || crossesSessions && (peer.map {
-                read.trustedPeerIds.contains($0)
-            } ?? true)
-            return sourceAllowed && node.turnKind == .live
+        let currentSession = Self.cleanedSessionId(currentSessionId)
+        let liveAssistantTurns = fieldNodes.filter { node in
+            node.turnKind == .live
                 && node.kind == .conversationFocus
                 && node.subjectReference.type == "chat.assistant_turn"
                 && now.timeIntervalSince(node.createdAt) >= 0
+        }
+        let trustedPeers: Set<String>
+        if let preset = read.trustedPeerIds {
+            trustedPeers = preset
+        } else if crossesSessions {
+            let candidatePeers = Set(liveAssistantTurns.compactMap { node -> String? in
+                let sameSession = currentSession.map {
+                    $0 == Self.cleanedSessionId(node.metadata["sessionId"]?.trimmedString)
+                } ?? false
+                guard !sameSession else { return nil }
+                return Self.peerIdentity(metadata: node.metadata, dataRoot: conversationDataRoot)
+            })
+            trustedPeers = candidatePeers.isEmpty ? [] : dependencies.trustedPeers(Array(candidatePeers))
+        } else {
+            trustedPeers = []
+        }
+        let agentTurns = liveAssistantTurns.filter { node in
+            // Conversations with the user remain the agent's own sources. Peer replies may echo only in that conversation or after an explicit Trust grant.
+            let sameSession = currentSession.map {
+                $0 == Self.cleanedSessionId(node.metadata["sessionId"]?.trimmedString)
+            } ?? false
+            let peer = Self.peerIdentity(metadata: node.metadata, dataRoot: conversationDataRoot)
+            return sameSession || crossesSessions && (peer.map { trustedPeers.contains($0) } ?? true)
         }
         // A recalled turn is active now, not newly spoken now. The Sound line describes recent conversation, so admission and ranking use the original per-turn
         // creation time rather than reactivation.
@@ -165,7 +168,6 @@ extension CognitiveSubstrate {
         // The warmth floor excludes never-minted stock phrasing; valence ranks register without gating admission.
         let admitted = assistantTurns.filter { $0.emotionalWarmth >= dyn.soundEchoWarmthFloor }
         let candidates = admitted
-        // Newest activity advances occasional echo cadence reproducibly for a frozen read.
         let latestActivity = fieldNodes
             .map(\.lastActivatedAt)
             .max()?
@@ -191,7 +193,6 @@ extension CognitiveSubstrate {
                 age: now.timeIntervalSince(node.createdAt),
                 tolerance: dyn.soundEchoRegisterTolerance,
                 halfLife: dyn.soundEchoRecencyHalfLife)
-            // Landing evidence changes rank only inside the admitted register band.
             let landing = read.soundLandingScores[node.id] ?? 0
             return fit * Self.soundEchoLandingFactor(
                 landing: landing,
@@ -251,7 +252,6 @@ extension CognitiveSubstrate {
         guard !fragments.isEmpty else {
             return quiet()
         }
-        // Warmth records the room at encode; assistant completion itself is no proof the line landed.
         let line = "- Sound: lately you've sounded like \(fragments.joined(separator: " · "))"
         return SoundEchoSelection(
             line: line,
@@ -274,7 +274,6 @@ extension CognitiveSubstrate {
         var signature: String { "\(kind.name):\(phrase)" }
     }
 
-    /// A form must recur in at least this many of the window's replies before it is a rut and not a coincidence.
     static let verbalRutMinimumReplies = 4
 
     /// Courtesy and function words that close a clause after a comma without naming anyone ("fair hit, though." · "done, thanks."). Grammar, not a list of pet
@@ -292,7 +291,6 @@ extension CognitiveSubstrate {
         "apparently", "obviously", "otherwise", "anyhow", "besides",
     ]
 
-    /// Count each form once per reply; stable address/opener/closer ordering breaks ties without hiding a second rut.
     static func verbalRut(
         in replies: [(text: String, tail: String?, complete: Bool)],
         minimum: Int
@@ -357,7 +355,6 @@ extension CognitiveSubstrate {
         ruts.isEmpty ? nil : ruts.map(\.signature).sorted().joined(separator: "|")
     }
 
-    /// Name concrete forms so the nudge carries actionable signal.
     func verbalRutLine(_ ruts: [VerbalRut]) -> String? {
         guard let first = ruts.first else { return nil }
         guard ruts.count > 1 else { return verbalRutLine(first) }
@@ -375,7 +372,6 @@ extension CognitiveSubstrate {
     }
 
     func verbalRutLine(_ rut: VerbalRut) -> String {
-        // Worded by FORM, never as a claim about who was meant.
         let tally = "\(rut.count) of your last \(rut.window) replies"
         let phrase = rut.phrase.prefix(1).uppercased() + rut.phrase.dropFirst()
         switch rut.kind {
@@ -437,7 +433,6 @@ extension CognitiveSubstrate {
         let speak: Bool
         var earlyRepeat = false
         if previous == nil {
-            // Never told about this rut: saying it once is the whole point.
             speak = true
         } else if previous != signature {
             speak = turnsSince >= dyn.soundRutMinimumTurnGap
@@ -495,11 +490,9 @@ extension CognitiveSubstrate {
             return out
         }
 
-        // Bounded work; the node summary is already capped upstream.
         return sentences(in: String(cleaned.prefix(1_600)))
     }
 
-    /// Keep the diversity heuristic small and generic; only distinctive content words establish a repeated register.
     static let echoStopwords: Set<String> = [
         "that", "this", "with", "have", "from", "your", "youre", "just",
         "what", "about", "been", "were", "they", "them", "there", "here",
@@ -538,13 +531,14 @@ extension CognitiveSubstrate {
         let neverAgentVoice = ["system:", "assistant:", "[from:", "```", "http://", "https://"]
         guard !neverAgentVoice.contains(where: { lower.contains($0) }) else { return nil }
         var sentence = ""
-        for character in cleaned {
+        for index in cleaned.indices {
+            let character = cleaned[index]
             sentence.append(character)
-            if ".!?".contains(character), sentence.count >= 20 { break }
+            let next = cleaned.index(after: index)
+            if ".!?".contains(character), sentence.count >= 20, next == cleaned.endIndex || cleaned[next].isWhitespace { break }
         }
         let fragment = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
         guard fragment.count >= 15 else { return nil }
-        // Quote whole thoughts; skip oversized fragments rather than truncate them.
         guard fragment.count <= maxCharacters else { return nil }
         return fragment
     }

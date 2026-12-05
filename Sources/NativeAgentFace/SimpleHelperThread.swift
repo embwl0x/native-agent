@@ -22,42 +22,21 @@ struct SimpleHelperRuns: View {
                 FaceReadStatus(state: slot.select("state", as: HelperRunsFace.self) { $0?.state })
                 let ids = slot.select("ids", as: HelperRunsFace.self) { $0?.runs.map(\.id) ?? [] }
                 ForEach(ids, id: \.self) { id in
-                    if let row = slot.select("run." + id, as: HelperRunsFace.self, { $0?.runs.first { $0.id == id } }) {
-                        Button {
-                            selectedDocument = DocumentRequest(id: UUID(), subject: .helperEntry(id))
-                            showingDocument = true
-                        } label: {
-                            StaticFaceRow(row: row)
-                        }.buttonStyle(.plain)
+                    SimpleHelperRunRow(slot: slot, id: id) { request in
+                        selectedDocument = request
+                        showingDocument = true
                     }
                 }
                 SimpleThreadLines(slot: thread)
                 FaceReadStatus(state: thread.select("state", as: ContactThreadFace.self) { $0?.state })
-                if let partial = thread.select("partial", as: ContactThreadFace.self, { $0?.partialReply }) {
-                    SimpleTranscriptEntry(speaker: name, text: partial, at: nil).equatable()
-                }
-                let waiting = thread.select("waiting.ids", as: ContactThreadFace.self) { $0?.waiting.map(\.id) ?? [] }
-                ForEach(waiting, id: \.self) { id in
-                    if let row = thread.select("waiting." + id, as: ContactThreadFace.self, { $0?.waiting.first { $0.id == id } }) {
-                        StaticFaceRow(row: row)
-                        SimpleThreadActions(command: thread.select("command." + id, as: ContactThreadFace.self) { $0?.commands[id] })
-                    }
-                }
-                let queued = thread.select("queued.ids", as: ContactThreadFace.self) { $0?.queued.map(\.id) ?? [] }
-                ForEach(queued, id: \.self) { id in
-                    if let row = thread.select("queued." + id, as: ContactThreadFace.self, { $0?.queued.first { $0.id == id } }) {
-                        StaticFaceRow(row: row)
-                        SimpleThreadActions(command: thread.select("command." + id, as: ContactThreadFace.self) { $0?.commands[id] })
-                    }
-                }
+                SimpleHelperPartialReply(thread: thread, speaker: name)
+                SimpleHelperQueueStrip(thread: thread)
                 if ids.isEmpty, slot.select("state", as: HelperRunsFace.self, { $0?.state }) == .ready,
                    thread.select("empty", as: ContactThreadFace.self, { $0?.lines.isEmpty }) == true,
                    thread.select("state", as: ContactThreadFace.self, { $0?.state }) == .ready {
                     Text("No runs recorded.").foregroundStyle(.secondary)
                 }
-                if let receipt = thread.select("receipt", as: ContactThreadFace.self, { $0?.receipt }) {
-                    Text(receipt).font(.caption).foregroundStyle(.secondary)
-                }
+                SimpleHelperReceiptLine(thread: thread)
             }.simpleRoomColumn().padding(.vertical, 12)
         }
         .roomTopChrome {
@@ -96,5 +75,57 @@ struct SimpleHelperRuns: View {
         if case .rejected(let message) = acceptance { note = message; return false }
         openChat()
         return true
+    }
+}
+
+private struct SimpleHelperRunRow: View {
+    let slot: FaceSlot
+    let id: String
+    let open: (DocumentRequest) -> Void
+
+    var body: some View {
+        if let row = slot.select("run." + id, as: HelperRunsFace.self, { $0?.runs.first { $0.id == id } }) {
+            Button {
+                open(DocumentRequest(id: UUID(), subject: .helperEntry(id)))
+            } label: {
+                StaticFaceRow(row: row)
+            }.buttonStyle(.plain)
+        }
+    }
+}
+
+private struct SimpleHelperPartialReply: View {
+    let thread: FaceSlot
+    let speaker: String
+
+    var body: some View {
+        if let partial = thread.select("partial", as: ContactThreadFace.self, { $0?.partialReply }) {
+            SimpleTranscriptEntry(speaker: speaker, text: partial, at: nil).equatable()
+        }
+    }
+}
+
+private struct SimpleHelperQueueStrip: View {
+    let thread: FaceSlot
+
+    var body: some View {
+        let waiting = thread.select("waiting.ids", as: ContactThreadFace.self) { $0?.waiting.map(\.id) ?? [] }
+        ForEach(waiting, id: \.self) { id in
+            SimpleThreadPendingRow(slot: thread, kind: "waiting", id: id)
+        }
+        let queued = thread.select("queued.ids", as: ContactThreadFace.self) { $0?.queued.map(\.id) ?? [] }
+        ForEach(queued, id: \.self) { id in
+            SimpleThreadPendingRow(slot: thread, kind: "queued", id: id)
+        }
+    }
+}
+
+private struct SimpleHelperReceiptLine: View {
+    let thread: FaceSlot
+
+    var body: some View {
+        if let receipt = thread.select("receipt", as: ContactThreadFace.self, { $0?.receipt }) {
+            Text(receipt).font(.caption).foregroundStyle(.secondary)
+        }
     }
 }

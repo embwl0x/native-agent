@@ -3,7 +3,6 @@ import PersistenceCore
 import NativeAgentShared
 // Blueprint: | `NativeOAuthFlow+Loopback.swift` | `NativeOAuthFlow`: `startOpenAILoopbackFlow`, `callbackPageMessage` |
 
-// MARK: - Loopback OAuth (ChatGPT / OpenAI)
 // The ChatGPT client requires its registered loopback redirect and PKCE. Open the browser only after listener readiness; port conflicts fail and
 // cancellation closes the listener.
 
@@ -17,7 +16,7 @@ extension NativeOAuthFlow {
     public static func startOpenAILoopbackFlow(
         platform: any NativeOAuthPlatformPort.Type,
         dataRoot: URL = PersistenceCore.defaultDataRoot()
-    ) async -> OAuthFlowResult {
+    ) async throws -> OAuthFlowResult {
         let attempt = signInAttempts.begin(providerId: "openai_oauth_direct", dataRoot: dataRoot)
         defer { signInAttempts.finish(attempt) }
         let config = ProviderOAuthConfig.openai
@@ -41,6 +40,10 @@ extension NativeOAuthFlow {
                 port: openAILoopbackPort,
                 expectedState: state
             )
+        } catch OAuthLoopbackCallbackError.canceled {
+            throw CancellationError()
+        } catch let cancellation as CancellationError {
+            throw cancellation
         } catch {
             return OAuthFlowResult(ok: false,
                 error: "ChatGPT sign-in failed: \(error.localizedDescription)")
@@ -54,6 +57,7 @@ extension NativeOAuthFlow {
         case .failure(let message): return OAuthFlowResult(ok: false, error: message)
         }
 
+        try Task.checkCancellation()
         let tokens: [String: Any]
         do {
             tokens = try await config.exchangeCode(

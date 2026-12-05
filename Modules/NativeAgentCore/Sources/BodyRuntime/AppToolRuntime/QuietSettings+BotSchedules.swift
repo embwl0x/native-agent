@@ -49,7 +49,6 @@ extension QuietSettings {
         BotDefinitionStore(dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot())
     }
 
-    /// Bots change at runtime, so rows bind exact ids to page-owned update/pause calls; deleted bots expose no stale controls.
     @MainActor
     static func botRows(_ appModel: (any QuietSettingsHost)?, snapshot: Bool = false) throws -> [QuietSetting] {
         guard let appModel else { throw QuietSettingError.unavailable("The helper settings owner is unavailable. Open Bots again before reading schedules.") }
@@ -109,7 +108,7 @@ extension QuietSettings {
         id: "bots.minimum_interval_minutes", page: "bots",
         label: "Closest a bot may run", kind: .number,
         note: "1 to 15 minutes; 15 when unset. The floor every bot cadence is held to. "
-            + "The person's, by the same rule the bot tools follow: no bot tool sets it.",
+            + "The user's, by the same rule the bot tools follow: no bot tool sets it.",
         ownerOnly: true,
         read: { _ in
             .int(Int64((try BotRunLimits.checkedMinimumInterval() / 60).rounded()))

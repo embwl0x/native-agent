@@ -6,7 +6,6 @@ import PersistenceCore
 
 // Blueprint: | `ProviderOutputDiagnostics.swift` | Redacted provider-output diagnostics and checked retention |
 
-/// Persist diagnostic evidence without changing provider output or deciding how a turn proceeds.
 public enum ProviderOutputDiagnostics {
     private static let diagnosticLock = Mutex(())
 

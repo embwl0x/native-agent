@@ -1,68 +1,8 @@
-
 import AppIntents
 import Foundation
-import SwiftUI
 import Observation
 import NativeAgentShared
-
-// MARK: - Inbox action envelope (iOS → Mac)
-
-extension InboxAction {
-    static func make(action: String, payload: [String: String]) -> InboxAction {
-        InboxAction(
-            msgId: UUID().uuidString,
-            clientId: "ios",
-            action: action,
-            payload: payload,
-            createdAt: NativeTimestampFormat.plainZulu(Date()),
-            protocolVersion: 2,
-            transactionId: UUID().uuidString,
-            signature: nil
-        )
-    }
-}
-
-/// Snapshot age comes from the Mac's capture revision, never phone request/arrival order.
-struct MacSnapshotRead<Value: Decodable & Sendable>: Decodable, Sendable {
-    let revision: Double
-    let value: Value
-}
-
-// MARK: - iCloudSyncEngine
-
-/// Retain agent name only for its pairing fingerprint, never the secret; a changed pairing must not show another agent's name.
-enum AgentNameCache {
-    private static let nameKey = SharedChatInbox.identityNameKey
-    private static let pairingKey = SharedChatInbox.identityPairingKey
-
-    static func fingerprint(_ secret: Data?) -> String? {
-        BridgeMessage.pairingFingerprint(secret)
-    }
-
-    static func remember(_ name: String, pairing secret: Data?, defaults: UserDefaults? = SharedChatInbox.identityDefaults) {
-        guard let fingerprint = fingerprint(secret), let defaults else { return }
-        defaults.set(name, forKey: nameKey)
-        defaults.set(fingerprint, forKey: pairingKey)
-        CommunicationNotification.remember(name: name, pairing: fingerprint)
-    }
-
-    /// Hide but retain name while key availability is unknown; forget only on checked pairing removal or change.
-    static func name(pairing secret: Data?, defaults: UserDefaults? = SharedChatInbox.identityDefaults) -> String? {
-        guard let defaults, let name = defaults.string(forKey: nameKey), let fingerprint = fingerprint(secret) else { return nil }
-        guard defaults.string(forKey: pairingKey) == fingerprint else {
-            forget(defaults: defaults)
-            return nil
-        }
-        CommunicationNotification.remember(name: name, pairing: fingerprint)
-        return name
-    }
-
-    static func forget(defaults: UserDefaults? = SharedChatInbox.identityDefaults) {
-        defaults?.removeObject(forKey: nameKey)
-        defaults?.removeObject(forKey: pairingKey)
-        CommunicationNotification.forget()
-    }
-}
+// Blueprint: | `iCloudSyncEngine.swift` | Published phone snapshots, pairing lifecycle and delivery clocks |
 
 @MainActor
 @Observable
@@ -70,7 +10,6 @@ final class iCloudSyncEngine {
     static let shared = iCloudSyncEngine()
     let pageSessions = FacePageSessions()
 
-    // MARK: - Published snapshots
 
     var workOverview: WorkOverview?
     var agentThreads: [String: MobileAgentThread] = [:]
@@ -176,7 +115,6 @@ final class iCloudSyncEngine {
     var surfaceModelRevisions: [String: Double] = [:]
     var approvals: [ApprovalRequest] = []
     var inboxItems: [InboxItemRecord] = []
-    /// Every page's face as the Mac last published it, by page id.
     var faces: [String: PartFaceSnapshot] = [:]
     var turnSummaries: TurnSummaryFile?
     var lastSyncAt: Date?
@@ -258,7 +196,6 @@ final class iCloudSyncEngine {
         return NativeAgentIdentity.displayName(currentName, fallback: NativeAgentIdentity.displayName(lastKnown, fallback: fallback))
     }
 
-    // MARK: - Private
 
     var snapshotDir: URL?
     var responsesDir: URL?
@@ -290,39 +227,4 @@ final class iCloudSyncEngine {
     // Ledger persistence is part of send acceptance; bound synchronous coordinated-I/O waits before releasing send ownership.
 
     init(personality: PersonalityProfile? = nil) { self.personality = personality }
-}
-
-// MARK: - Errors
-
-enum SyncError: LocalizedError {
-    case notSetup
-    case notSigned
-    case responseUnconfirmed(String)
-    case persistence(String)
-    case busy(String)
-    /// Pending canonical approval is neither success nor retryable transport failure.
-    case approvalRequired(String, approvalID: String? = nil)
-    case unsupported(String)
-    case macRejected(String)
-    /// Pre-dispatch refusal cannot settle an earlier retained request; responseUnconfirmed preserves its uncertainty.
-    case sendFailed(String)
-
-    var errorDescription: String? {
-        switch self {
-        case .notSetup:         return "iCloud sync not initialized. Reconnect to CloudKit."
-        case .notSigned:        return IOSPairingPresentation.notSignedSyncMessage
-        case .responseUnconfirmed(let msg): return msg
-        case .persistence(let msg): return msg
-        case .busy(let msg):    return msg
-        case .approvalRequired(let msg, _): return msg
-        case .unsupported(let msg): return msg
-        case .macRejected(let msg): return msg
-        case .sendFailed(let msg): return msg
-        }
-    }
-
-    var approvalID: String? {
-        if case .approvalRequired(_, let id) = self { return id }
-        return nil
-    }
 }

@@ -5,7 +5,6 @@ import NativeAgentShared
 
 // Blueprint: | `ConversationAnchor.swift` | `ConversationAnchor`, `mayAnchor`: Direct-user anchor; unknown protection holds retention |
 
-// MARK: - The conversation anchor
 // Keep the user's active conversation reachable across surfaces without merging their sessions. Adapters declare conversation kind; only direct user
 // conversations may anchor, independent of surface names. Existing rows use SessionConversation ownership, so typing in a peer or helper thread never makes it
 // the user's conversation. The most recent accepted activity wins, even when publications arrive out of order.
@@ -19,16 +18,12 @@ public enum ConversationAnchor {
             .appendingPathComponent("anchor_pin.json")
     }
 
-    /// Return refusals explicitly so a surface can explain why it did not anchor.
     public enum PublishRefusal: String, Sendable, Equatable {
         case emptySessionID
         /// Shared rooms, peer/helper threads and builder work cannot become the user's direct conversation.
         case notADirectConversation
-        /// Require a source so every published anchor is attributable.
         case emptySource
-        /// A delayed publication cannot replace newer accepted activity.
         case supersededByNewerAnchor
-        /// An opening publication found the person already in a conversation; that choice stands.
         case alreadyAnchored
     }
 
@@ -68,7 +63,7 @@ public enum ConversationAnchor {
             let parent = anchorPath.deletingLastPathComponent()
             try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
             let existing = try readUnlocked(at: anchorPath)
-            // Opening the person's conversation for them never replaces one they chose meanwhile.
+            // Opening the user's conversation for them never replaces one they chose meanwhile.
             if onlyWhenNone, existing != nil { return .refused(.alreadyAnchored) }
             // Preserve activity order even if an older publication was delayed. The numeric stamp retains precision lost by ISO display formatting.
             let committedStamp = NativeTimestampFormat.fractionalZulu(now)
@@ -138,7 +133,6 @@ public enum ConversationAnchor {
         SessionConversation.kind(sessionId, dataRoot: sessionsPath.deletingLastPathComponent().deletingLastPathComponent())?.isPersonConversation == true
     }
 
-    // MARK: - Internals
 
     static func readUnlocked(at path: URL) throws -> (pin: ConversationAnchorPin, activityAt: Date?)? {
         let data: Data

@@ -2,7 +2,7 @@ import SenseCore
 import Foundation
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `EnginePageVerbs.swift` | Packet key calls and page-owned verbs through the person's app door |
+// Blueprint: | `EnginePageVerbs.swift` | Packet key calls and page-owned verbs through the user's app door |
 
 /// One action a page packet's key declares: its id and role, and what it does — a door call, or a place it opens. A place only the Mac
 /// opens (an editor, the clipboard) names the Mac as its one door, so no other door draws it.
@@ -19,7 +19,6 @@ struct PageKeyAction {
 
     static func mac(_ id: String, opens link: String) -> Self { .init(id: id, doors: ["mac"], open: link) }
 
-    /// The action as a packet's key declares it (`PartFace.Keys`).
     var json: JSONValue {
         var fields: [String: JSONValue] = ["id": .string(id)]
         if let role { fields["role"] = .string(role.rawValue) }
@@ -31,8 +30,6 @@ struct PageKeyAction {
 }
 
 extension NativeAgentEngine {
-    /// The page buttons' host (`upkeep`) runs a verb the agent's pages declare (`AppActions.agentPageVerbs`) with its page owner's code, for
-    /// the person's tap and the agent's call alike; who may run it was decided at the door. An owner's no comes back as its code and words.
     @MainActor public func pageVerb(_ verb: String, input: [String: JSONValue], surface: String?) async
         -> (ok: Bool, detail: String, fields: [String: JSONValue]) {
         let effect: HostVerbEffect
@@ -48,7 +45,6 @@ extension NativeAgentEngine {
         do {
             return (true, try await effect() ?? "", [:])
         } catch let refused as PartCallError {
-            // Graph Apply's no says nothing was removed.
             return (false, refused.message, verb == "graph_apply" ? ["reason": .string(refused.code), "effects": .string("none")]
                 : ["reason": .string(refused.code)])
         } catch {
@@ -65,8 +61,6 @@ extension NativeAgentEngine {
         } catch { return Self.prepareRefusal(error, verb: verb) }
     }
 
-    /// The page verbs' one switch: every lookup a verb needs (the value, item, review or helper it names, read now) throws its owner's
-    /// refusal, or the verb's effect comes back to run. Nil for a verb that is not a page's.
     @MainActor func preparePageVerb(_ verb: String, _ input: [String: JSONValue], surface: String?) async throws -> HostVerbEffect? {
         switch verb {
         case "desk_refresh": return { [self] in await deskRefresh() }
@@ -102,7 +96,6 @@ extension NativeAgentEngine {
         }
     }
 
-    /// `graph.apply`'s call: the review token and the entity ids the review showed, a lookup of its `prepare`.
     func graphApplyRequest(_ input: [String: JSONValue]) throws -> (ids: [String], token: String) {
         guard let token = input["previewToken"]?.stringValue, case .array(let rawIDs)? = input["expectedIDs"] else {
             throw PartCallError(code: "graph_review_required", message: "Open Graph upkeep and review the candidates before applying.")

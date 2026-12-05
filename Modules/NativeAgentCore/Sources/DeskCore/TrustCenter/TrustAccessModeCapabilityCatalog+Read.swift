@@ -75,7 +75,6 @@ extension TrustAccessModeCapabilityCatalog {
         return normalizedMode(fallback)
     }
 
-    /// Read the same saved, untimed posture every gate uses.
     public static func fullMacGrantIsActive(_ policy: TrustPolicy) -> Bool {
         posture(policy) == .fullMac
     }

@@ -5,11 +5,8 @@ import UIKit
 
 // Blueprint: | `MobileTranscriptView.swift` | The phone's conversation as one selectable document: the text view, its host handle and actions |
 
-/// The conversation as one selectable TextKit 2 document. The thread hands over its rows, its width and the composer's room; the view
-/// owns layout, place, folds, the live reply's reveal and the menu.
 struct MobileTranscriptView: UIViewRepresentable {
     let input: MobileTranscriptInput
-    /// The host's width and the room its composer (and the keyboard, while it shows) covers at the bottom.
     let width: CGFloat
     let bottomInset: CGFloat
     let actions: MobileTranscriptActions
@@ -63,7 +60,6 @@ struct MobileTranscriptBottomBar<Content: View>: UIViewControllerRepresentable {
     }
 }
 
-/// The thread's line to its document: whether the reader follows the end (the Latest button shows while not), and back to the end.
 @MainActor @Observable
 final class MobileTranscriptHandle {
     var isAtEnd = true
@@ -86,17 +82,14 @@ final class MobileTranscriptHandle {
     }
 }
 
-/// What the document's links, cards and menu do, as the thread does them.
 struct MobileTranscriptActions {
     var loadOlder: @MainActor () -> Void = {}
     var sendNow: @MainActor (UUID) -> Void = { _ in }
     var loadWholeMessage: @MainActor (UUID) -> Void = { _ in }
     var retrySend: @MainActor (UUID) -> Void = { _ in }
     var openExchange: @MainActor (OtherRoomExchange) -> Void = { _ in }
-    /// Answer again reaches only the last reply, and only while the store can replace it.
     var canRegenerate = false
     var regenerate: @MainActor (UUID, String) -> Void = { _, _ in }
-    /// Read aloud is offered while spoken replies are on, the voice the phone already speaks replies in.
     var canReadAloud = false
     var isReading = false
     var readAloud: @MainActor (String) -> Void = { _ in }

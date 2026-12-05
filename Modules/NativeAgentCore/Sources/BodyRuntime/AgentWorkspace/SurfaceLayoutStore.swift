@@ -4,18 +4,11 @@ import Darwin
 import Foundation
 import NativeAgentCore
 import NativeAgentShared
-import Observation
 import PersistenceCore
 import os
-// Blueprint: | `SurfaceLayoutStore.swift` | `SurfaceLayoutAvailability`, `SurfaceLayoutLive`, `read`, `write`, `setSurfaceExpanded`, `LatestRead` |
-// Publish snapshot reads through LatestRead; writer-locked version checks also govern previous-content restoration.
-// Checked version exhaustion refuses before either write, and layout availability never owns page discovery.
+// Blueprint: | `SurfaceLayoutStore.swift` | Read, check and write versioned surface layout snapshots |
 
-/// Every surface reads the same root-scoped ui/layout.json. Seed only checked absence or an untouched seed; preserve edits and unreadable bytes. New blocks
-/// take their seed positions, while unreadable layout exposes shipped vocabulary with its failure, never a substitute layout. Pages remain discoverable
-/// independently. Current/previous files enter off-disk backup; phone sync projects only current ui_layout.json, as PrivacyMap records.
 public enum SurfaceLayoutStore {
-    /// Validate partial writes against the same vocabulary as full documents.
     public static let writeArgumentSchema: JSONValue = {
         func object(_ properties: [String: JSONValue], required: [String] = []) -> JSONValue {
             .object(["type": .string("object"), "properties": .object(properties),
@@ -44,16 +37,12 @@ public enum SurfaceLayoutStore {
 
     private struct Loaded: Sendable {
         var root: URL
-        /// This read's checked document or failure; never a retained layout on failure.
         var availability: SurfaceLayoutAvailability
-        /// The file's identity when `layout` was read; a change re-reads it.
         var stamp: SnapshotTailOpLog.FileStamp?
     }
 
-    /// Scope caches by data root so hosts cannot read or seed another runtime's layout.
     private static let loaded = Mutex<[String: Loaded]>([:])
 
-    /// Re-read layout when its file identity changes.
     public static func layout(dataRoot: URL) -> SurfaceLayoutAvailability { withLoaded(dataRoot) { $0.availability } }
 
     public static var profile: String? { UserDefaults.standard.string(forKey: "nativeagent.viewMode") }
@@ -70,7 +59,7 @@ public enum SurfaceLayoutStore {
                 "path": .string(file(state.root).path), "profiles": .string(SurfaceLayout.profilesAbout),
                 "blocks": blockVocabulary,
             ]
-            if let previous = try? JSONValue.parse(Data(contentsOf: previous(state.root))) { result["previous"] = previous }
+            if let previous = try? readDocument(previous(state.root)) { result["previous"] = previous }
             result["layout_source"] = .string("validated_file")
             return .object(result)
             } catch { return failureResult(storageFailure(file(state.root), error)) }
@@ -142,7 +131,7 @@ public enum SurfaceLayoutStore {
                         return .object(["status": .string("no_change"), "changed": .bool(false), "version": .string(currentVersion),
                                         "detail": .string("That is the layout as it is. Nothing was written.")])
                     }
-                    let saved = try commit(given, over: &state, source: "her")
+                    let saved = try commit(given, over: &state, source: "agent")
                     var receipt: [String: JSONValue] = ["status": .string("updated"), "changed": .bool(true),
                         "layout_version": .int(Int64(saved.layoutVersion)), "version": .string(try version(saved)),
                         "fields_changed": .array(changed.map(JSONValue.string)), "path": .string(file.path),
@@ -167,7 +156,7 @@ public enum SurfaceLayoutStore {
         }
     }
 
-    /// Person fold changes follow the same versioned writer as agent edits.
+    /// User fold changes follow the same versioned writer as agent edits.
     @discardableResult
     public static func setExpanded(_ open: Bool, surface: String, block: String, dataRoot: URL) -> Result<SurfaceLayout, SurfaceLayoutFailure> {
         withLoaded(dataRoot) { state in
@@ -245,8 +234,6 @@ public enum SurfaceLayoutStore {
             "remedy": .object(["kind": .string("correct_arguments"), "instruction": .string(instruction), "next_call": next])])
     }
 
-    /// The agent's own pages now, read from the abilities as the engine reads them: each active part whose face is
-    /// `{projection:true, page:"<id>"}`. An unreadable store fails the write that asked, with its cause.
     private static func ownPages(dataRoot: URL) throws -> Set<String> {
         do { return Set(try AbilityStore(dataRoot: dataRoot).pageParts().map(\.page)) }
         catch {
@@ -277,7 +264,6 @@ public enum SurfaceLayoutStore {
         }))
     }
 
-    /// Read and write validators share one vocabulary; require unique blocks and fold-only `expanded`.
     private static func validated(_ document: JSONValue) throws -> SurfaceLayout {
         var layout = try document.decodedExactly(as: SurfaceLayout.self)
         // Versions start at one. Int.max is readable but exhausted: commit reports that boundary before touching either saved file.
@@ -325,9 +311,16 @@ public enum SurfaceLayoutStore {
 
     /// A saved file reads in the current vocabulary (`dropRemoved`); writes through the agent's door are checked against it strictly.
     private static func validated(file: URL) throws -> SurfaceLayout {
-        var saved = try JSONValue.parse(Data(contentsOf: file)).decodedExactly(as: SurfaceLayout.self)
+        var saved = try readDocument(file).decodedExactly(as: SurfaceLayout.self)
         saved.dropRemoved()
         return try validated(JSONValue.fromEncodable(saved))
+    }
+
+    private static func readDocument(_ file: URL) throws -> JSONValue {
+        let document = try JSONValue.parse(Data(contentsOf: file))
+        guard case .object(var fields) = document, fields["source"] == .string("her") else { return document }
+        fields["source"] = .string("agent")
+        return .object(fields)
     }
 
     /// Exclude author and time from the content digest so identical layouts compare equally.
@@ -354,7 +347,6 @@ public enum SurfaceLayoutStore {
 
     private static func previous(_ root: URL) -> URL { root.appendingPathComponent("ui/layout.previous.json") }
 
-    /// A failed read replaces the checked value with its owning failure.
     private static func refresh(_ state: inout Loaded) {
         let file = file(state.root)
         let now = SnapshotTailOpLog.fileStamp(file)
@@ -389,7 +381,7 @@ public enum SurfaceLayoutStore {
             if identity != .absent {
                 // Seed identity is structural: an untouched seed can contain a block the current vocabulary has removed.
                 // Authored documents still pass the current vocabulary check when scan reads the selected file.
-                let saved = try JSONValue.parse(Data(contentsOf: file)).decodedExactly(as: SurfaceLayout.self)
+                let saved = try readDocument(file).decodedExactly(as: SurfaceLayout.self)
                 guard saved.layoutVersion == 1, saved.source == "seed",
                       saved.digest == (try content(saved).digest), saved.digest != fresh.digest else { return }
             }
@@ -408,68 +400,5 @@ public enum SurfaceLayoutStore {
         var info = stat()
         guard unsafe lstat(file.path, &info) == 0 else { return errno == ENOENT ? .absent : nil }
         return SnapshotTailOpLog.FileStamp(info)
-    }
-}
-
-/// Share one root's observed layout so every surface redraws on any writer's edit.
-@MainActor @Observable
-public final class SurfaceLayoutLive {
-    struct DidChange: BodySignal {}
-    public private(set) var availability: SurfaceLayoutAvailability
-    public var layout: SurfaceLayout? { availability.value }
-    private let root: URL
-    @ObservationIgnored private var observation: Task<Void, Never>?
-    @ObservationIgnored private let snapshotRead = LatestRead()
-
-    public nonisolated init(dataRoot: URL) {
-        root = dataRoot
-        _availability = SurfaceLayoutStore.layout(dataRoot: dataRoot)
-    }
-
-    deinit { observation?.cancel() }
-
-    /// Each engine root starts its existing layout watch once, independent of windows.
-    public func start() {
-        let root = root
-        observation = Task { [weak self] in await Self.watch(root: root) { [weak self] in self } }
-    }
-
-    @discardableResult
-    public func setExpanded(_ open: Bool, surface: String, block: String) async -> Result<SurfaceLayout, SurfaceLayoutFailure> {
-        let root = root
-        let saved = await Task.detached { SurfaceLayoutStore.setExpanded(open, surface: surface, block: block, dataRoot: root) }.value
-        switch saved {
-        case .success(let value):
-            snapshotRead.write {
-                availability = .available(value)
-                NotificationCenter.default.post(DidChange())
-            }
-        case .failure(let failure):
-            SystemToastCenter.shared.push(error: failure.localizedDescription)
-            await snapshotRead.read {
-                await Task.detached { SurfaceLayoutStore.layout(dataRoot: root) }.value
-            } publish: {
-                availability = $0
-                NotificationCenter.default.post(DidChange())
-            }
-        }
-        return saved
-    }
-
-    private static func watch(root: URL, projection: @MainActor () -> SurfaceLayoutLive?) async {
-        let events = FileChangeEvents(paths: [SurfaceLayoutStore.file(root)], emitInitial: true)
-        await withTaskCancellationHandler {
-            for await _ in events.stream {
-                guard let owner = projection() else { break }
-                await owner.snapshotRead.read {
-                    await Task.detached { SurfaceLayoutStore.layout(dataRoot: root) }.value
-                } publish: { next in
-                    if next != owner.availability {
-                        owner.availability = next
-                        NotificationCenter.default.post(DidChange())
-                    }
-                }
-            }
-        } onCancel: { events.cancel() }
     }
 }

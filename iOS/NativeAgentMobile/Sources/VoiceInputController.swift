@@ -74,7 +74,6 @@ final class VoiceInputController {
         }
     }
 
-    // MARK: - Public API
 
     func clearError() {
         error = nil
@@ -282,7 +281,6 @@ final class VoiceInputController {
         teardownAudio(cancelTask: true)
     }
 
-    // MARK: - Private
 
     private func teardownAudio(cancelTask: Bool) {
         if cancelTask { hasRecognitionTask = false }

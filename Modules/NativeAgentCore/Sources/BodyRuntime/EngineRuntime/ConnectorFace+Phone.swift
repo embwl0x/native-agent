@@ -4,9 +4,8 @@ import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import Observation
-// Blueprint: | `ConnectorFace+Phone.swift` | Connectors' iPhone rows: iCloud pairing facts, paired devices, notification route, phone senses; Pair, Remove and Rotate are the person's; each row is a door call, and the pairing verbs no other verb runs run here |
+// Blueprint: | `ConnectorFace+Phone.swift` | Connectors' iPhone rows: iCloud pairing facts, paired devices, notification route, phone senses; Pair, Remove and Rotate are the user's; each row is a door call, and the pairing verbs no other verb runs run here |
 
-/// Changes of the pairing owner's published values, so the Connectors page re-reads them.
 enum ConnectorFaceChange {
     struct PhoneDidChange: NotificationCenter.MainActorMessage {
         typealias Subject = NSObject
@@ -21,11 +20,8 @@ extension NativeAgentEngine {
         }
     }
 
-    /// The phone's evidence files whose change re-reads the Connectors page.
     var phoneFacePaths: [URL] { [dataRoot.appendingPathComponent("paired_phones.json"), PhoneSenseHistory.url(dataRoot)] }
 
-    /// The iPhone as one connector row: its state in words, with its setup, paired devices and senses behind it. Takes the pairing owner's
-    /// published values on main and awaits the phone's file-backed evidence off main.
     @concurrent func phoneFaceRow() async -> PartFace.Row {
         let state = await MainActor.run {
             (connection: sync.connection, status: sync.status, standing: sync.standing, pairingError: sync.pairingError,
@@ -50,7 +46,7 @@ extension NativeAgentEngine {
             rows.append(.init(id: "iphone.standing", title: standing.line, tone: standing.waiting > 0 ? .attention : nil))
         }
         if let error = state.pairingError { rows.append(.init(id: "iphone.error", title: "Pairing needs attention", detail: error, tone: .failed)) }
-        // One phone follows one Mac; moving it between Macs requires the person's action, never launch.
+        // One phone follows one Mac; moving it between Macs requires the user's action, never launch.
         if state.phonePairedElsewhere {
             rows.append(.init(id: "iphone.elsewhere", title: "Your iPhone is paired with another Mac", detail: """
                 Your iPhone is paired with another Mac (or an earlier install of NativeAgent) on this Apple Account. Moving it here disconnects it \
@@ -71,7 +67,6 @@ extension NativeAgentEngine {
             """, symbol: "arrow.triangle.2.circlepath",
             actions: [.init(id: "rotate", label: "Regenerate", role: .destructive, doors: ["mac"], call: .init("pairing.rotate"))]))
         rows.append(await phoneSensesRow())
-        // The pairing owner's own assessment names the first unmet fact; a pairing error or another Mac holding the phone comes first.
         let (value, tone): (String, PartFace.Tone) =
             if state.pairingError != nil { ("Needs attention", .failed) }
             else if state.phonePairedElsewhere { ("Paired with another Mac", .attention) }
@@ -125,7 +120,6 @@ extension NativeAgentEngine {
         }
     }
 
-    /// The phone's last reported setup per sense, then the steps any agent follows to help the person set one up, behind one row.
     @concurrent nonisolated private func phoneSensesRow() async -> PartFace.Row {
         let rows: [PartFace.Row]
         do {
@@ -138,7 +132,6 @@ extension NativeAgentEngine {
         return .init(id: "iphone.senses", title: "Phone senses", rows: rows + [guide])
     }
 
-    /// `pairing.check_delivery`: the pairing owner checks iCloud delivery of the pairing key.
     @MainActor func pairingCheckDelivery() throws -> HostVerbEffect {
         _ = try pairingOwner()
         return { [self] in
@@ -148,7 +141,6 @@ extension NativeAgentEngine {
         }
     }
 
-    /// `pairing.use_here`: the iPhone paired with another Mac on this Apple Account follows this one.
     @MainActor func pairingUseHere() throws -> HostVerbEffect {
         let owner = try pairingOwner()
         return {
@@ -159,7 +151,6 @@ extension NativeAgentEngine {
         }
     }
 
-    /// `pairing.rotate`: a new pairing key replaces the old one, which stops working at once.
     @MainActor func pairingRotate() throws -> HostVerbEffect {
         _ = try pairingOwner()
         return { [self] in
@@ -170,8 +161,6 @@ extension NativeAgentEngine {
         }
     }
 
-    /// `pairing.pair`: the pairing owner, and the phone `id` names in the paired list, not removed (the lookups); that waiting phone may
-    /// approve (the effect).
     @MainActor func pairingPair(_ id: String) throws -> HostVerbEffect {
         let owner = try pairingOwner()
         let phone = try NamedRow.find(id, kind: "phone", in: sync.phones, ids: { [$0.id, String($0.id.prefix(8)), Self.groupedCode($0.id)] }, shown: { Self.groupedCode($0.id) })

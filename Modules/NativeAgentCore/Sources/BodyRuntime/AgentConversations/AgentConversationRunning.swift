@@ -2,15 +2,8 @@ import Foundation
 import Synchronization
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `AgentConversationRunning.swift` | `AgentConversationRunning`, `begin`, `end` |
+// Blueprint: | `AgentConversationRunning.swift` | Process-local contact sends, reply watches and settlement handoff. |
 
-/// A desktop reply watch exists only while its owning process runs, so restart cannot leave a thread waiting on nothing.
-public enum AgentConversationWatches {
-    public static func begin(row: String, operation: String) { AgentConversationRunning.shared.beginWatch(row + ":" + operation) }
-    public static func end(row: String, operation: String) { AgentConversationRunning.shared.endWatch(row + ":" + operation) }
-}
-
-/// In-flight ownership is process-local; durable records remain the state every surface reads.
 final class AgentConversationRunning: Sendable {
     static let shared = AgentConversationRunning()
     private struct SendKey: Hashable {
@@ -96,7 +89,6 @@ final class AgentConversationRunning: Sendable {
         state.withLock { $0.routeWatches.contains(row + ":" + operation) }
     }
 
-    /// One sender per queued message, for this process's lifetime.
     func adopt(_ item: String) -> Bool {
         state.withLock { state in
             guard state.senders[item] == nil else { return false }
@@ -123,7 +115,6 @@ final class AgentConversationRunning: Sendable {
     }
     func watched(_ row: String) -> Bool { state.withLock { $0.watches[row] != nil } }
 
-    // MARK: Store changes (every conversation-store write in this process)
 
     var seen: Int { state.withLock { $0.generation } }
 

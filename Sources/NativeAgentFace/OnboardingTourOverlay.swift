@@ -2,7 +2,6 @@ import SwiftUI
 import NativeAgentShared
 // Blueprint: | `OnboardingTourOverlay.swift` | Stable rail-stop identity from the layout face; local overlay progress |
 
-// MARK: - Tour Step Model
 
 struct OnboardingTourStep: Identifiable, Equatable, Sendable {
     var id: SidebarItem { item }
@@ -11,7 +10,6 @@ struct OnboardingTourStep: Identifiable, Equatable, Sendable {
     let body: String
 }
 
-// Derive titles from the rail so stops cannot name absent pages.
 private let onboardingTourStops: [OnboardingTourStep] = [
     OnboardingTourStep(
         item: .chat,
@@ -67,9 +65,7 @@ private let onboardingTourStops: [OnboardingTourStep] = [
     ),
 ]
 
-// MARK: - Tour interaction state
 
-/// Keep progress local; ContentView owns persisted overlay visibility.
 enum OnboardingTourAction: Equatable, Sendable {
     case advance
     case retreat
@@ -147,13 +143,14 @@ enum OnboardingTourEffect: Equatable, Sendable {
     }
 }
 
-// MARK: - Tour Overlay
 
 struct OnboardingTourOverlay: View {
     let layout: SurfaceLayout
     let onComplete: () -> Void
     let onSelectTab: (SidebarItem) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var selectionBar
     @State private var tour: OnboardingTourState
     init(layout: SurfaceLayout, onComplete: @escaping () -> Void, onSelectTab: @escaping (SidebarItem) -> Void) {
         self.layout = layout
@@ -162,7 +159,6 @@ struct OnboardingTourOverlay: View {
         self.onSelectTab = onSelectTab
     }
 
-    /// An empty rail has no stop to present.
     var body: some View {
         if let step = tour.step, let presentation = OnboardingTourPresentation(state: tour) {
             tourBody(step: step, presentation: presentation)
@@ -271,12 +267,16 @@ struct OnboardingTourOverlay: View {
                             .padding(.leading, NativeAgentShellLayout.railWordInset)
                             .frame(minHeight: 30)
                             .overlay(alignment: .leading) {
-                                RoundedRectangle(cornerRadius: 1, style: .continuous)
+                                let bar = RoundedRectangle(cornerRadius: 1, style: .continuous)
                                     .fill(NativeAgentShell.text)
                                     .frame(width: 2, height: 20)
                                     .padding(.leading, NativeAgentShellLayout.barInset)
-                                    .opacity(isSelected ? 1 : 0)
-                                    .animation(NativeAgentMotion.crossfade, value: isSelected)
+                                if reduceMotion {
+                                    bar.opacity(isSelected ? 1 : 0)
+                                        .animation(NativeAgentMotion.crossfade, value: isSelected)
+                                } else if isSelected {
+                                    bar.matchedGeometryEffect(id: "onboarding-tour.selection-bar", in: selectionBar)
+                                }
                             }
                             .contentShape(Rectangle())
                     }
@@ -285,6 +285,10 @@ struct OnboardingTourOverlay: View {
                     .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
                 }
             }
+            .animation(
+                Animation.respecting(NativeAgentMotion.standard, reduceMotion: reduceMotion),
+                value: tour.currentStopID
+            )
             .padding(.vertical, 10)
         }
         .scrollIndicators(.hidden)

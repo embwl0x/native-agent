@@ -34,7 +34,6 @@ public struct SystemMacPointerPositionSource: Sendable {
     }
 }
 
-/// Clear-region aiming must preserve identity and cannot relocate an explicitly requested covered point.
 public enum MacRegionAim {
     public static func pathIsClear(from start: MacPointerPosition, to end: MacPointerPosition,
                                    excluding exclusions: [MacAXFrame]) -> Bool {

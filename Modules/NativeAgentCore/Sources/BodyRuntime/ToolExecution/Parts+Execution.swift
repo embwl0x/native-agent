@@ -20,6 +20,11 @@ extension Parts {
                 """))
     }
 
+    static func revisionInspection(_ code: String, _ detail: String, id: String) -> SenseFailure {
+        SenseFailure(code: code, message: detail, remedy: .object(["kind": .string("inspect"),
+            "next_call": readCall(id), "instruction": .string(detail)]))
+    }
+
     /// A native caller may narrow a part's admitted reach for this operation. This never grants an action or capability the selected part lacks.
     public struct CallReach: Sendable {
         public let actions: Set<String>
@@ -36,7 +41,6 @@ extension Parts {
             invocation: invocation, as: type)
     }
 
-    /// Faces run from frozen input outside rendering and have no host effects or notebook access.
     @concurrent public func face(id: String, input: JSONValue, version: String, invocation: Invocation,
                                  documentRead: Bool = false) async -> PartCallResult<PartFace> {
         do {
@@ -45,7 +49,6 @@ extension Parts {
         } catch { return .failure(.init(code: error is CancellationError ? "cancelled" : "input_limit", message: error.localizedDescription)) }
     }
 
-    /// A native door may prepare frozen input before acquiring its action gate. All callers use this same content-keyed masking owner.
     public func prepareFace(id: String, input: JSONValue) async throws -> NativeAgentSecretRedactor.FaceInput {
         try await Self.faceInputs.prepare(id: root.standardizedFileURL.path + "\u{0}" + id, input: input)
     }
@@ -69,7 +72,7 @@ extension Parts {
             try Task.checkCancellation()
             if !projection {
                 guard let host = invocation.host, let turn = invocation.execution.turn else {
-                    throw PartError.invalid("An ability needs its originating app door and turn.")
+                    throw PartCallError(code: "door_unavailable", message: "An ability needs its originating app door and turn.")
                 }
                 var execution = invocation.execution
                 execution.wake = nil
@@ -81,8 +84,8 @@ extension Parts {
                             id: selectedID)
                     }
                     guard pinned == nil || pinned == version else {
-                        throw Self.revisionFailure("state_changed", "Ability \(selectedID) changed before receiving its pinned input.", id: selectedID,
-                            version: pinned)
+                        throw Self.revisionInspection("state_changed", "Ability \(selectedID) changed before receiving its pinned input. Read its current selection.",
+                            id: selectedID)
                     }
                     selected = (selectedID, version)
                 } catch {
@@ -96,7 +99,6 @@ extension Parts {
                     return Self.callResult(receipt, as: type)
                 }
                 execution.valueReach = reach.map { .init(id: selected.id, actions: $0.actions, capabilities: $0.capabilities) }
-                // Value calls retain the runner envelope even for a verb whose face presents its business payload.
                 execution.valueIdentity = selected
                 let receipt = await host.perform(["action": .string("authored." + selected.id), "args": input, "preview": .bool(preview)],
                     execution: execution)
@@ -105,8 +107,8 @@ extension Parts {
             }
             guard let row = try abilities.selectedPart(id)?.row, let version = Self.string(row, "codeFingerprint") else { throw Self.missing(id) }
             guard pinned == nil || pinned == version else {
-                throw Self.revisionFailure("state_changed",
-                    "Ability \(id) selected \(version) before projection; the requested version was \(pinned ?? "none").", id: id, version: pinned)
+                throw Self.revisionInspection("state_changed",
+                    "Ability \(id) selected \(version) before projection; read its current selection.", id: id)
             }
             var invocation = invocation
             invocation.execution.wake = nil
@@ -152,8 +154,6 @@ extension Parts {
 
     public enum Arrival: Sendable { case message, stop }
 
-    /// Every continuation reruns admission and gates on the original version. Stop, new input, refusal, failure or repeated input/output ends the loop;
-    /// early handback retains again and its reason.
     @concurrent public func run(id: String, input: JSONValue, requiredFingerprint: String? = nil, preview: Bool = false,
                     replay: OwnedProgramRunner.Replay? = nil, invocation: Invocation) async throws -> JSONValue {
         var invocation = invocation
@@ -281,22 +281,27 @@ extension Parts {
             }
         }
         guard let host = invocation.host else { throw PartError.invalid("An ability needs the gated app door of a conversation or wake run.") }
-        guard let part = try abilities.selectedPart(id) else { throw Self.missing(id) }
+        guard let part = try abilities.selectedPartSnapshot(id) else { throw Self.missing(id) }
         let row = part.row
         guard row["status"] == .string("active") else {
-            throw Self.revisionFailure("not_active", """
-                \(id) is \(Self.string(row, "status") ?? "off"); read it before requesting ability.enable for its exact version. An owner's off-switch \
-                remains the owner's decision.
+            guard let status = Self.string(row, "status"), status != "unavailable" else {
+                throw Self.revisionFailure("not_active", Self.string(row, "unavailableReason") ?? "Ability \(id) is unavailable.", id: id)
+            }
+            throw Self.revisionInspection("not_active", """
+                \(id) is \(status); read it before requesting ability.enable for its exact version. A user's off-switch \
+                remains the user's decision.
                 """, id: id)
         }
-        guard let digest = Self.string(row, "codeFingerprint"), pinned == nil || pinned == digest else {
-            throw Self.revisionFailure("state_changed", "Ability \(id) no longer selects admitted version \(pinned ?? "(unavailable)").", id: id,
-                version: pinned)
+        guard let digest = Self.string(row, "codeFingerprint") else {
+            throw Self.revisionFailure("state_changed", "Active ability \(id) has no selected code fingerprint.", id: id, version: pinned)
+        }
+        guard pinned == nil || pinned == digest else {
+            throw Self.revisionInspection("state_changed", "Ability \(id) selected a different version. Read its current selection.", id: id)
         }
         let selection: OwnedProgramStore.Selection
         do {
-            guard let file = part.file else { throw Self.missing(id) }
-            selection = try store.selection(file)
+            guard part.file != nil else { throw Self.missing(id) }
+            selection = try part.decodeCandidate(using: store)
             guard selection.candidate.digest == digest else {
                 throw SenseFailure(code: "integrity", message: "The current file no longer selects the requested digest.")
             }
@@ -309,12 +314,18 @@ extension Parts {
                   candidate.program.permissions.allSatisfy(reach.capabilities.contains(wireName:)) else {
                 throw SenseFailure(code: "caller_reach",
                     message: "The selected part exceeds this caller's action or capability reach; the part did not run.",
-                    remedy: Repair.remedy(owner: "the native caller's reach", nextCall: Self.readCall(id), tap: nil,
-                        instruction: "Read the part and revise its declared actions and capabilities to fit this caller's reach before calling it."))
+                    remedy: .object(["kind": .string("correct_arguments"), "next_call": Self.readCall(id),
+                        "instruction": .string("Choose a part whose declared actions and capabilities fit this caller's reach.")]))
             }
         }
         invocation.execution.valueReach = nil
-        let revision = try part.revision + host.dependencyRevision(candidate.program.dependencies)
+        let dependencyRev: [String]
+        if let scriptHost = host as? AppScriptRunner.Host {
+            dependencyRev = try scriptHost.dependencyRevision(candidate.program.dependencies, snapshot: part)
+        } else {
+            dependencyRev = try host.dependencyRevision(candidate.program.dependencies)
+        }
+        let revision = part.revision + dependencyRev
         try await checkAdmission(selection, row: row)
         let dependencySnapshot = try await checkDependencies(candidate, invocation: invocation)
         // Wake runs receive no input, so parameter requirements cannot refuse them.
@@ -384,7 +395,6 @@ extension Parts {
             selected = OwnedProgram(kind: owned.kind, id: id, version: owned.version, source: owned.source, entry: .face,
                 dependencies: owned.dependencies, permissions: owned.permissions, seconds: owned.seconds)
         } else {
-            // A page answers no call: catalog publication leaves it out by the same reading, so a call that reaches it anyway is refused here.
             guard candidate.program.entry.callable else {
                 throw SenseFailure(code: "page_not_call", message: """
                     \(id) is a page, drawn by face(input); it defines no run(input), so it is never called. Read it with ability.read, or add run(input) \
@@ -404,8 +414,10 @@ extension Parts {
                     readPaths: readPaths, held: AbilityStore(dataRoot: dataRoot)) },
                 end: { _ = await $0.close() })
             : ToolPrimitiveBroker(permissions: grants, abilityID: id, dataRoot: dataRoot, readPaths: readPaths)
-        let profile = ToolHost(base: host, candidate: candidate, broker: broker, dataRoot: root, openScreenWatch: invocation.openScreenWatch,
-            projection: projection, preview: preview, readOnly: ToolHost.readOnly(candidate, input: input),
+        let profile = ToolHost(base: host, candidate: candidate, broker: broker, streamRun: .init(wake: invocation.execution.wake),
+            dataRoot: root, openScreenWatch: invocation.openScreenWatch,
+            projection: projection, preview: preview,
+            readOnly: invocation.execution.turn?[ToolHost.ChildRead.self] == true || ToolHost.readOnly(candidate, input: input),
             admission: {
                 try await binding.check(self.abilities.revision() + host.dependencyRevision(candidate.program.dependencies)) {
                     _ = try await self.checkSelected(candidate, pinned: digest, invocation: invocation)
@@ -418,7 +430,6 @@ extension Parts {
             await OwnedProgramRunner(dataRoot: root).run(program, input: input, preview: preview, replay: replay, host: profile, execution: execution)
         } onCancel: { broker.cancelStreams(profile.streamRun) }
         var result = Self.fields(reply)
-        // A watch leaves one receipt for all its frames, however it ended.
         let watched = await settle { await broker.finish(run: profile.streamRun) }
         if !watched.isEmpty { result["watch"] = watched.count == 1 ? watched[0] : .array(watched) }
         result["ability"] = .string(id); result["version"] = .string(candidate.digest)
@@ -516,10 +527,15 @@ extension Parts {
             let returned = result.removeValue(forKey: "returned") ?? .null
             var verified: AfterTurnInterpretation?
             if let failure = await digest.modelFailure {
-                let code: String = switch failure.interpretationFailure {
-                case .envelope, .caring, .affect, .memories, .cares: "validation_failed"
-                case .cancellation: "cancelled"
-                default: "digest_model_unavailable"
+                let code: String
+                switch failure.interpretationFailure {
+                case .envelope, .caring, .affect, .memories, .cares:
+                    code = "validation_failed"
+                    result["remedy"] = Self.revisionInspection("validation_failed",
+                        "The Memory answer did not pass validation. Read the selected digest and the reported validation detail.", id: id).remedy
+                case .cancellation:
+                    code = "cancelled"
+                default: code = "digest_model_unavailable"
                 }
                 result["status"] = .string("failed")
                 result["reason"] = .string(code)
@@ -547,28 +563,35 @@ extension Parts {
 
     @discardableResult
     func checkSelected(_ candidate: OwnedProgramStore.Candidate, pinned: String, invocation: Invocation) async throws -> JSONValue {
-        guard let part = try abilities.selectedPart(candidate.id), part.row["status"] == .string("active"),
-              part.row["codeFingerprint"] == .string(pinned), let file = part.file else {
-            throw Self.revisionFailure("state_changed",
-                "Ability \(candidate.id) version \(pinned) was stopped or replaced; no further calls were admitted.", id: candidate.id, version: pinned)
+        let selected = try abilities.selectedPartSnapshot(candidate.id)
+        if let row = selected?.row, row["status"] == .string("unavailable") {
+            throw Self.revisionFailure("integrity", Self.string(row, "unavailableReason") ?? "Ability \(candidate.id) is unavailable.",
+                id: candidate.id, version: pinned)
         }
-        try await checkAdmission(candidate, file: file, row: part.row)
+        guard let part = selected, part.row["status"] == .string("active"),
+              part.row["codeFingerprint"] == .string(pinned) else {
+            throw Self.revisionInspection("state_changed",
+                "Ability \(candidate.id) version \(pinned) was stopped or replaced; read its current selection.", id: candidate.id)
+        }
+        guard part.file != nil else {
+            throw Self.revisionFailure("integrity", "Ability \(candidate.id) version \(pinned) has no selected file.", id: candidate.id, version: pinned)
+        }
+        try await checkAdmission(candidate, part: part)
         return try await checkDependencies(candidate, invocation: invocation)
     }
 
-    /// The one admission, re-verified each run: signed for this exact version and its sealed proof, and the record still selecting it.
     public func checkAdmission(_ candidate: OwnedProgramStore.Candidate) async throws {
-        guard let part = try abilities.selectedPart(candidate.id), let file = part.file else { throw Self.missing(candidate.id) }
-        try await checkAdmission(candidate, file: file, row: part.row)
+        guard let part = try abilities.selectedPartSnapshot(candidate.id), part.file != nil else { throw Self.missing(candidate.id) }
+        try await checkAdmission(candidate, part: part)
     }
 
-    private func checkAdmission(_ candidate: OwnedProgramStore.Candidate, file: AbilityStore.File, row: [String: JSONValue]) async throws {
-        let selection = try store.selection(file)
+    private func checkAdmission(_ candidate: OwnedProgramStore.Candidate, part: AbilityStore.SelectedPart) async throws {
+        let selection = try part.decodeCandidate(using: store)
         guard selection.candidate == candidate else {
             throw Self.revisionFailure("integrity", "Ability \(candidate.id) no longer selects its admitted candidate.", id: candidate.id,
                 version: candidate.digest)
         }
-        try await checkAdmission(selection, row: row)
+        try await checkAdmission(selection, row: part.row)
     }
 
     private func checkAdmission(_ selection: OwnedProgramStore.Selection, row: [String: JSONValue]) async throws {

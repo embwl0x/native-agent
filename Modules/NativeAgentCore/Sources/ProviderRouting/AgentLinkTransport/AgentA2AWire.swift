@@ -55,7 +55,6 @@ public enum AgentA2AWire {
         public let artifacts: [JSONValue]
         public let state: String
         public let terminal: Bool
-        /// A message is a reply, never proof that delegated work completed.
         public let completed: Bool
         public let needsInput: Bool
         public let needsAuthentication: Bool

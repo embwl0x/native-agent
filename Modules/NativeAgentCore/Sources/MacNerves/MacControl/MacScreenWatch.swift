@@ -8,12 +8,9 @@ import NativeAgentCore
 import PersistenceCore
 import ScreenCaptureKit
 import Synchronization
-// Blueprint: | `MacScreenWatch.swift` | Exact-window stream; complete secret masks precede publication; bounded settlement and immediate takeover |
+// Blueprint: | `MacScreenWatch.swift` | Window watch capture, checked frame delivery and held-turn settlement |
 
-/// Keep frame pixels local; queries return only numbers and redacted text. One driver binding spans the watch, so person input ends its hands and releases held
-/// keys.
 public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, Sendable {
-    /// Bound watch duration and frame rate to one selected window or region.
     public struct Request: Sendable {
         public let app: String
         public let fps: Int
@@ -44,13 +41,11 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
         }
     }
 
-    /// Retain Screen control’s refusal card as the receipt.
     public struct Refusal: Error, Sendable {
         public let receipt: JSONValue
         public init(receipt: JSONValue) { self.receipt = receipt }
     }
 
-    /// Each frame retains masked pixels, observed window placement and the preceding pixels for comparisons.
     struct Frame {
         let seq: Int
         let at: Int
@@ -79,11 +74,9 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
     let windowNumber: Int
     /// Resize ends the watch because existing pixel coordinates would address different places.
     private let size: (w: Double, h: Double)
-    /// Region bounds stay relative to the watched window’s top-left corner.
     let region: MacAXFrame
     let sighting: MacFourVerbs.Sighting
     let verbs: (@Sendable () async throws -> MacFourVerbs)?
-    /// Watch admission must use the four verbs’ current Full Mac and accessibility-category authority.
     private let authority: @Sendable () async throws -> Bool
     let binding: MacDriverBinding?
     let started = ProcessInfo.processInfo.systemUptime
@@ -134,13 +127,12 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
         state = Mutex(State(window: frame, inspected: started - Self.inspectionInterval))
     }
 
-    // MARK: Opening
 
     @concurrent static func start(app: String, dataRoot: URL, pid: Int32, window frame: MacAXFrame, sighting: MacFourVerbs.Sighting, request: Request,
                       verbs: (@Sendable () async throws -> MacFourVerbs)?,
                       turn: Turn, context: MacOperationContext, authority: @escaping @Sendable () async throws -> Bool) async throws -> MacScreenWatch {
         guard !PersonOnlyWindows.isOwnProcess(pid) else {
-            throw SenseFailure(code: "person_only_window", message: "NativeAgent's own window is person-only; use app pages to read its state.")
+            throw SenseFailure(code: "person_only_window", message: "NativeAgent's own window is for the user only; use app pages to read its state.")
         }
         guard SystemPermissionPreflight.heldByThisProcess(.screenRecording) else {
             throw SenseFailure(code: "screen_recording_not_trusted",
@@ -150,7 +142,6 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
         let content: SCShareableContent = try await macScreenCaptureWait(context: context) { receive in
             SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true, completionHandler: receive)
         }
-        // Retain the sight’s exact window selection for capture.
         let windows = content.windows
         guard let number = MacScreenCaptureWindowSelection.selectedID(windows: windows.compactMap { window in
                   window.owningApplication.map { (window.windowID, $0.processID, MacAXFrame(
@@ -160,7 +151,7 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
             throw SenseFailure(code: "window_unavailable", message: "I can't single out \(app)'s front window to watch; bring it on screen and try again.")
         }
         guard !PersonOnlyWindows.contains(number: Int(number)) else {
-            throw SenseFailure(code: "person_only_window", message: "That window is the person's own; I don't watch it.")
+            throw SenseFailure(code: "person_only_window", message: "That window is the user's own; I don't watch it.")
         }
         let region = request.region ?? MacAXFrame(x: 0, y: 0, w: window.frame.width, h: window.frame.height)
         guard region.x + region.w <= window.frame.width, region.y + region.h <= window.frame.height else {
@@ -168,7 +159,6 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
                 message: "region lies outside \(app)'s window, which is \(Int(window.frame.width))×\(Int(window.frame.height)) points.")
         }
         let filter = SCContentFilter(desktopIndependentWindow: window)
-        // Bound the long edge to 1024 native pixels.
         let scale = min(max(1, Double(filter.pointPixelScale)), 1024 / max(region.w, region.h))
         let configuration = SCStreamConfiguration()
         if request.region != nil { configuration.sourceRect = CGRect(x: region.x, y: region.y, width: region.w, height: region.h) }
@@ -249,7 +239,6 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
         }
     }
 
-    /// Place frame coverage using the window’s current observed position.
     func place(_ window: MacAXFrame) -> MacAXFrame {
         MacAXFrame(x: window.x + region.x, y: window.y + region.y, w: region.w, h: region.h)
     }
@@ -274,7 +263,6 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
         return now
     }
 
-    /// Recheck screen authority on each admission; revocation ends the watch.
     func allowed() async -> Bool {
         guard state.withLock({ $0.ended == nil }) else { return false }
         do {
@@ -307,7 +295,6 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
             masks: Set(masks.map { MacAXFrame(x: window.x + $0.x, y: window.y + $0.y, w: $0.w, h: $0.h) }))
     }
 
-    /// Skip intermediate captures rather than queueing them; next times out explicitly, and watch end returns null.
     public func next(timeout: Double?) async throws -> JSONValue {
         let id = UUID()
         let deadline = timeout.map { ContinuousClock.now.advanced(by: .seconds(max(0, $0))) }
@@ -404,16 +391,14 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
         if retire { end("budget_spent") }
     }
 
-    /// Retain the terminal reason so later hands explain their refusal.
     var over: SenseFailure? {
         if let failure = state.withLock({ $0.failure }) { return failure }
         return state.withLock { $0.ended ?? ($0.spent ? "budget_spent" : nil) }.map { reason in
-            reason == "taken_over" ? SenseFailure(code: "taken_over", message: "The person took over; nothing more was sent.")
+            reason == "taken_over" ? SenseFailure(code: "taken_over", message: "The user took over; nothing more was sent.")
                 : SenseFailure(code: "watch_ended", message: "The watch ended (\(reason)); call screen.watch again.")
         }
     }
 
-    // MARK: Ending
 
     /// First termination wins: drop frames and handles, release held input, stop streaming and wake next with null.
     public func end(_ reason: String, failure: SenseFailure? = nil) {
@@ -435,15 +420,12 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
             return (state.stopCapture, Array(state.waiters.values), state.tasks + [state.inspectionTask, state.settlementTask].compactMap { $0 })
         }
         guard let ending else { return }
-        // Every watch now serves its held Turn. Its retained failure is returned through
-        // next/hand to that turn's owner; there is no ambient "no enclosing act" branch.
         ending.stopCapture?()
         binding?.cancel()
         ending.tasks.forEach { $0.cancel() }
         ending.waiters.forEach { $0.resume() }
     }
 
-    /// One receipt accounts for frames, queries, hands and the termination reason.
     public var summary: JSONValue {
         state.withLock { state in
             let frames = state.sequence
@@ -454,23 +436,5 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
                 "remedy": state.failure?.remedy ?? .null,
                 "seconds": .double(((ProcessInfo.processInfo.systemUptime - started) * 10).rounded() / 10)])
         }
-    }
-}
-
-extension MacFourVerbs {
-    /// Open only the sight’s exact window under its admission; nil hands remain read-only and authority is rechecked.
-    public func watch(_ request: MacScreenWatch.Request, dataRoot: URL, hands: (@Sendable () async throws -> MacFourVerbs)?,
-                      turn: Turn, context: MacOperationContext, authority: @escaping @Sendable () async throws -> Bool) async throws -> MacScreenWatch {
-        let seen: Sighting
-        switch await sight(part: nil, app: request.app, turn: turn, context: context) {
-        case .blind(let reply):
-            throw SenseFailure(code: Self.string(reply.detail["error"]) ?? "blind", message: reply.text, remedy: reply.detail["remedy"])
-        case .seen(let sighting): seen = sighting
-        }
-        guard let pid = seen.pid, let frame = seen.windowFrame else {
-            throw SenseFailure(code: "window_unavailable", message: "\(request.app) shows no window I can name to watch.")
-        }
-        return try await MacScreenWatch.start(app: seen.appName ?? request.app, dataRoot: dataRoot, pid: pid, window: frame, sighting: seen, request: request,
-            verbs: hands, turn: turn, context: context, authority: authority)
     }
 }

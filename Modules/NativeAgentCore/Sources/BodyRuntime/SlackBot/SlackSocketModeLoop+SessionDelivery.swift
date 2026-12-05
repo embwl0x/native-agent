@@ -1,5 +1,6 @@
 import Foundation
 import NativeAgentCore
+import PersistenceCore
 // Blueprint: | `SlackSocketModeLoop+SessionDelivery.swift` | Journal previews; final recovery joins the preview writer before updating its message |
 
 extension SlackSocketModeLoop {
@@ -7,7 +8,8 @@ extension SlackSocketModeLoop {
         guard context.dataRoot.standardizedFileURL == dataRoot.standardizedFileURL else { return nil }
         guard let route = context.route, route.surface == "slack",
               let channel = route.destinationId, !channel.isEmpty,
-              config.allowedChannelIds.contains(channel) || route.requesterUserId.map(config.allowedUserIds.contains) == true else {
+              TransportAllowlist.SlackPolicy.allows(channelID: channel, userID: route.requesterUserId,
+                  channels: config.allowedChannelIds, users: config.allowedUserIds) else {
             throw SlackInboundJournalError.malformed
         }
         let existing = try await deliveryJournal.answerRecord(runId: context.runID, originRunId: context.runID)

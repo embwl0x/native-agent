@@ -4,9 +4,8 @@ import NativeAgentCore
 import PersistenceCore
 import SenseCore
 import NativeAgentShared
-// Blueprint: | `NativeCognitionRuntime+StudioCanon.swift` | NativeCognitionRuntime+StudioCanon owner. |
+// Blueprint: | `NativeCognitionRuntime+StudioCanon.swift` | Admit Studio canon tending and apply its checked decisions |
 
-// Share the organism deadline, 30-minute throttle and background-cognition gate.
 extension NativeCognitionRuntime {
 
     private func studioCanonAdmitted(explicit: Bool) -> Bool {
@@ -57,7 +56,6 @@ extension NativeCognitionRuntime {
         let report: StudioCanonTendingReport
         do {
             let root = dataRoot, engine = rootEngine
-            // Tending is the mind's own background pass: no turn holds it, and it never hands back.
             report = try await StudioCanonTending.run(dataRoot: root, now: now(), deadlineDate: Self.deskDate,
                 admitEffects: { [weak self] in
                     guard let self, await self.studioCanonAdmitted(explicit: satisfyWait) else { throw CancellationError() }
@@ -106,7 +104,6 @@ extension NativeCognitionRuntime {
                     "proposals": .array(report.stagedApprovalIDs.map { .string($0) }),
                     "evaluatedWorks": .int(Int64(report.evaluatedWorks)),
                     "duplicatesSkipped": .int(Int64(report.duplicatesSkipped)),
-                    // Identify each mint as a request rather than an act.
                     "soleApprover": .string(StudioCanonSeat.agent),
                     "autoCanonization": .bool(false),
                 ])

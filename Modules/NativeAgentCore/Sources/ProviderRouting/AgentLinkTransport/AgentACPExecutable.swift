@@ -7,7 +7,7 @@ import os
 import PersistenceCore
 // Blueprint: | `AgentACPExecutable.swift` | `AgentACPExecutable` struct; `capture`, `verify` |
 
-/// The executable the person saw. Never resolve PATH again when sending.
+/// The executable the user saw. Never resolve PATH again when sending.
 public struct AgentACPExecutable: Codable, Sendable, Equatable {
     public let path: String
     public let device: Int32

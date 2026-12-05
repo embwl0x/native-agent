@@ -1,16 +1,16 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `ConnectorOAuthRegistry.swift` | `writeRegistry`, `connectionDecision`; Only owner acts record consent. |
+// Blueprint: | `ConnectorOAuthRegistry.swift` | `writeRegistry`, `connectionDecision`; Only user actions record consent. |
 
 public enum ConnectorOAuthRegistry {
-    /// Only the person's connect or disconnect records consent; seeds and health cannot imply it.
+    /// Only the user's connect or disconnect records consent; seeds and health cannot imply it.
     public enum ConnectionDecision: String, Sendable {
         case undecided, connected, disconnected
         public var value: JSONValue { .string(rawValue) }
     }
     public static let decisionField = "connectionDecision"
 
-    /// Check the entire current array before use; pre-decision rows remain undecided until the owner records consent.
+    /// Check the entire current array before use; pre-decision rows remain undecided until the user records consent.
     public static func checkedConnectorRows(from value: JSONValue) throws -> [[String: JSONValue]] {
         guard case .array(let entries) = value else {
             throw PersistenceCoreError.ioFailure(

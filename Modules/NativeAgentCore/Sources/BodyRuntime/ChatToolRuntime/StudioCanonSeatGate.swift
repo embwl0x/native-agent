@@ -8,7 +8,6 @@ import SenseCore
 import DeskCore
 // Blueprint: | `StudioCanonSeatGate.swift` | `StudioCanonSeatGate`: Bind canon authority to the live trusted turn. |
 
-/// Canon authority comes from a trusted live turn, its identity and matching runtime surface, never tool input.
 public enum StudioCanonSeatGate {
     public enum Refusal: String, Error, Sendable, Equatable {
         case notALiveTurn = "not_a_live_turn"
@@ -38,7 +37,6 @@ public enum StudioCanonSeatGate {
         // A bound live turn excludes direct dispatch, approval executors and replays.
         guard let runtime = turn.runtime else { return .failure(.notALiveTurn) }
         let turnProfile = ConversationSurfaceProfile(runtime.surface)
-        // Both surfaces must agree on the runtime origin.
         guard turnProfile == ConversationSurfaceProfile(dispatchSurface) else {
             return .failure(.surfaceMismatch)
         }

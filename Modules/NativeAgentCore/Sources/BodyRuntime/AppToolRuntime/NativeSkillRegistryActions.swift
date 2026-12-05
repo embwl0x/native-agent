@@ -4,9 +4,8 @@ import SenseCore
 import NativeAgentCore
 import MindCore
 import MacNerves
-// Blueprint: | `NativeSkillRegistryActions.swift` | owner-facing enable through `Parts`; `enableSkill` |
+// Blueprint: | `NativeSkillRegistryActions.swift` | user-facing enable through `Parts`; `enableSkill` |
 
-/// Every owner-facing install and approval shares the Parts lifecycle.
 public enum NativeSkillRegistryActions {
 
     /// Keep only the exact reviewedDigest; a version changed since review requires a new decision.

@@ -5,7 +5,6 @@ import PersistenceCore
 
 // Blueprint: | `AgentContactTasks+Bridge.swift` | Builder ingress shares retained task admission. |
 
-/// The admission's own authenticated identity and selected conversation bindings. It stores no second copy of the accepted message or attachments.
 public struct AgentContactBridgeInput: Codable, Sendable {
     public let principal: AgentBridgePrincipal
     public let persona: String?

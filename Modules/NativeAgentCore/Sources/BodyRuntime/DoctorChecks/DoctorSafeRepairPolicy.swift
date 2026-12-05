@@ -50,12 +50,10 @@ public enum DoctorSafeRepairPolicy {
         }
     }
 
-    /// Count the repair owner's outcome, independently of receipt wording.
     public static func appliedRepairCount(in checks: [CheckResult]) -> Int {
         checks.filter { $0.repairApplied == true }.count
     }
 
-    /// Only an advertised, registered handler is executable.
     public static func executableCoreIDs(for checks: [CheckResult]) -> Set<String> {
         Set(checkIDs(for: checks)).intersection(coreHandlerIDs)
     }

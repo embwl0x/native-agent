@@ -8,7 +8,6 @@ import SwiftUI
 struct ShotgunView: View {
     static let radius: CGFloat = 22
 
-    /// Measure the folded view so the window can hug its pill.
     let onSize: (CGSize) -> Void
 
     @Environment(AppModel.self) private var appModel
@@ -19,52 +18,48 @@ struct ShotgunView: View {
 
     var body: some View {
         let controller = ShotgunController.shared
+        let isShown = controller.isShown
         let sessionId = controller.selectedSessionID ?? appModel.activeChatSessionId
-        let turn = appModel.turnFace(for: sessionId)
-        let preview = turn?.preview
-        let running = turn?.isRunning == true
+        let running = appModel.turnPart("shotgun.running", for: sessionId) { $0?.isRunning == true }
+        let isTerminal = appModel.turnPart("shotgun.terminal", for: sessionId) { $0?.phase?.isTerminal == true }
         let waiting = appModel.face.slot(.conversation(session: sessionId)).select("waitingForPerson", as: ConversationFace.self) {
             $0?.waitingForPerson
         }
-        let done = !running && waiting == false && turn?.phase?.isTerminal == true
+        let done = !running && waiting == false && isTerminal
+        let isCollapsed = controller.collapsed && !running && waiting == false
         Group {
-            if controller.collapsed && !running && waiting == false {
+            if isCollapsed {
                 pill
             } else {
-                full(sessionId: sessionId, turn: turn, preview: preview, running: running)
+                full(sessionId: sessionId, running: running, isShown: isShown)
             }
         }
+        .environment(\.chatPageIsVisible, isShown)
         .preferredColorScheme(AppearanceController.shared.colorScheme)
-        .onChange(of: done && controller.isShown, initial: true) { _, now in controller.setDone(now) }
+        .onChange(of: done && isShown, initial: true) { _, now in controller.setDone(now) }
         .onChange(of: sessionId) { _, _ in notice = nil }
-        .inlineCardSetup(inlineCards, sessionID: sessionId, active: controller.isShown)
+        .inlineCardSetup(inlineCards, sessionID: sessionId, active: isShown)
         .modifier(FaceObservation(demand: sessionId.isEmpty ? nil : .key(.conversation(session: sessionId))))
-        .modifier(FaceObservation(demand: controller.isShown ? .key(.macControl) : nil))
+        .modifier(FaceObservation(demand: isShown ? .key(.macControl) : nil))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Shotgun")
         .accessibilityIdentifier("shotgun")
     }
 
-    private func full(
-        sessionId: String, turn: TurnFace?, preview: TurnFace.Preview?, running: Bool
-    ) -> some View {
+    private func full(sessionId: String, running: Bool, isShown: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            header(turn: turn, preview: preview, running: running)
-            if watching, let preview, preview.isShowable, let image = preview.imageData {
-                TurnPreviewImage(data: image, caption: preview.caption)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: .infinity, maxHeight: 220)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(NativeAgentShell.hairline, lineWidth: 0.5)
-                    )
-                    .accessibilityLabel("What I am looking at: \(preview.caption)")
+            ShotgunHeader(sessionId: sessionId, isShown: isShown, watching: $watching)
+            if watching {
+                ShotgunPreview(sessionId: sessionId)
             }
-            if ShotgunController.shared.isShown {
-                TranscriptDocumentView(sessionID: sessionId, presentation: "shotgun")
-                    .environment(\.transcriptOpenSettings) { [inlineCards] in inlineCards.openPage(.settings) }
-                    .frame(maxHeight: .infinity)
+            if isShown {
+                VStack(alignment: .leading, spacing: 0) {
+                    TranscriptDocumentView(sessionID: sessionId, presentation: "shotgun")
+                        .environment(\.transcriptOpenSettings) { [inlineCards] in inlineCards.openPage(.settings) }
+                        .frame(maxHeight: .infinity)
+                    ChatTurnStepsFace(sessionID: sessionId, showsStatus: false, horizontalInset: 0, topInset: 8, bottomInset: 0)
+                        .id(sessionId)
+                }
             }
             ShotgunComposer(sessionId: sessionId, running: running, sending: $sending, notice: $notice)
         }
@@ -77,27 +72,42 @@ struct ShotgunView: View {
         .background {
             ThinkingGlow(kind: .shimmer, cornerRadius: Self.radius, sessionId: sessionId, wholeTurn: true)
         }
-        .houseSurface(in: ConcentricRectangle(), opaqueFill: NativeAgentShell.room)
+        .background { ShellSheet() }
+        .clipShape(ConcentricRectangle())
         .ignoresSafeArea()
     }
 
     private var pill: some View {
-        HStack(spacing: 10) {
-            word(appModel.agentDisplayName, emphasis: true) { ShotgunController.shared.unfold() }
-                .help("Open Shotgun")
-            closeButton
+        HouseGlassContainer(spacing: 0) {
+            HStack(spacing: 10) {
+                ShotgunWordButton(title: appModel.agentDisplayName, emphasis: true) { ShotgunController.shared.unfold() }
+                    .help("Open Shotgun")
+                ShotgunCloseButton()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .fixedSize()
+            .houseSurface(in: Capsule(), opaqueFill: NativeAgentShell.room)
+            .gesture(WindowDragGesture())
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { onSize($0) }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .fixedSize()
-        .houseSurface(in: Capsule(), opaqueFill: NativeAgentShell.room)
-        .gesture(WindowDragGesture())
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { onSize($0) }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
     }
 
-    private var closeButton: some View {
+    static func endWord(_ phase: TurnPresentationPhase) -> String {
+        switch phase {
+        case .canceled: "Stopped"
+        case .failed: "Couldn't finish"
+        case .outcomeUnknown: "Outcome unknown"
+        case .waitingOnPerson: "I'm waiting on you"
+        default: "Done"
+        }
+    }
+}
+
+private struct ShotgunCloseButton: View {
+    var body: some View {
         Button { ShotgunController.shared.close() } label: {
             Image(systemName: "xmark")
                 .font(ShellType.caption)
@@ -109,77 +119,14 @@ struct ShotgunView: View {
         .help("Close Shotgun")
         .accessibilityLabel("Close Shotgun")
     }
+}
 
-    // MARK: - Header
+private struct ShotgunWordButton: View {
+    let title: String
+    var emphasis = false
+    let action: () -> Void
 
-    @ViewBuilder
-    private func header(turn: TurnFace?, preview: TurnFace.Preview?, running: Bool) -> some View {
-        HStack(spacing: 10) {
-            if running, let turn {
-                PulsingDot(color: NativeAgentShell.secondary, size: 7, animates: true)
-                    .frame(width: 12)
-                // Prefer the driving verb's own words so the header agrees with the turn card.
-                let line = (turn.phase == .waiting || turn.phase == .retrying) ? turn.card?.detail ?? "Waiting"
-                    : preview?.imageError ?? (preview?.isShowable == true ? preview?.caption ?? "" : turn.liveLine ?? "Working")
-                Text(line)
-                    .font(ShellType.label)
-                    .foregroundStyle(NativeAgentShell.text)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(line)
-            } else if let phase = turn?.phase {
-                Text(Self.endWord(phase))
-                    .font(ShellType.labelSemibold)
-                    .foregroundStyle(NativeAgentShell.text)
-                Text("·")
-                    .font(ShellType.label)
-                    .foregroundStyle(NativeAgentShell.tertiary)
-                    .accessibilityHidden(true)
-                word("Open") { ShotgunController.shared.expand() }
-                    .help("Open NativeAgent")
-            } else {
-                Text(appModel.agentDisplayName)
-                    .font(ShellType.labelSemibold)
-                    .foregroundStyle(NativeAgentShell.secondary)
-            }
-            Spacer(minLength: 4)
-            // The refusal can finish its turn before the person hands the Mac back.
-            if ShotgunController.shared.driverAllowed == false,
-               ShotgunController.shared.selectedSessionID != nil {
-                word("Resume", emphasis: true) { ShotgunController.shared.resume() }
-                    .help("Hand the Mac back and ask me to continue")
-            }
-            if running {
-                if preview?.isShowable == true {
-                    word(watching ? "Hide" : "Watch") { watching.toggle() }
-                        .help(watching ? "Hide what I am looking at" : "Watch what I am looking at")
-                }
-                word("Expand") { ShotgunController.shared.expand() }
-                    .help("Open NativeAgent")
-            } else if turn == nil {
-                word("Open") { ShotgunController.shared.expand() }
-                    .help("Open NativeAgent")
-                closeButton
-            } else {
-                closeButton
-            }
-        }
-        .contentShape(Rectangle())
-        .gesture(WindowDragGesture())
-    }
-
-    static func endWord(_ phase: TurnPresentationPhase) -> String {
-        switch phase {
-        case .canceled: "Stopped"
-        case .failed: "Couldn't finish"
-        case .outcomeUnknown: "Outcome unknown"
-        // The box speaks as the agent: a turn that ended waiting on the person says so.
-        case .waitingOnPerson: "I'm waiting on you"
-        default: "Done"
-        }
-    }
-
-    private func word(_ title: String, emphasis: Bool = false, action: @escaping () -> Void) -> some View {
+    var body: some View {
         Button(action: action) {
             Text(title)
                 .padding(.vertical, 2)
@@ -188,6 +135,106 @@ struct ShotgunView: View {
         .buttonStyle(.plain)
         .font(emphasis ? ShellType.labelSemibold : ShellType.label)
         .foregroundStyle(emphasis ? NativeAgentShell.text : NativeAgentShell.secondary)
+    }
+}
+
+
+private struct ShotgunHeader: View {
+    let sessionId: String
+    let isShown: Bool
+    @Binding var watching: Bool
+    @Environment(AppModel.self) private var appModel
+
+    private struct HeaderState: Equatable {
+        let hasTurn: Bool
+        let running: Bool
+        let phase: TurnPresentationPhase?
+        let line: String
+        let previewShowable: Bool
+    }
+
+    var body: some View {
+        let state = appModel.turnPart("shotgun.header", for: sessionId) { turn -> HeaderState in
+            guard let turn else {
+                return HeaderState(hasTurn: false, running: false, phase: nil, line: "", previewShowable: false)
+            }
+            let preview = turn.preview
+            let line = (turn.phase == .waiting || turn.phase == .retrying) ? turn.card?.detail ?? "Waiting"
+                : preview?.imageError ?? (preview?.isShowable == true ? preview?.caption ?? "" : turn.liveLine ?? "Working")
+            return HeaderState(
+                hasTurn: true, running: turn.isRunning, phase: turn.phase,
+                line: line, previewShowable: preview?.isShowable == true
+            )
+        }
+        HStack(spacing: 10) {
+            if state.running {
+                PulsingDot(color: NativeAgentShell.secondary, size: 7, animates: isShown)
+                    .frame(width: 12)
+                Text(state.line)
+                    .font(ShellType.label)
+                    .foregroundStyle(NativeAgentShell.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(state.line)
+            } else if let phase = state.phase {
+                Text(ShotgunView.endWord(phase))
+                    .font(ShellType.labelSemibold)
+                    .foregroundStyle(NativeAgentShell.text)
+                Text("·")
+                    .font(ShellType.label)
+                    .foregroundStyle(NativeAgentShell.tertiary)
+                    .accessibilityHidden(true)
+                ShotgunWordButton(title: "Open") { ShotgunController.shared.expand() }
+                    .help("Open NativeAgent")
+            } else {
+                Text(appModel.agentDisplayName)
+                    .font(ShellType.labelSemibold)
+                    .foregroundStyle(NativeAgentShell.secondary)
+            }
+            Spacer(minLength: 4)
+            // The refusal can finish its turn before the user hands the Mac back.
+            if ShotgunController.shared.driverAllowed == false,
+               ShotgunController.shared.selectedSessionID != nil {
+                ShotgunWordButton(title: "Resume", emphasis: true) { ShotgunController.shared.resume() }
+                    .help("Hand the Mac back and ask me to continue")
+            }
+            if state.running {
+                if state.previewShowable {
+                    ShotgunWordButton(title: watching ? "Hide" : "Watch") { watching.toggle() }
+                        .help(watching ? "Hide what I am looking at" : "Watch what I am looking at")
+                }
+                ShotgunWordButton(title: "Expand") { ShotgunController.shared.expand() }
+                    .help("Open NativeAgent")
+            } else if !state.hasTurn {
+                ShotgunWordButton(title: "Open") { ShotgunController.shared.expand() }
+                    .help("Open NativeAgent")
+                ShotgunCloseButton()
+            } else {
+                ShotgunCloseButton()
+            }
+        }
+        .contentShape(Rectangle())
+        .gesture(WindowDragGesture())
+    }
+}
+
+private struct ShotgunPreview: View {
+    let sessionId: String
+    @Environment(AppModel.self) private var appModel
+
+    var body: some View {
+        let preview = appModel.turnPart("shotgun.preview", for: sessionId) { $0?.preview }
+        if let preview, preview.isShowable, let image = preview.imageData {
+            TurnPreviewImage(data: image, caption: preview.caption)
+                .aspectRatio(contentMode: .fit)
+                .frame(maxWidth: .infinity, maxHeight: 220)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(NativeAgentShell.hairline, lineWidth: 0.5)
+                )
+                .accessibilityLabel("What I am looking at: \(preview.caption)")
+        }
     }
 }
 
@@ -287,6 +334,7 @@ private struct ShotgunSendButton: View {
                         .transition(glyphSwap)
                 }
             }
+            .animation(Animation.respecting(NativeAgentMotion.arrivalCurve, reduceMotion: reduceMotion), value: running)
             .frame(width: 36, height: 36)
             .background(lit ? Color.primary.opacity(0.12) : NativeAgentShell.quietFill, in: Circle())
             .foregroundStyle(lit ? NativeAgentShell.text : NativeAgentShell.tertiary)
@@ -305,7 +353,6 @@ private struct ShotgunSendButton: View {
     }
 
     private var glyphSwap: AnyTransition {
-        reduceMotion ? .identity
-            : .scale(scale: 0.5).combined(with: .opacity).animation(NativeAgentMotion.arrivalCurve)
+        reduceMotion ? .identity : .scale(scale: 0.5).combined(with: .opacity)
     }
 }

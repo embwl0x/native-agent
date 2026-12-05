@@ -16,7 +16,7 @@ public struct DelegationOutcomeCard: Sendable, Equatable {
     public let summary: String
     public let detail: String
     public let createdAt: String
-    /// A failure delivered to the agent stays in the readout without pushing the person.
+    /// A failure delivered to the agent stays in the readout without pushing the user.
     public var reachesAgent = false
 
     public var severity: String { reachesAgent ? "info" : outcome.severity }
@@ -24,7 +24,6 @@ public struct DelegationOutcomeCard: Sendable, Equatable {
     /// Include outcome in the replay guard so escalation becomes unread while an identical retry preserves disposition.
     public var signature: String { "\(jobKey):\(outcome.rawValue)" }
 
-    /// Without a declared contact name, preserve the exact identifier.
     public static func displayName(source: String, agent: String) -> String {
         agent.isEmpty ? source : agent
     }
@@ -110,8 +109,6 @@ public struct DelegationOutcomeCard: Sendable, Equatable {
         card.reachesAgent = job.reachesAgent
         return card
     }
-    /// Notify the originating chat once when an answer is still owed; retries reuse the event.
-    /// A later escalation is new; progress and delivered outcomes produce no notice.
     public static func residentNotice(
         from job: DelegationReadout, conversation: String
     ) -> (event: String, text: String)? {
@@ -147,9 +144,9 @@ public struct DelegationOutcomeCard: Sendable, Equatable {
                 + String(head.prefix(600))
         }
         let next = "check it (app agent.read with agent \"\(agent)\", conversation \"\(conversation)\"), "
-            + "send it again yourself if it still matters, or tell the person."
+            + "send it again yourself if it still matters, or tell the user."
         let text = "[Delegation update from NativeAgent about work you handed to \(name)\(topic) in conversation \"\(conversation)\". "
-            + "It is read from the bridge's own job record: not a message from \(name), and not a new request from the person.]\n"
+            + "It is read from the bridge's own job record: not a message from \(name), and not a new request from the user.]\n"
             + fact + "\nDecide what to do: " + next + " Nothing else was done."
         return (event, text)
     }

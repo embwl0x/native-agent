@@ -11,7 +11,7 @@ public enum ChromeControlAuthorityError: Error, LocalizedError, Sendable, Equata
     public var errorDescription: String? {
         switch self {
         case .disabled:
-            return "chrome_control_disabled: Chrome control is off. Only the owner can enable it at Trust > Mac > Chrome control."
+            return "chrome_control_disabled: Chrome control is off. Only the user can enable it at Trust > Mac > Chrome control."
         case .unavailable:
             return """
                 trust_policy_unavailable: Chrome control cannot verify the saved Trust policy. Ask the owner to preserve the damaged policy and \

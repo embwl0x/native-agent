@@ -15,7 +15,6 @@ public struct TelegramChatAttemptContext: Sendable {
     /// Approval continuations pin their original session; nil resolves the chat's active session.
     public var sessionId: String? { turn.session }
     public var runId: String { turn.run }
-    /// Sessions key on (chatId, threadId); nil addresses a chat-only conversation.
     public let threadId: Int?
     public let suppressUserAppend: Bool
 

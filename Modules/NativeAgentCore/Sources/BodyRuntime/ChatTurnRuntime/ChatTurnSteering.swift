@@ -14,22 +14,16 @@ import SenseCore
 public actor ChatTurnSteering {
     public static let shared = ChatTurnSteering()
 
-    /// An arrival waiting in admission, offered to whichever turn of the agent's in the conversation reaches a step first.
     public struct Offer: Sendable {
         public let arrival: TurnArrival
-        /// The door's own turn: its run names the row; its envelope, origin and taint say who sent it.
         public let turn: Turn
-        /// What the reading turn appends to its conversation.
         public let reading: [LLMContentBlock]
-        /// The arrival's place in admission's line: being read wakes it too.
-        let waiter = ScopedWaiter()
+        let waiter: ScopedWaiter
         /// A stopped round already saved its row, so no turn writes it again.
         var saved = false
-        /// Its admission already took it as read while a round carried it, so close drops it.
-        var settled = false
 
         var blocksUnstarted: Bool {
-            turn.originPrincipal == "person" && turn.peerSteering?.isTainted(dataRoot: turn.dataRoot) != true
+            turn.originPrincipal == "person" && turn.peerSteering?.hasUnansweredEffectSources(dataRoot: turn.dataRoot) != true
         }
 
         var arrivalKind: WaitingArrival {
@@ -38,19 +32,46 @@ public actor ChatTurnSteering {
         }
     }
 
-    /// Who answers a waiting arrival, decided once on this actor.
-    enum Withdrawal { case taken(TurnAdmission.Steered), withdrawn }
+    enum Withdrawal: Error { case taken(TurnAdmission.Steered), withdrawn }
 
-    /// The offer an arrival makes while it waits.
-    nonisolated static func offer(_ arrival: TurnArrival, turn: Turn, dataRoot: URL) -> Offer? {
-        let input: SwiftNativeChatOrchestrationClient.TurnAttachmentInput
-        // An arrival the agent's turn cannot read runs alone, where its own door reports why.
+    private nonisolated let preparations = Mutex<[String: [(waiter: ScopedWaiter, offer: Offer?)]]>([:])
+
+    nonisolated func beginPreparation(_ waiter: ScopedWaiter, in sessionId: String) {
+        preparations.withLock { $0[sessionId, default: []].append((waiter, nil)) }
+    }
+
+    nonisolated func leavePreparation(_ waiter: ScopedWaiter, in sessionId: String) {
+        preparations.withLock { line in
+            line[sessionId]?.removeAll { $0.waiter === waiter }
+            if line[sessionId]?.isEmpty == true { line[sessionId] = nil }
+        }
+    }
+
+    func prepare(_ arrival: TurnArrival, turn: Turn, dataRoot: URL, waiter: ScopedWaiter, in sessionId: String) async {
         do {
-            input = try SwiftNativeChatOrchestrationClient.turnAttachmentInput(
+            let input = try await SwiftNativeChatOrchestrationClient.turnAttachmentInput(
                 message: arrival.words, attachments: arrival.attachments, dataRoot: dataRoot, runId: turn.run)
-        } catch { return nil }
-        let text = arrival.row == .hidden || arrival.cardAnswer ? input.userMessage : deliveryText(input.userMessage, turn: turn)
-        return Offer(arrival: arrival, turn: turn, reading: [.text(text)] + input.imageBlocks)
+            try Task.checkCancellation()
+            let text = arrival.row == .hidden || arrival.cardAnswer ? input.userMessage : Self.deliveryText(input.userMessage, turn: turn)
+            let offer = Offer(arrival: arrival, turn: turn, reading: [.text(text)] + input.imageBlocks, waiter: waiter)
+            preparations.withLock { line in
+                if let i = line[sessionId]?.firstIndex(where: { $0.waiter === waiter }) { line[sessionId]?[i].offer = offer }
+            }
+        } catch {
+            leavePreparation(waiter, in: sessionId)
+            if error is CancellationError { waiter.resume() }
+        }
+        publishPrepared(in: sessionId)
+    }
+
+    private func publishPrepared(in sessionId: String) {
+        let ready = preparations.withLock { line -> [Offer] in
+            let ready = line[sessionId]?.prefix { $0.offer != nil }.compactMap(\.offer) ?? []
+            line[sessionId]?.removeFirst(ready.count)
+            if line[sessionId]?.isEmpty == true { line[sessionId] = nil }
+            return ready
+        }
+        for offer in ready { post(offer, sessionId: sessionId) }
     }
 
     private var pending: [String: [Offer]] = [:]
@@ -59,7 +80,7 @@ public actor ChatTurnSteering {
 
         var subject: String {
             switch self {
-            case .personMessage: "message from the person"
+            case .personMessage: "message from the user"
             case .cardAnswer: "card answer"
             case .message: "message"
             }
@@ -80,7 +101,6 @@ public actor ChatTurnSteering {
     nonisolated static func waitingArrival(_ sessionId: String) -> WaitingArrival? {
         pendingSessions.withLock { $0[sessionId]?.arrival }
     }
-    /// Async callers read the owner without taking the dispatch snapshot's lock on their actor.
     func waitingArrival(in sessionId: String) -> WaitingArrival? {
         guard let turn = open[sessionId] else { return nil }
         return pending[sessionId]?.first { turn.takes($0) && $0.blocksUnstarted }?.arrivalKind
@@ -98,6 +118,8 @@ public actor ChatTurnSteering {
     private var reserved: [String: [Offer]] = [:]
     /// Replay owns these readings before their doors return to admission.
     private var replayed: [String: Set<String>] = [:]
+    private var stoppedRestorations: [String: Set<String>] = [:]
+    private var withdrawn: [UUID: Set<String>] = [:]
 
     func restoreReadings(_ runs: Set<String>, sessionId: String) {
         guard !runs.isEmpty else { return }
@@ -112,8 +134,14 @@ public actor ChatTurnSteering {
 
     func markReplayedDelivered(_ runs: Set<String>, sessionId: String) -> Bool {
         guard let turn = open[sessionId] else { return false }
-        for run in runs { answered[run] = turn.steered(sessionId) }
-        for offer in reserved[sessionId] ?? [] where runs.contains(offer.turn.run) { offer.waiter.resume() }
+        let delivered = runs.intersection(replayed[sessionId] ?? []).subtracting(withdrawn[turn.token] ?? []).subtracting(stoppedRestorations[sessionId] ?? [])
+        answered.withLock { answers in
+            for run in delivered { answers[run] = turn.steered(sessionId) }
+        }
+        for offer in reserved[sessionId] ?? [] where delivered.contains(offer.turn.run) { offer.waiter.resume() }
+        replayed[sessionId]?.subtract(runs)
+        stoppedRestorations[sessionId]?.subtract(runs)
+        if stoppedRestorations[sessionId]?.isEmpty == true { stoppedRestorations[sessionId] = nil }
         reserved[sessionId]?.removeAll { runs.contains($0.turn.run) }
         if reserved[sessionId]?.isEmpty == true { reserved[sessionId] = nil }
         syncPendingFlag(sessionId)
@@ -146,11 +174,12 @@ public actor ChatTurnSteering {
         guard let turn = open[sessionId], turn.run == run, turn.takes(offer) else { return false }
         return pending[sessionId]?.contains { $0.turn.run == offer.turn.run } == true
     }
-    /// Arrivals a delivered round answered, until their admission collects the answer.
-    private var answered: [String: TurnAdmission.Steered] = [:]
-    func takeAnswer(sessionId: String, run: String) -> TurnAdmission.Steered? {
-        guard answered[run]?.sessionID == sessionId else { return nil }
-        return answered.removeValue(forKey: run)
+    private nonisolated let answered = Mutex<[String: TurnAdmission.Steered]>([:])
+    nonisolated func takeAnswer(sessionId: String, run: String) -> TurnAdmission.Steered? {
+        answered.withLock { answers in
+            guard answers[run]?.sessionID == sessionId else { return nil }
+            return answers.removeValue(forKey: run)
+        }
     }
     public typealias Persister = @Sendable (String, Offer) async -> Bool
 
@@ -167,6 +196,7 @@ public actor ChatTurnSteering {
         let door: ChatToolSessionContext.ReplyRoute?
         /// This turn's persister cannot be replaced by another door.
         let persist: Persister?
+        let joined: (@Sendable (String) -> Void)?
         let helper: Bool
         let turn: Turn
         var withdrawalWriter: TurnCheckpointWriter?
@@ -175,7 +205,6 @@ public actor ChatTurnSteering {
         /// Arrivals whose row this turn could not save run alone, so they are not offered to its later rounds.
         var unsaved: Set<String> = []
 
-        /// The arrival's answer is this turn's: its run, and the request its door correlates it with.
         func steered(_ sessionId: String) -> TurnAdmission.Steered {
             TurnAdmission.Steered(sessionID: sessionId, turnID: turnId, runID: run, requestID: door?.correlationId)
         }
@@ -218,17 +247,16 @@ public actor ChatTurnSteering {
     }
 
     /// Register every turn so inline-card resume sees the same open window.
-    /// Only a successful durable write permits delivery; unresolved attempts retain identity for queue reconciliation.
     @discardableResult
     public func openTurn(
         sessionId: String, turnId: String, dataRoot: URL, door: ChatToolSessionContext.ReplyRoute? = nil,
-        persist: Persister? = nil,
+        persist: Persister? = nil, joined: (@Sendable (String) -> Void)? = nil,
         turn: Turn
     ) throws -> UUID? {
         guard !sessionId.isEmpty else { return nil }
         let helper = try SessionConversation.checkedIsHelper(sessionId, dataRoot: dataRoot)
         let token = turn.admissionToken ?? UUID()
-        var opened = OpenTurn(token: token, turnId: turnId, run: turn.run, dataRoot: dataRoot, door: door, persist: persist,
+        var opened = OpenTurn(token: token, turnId: turnId, run: turn.run, dataRoot: dataRoot, door: door, persist: persist, joined: joined,
                                    helper: helper, turn: turn)
         if let held = open[sessionId], held.turnId == turnId, held.run == turn.run, Self.rootKey(held.dataRoot) == Self.rootKey(dataRoot) {
             opened.hasJoinedMessage = held.hasJoinedMessage
@@ -244,14 +272,16 @@ public actor ChatTurnSteering {
 
     /// Close only this turn; offers its rounds read but never answered wait again, their rows saved.
     public func closeTurn(sessionId: String, token: UUID?) async {
-        guard let token, let turn = open[sessionId], turn.token == token else { return }
+        guard let token else { return }
+        withdrawn[token] = nil
+        guard let turn = open[sessionId], turn.token == token else { return }
         noteTurnActivity(for: turn.dataRoot, at: Date())
         open.removeValue(forKey: sessionId)
         replayed[sessionId] = nil
         if let held = listeners.removeValue(forKey: sessionId) { for listener in held.values { listener.edge.finish() } }
         Self.openRoots.withLock { _ = $0.removeValue(forKey: sessionId) }
         AgentOpened.shared.ended(sessionId, dataRoot: turn.dataRoot)
-        if let unanswered = reserved.removeValue(forKey: sessionId)?.filter({ !$0.settled }), !unanswered.isEmpty {
+        if let unanswered = reserved.removeValue(forKey: sessionId), !unanswered.isEmpty {
             pending[sessionId] = unanswered + (pending[sessionId] ?? [])
         }
         syncPendingFlag(sessionId)
@@ -314,7 +344,6 @@ public actor ChatTurnSteering {
         return openRoots.withLock { $0.contains { $0.key != session && $0.value.root == root && !$0.value.helper } }
     }
 
-    /// The agent's live lines: every conversation of the agent's with an open turn in this root, helpers excluded.
     nonisolated public static func liveSessions(dataRoot: URL) -> [String] {
         let root = rootKey(dataRoot)
         return openRoots.withLock { $0.filter { $0.value.root == root && !$0.value.helper }.map(\.key).sorted() }
@@ -332,9 +361,8 @@ public actor ChatTurnSteering {
         return at
     }
 
-    /// Admission posts an arrival that waits; a turn of the agent's in its conversation may read it at its next step.
-    func post(_ offer: Offer, sessionId: String) {
-        if answered[offer.turn.run] != nil { offer.waiter.resume(); return }
+    private func post(_ offer: Offer, sessionId: String) {
+        if answered.withLock({ $0[offer.turn.run]?.sessionID == sessionId }) { offer.waiter.resume(); return }
         if replayed[sessionId]?.contains(offer.turn.run) == true {
             reserved[sessionId, default: []].append(offer)
             return
@@ -346,22 +374,19 @@ public actor ChatTurnSteering {
         }
     }
 
-    /// The arrival woke (read, its own place, or its own cancellation): taken once a round answered it or carries it now, else withdrawn
-    /// for good. Drains run on this same actor, so neither can slip between the other.
-    func withdraw(sessionId: String, run: String) -> Withdrawal {
+    func withdraw(sessionId: String, run: String, waiter: ScopedWaiter? = nil, restored: Bool = false, reader: UUID? = nil) -> Withdrawal {
+        if let waiter { leavePreparation(waiter, in: sessionId) }
+        defer { if waiter != nil { publishPrepared(in: sessionId) } }
         if let steered = takeAnswer(sessionId: sessionId, run: run) { return .taken(steered) }
-        if let turn = open[sessionId], let index = reserved[sessionId]?.firstIndex(where: { $0.turn.run == run }) {
-            reserved[sessionId]?[index].settled = true
-            if let offer = reserved[sessionId]?[index] { Self.retireCheckpoint(of: offer, sessionId: sessionId, dataRoot: turn.dataRoot) }
-            return .taken(turn.steered(sessionId))
-        }
+        if restored || replayed[sessionId]?.contains(run) == true { stoppedRestorations[sessionId, default: []].insert(run) }
+        if let token = open[sessionId]?.token ?? reader { withdrawn[token, default: []].insert(run) }
+        reserved[sessionId]?.removeAll { $0.turn.run == run }
         pending[sessionId]?.removeAll { $0.turn.run == run }
         if pending[sessionId]?.isEmpty == true { pending[sessionId] = nil }
         syncPendingFlag(sessionId)
         return .withdrawn
     }
 
-    /// Reserve what this turn can read and save each row before delivery; Stop or failure leaves them waiting with their saved rows.
     public func drain(sessionId: String, cancelFlagPath: URL? = nil) async throws -> [Offer] {
         guard !Task.isCancelled, !ChatCancelFlag.isRaised(cancelFlagPath),
               let turn = open[sessionId], let persist = turn.persist,
@@ -370,7 +395,6 @@ public actor ChatTurnSteering {
         }
         let taken = waiting.filter(turn.takes)
         guard !taken.isEmpty, turn.turn.peerSteering?.sealTaskElevations(onlyIfUnelevated: true) == true else { return [] }
-        let requiresPersistence = waitingArrival(in: sessionId) != nil
         let runs = Set(taken.map(\.turn.run))
         pending[sessionId] = waiting.filter { !runs.contains($0.turn.run) }
         // Reserve before saving so a withdrawal and the write cannot race.
@@ -378,8 +402,10 @@ public actor ChatTurnSteering {
         syncPendingFlag(sessionId)
         for offer in taken where !offer.saved {
             if Task.isCancelled || ChatCancelFlag.isRaised(cancelFlagPath) { return [] }
+            guard reserved[sessionId]?.contains(where: { $0.turn.run == offer.turn.run }) == true else { continue }
             let committed = await persist(sessionId, offer)
             guard open[sessionId]?.token == turn.token else { return [] }
+            guard let index = reserved[sessionId]?.firstIndex(where: { $0.turn.run == offer.turn.run }) else { continue }
             guard committed else {
                 // Keep their order, including rows saved before this failure.
                 open[sessionId]?.unsaved.insert(offer.turn.run)
@@ -388,22 +414,25 @@ public actor ChatTurnSteering {
                 if reserved[sessionId]?.isEmpty == true { reserved[sessionId] = nil }
                 pending[sessionId] = failed + (pending[sessionId] ?? [])
                 syncPendingFlag(sessionId)
-                if requiresPersistence {
+                if failed.contains(where: \.blocksUnstarted) {
                     throw ChatOrchestrationError.underlying("Arrival \(offer.turn.run) could not be saved for this turn; "
                         + "its door retains it. Proposed calls did not start. Inspect the arrival persistence failure before continuing.")
                 }
                 return []
             }
-            if let index = reserved[sessionId]?.firstIndex(where: { $0.turn.run == offer.turn.run }) { reserved[sessionId]?[index].saved = true }
+            reserved[sessionId]?[index].saved = true
         }
         guard !Task.isCancelled, !ChatCancelFlag.isRaised(cancelFlagPath),
               let heldOffers = reserved[sessionId], !heldOffers.isEmpty,
               var held = open[sessionId], held.token == turn.token else { return [] }
+        let joined = heldOffers.filter { runs.contains($0.turn.run) && $0.saved && held.takes($0) }
+        guard !joined.isEmpty else { return [] }
         if !held.hasJoinedMessage {
             held.hasJoinedMessage = true
             open[sessionId] = held
         }
-        return heldOffers.filter { runs.contains($0.turn.run) }
+        for offer in joined where offer.arrival.row != .hidden { held.joined?(offer.turn.run) }
+        return joined
     }
 
     /// Delivered means a provider round carrying the offers produced output: this turn answers each arrival.
@@ -411,11 +440,9 @@ public actor ChatTurnSteering {
         guard let turn = open[sessionId] else { return false }
         for offer in offers {
             guard let index = reserved[sessionId]?.firstIndex(where: { $0.turn.run == offer.turn.run }) else { continue }
-            // An arrival whose admission already took it holds no answer slot.
-            if reserved[sessionId]?.remove(at: index).settled == false {
-                answered[offer.turn.run] = turn.steered(sessionId)
-                Self.retireCheckpoint(of: offer, sessionId: sessionId, dataRoot: turn.dataRoot)
-            }
+            reserved[sessionId]?.remove(at: index)
+            Self.retireCheckpoint(of: offer, sessionId: sessionId, dataRoot: turn.dataRoot)
+            answered.withLock { $0[offer.turn.run] = turn.steered(sessionId) }
             offer.waiter.resume()
         }
         if reserved[sessionId]?.isEmpty == true { reserved[sessionId] = nil }
@@ -429,11 +456,10 @@ public actor ChatTurnSteering {
         catch { nativeLog("[steering] arrival %@ checkpoint not retired: %@", offer.turn.id, error.localizedDescription) }
     }
 
-    /// Shown words say who sent them and through which door, since any door's arrival joins the agent's turn.
     nonisolated static func deliveryText(_ text: String, turn: Turn) -> String {
         let who: String
         switch turn.originPrincipal {
-        case "person": who = "The person"
+        case "person": who = "The user"
         case "self": who = "You"
         case "agent:unknown": who = "An agent"
         default: who = turn.origin?.agent ?? turn.envelope?.agent ?? "An agent"

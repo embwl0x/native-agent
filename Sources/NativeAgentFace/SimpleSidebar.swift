@@ -5,7 +5,6 @@ import NativeAgentShared
 
 struct SimpleSidebar: View {
     @Binding var pane: SimpleShellView.Pane
-    /// The page the window shows.
     let shown: ShellRailRow
     let choose: (ShellSurface, [ShellRailRow]) -> Void
     let select: (ShellRailRow) -> Void
@@ -14,7 +13,6 @@ struct SimpleSidebar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// One identity preserves the bar's continuity between place rows.
     @Namespace private var selectionBar
-    /// Whether each list is open: this window's state, closed when Simple opens.
     @State private var agentsOpen = false
     @State private var helpersOpen = false
     private var contacts: FaceSlot { appModel.face.slot(.contacts) }
@@ -25,7 +23,6 @@ struct SimpleSidebar: View {
     }
 
     private var inChat: Bool { shown == .item(.chat) }
-    /// The place whose row carries the bar: the shown page's, except while an agent's or helper's thread is open over Chat.
     private var selectedPlace: ShellSurface? { inChat && pane != .agent ? nil : shown.surface }
 
     var body: some View {
@@ -69,7 +66,6 @@ struct SimpleSidebar: View {
         }
     }
 
-    /// Show Chat on the conversation, or on an agent's or helper's thread.
     private func showInChat(_ next: SimpleShellView.Pane) {
         pane = next
         if !inChat { select(.item(.chat)) }
@@ -102,15 +98,8 @@ struct SimpleSidebar: View {
         if agentsOpen {
             FaceReadStatus(state: state)
             ForEach(ids, id: \.self) { id in
-                if let contact = contacts.select("contact." + id, as: ContactsFace.self, { $0?.contacts.first { $0.id == id } }) {
-                    HStack(spacing: 10) {
-                        SimpleAvatar(contact: contact)
-                        VStack(alignment: .leading) {
-                            Text(contact.label).font(ShellType.rail)
-                            FaceReadStatus(state: contact.state).font(.caption)
-                        }
-                    }.frame(minHeight: 44).tag(SimpleShellView.Pane.contact(id))
-                }
+                SimpleContactSidebarRow(contacts: contacts, id: id)
+                    .tag(SimpleShellView.Pane.contact(id))
             }
             if ids.isEmpty, state == .ready {
                 Text("None connected yet.").foregroundStyle(.secondary)
@@ -126,17 +115,43 @@ struct SimpleSidebar: View {
         if helpersOpen {
             FaceReadStatus(state: state)
             ForEach(ids, id: \.self) { id in
-                if let helper = helpers.select("helper." + id, as: HelpersFace.self, { $0?.rows.first { $0.id == id } }) {
-                    let working = helpers.select("working." + id, as: HelpersFace.self) {
-                        $0?.runningIDs.contains(id) == true || $0?.waitingIDs.contains(id) == true
-                    }
-                    SimpleHelperRow(helper: helper, working: working)
-                        .tag(SimpleShellView.Pane.helper(id))
-                }
+                SimpleHelperSidebarRow(helpers: helpers, id: id)
+                    .tag(SimpleShellView.Pane.helper(id))
             }
             if ids.isEmpty, state == .ready {
                 Text("None yet.").foregroundStyle(.secondary)
             }
+        }
+    }
+}
+
+private struct SimpleContactSidebarRow: View {
+    let contacts: FaceSlot
+    let id: String
+
+    var body: some View {
+        if let contact = contacts.select("contact." + id, as: ContactsFace.self, { $0?.contacts.first { $0.id == id } }) {
+            HStack(spacing: 10) {
+                SimpleAvatar(contact: contact)
+                VStack(alignment: .leading) {
+                    Text(contact.label).font(ShellType.rail)
+                    FaceReadStatus(state: contact.state).font(.caption)
+                }
+            }.frame(minHeight: 44)
+        }
+    }
+}
+
+private struct SimpleHelperSidebarRow: View {
+    let helpers: FaceSlot
+    let id: String
+
+    var body: some View {
+        if let helper = helpers.select("helper." + id, as: HelpersFace.self, { $0?.rows.first { $0.id == id } }) {
+            let working = helpers.select("working." + id, as: HelpersFace.self) {
+                $0?.runningIDs.contains(id) == true || $0?.waitingIDs.contains(id) == true
+            }
+            SimpleHelperRow(helper: helper, working: working)
         }
     }
 }
@@ -156,11 +171,8 @@ private struct SimpleHelperRow: View {
     }
 }
 
-/// A list's folding line: a chevron, the list's word and its count once read; closed, it carries the waiting-on-you dot when something in
-/// the list waits on the person.
 private struct SimpleFoldLine: View {
     let title: String
-    /// Nil while the list is unread or unreadable; the open list shows why.
     let count: Int?
     let needsYou: Bool
     @Binding var isOpen: Bool
@@ -178,7 +190,12 @@ private struct SimpleFoldLine: View {
                     .accessibilityHidden(true)
                 Text(title).font(ShellType.labelSemibold).foregroundStyle(NativeAgentShell.secondary)
                 if let count {
-                    Text("\(count)").font(ShellType.caption).foregroundStyle(NativeAgentShell.tertiary).monospacedDigit()
+                    Text("\(count)")
+                        .font(ShellType.caption)
+                        .foregroundStyle(NativeAgentShell.tertiary)
+                        .monospacedDigit()
+                        .contentTransition(reduceMotion ? .identity : .numericText(value: Double(count)))
+                        .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: count)
                 }
                 if waiting {
                     Circle().fill(NativeAgentShell.needsYou).frame(width: 6, height: 6).accessibilityHidden(true)

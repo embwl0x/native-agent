@@ -77,7 +77,6 @@ final class MoodTintWeather {
     }
 }
 
-// MARK: - The seam the views use
 
 enum MoodTintSpace {
     static let name = "moodTint.window"
@@ -91,13 +90,28 @@ struct MoodTintProseRectKey: PreferenceKey {
     }
 }
 
+extension EnvironmentValues {
+    @Entry var moodTintActive = false
+}
+
 extension View {
     func moodTintWindow() -> some View { modifier(MoodTintWindowPass()) }
 
     /// Take reading-column metrics from the caller so the prose mask cannot become a second layout owner.
     func moodTintProseGuard(columnWidth: CGFloat, visible: Bool) -> some View {
-        background {
-            if visible {
+        modifier(MoodTintProseGuard(columnWidth: columnWidth, visible: visible))
+    }
+
+}
+
+private struct MoodTintProseGuard: ViewModifier {
+    @Environment(\.moodTintActive) private var moodTintActive
+    let columnWidth: CGFloat
+    let visible: Bool
+
+    func body(content: Content) -> some View {
+        content.background {
+            if visible, moodTintActive {
                 GeometryReader { geometry in
                     let frame = geometry.frame(in: .named(MoodTintSpace.name))
                     let insets = geometry.safeAreaInsets
@@ -105,20 +119,18 @@ extension View {
                     Color.clear.preference(
                         key: MoodTintProseRectKey.self,
                         value: CGRect(
-                            x: frame.midX - width / 2 - 24,
-                            y: frame.minY + insets.top,
-                            width: width + 48,
-                            height: max(0, frame.height - insets.top - insets.bottom)
+                            x: (frame.midX - width / 2 - 24).rounded(),
+                            y: (frame.minY + insets.top).rounded(),
+                            width: (width + 48).rounded(),
+                            height: max(0, frame.height - insets.top - insets.bottom).rounded()
                         )
                     )
                 }
             }
         }
     }
-
 }
 
-// MARK: - The passes
 
 @MainActor
 enum MoodTintGate {
@@ -158,6 +170,7 @@ private struct MoodTintWindowPass: ViewModifier {
 
     private func preferenceContent(_ content: Content) -> some View {
         content
+            .environment(\.moodTintActive, level > 0)
             .coordinateSpace(.named(MoodTintSpace.name))
             .overlayPreferenceValue(MoodTintProseRectKey.self) { prose in
                 if level > 0 {

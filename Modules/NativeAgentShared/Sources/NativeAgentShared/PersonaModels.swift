@@ -24,11 +24,9 @@ public struct PersonalityTraits: Codable, Hashable, Sendable {
     }
 }
 
-/// Shared display formatting excludes generic onboarding labels; PersonaEngine owns canonical identity.
 public enum NativeAgentIdentity {
     private static let genericNames: Set<String> = ["agent", "custom", "ai", "male", "female"]
 
-    /// The same requirement applies before setup, repair and later profile saves.
     public static func nameValidationMessage(_ rawValue: String) -> String? {
         let name = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if name.isEmpty { return "Enter a name for the agent before saving." }
@@ -56,7 +54,6 @@ public enum NativeAgentIdentity {
     }
 }
 
-/// The saved personality profile shared by Mac and iPhone.
 public struct PersonalityProfile: Codable, Hashable, Sendable {
     public var schemaVersion: Int?
     public var personaEngineVersion: String?
@@ -64,7 +61,6 @@ public struct PersonalityProfile: Codable, Hashable, Sendable {
     public var personaKind: String
     public var traits: PersonalityTraits
     public var updatedAt: String?
-    /// The person's onboarding name, projected from the canonical profile.
     public var userName: String?
 
     public init(

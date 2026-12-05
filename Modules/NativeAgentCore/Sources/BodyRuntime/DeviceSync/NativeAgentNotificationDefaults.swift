@@ -4,12 +4,9 @@ import DeskCore
 
 // Blueprint: | `NativeAgentNotificationDefaults.swift` | `NativeAgentNotificationDefaults`; Shared title resolution. |
 
-/// Use the agent's display name unless the caller supplied a nonblank title.
 public enum NativeAgentNotificationDefaults {
-    /// One notification as a call gives it: its title, optional subtitle and body travel together to every door that shows it.
     public struct Note: Sendable, Equatable {
         public let title: String
-        /// Shown between title and body; nil when the call gave none.
         public let subtitle: String?
         public let message: String
         public init(title: String, subtitle: String? = nil, message: String) {

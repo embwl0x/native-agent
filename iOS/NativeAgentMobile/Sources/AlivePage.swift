@@ -3,7 +3,6 @@ import UIKit
 import NativeAgentShared
 // Blueprint: | `AlivePage.swift` | Native list page, headers, list environment and scroll-edge fades |
 
-// MARK: - Page
 
 private struct AliveInListKey: EnvironmentKey { static let defaultValue = false }
 extension EnvironmentValues {
@@ -13,7 +12,6 @@ extension EnvironmentValues {
     }
 }
 
-/// Tab roots share a fixed header height; pushed pages and sheets retain Back/Done navigation.
 enum AlivePageStyle { case root, pushed }
 
 /// Reserve the subtitle's height so status changes cannot move content; only Chat substitutes Mac status.
@@ -103,7 +101,6 @@ private struct AliveConnectionLine: View {
     }
 }
 
-/// The 44pt title control uses glass because it floats above content.
 struct AliveTitleControlLabel: View {
     let systemImage: String
 
@@ -117,7 +114,6 @@ struct AliveTitleControlLabel: View {
     }
 }
 
-/// Only Chat and connection surfaces describe Mac status.
 struct AlivePage<Trailing: View, Content: View>: View {
     let title: String
     var line: String?

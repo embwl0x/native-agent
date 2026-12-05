@@ -11,7 +11,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `ClaudeBridgeRuntime.swift` | Retain accepted work until exit; connections own passive reads. |
 
-/// Factories bind at launch; ingress and retained delivery remain with the runtime owner.
 public protocol ClaudeBridgeRuntimePort: ClaudeBridgeMessagePort {
     var cognition: NativeCognitionRuntime? { get }
     var contextFlow: NativeContextFlowRuntime { get }
@@ -36,7 +35,6 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
     public static let port = InstallPaths.current.loopbackPorts().bridge
     private static let maxRequestBodyBytes = 4 * 1024 * 1024
 
-    /// Admission, progress and settlement share one response claim.
     public final class WorkLatch: Sendable {
         public init() {}
 
@@ -63,6 +61,7 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
         var token = ""
         var activePort: UInt16 = 0
         var discoveryPublicationFailure: String?
+        var startCompletion: AsyncStream<String>.Continuation?
         var contactLifecycleRevision: UInt64 = 0
         var contactLifecycleWorkers: [UInt64: Task<Void, Never>] = [:]
         var requestWorkers: [UUID: RequestWorker] = [:]
@@ -71,6 +70,11 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
         var recentToolCalls: [BridgeEvent] = []
         var eventSubscribers: [ObjectIdentifier: NWConnection] = [:]
         var eventSeq: UInt64 = 0
+
+        mutating func finishStarting() {
+            startCompletion?.yield("ClaudeBridge")
+            startCompletion = nil
+        }
     }
     private let state = Mutex(State())
     private struct RequestWorker {
@@ -166,7 +170,6 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
         }
     }
 
-    // One bounded event history feeds state readback and live subscribers; closing a connection removes its subscription.
     private static let recentToolCallsCap = 50
     private let eventDeliveryQueue = DispatchQueue(label: "com.nativeagent.bridge.events")
 
@@ -195,7 +198,6 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
         return Data("data: \(json)\n\n".utf8)
     }
 
-    /// State callers receive bounded values, never mutable event-ring access.
     public func recentEventPayloads() -> [[String: Any]] {
         let recent = state.withLock { $0.recentToolCalls }
         return recent.map { $0.asJSON }
@@ -219,7 +221,6 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
         ])
     }
 
-    /// Omit absent debug fields rather than encoding null so reset and clear events stay minimal.
     public func publishOrganismDebugEvent(
         status: String,
         scenario: String? = nil,
@@ -234,14 +235,12 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
     public var token: String { state.withLock { $0.token } }
     public var activePort: UInt16 { state.withLock { $0.activePort } }
 
-    // Build the Sendable turn client and dispatcher off the main actor on first use.
     struct Clients {
         var message: ClaudeBridgeMessageRuntime?
         var tool: (any ToolDispatchClient)?
     }
     let clients = Mutex(Clients())
 
-    // MARK: - Token storage
 
     private var configDir: URL {
         AgentHostDirectory.bridgeDiscoveryDirectory(dataRoot: host.dataRoot)
@@ -300,12 +299,11 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
         _ = descriptorFileURL.path.withCString { unsafe Darwin.unlink($0) }
     }
 
-    // MARK: - Lifecycle
 
     /// Bind the install's fixed port; admit work only after its checked descriptors are published.
-    public func startServer() async {
-        await Task.detached(priority: .background) { [weak self] in
-            self?.startSync()
+    public func startServer(settled: AsyncStream<String>.Continuation) async {
+        await Task.detached(priority: .background) { [self] in
+            startSync(settled: settled)
         }.value
     }
 
@@ -315,7 +313,6 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
         startSync()
     }
 
-    /// Retire listeners, connections and discovery files together; repeated stop is safe.
     public func stop() {
         teardown(token: nil)
     }
@@ -333,6 +330,7 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
             held.eventSubscribers.removeAll()
             if token == nil { bridgeListener.stop() }
             removeDiscoveryFiles()
+            held.finishStarting()
             return (entries, retiringToken)
         }) else { return }
         retireRequests(token: retiringToken)
@@ -341,28 +339,26 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
         }
     }
 
-    private func startSync() {
-        // Keep completion return infrastructure resident; loopback binding, a private launch bearer and ordinary Trust gates own authority.
-        let alreadyRunningOrStarting = state.withLock { bridgeListener.isActive || !$0.token.isEmpty }
-        nativeLog(
-            "[ClaudeBridge] startSync entered (state=%@)",
-            alreadyRunningOrStarting ? "already-running-or-starting" : "idle"
-        )
-        guard !alreadyRunningOrStarting else { return }
-        installAgentLivePublisher()
-
-        guard let tk = BridgeCore.generateToken() else {
-            nativeLog("[ClaudeBridge] failed to generate token")
-            return
-        }
-        let started = state.withLock { held -> Bool? in
-            guard !bridgeListener.isActive, held.token.isEmpty else { return nil }
+    private func startSync(settled: AsyncStream<String>.Continuation? = nil) {
+        let refusedToken = state.withLock { held -> String? in
+            let alreadyRunningOrStarting = bridgeListener.isActive || !held.token.isEmpty
+            nativeLog("[ClaudeBridge] startSync entered (state=%@)", alreadyRunningOrStarting ? "already-running-or-starting" : "idle")
+            if let settled { held.startCompletion = settled }
+            defer { if held.token.isEmpty || held.activePort != 0 { held.finishStarting() } }
+            guard !alreadyRunningOrStarting else { return nil }
+            installAgentLivePublisher()
+            guard let tk = BridgeCore.generateToken() else {
+                let detail = "ClaudeBridge could not generate a secure discovery token."
+                held.discoveryPublicationFailure = detail
+                nativeLog("[ClaudeBridge] %@", detail)
+                return nil
+            }
             held.token = tk
             held.activePort = 0
             held.discoveryPublicationFailure = nil
             updateContactLifecycle(&held, active: false)
             removeDiscoveryFiles()
-            return bridgeListener.start(
+            let started = bridgeListener.start(
                 onReady: { [weak self] port in
                     self?.handleListenerReady(token: tk, port: port)
                 },
@@ -377,10 +373,9 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
                     self?.teardown(token: tk)
                 }
             )
+            return started ? nil : tk
         }
-        if started == false {
-            teardown(token: tk)
-        }
+        if let refusedToken { teardown(token: refusedToken) }
     }
 
     private func handleListenerReady(token: String, port: UInt16) {
@@ -402,6 +397,7 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
             held.activePort = port
             held.startedAt = Date()
             updateContactLifecycle(&held, active: true)
+            held.finishStarting()
             return (true, nil)
         }
         guard publication.current else { return }
@@ -439,12 +435,10 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
         BridgeCore.readRequest(conn, buffered: Data(), maxBodyBytes: Self.maxRequestBodyBytes, server: self)
     }
 
-    // MARK: - Routing
 
     public func route(conn: NWConnection, method: String, path: String, headers: [String: String], body: Data) {
         let liveToken = token
         if routeAgentContact(conn: conn, method: method, path: path, headers: headers, body: body) { return }
-        // Constant-time authorization rejects an empty live token.
         switch BridgeCore.authorize(authorizationHeader: headers["authorization"], liveToken: liveToken) {
         case .serverStopping:
             writeJSON(conn, status: 503, obj: ["error": "server_stopping"])
@@ -548,7 +542,6 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
     }
 
 
-    // MARK: - Activity event publisher
 
     public func publishEvent(kind: String, payload: [String: Any], retain: Bool = true) {
         state.withLock { held in
@@ -598,7 +591,6 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
         }
     }
 
-    // MARK: - HTTP response
 
     public func writeJSON(_ conn: NWConnection, status: Int, obj: [String: Any], onSent: (@Sendable () -> Void)? = nil,
                           onFailed: (@Sendable () -> Void)? = nil) {

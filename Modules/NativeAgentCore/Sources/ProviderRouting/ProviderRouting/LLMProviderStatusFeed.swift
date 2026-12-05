@@ -7,8 +7,6 @@ import NativeAgentShared
 import os
 // Blueprint: | `LLMProviderStatusFeed.swift` | checked, credential-bound observation |
 
-/// A check is one bounded observation of one credential: a connection check, or a model call its provider answered. Failure must replace an earlier green
-/// row.
 public enum LLMProviderStatusFeed {
     public static let relativePath = "llm/provider_status.json"
     public static let staleAfter: TimeInterval = 30 * 24 * 60 * 60
@@ -30,7 +28,6 @@ public enum LLMProviderStatusFeed {
         public let tested: Bool
         public var cause: String? = nil
         public var credential: String? = nil
-        // Readiness preserves the saved spelling and unbounded failure detail.
         var savedStatus: String? = nil
         var savedDetail: String? = nil
     }
@@ -42,7 +39,6 @@ public enum LLMProviderStatusFeed {
         case failed(String)
     }
 
-    /// Only a check's explicit credential-rejection verdict rejects the key.
     public static let keyRejected = "key rejected"
 
     public static func path(in dataRoot: URL) -> URL {
@@ -88,10 +84,8 @@ public enum LLMProviderStatusFeed {
         try await write(record(for: result, checkedAt: checkedAt), to: path(in: dataRoot), credential: result.credential)
     }
 
-    /// What a model call's provider said about the credential the call sent.
     public enum Answer: Sendable {
         case answered
-        /// The call path classified the provider's reply as a rejection of that credential; the words are its redacted diagnostic.
         case rejected(String)
     }
 
@@ -146,7 +140,6 @@ public enum LLMProviderStatusFeed {
     public struct Receipts: Sendable {
         let rows: [String: Reading]
         var diagnostic: Reading? = nil
-        /// Missing and unreadable check storage must remain distinguishable.
         public let unreadable: String?
 
         public enum Verdict: Equatable, Sendable {
@@ -266,7 +259,6 @@ public enum LLMProviderStatusFeed {
             ]
             if let credential { object["credential"] = .string(credential) }
             if let cause = record.cause { object["cause"] = .string(cause) }
-            // Each provider's own last check too, so a failed one stays on its row after another provider is checked.
             var byProvider: [String: JSONValue] = [:]
             if let data = try ProviderStateValidation.dataIfPresent(at: url) {
                 byProvider = try envelope(data, at: url)

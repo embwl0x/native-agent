@@ -4,7 +4,6 @@ import PersistenceCore
 import NativeAgentCore
 // Blueprint: | `SchedulerJobNormalizer.swift` | Strict scalar, payload and watch admission shared by the rhythm grammar and scheduled reads |
 
-/// Shared admission prevents creation and execution from disagreeing on argument shape.
 public struct ProactiveScanArguments: Sendable {
     public let reason: String
     public let limit: Int
@@ -42,7 +41,6 @@ public struct ProactiveScanArguments: Sendable {
 }
 
 extension TriggerSchedulerError {
-    /// The grammar owns its cause and accepted input through every door.
     static func schedulerInvalid(_ msg: String, code: String = "schedule_input_invalid", path: String = "$") -> ToolFailureError {
         ToolFailureError(msg, argumentPath: path, accepted: msg, effects: .none,
                          nextCall: ToolFailureError.call("app", ["action": .string("schedule.list")]),
@@ -51,7 +49,6 @@ extension TriggerSchedulerError {
     }
 }
 
-/// The rhythm grammar's scalar readers and the payload admission of scheduled reads.
 public enum SchedulerJobNormalizer {
     /// Current documented units may use numeric strings; booleans and fractions are never integers. Absence is handled only by the field's own default.
     static func integer(_ value: JSONValue?) throws -> Int {
@@ -74,7 +71,6 @@ public enum SchedulerJobNormalizer {
         return value
     }
 
-    /// A watch names a read and its input; a scan takes the proactive scan's arguments.
     static func validatePayload(kind: String, payload: [String: JSONValue]) throws {
         switch kind {
         case "connector_action":
@@ -94,7 +90,6 @@ public enum SchedulerJobNormalizer {
         }
     }
 
-    /// Only null, empty text or an empty array mean no weekdays.
     static func isEmptyForWeekdays(_ v: JSONValue) -> Bool {
         switch v {
         case .null: return true

@@ -3,7 +3,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `ToolCausalBoundary.swift` | `ToolCausalBoundary` enum; `hasCanonicalMotorOwner`, `motorReference` |
 
-/// Share envelope-to-owner decoding across chat and consequence readers without owning lifecycle, authority or state.
 public enum ToolCausalBoundary {
     public enum MotorDomain: String, Sendable, Equatable, CaseIterable {
         case browser

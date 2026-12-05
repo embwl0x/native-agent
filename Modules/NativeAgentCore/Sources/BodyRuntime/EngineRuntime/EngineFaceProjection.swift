@@ -249,6 +249,11 @@ enum EngineFaceProjection {
     @concurrent static func document(_ request: DocumentRequest, engine: NativeAgentEngine,
                                      surface: String? = nil, readUsing: PartFaces.DemandRead? = nil,
                                      stampRevision: Bool = false) async throws -> FaceActReply {
+        if surface == nil, request.pageRead == nil, request.presentation == nil, request.textOnly == nil,
+           request.expectedCall == nil, request.release == nil,
+           case .pageItem(page: "knowledge", item: let item) = request.subject {
+            return .result(.string(try await resolveKnowledgeItem(item, engine: engine)))
+        }
         let text: String
         let title: String
         var reply: PartFace.Value?
@@ -264,7 +269,7 @@ enum EngineFaceProjection {
                 }
                 let face = try await pages.presentation(page: page, item: item, request: read, readUsing: readUsing, stampRevision: stampRevision)
                 try Task.checkCancellation()
-                return .result(try JSONDecoder().decode(PartFace.Value.self, from: JSONEncoder().encode(face)))
+                return .pageRead(face)
             }
             switch request.subject {
             case .pageItem(let page, let item):
@@ -359,8 +364,7 @@ enum EngineFaceProjection {
                 let safe = NativeAppSecretRedactor.redactText(text)
                 let face = try await engine.documentFace(title: NativeAppSecretRedactor.redactText(title), text: safe,
                                                         format: request.subject.documentFormat)
-                return .result(.object(["text": .string(safe), "face": try JSONDecoder().decode(PartFace.Value.self,
-                    from: JSONEncoder().encode(face))]))
+                return .documentPresentation(.init(text: safe, face: face))
             }
             if request.textOnly == true { return .result(.string(NativeAppSecretRedactor.redactText(text))) }
             return .result(reply ?? .string(NativeAppSecretRedactor.redactText(text)))
@@ -370,6 +374,35 @@ enum EngineFaceProjection {
             if error is CancellationError { throw CancellationError() }
             throw failure
         }
+    }
+
+    @concurrent private static func resolveKnowledgeItem(_ item: String, engine: NativeAgentEngine) async throws -> String {
+        if item == "upkeep" { return item }
+        await engine.memory.loadGraph()
+        let reading = await MainActor.run {
+            (engine.memory.graphSnapshot, engine.memory.graphLoadError, engine.memory.graphObservationError)
+        }
+        if let issue = reading.1 ?? reading.2 { throw EngineFaceActs.failure("graph_unavailable", issue) }
+        guard let snapshot = reading.0 else {
+            throw EngineFaceActs.failure("graph_unavailable", "The graph owner supplied no checked reading.")
+        }
+        await postGraph(engine: engine)
+        let resolved: String
+        if item.hasPrefix("contact:") {
+            let contact = String(item.dropFirst("contact:".count))
+            guard !contact.isEmpty, let named = snapshot.canvasEntities.first(where: { $0.contactID == contact }) else {
+                throw EngineFaceActs.failure("page_item_unavailable", "No entity in the checked graph names that contact.")
+            }
+            resolved = named.id
+        } else {
+            let entityID = item.hasPrefix("entity:") ? String(item.dropFirst("entity:".count)) : item
+            guard !entityID.isEmpty, let entity = snapshot.canvasEntities.first(where: { $0.id == entityID }) else {
+                throw EngineFaceActs.failure("page_item_unavailable", "This page has no current item named " + item + ".")
+            }
+            resolved = entity.id
+        }
+        try Task.checkCancellation()
+        return resolved
     }
 
     private static func requireDisclosure(_ proposal: StoredProposal, surface: String?) throws {
@@ -393,7 +426,6 @@ enum EngineFaceProjection {
               snapshot?.canvasEdges == engine.memory.graphSnapshot?.canvasEdges,
               readState(issue: engine.memory.graphLoadError ?? engine.memory.graphObservationError,
                         ready: engine.memory.graphSnapshot != nil, owner: "knowledge graph") == state else { return }
-        // The feed compares its retained value before posting; it owns the last delivered canvas.
         await engine.face.post(drawing, at: .knowledgeGraph)
     }
 

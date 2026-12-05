@@ -2,7 +2,6 @@ import Foundation
 
 // Blueprint: | `MacControlPolicyWireSnapshot.swift` | `MacControlPolicyWireSnapshot`: policy projection; TrustCenter owns authority |
 
-/// Shared policy fields and shipped values for unset settings; TrustCenter retains authority.
 public struct MacControlPolicyWireSnapshot: Codable, Hashable, Sendable {
     public var enabled: Bool
     public var applesScriptAllowed: Bool

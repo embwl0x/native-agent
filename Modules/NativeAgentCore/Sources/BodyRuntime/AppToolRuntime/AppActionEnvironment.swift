@@ -1,4 +1,3 @@
-import SenseCore
 import Foundation
 import MindCore
 import MacNerves
@@ -6,9 +5,8 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import DeskCore
+import SenseCore
 // Blueprint: | `AppActionEnvironment.swift` | App effects and program-host binding for an admitted call |
-
-enum AdmittingDoor: ToolInvocationPart { static let unset: DoorPipeline? = nil }
 
 struct AppActionEnvironment: Sendable {
     let interactions: InlineInteractionCoordinator
@@ -151,8 +149,6 @@ struct AppActionEnvironment: Sendable {
         return .object(fields)
     }
 
-    /// Compose the host and watch dependencies for this operation. The factory
-    /// installs this value in the same gated chain before any nested call runs.
     func withAuthoredProgramHost<Value: Sendable>(client: SwiftToolDispatcher, surface: String, turn: Turn,
         execution: AppActionExecution,
         operation: @Sendable (Turn, AppActionExecution) async throws -> Value) async throws -> Value {
@@ -236,8 +232,10 @@ struct AppActionEnvironment: Sendable {
             return Self.securityGateResponse(envelope)
         }
         try Task.checkCancellation()
-        let result = ChatToolOutcome.normalizedFailure(try await client.dispatchAdmitted(turn: turn,
-            invocation: execution.toolInvocation, tool: tool, input: input, surface: surface), tool: tool,
+        let ownerResult = try await client.dispatchAdmitted(turn: turn,
+            invocation: execution.toolInvocation, tool: tool, input: input, surface: surface)
+        let proof = await AppToolExecutor.proveFolded(ownerResult, tool: tool, turn: turn, execution: execution)
+        let result = ChatToolOutcome.normalizedFailure(proof, tool: tool,
             throughAppDoor: execution.invocation.appDoor != nil)
         // An already-satisfied request returns the owner's answer; a card would leave the turn waiting on nobody.
         if includeAppOwnedTools, tool == InlineInteractionWire.toolName,
@@ -270,7 +268,6 @@ struct AppActionEnvironment: Sendable {
                 await appTools.runSelfAppRoute(input: input, surface: surface, turn: turn, execution: execution)
             }
         }
-        // Desktop contacts are send-only, so only sends reach the desktop route.
         if includeAppOwnedTools, tool == "agent_message",
            case .object(let plan) = result, plan["transport"] == .string("desktop"),
            plan["status"] == .string("requires_interaction") {
@@ -323,7 +320,6 @@ struct AppActionEnvironment: Sendable {
         return origin
     }
 
-    /// The refusal keeps SecurityCenter's checker, reason and the owner's lever.
     private static func securityGateResponse(_ envelope: SecurityToolEnvelope) -> JSONValue {
         var refusal: [String: JSONValue] = [
             "status": .string(envelope.requiresApproval ? "pending_approval" : "blocked"),
@@ -344,19 +340,5 @@ struct AppActionEnvironment: Sendable {
         ]
         refusal["remedy"] = envelope.remedy
         return ChatToolOutcome.refusedBeforeRunning(.object(refusal))
-    }
-}
-
-extension SwiftToolDispatcher {
-    public func withAuthoredProgramHost<Value: Sendable>(surface: String, turn: Turn, execution: AppActionExecution,
-        operation: @Sendable (Turn, AppActionExecution) async throws -> Value) async throws -> Value {
-        guard let appEnvironment else { throw ToolFailureError("The originating app door is unavailable.", effects: .none) }
-        return try await appEnvironment.withAuthoredProgramHost(client: self, surface: surface, turn: turn, execution: execution, operation: operation)
-    }
-
-    public func toolManifest(detail: String?, surface: String = "chat", turn: Turn) async throws -> JSONValue {
-        let catalog = try await toolManifest(turn: turn, detail: detail, surface: surface)
-        guard let appEnvironment else { return catalog }
-        return await appEnvironment.withTrust(catalog: catalog, surface: surface, turn: turn)
     }
 }

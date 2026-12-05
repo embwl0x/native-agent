@@ -4,7 +4,7 @@ import NativeAgentCore
 import NativeAgentShared
 import DeskCore
 import MacNerves
-// Blueprint: | `MacChatTurnActivity.swift` | `MacChatTurnActivity` struct |
+// Blueprint: | `MacChatTurnActivity.swift` | Classify native chat movement and unstarted results at its activity boundary |
 
 public enum MacChatTurnActivitySource: Sendable, Equatable {
     case toolUse
@@ -27,9 +27,7 @@ public struct MacChatTurnActivity: Sendable, Equatable {
     public let disposition: TurnFace.Step.Disposition?
 }
 
-/// Discard raw input and output before constructing activity; retain only bounded plain labels and exact outcome class.
 public enum MacChatTurnActivityBoundary {
-    /// Label `app` activity by the action actually run.
     public static func activity(
         from event: TurnStreamEvent,
         identity: MacChatTurnIdentity,
@@ -57,7 +55,8 @@ public enum MacChatTurnActivityBoundary {
                 result: reply.outcome,
                 identity: identity,
                 at: instant,
-                disposition: unstartedDisposition(reply) ?? disposition
+                disposition: unstartedDisposition(reply) ?? disposition,
+                waiting: ChatToolOutcome.permissionCardIsUp(output)
             )
         case .unstartedStep(let id, let name, let disposition):
             return MacChatTurnActivity(identity: identity, source: .unstartedStep(id: id), phase: .working,
@@ -128,9 +127,11 @@ public enum MacChatTurnActivityBoundary {
         result: ChatToolOutcome.ExactResultClass,
         identity: MacChatTurnIdentity,
         at instant: Date,
-        disposition: TurnFace.Step.Disposition? = nil
+        disposition: TurnFace.Step.Disposition? = nil,
+        waiting: Bool = false
     ) -> MacChatTurnActivity {
         let outcome: TurnPresentationActivity.Outcome? = switch result {
+        case _ where waiting: nil
         case .succeeded: .ok
         case .refused: .refused
         case .failed, .timeout: .failed
@@ -140,12 +141,12 @@ public enum MacChatTurnActivityBoundary {
             identity: identity,
             source: .toolResult,
             phase: .working,
-            actionSummary: sanitized(ToolActivityPresentation.finished(name, outcome: result.rawValue)),
+            actionSummary: sanitized(ToolActivityPresentation.finished(name, outcome: waiting ? "waiting" : result.rawValue)),
             delegateDisplayName: nil,
             outcome: outcome,
             occurredAt: instant,
             callName: name,
-            disposition: disposition
+            disposition: waiting ? nil : disposition
         )
     }
 

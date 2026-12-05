@@ -53,7 +53,6 @@ actor TurnFaceProjection {
             let busy = input.busy.contains(session) && !settled
             let streams = input.streaming.contains(session) && !settled
             if streams { streaming.insert(session) }
-            // Each step (one of her acts) keeps its turn's identity for it from start to end; the one running now is a row like the rest.
             var steps: [TurnFace.Step] = []
             for activity in turn?.activities ?? [] where !activity.phase.isTerminal {
                 guard let state, let detail = activity.detail else { continue }
@@ -70,7 +69,6 @@ actor TurnFaceProjection {
                                    isRunning: activity.runningCall != nil && !state.presentation.isTerminal, startedAt: activity.occurredAt,
                                    disposition: activity.disposition))
             }
-            // While a step runs, that step is what she is doing on every line.
             let doing = turn?.runningStep?.detail
             let current = turn.flatMap { $0.isTerminal ? nil : doing ?? $0.writing?.line ?? $0.currentAction }
             let liveLine = turn.map { $0.currentAction ?? ($0.streamedTextLength > 0 ? "Writing the reply" : "Thinking") }
@@ -80,7 +78,6 @@ actor TurnFaceProjection {
                 : preview?.imageError ?? (preview?.isShowable == true ? preview?.caption : doing ?? turn?.currentAction)
             let value = TurnFace(
                 sessionID: session, turnID: state?.identity.turnId, activeTurnID: input.active[session],
-                // The ending as it stands now: a turn waiting on an approval stops waiting once the approval is decided.
                 phase: state.map { TurnCardReadout.phase(of: $0, approvals: approvalSnapshot.records,
                     parseTimestamp: NativeTimestampFormat.parseISO8601FractionalFirst) },
                 isInFlight: inFlightSessions.contains(session),

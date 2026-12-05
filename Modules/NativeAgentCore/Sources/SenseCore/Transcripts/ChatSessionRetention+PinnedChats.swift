@@ -41,7 +41,6 @@ extension ChatSessionRetention {
         return encoded
     }
 
-    /// Close through the durable owner; a failed write leaves the pin visible.
     public static func closePinnedTab(
         sessionID: String,
         dataRoot: URL = PersistenceCore.defaultDataRoot()

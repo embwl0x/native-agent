@@ -9,8 +9,10 @@ struct GrokSecureSetupCard: View {
     @Environment(AppModel.self) private var appModel
     @State private var session = FacePageSession()
     private var botRow: PartFace.Row? {
-        appModel.face.slot(.page("connectors")).value(as: PartFaceSnapshot.self)?.drawnFace?.allRows
-            .first { $0.id == "agent-grok-bot:" + contact }
+        let rowID = "agent-grok-bot:" + contact
+        return appModel.face.slot(.page("connectors")).select("grok.bot." + contact, as: PartFaceSnapshot.self) {
+            $0?.drawnFace?.allRows.first { $0.id == rowID }
+        }
     }
     private func face(botRow: PartFace.Row?) -> PartFace {
         PartFace(title: "Routine credentials", sections: [

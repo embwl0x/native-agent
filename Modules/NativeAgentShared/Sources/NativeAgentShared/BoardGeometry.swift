@@ -3,8 +3,6 @@ import Foundation
 import SwiftUI
 // Blueprint: | `BoardGeometry.swift` | Shared board frames, hit testing, spatial reading order, containment, anchors and camera transforms |
 
-/// Where each element is on the board and what is under a point. Cards, sections and pen lines carry their own frame; words are as large
-/// as they are set.
 public struct BoardGeometry: Sendable {
     public enum Anchor: String, CaseIterable, Sendable { case beside, after, under, inside, cluster }
 
@@ -180,7 +178,6 @@ public struct BoardGeometry: Sendable {
         let right = min(limit, (frame.maxX - 16 - size.width).rounded(.down))
         let bottom = min(limit, (frame.maxY - 16 - size.height).rounded(.down))
         guard start <= right, top <= bottom else { return nil }
-        // A neighbour keeps the same 16 points of air the container's own edge does.
         let blockers = blockers.filter { $0.width > 0 && $0.height > 0 }.map { $0.insetBy(dx: -16, dy: -16) }
             .filter { $0.minX < right + size.width && $0.maxX > start && $0.minY < bottom + size.height && $0.maxY > top }
             .sorted { $0.minX < $1.minX }
@@ -224,13 +221,11 @@ public struct BoardGeometry: Sendable {
 
     public static func resizable(_ element: BoardDocument.Element) -> Bool { ["shape", "container"].contains(element.type) }
 
-    /// The drawing order: sections under everything, then arrows, then the rest as the document lists them.
     public static func order(_ document: BoardDocument) -> [BoardDocument.Element] {
         document.elements.filter { $0.type == "container" } + document.elements.filter { $0.type == "arrow" }
             + document.elements.filter { $0.type != "container" && $0.type != "arrow" }
     }
 
-    /// The topmost element under a board point; a pen line or an arrow is under a point a few view points from it.
     public func hit(_ document: BoardDocument, at point: CGPoint, scale: CGFloat) -> BoardDocument.Element? {
         let slack = 6 / scale
         return Self.order(document).reversed().first { element in
@@ -262,7 +257,6 @@ public struct BoardGeometry: Sendable {
         return path.cgPath.boundingBoxOfPath.insetBy(dx: -radius, dy: -radius)
     }
 
-    /// A pen line as drawn: a smooth curve through its points; two points are a straight line.
     static func strokePath(_ element: BoardDocument.Element) -> Path? {
         guard let x = element.number("x"), let y = element.number("y"), x.isFinite, y.isFinite else { return nil }
         let points = element.numbers
@@ -280,7 +274,6 @@ public struct BoardGeometry: Sendable {
         return path
     }
 
-    /// Where an arrow runs: from the side of the element it leaves to the side of the one it reaches.
     public func arrowLine(_ element: BoardDocument.Element, in document: BoardDocument) -> (start: CGPoint, end: CGPoint)? {
         guard element.type == "arrow", let from = element.string("from").flatMap(document.element).flatMap(frame),
               let to = element.string("to").flatMap(document.element).flatMap(frame) else { return nil }
@@ -295,7 +288,6 @@ public struct BoardGeometry: Sendable {
         return hypot(point.x - (start.x + t * dx), point.y - (start.y + t * dy))
     }
 
-    /// What lies in a section: every element but arrows whose middle is inside its frame.
     public func inside(_ frame: CGRect, of document: BoardDocument, except id: String) -> [String] {
         document.elements.compactMap { element in
             guard element.id != id, element.type != "arrow", let own = self.frame(element),
@@ -349,15 +341,12 @@ public struct BoardGeometry: Sendable {
         }
     }
 
-    /// The sides two frames face each other by, along the axis they are further apart on.
     public static func sides(_ from: CGRect, _ to: CGRect) -> (from: String, to: String) {
         let dx = to.midX - from.midX, dy = to.midY - from.midY
         if abs(dx) >= abs(dy) { return dx >= 0 ? ("right", "left") : ("left", "right") }
         return dy >= 0 ? ("bottom", "top") : ("top", "bottom")
     }
 
-    /// The board fitted and centred in view, at most at its own size and never below 60%; content too large for that is centred on its
-    /// newest element. An empty board is at its own size with its origin at the centre.
     public func fit(_ document: BoardDocument, in size: CGSize, minimumScale: CGFloat = 0.6) -> BoardCamera {
         let frames = document.elements.compactMap(tableBounds)
         let middle = CGPoint(x: size.width / 2, y: size.height / 2)
@@ -378,7 +367,6 @@ public struct BoardGeometry: Sendable {
     }
 }
 
-/// Where the board is looked at from: board points times `scale`, plus `offset`, are view points.
 public struct BoardCamera: Equatable, Sendable {
     public init(offset: CGPoint, scale: CGFloat) {
         self.offset = offset

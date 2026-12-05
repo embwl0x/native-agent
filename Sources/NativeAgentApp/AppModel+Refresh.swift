@@ -38,7 +38,6 @@ extension AppModel {
         refreshAllFailureDetails.removeAll(keepingCapacity: true)
         isRecordingRefreshAllFailures = true
         setIfChanged(\.lastRefreshError, nil)
-        // Engine facades own retained reads and availability; publish app-only fields together after reading.
         await engine.doctor.refreshHealth()
 
         _ = await decodeLogged("getRuns") { try await engine.runs.refresh(dataRoot: engine.dataRoot) }
@@ -70,7 +69,6 @@ extension AppModel {
             recordRefreshFailure("getClockTimes", error: RuntimeReadError.unreadableFeed(detail))
         }
         _ = await decodeLogged("getTelegramStatus") { try await engine.telegram.refresh(manager: backgroundLoopsManager) }
-        // Load providers at startup so the composer can populate its provider menu.
         await loadProvidersForChat()
         if let detail = engine.providers.settings?.catalogError {
             recordRefreshFailure("getModelCatalog", error: RuntimeReadError.unreadableFeed(detail))

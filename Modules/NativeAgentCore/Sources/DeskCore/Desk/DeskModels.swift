@@ -4,12 +4,8 @@ import SenseCore
 import Foundation
 // Blueprint: | `DeskModels.swift` | Shared Desk enum vocabulary and JSON scalar interpretation |
 
-// MARK: - Agent Desk — durable, event-sourced user-directed tracking
-// Structured rows are canonical; flocked events rebuild state and text is only a projection.
-// Origin reads the canonical session index without provider or execution dependencies.
 // Stable handles identify items; monotonic per-parent aliases never renumber when siblings close.
 
-// MARK: - Enums
 
 public enum CadenceMode: String, Sendable, CaseIterable, Equatable {
     case manual, on_ask, tick, event, daily, weekly, blocked_watch
@@ -29,7 +25,6 @@ public enum DeskOrigin: String, Sendable, CaseIterable, Equatable {
 
 }
 
-// MARK: - Desk model and operation JSONValue read helpers
 
 func jsonInt(_ obj: [String: JSONValue], _ key: String) -> Int? {
     if case .int(let i)? = obj[key] { return Int(i) }

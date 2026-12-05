@@ -16,7 +16,6 @@ public struct OrganPulse: Sendable, Equatable {
     public let at: Date
     public let outcome: Outcome
     public let note: String
-    /// What the pass produced, when the organ counts it; nil when it does not.
     public let yield: Int?
     /// Nil for an organ that runs on events rather than a clock: it is never overdue.
     public let cadence: TimeInterval?
@@ -57,7 +56,6 @@ public struct OrganPulse: Sendable, Equatable {
         record(organ, .held, note: "starting", cadence: cadence)
     }
 
-    /// A pass that counts what it found: anything found is work done, and the count is its yield.
     public static func record(_ organ: String, found: Int, note: String, cadence: TimeInterval? = nil) {
         record(organ, found > 0 ? .worked : .nothing, note: note, yield: found, cadence: cadence)
     }
@@ -72,7 +70,6 @@ public struct OrganPulse: Sendable, Equatable {
     private static let sink = Mutex<Sink?>(nil)
 }
 
-/// One organ's record: its last beats, oldest first, and what they predict. Deviation is derived from the beats on every read and never stored.
 public struct OrganRecord: Sendable, Equatable {
     /// Beats kept per organ, so a busy organ never evicts another organ's beats.
     public static let capacity = 32
@@ -83,7 +80,6 @@ public struct OrganRecord: Sendable, Equatable {
     public let beats: [OrganPulse]
     public let latest: OrganPulse
 
-    /// Nil for an empty ring: an organ with no beat has no record.
     public init?(organ: String, beats: [OrganPulse]) {
         guard let latest = beats.last else { return nil }
         self.organ = organ
@@ -91,8 +87,6 @@ public struct OrganRecord: Sendable, Equatable {
         self.latest = latest
     }
 
-    /// A beat the record did not predict, with its why in the words the agent feels. `since` and `size` name it: one deviation keeps its onset while it
-    /// lasts, and its size grows with it (beats in the run, or whole cadences of silence).
     public struct Deviation: Sendable, Equatable {
         public enum Kind: String, Sendable, Codable { case missed, failed, stuck, offRecord }
         public let kind: Kind
@@ -101,7 +95,6 @@ public struct OrganRecord: Sendable, Equatable {
         public let size: Int
     }
 
-    /// Nil when the body matches its record. An organ switched off is never felt.
     public func deviation(now: Date, launchedAt: Date) -> Deviation? {
         if latest.isOff { return nil }
         if latest.isOverdue(now: now, launchedAt: launchedAt), let cadence = latest.cadence {
@@ -125,7 +118,6 @@ public struct OrganRecord: Sendable, Equatable {
             + (usual.rounded() == usual ? String(Int(usual)) : String(format: "%.1f", usual)), since: beats[lastWorked].at, size: 1)
     }
 
-    /// The newest beats that all match, oldest first.
     private func trailingRun(_ matches: (OrganPulse) -> Bool) -> ArraySlice<OrganPulse> {
         beats[(beats.lastIndex { !matches($0) }.map { $0 + 1 } ?? 0)...]
     }
@@ -140,7 +132,6 @@ public struct OrganRecord: Sendable, Equatable {
         return sorted.count % 2 == 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
     }
 
-    /// "at 11:54" for one beat, "twice since 11:54" or "4 times since 11:54" for a run.
     private static func times(_ run: ArraySlice<OrganPulse>, since now: Date) -> String {
         guard let first = run.first else { return "" }
         let at = clock(first.at, now: now)

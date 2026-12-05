@@ -3,10 +3,8 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-
 // Blueprint: | `ToolNameAliases.swift` | `ToolNameAliases`: one public argument/schema projection |
 
-// MARK: - Tool-name aliases
 
 /// Internal IDs and public actions share one explicit binding map; translation grants no visibility or catalog membership. Provider ingress owns wire-safe
 /// names.
@@ -84,12 +82,11 @@ public enum ToolNameAliases {
         "screen": "mac.look", "act": "mac.act", "go": "mac.go", "wait": "mac.wait", "read": "mac.read",
         "menu": "mac.menu", "menu_press": "mac.menu_press", "clipboard_read": "mac.clipboard_read",
         "clipboard_write": "mac.clipboard_write", "system_info": "mac.system_info", "mac_volume": "mac.volume", "activity_query": "mac.activity",
-        "mac_screenshot_save": "mac.screenshot_save", "mac_location": "mac.location",
+        "mac_screenshot_save": "mac.screenshot_save", "mac_location": "mac.location", "location_read": "location.read",
         "context_lookup": "capabilities.lookup", "request_interaction": "card.request",
         "artifact_find": "artifact.find", "work_context": "work.context",
     ]
 
-    /// Rename only declared folded arguments so each concept keeps one name across app calls.
     public static let doorArgNames: [String: [String: String]] = [
         "list_dir": ["max_entries": "limit"], "grep": ["max_results": "limit"], "file_excerpt": ["max_lines": "limit"],
         "git_status": ["cwd": "path"], "git_log": ["cwd": "path"], "git_diff": ["cwd": "path", "path": "file"],
@@ -101,9 +98,7 @@ public enum ToolNameAliases {
     /// declares `because` (setting.set) takes it as its own.
     public static let appDoorKeys: Set<String> = ["page", "item", "action", "args", "actions", "preview", "expected_version", "find", "script",
                                                   "because"]
-    /// A batch step's own keys: what must come back, its name for found, and whether it puts back what the deed moved.
     public static let appStepKeys: Set<String> = ["expect", "as", "cleanup"]
-    /// The deed's own keys beside actions, and on no other form: the agent's closing words and the slots they take from what came back.
     public static let appDeedKeys: Set<String> = ["then_say", "with"]
 
     /// The door's reading keys: beside an action they read nothing, so an action that declares one of these names takes it as its own.
@@ -121,7 +116,7 @@ public enum ToolNameAliases {
         let binding = AppActionBinding.declaredBinding(action)
         let declared = binding?.declaredArguments ?? []
         // The door's own keys sent inside args are still the door's, unless the action takes an argument by that name: a preview stays
-        // a preview, a version guard still guards, and the person's quoted request is still the gate's to read. An action the agent
+        // a preview, a version guard still guards, and the user's quoted request is still the gate's to read. An action the agent
         // authored declares its arguments in its own part, unread here, so its args stay as sent.
         if case .object(var args)? = input["args"], binding != nil {
             var call = input
@@ -142,6 +137,16 @@ public enum ToolNameAliases {
         guard !args.isEmpty else { return input }
         var call = input.filter { own.contains($0.key) || $0.key.hasPrefix("__") }
         call["args"] = .object(args)
+        return call
+    }
+
+    package static let batchTextKeys = ["page", "item", "find", "expected_version"]
+
+    package static func normalizedBatchStep(_ input: [String: JSONValue]) -> [String: JSONValue] {
+        var call = input
+        if call["expected_version"] == .null { call["expected_version"] = nil }
+        call = doorCall("app", call)
+        for key in batchTextKeys where call[key] == .null { call[key] = nil }
         return call
     }
 
@@ -188,11 +193,9 @@ public enum ToolNameAliases {
         return result
     }
 
-    /// Browser action translation stays tied to the explicit Chrome verb map.
     public static let chromeVerbs = ["close_tab", "navigate", "snapshot", "look", "click", "fill", "type", "select",
                               "keypress", "set_checked", "double_click", "drag", "wait", "scroll", "media", "reload_extension"]
 
-    /// Only active authored registry entries produce runnable actions.
     public static func authoredAction(_ tool: String) -> String { "authored." + tool }
 
     /// Authored action decoding must preserve the registered ID's case.
@@ -235,12 +238,10 @@ public enum ToolNameAliases {
         return (binding.tool, binding.arguments(args))
     }
 
-    /// Receipts project folded arguments back to the executor's own names.
     public static func ranInput(_ name: String, input: [String: JSONValue]) -> [String: JSONValue] {
         ranCall(name, input: input).input
     }
 
-    /// Display folded actions by their executed tool identity while retaining each call's own arguments.
     public static func shown(_ name: String, input: JSONValue) -> (name: String, input: JSONValue) {
         guard name == "app", case .object(let given) = input, case .string(let raw)? = given["action"] else {
             return (name, input)
@@ -248,7 +249,6 @@ public enum ToolNameAliases {
         let fields = doorCall(name, given)
         let action = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !action.isEmpty else { return (name, input) }
-        // Historical generated labels survive unmounting or dropping their executable.
         let ran = action == "ledger.list" ? "task_ledger_list" : (authoredTool(raw) ?? ranTool(name, input: fields))
         return (ran == name ? action : ran, fields["args"] ?? .object([:]))
     }
@@ -262,7 +262,6 @@ public enum ToolNameAliases {
         return (call.name, (try? call.input.serialize(pretty: false)) ?? inputJSON)
     }
 
-    /// Present internal executor calls through their declared public action.
     public static func appCall(_ name: String, input: [String: JSONValue]) -> [String: JSONValue]? {
         let args = input.filter { !$0.key.hasPrefix("__") }
         guard let id = appAction(name) else { return nil }
@@ -299,7 +298,6 @@ public enum ToolNameAliases {
         return out
     }
 
-    /// Rewrite only declared next-call pointers, never arbitrary payload fields.
     static func isPointerKey(_ key: String) -> Bool {
         ["read_more", "next_call", "read_with", "read_context", "reply_with", "inspect_receipt", "read_locator",
          "parent_read", "next_read", "blocking_items", "read", "open_current_file"].contains(key)
@@ -318,7 +316,6 @@ public enum ToolNameAliases {
         }
     }
 
-    /// Preserve invitation prose beside the translated call.
     public static func appPointer(_ value: JSONValue) -> JSONValue {
         if case .array(let items) = value { return .array(items.map(appPointer)) }
         guard case .object(let fields) = value, case .string(let tool)? = fields["tool"],
@@ -342,7 +339,6 @@ public enum ToolNameAliases {
             + "|(?<=`)(" + foldedTools.keys.filter { !$0.contains("_") && !$0.contains(".") }
             .sorted().map(NSRegularExpression.escapedPattern).joined(separator: "|") + ")(?=`)")
 
-    /// Normalize whitespace only; unknown IDs must stay unknown.
     public static func canonical(_ name: String) -> String {
         name.trimmingCharacters(in: .whitespacesAndNewlines)
     }

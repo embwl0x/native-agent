@@ -2,7 +2,7 @@ import Foundation
 import PersistenceCore
 import SenseCore
 import NativeAgentShared
-// Blueprint: | `ChatToolOutcome.swift` | `projection`: shared outcome evidence |
+// Blueprint: | `ChatToolOutcome.swift` | ChatToolOutcome refusal shaping, result projection and checked outcome classification |
 
 public enum ChatToolOutcome {
     /// The caller refused before execution. Preserve any effects its owner already counted.
@@ -12,11 +12,7 @@ public enum ChatToolOutcome {
         return .object(fields)
     }
 
-    /// A call refused before anything ran has one shape, whoever refuses it (an owner's lookup, the argument check, the autonomy gate's
-    /// deny): its code is the reason, its owner's words the detail, and it ran nothing, raised nothing and delivered nothing.
     public static func refusedBeforeRunning(code: String, detail: String, extra: [String: JSONValue] = [:]) -> JSONValue {
-        // The words live in detail alone, a refusal has no outcome of its own, and who made the call is always said (the agent, unless the
-        // refuser knows it was the person's).
         var fields = extra.filter { !["message", "error", "outcome"].contains($0.key) }
         if fields["decided_by"] == nil { fields["decided_by"] = .string("agent") }
         fields["status"] = .string("refused")
@@ -28,7 +24,6 @@ public enum ChatToolOutcome {
         return .object(fields)
     }
 
-    /// An owner's refusal object (its `reason` code and `detail` words, with what it lists) in the one shape above.
     public static func refusedBeforeRunning(owner refusal: JSONValue) -> JSONValue {
         var fields = refusal.objectValue ?? [:]
         let code = fields.removeValue(forKey: "reason")?.stringValue ?? fields["failure_code"]?.stringValue ?? "refused"
@@ -37,17 +32,14 @@ public enum ChatToolOutcome {
         return refusedBeforeRunning(code: code, detail: detail, extra: fields)
     }
 
-    /// A raised need did not run and cannot count as progress or failure.
     public static func isWaitingInteraction(_ output: JSONValue, verdict: ExactResultClass? = nil) -> Bool {
         guard case .object(let object) = output,
               case .string(let raw)? = object["status"] else { return false }
         guard raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             == "needs_input" else { return false }
-        // Explicit failure evidence outranks a waiting label.
         return (verdict ?? exactResultClass(output)) == .unknown
     }
 
-    /// Only dispatch's explicit wire evidence grades failure, so pills, folds and traces cannot disagree.
     public static func carriesFailureEvidence(_ output: JSONValue) -> Bool {
         exactResultClass(output).isFailure
     }
@@ -93,16 +85,20 @@ public enum ChatToolOutcome {
         case connectionFailed = "Connection failed"
         case unknown = "Outcome unknown"
         case failed = "Failed"
-        /// A raised question card means the call has neither run nor failed.
         case needsYou = "Needs you"
         case asked = "Asked you first"
+    }
+
+    public static func permissionCardIsUp(_ output: JSONValue) -> Bool {
+        let fields = output.objectValue
+        let card = fields?["permission_card"] ?? fields?["result"]?.objectValue?["permission_card"]
+        return card?.objectValue?["status"] == .string("up")
     }
 
     public enum FoldStatus: Equatable, Sendable {
         case plain, failed, needsYou, asked
     }
 
-    /// Persisted interaction metadata outranks a raise-time envelope in both fold and receipt.
     public static func projection(
         kind: String?, ok: Bool?, result: JSONValue?, hasResult: Bool, resultStatus: String? = nil,
         interactionState: String? = nil
@@ -125,7 +121,6 @@ public enum ChatToolOutcome {
         guard let result, case .object(let fields) = result,
               case .string(let status)? = fields["status"] else { return (.needsYou, .needsYou) }
         let reply = ToolResult(result)
-        // This projection historically lowercases without trimming the owner's status.
         guard let ownerStatus = reply.status, status.lowercased() == ownerStatus else { return (.asked, .asked) }
         switch ownerStatus {
         case InlineInteractionWire.waitingStatus, "pending", "running":
@@ -135,7 +130,6 @@ public enum ChatToolOutcome {
         }
     }
 
-    /// Project dispatch evidence, never transport success or arbitrary result prose.
     public static func displayOutcome(result: JSONValue?, ok: Bool?, hasResult: Bool) -> DisplayOutcome {
         guard hasResult else { return ok == false ? .failed : (ok == nil ? .pending : .unknown) }
         guard let value = result else { return ok == false ? .failed : .unknown }
@@ -143,7 +137,6 @@ public enum ChatToolOutcome {
         let classification = ChatToolOutcome.recordedResultClass(value) ?? reply.outcome
         let macOutcome = MacControlReceiptOutcome.projecting(envelope: value)
         let fields: [String: JSONValue] = { if case .object(let fields) = value { return fields }; return [:] }()
-        // Failure and partial display distinctions use status/string-error envelopes, not state or structured errors.
         let status = fields["status"]?.stringValue == nil ? nil : reply.status
         let error = fields["error"]?.stringValue == nil ? nil : reply.failure
         switch classification {
@@ -211,7 +204,6 @@ public enum ChatToolOutcome {
     public enum ExactResultClass: String, Sendable, Equatable, Codable {
         case succeeded
         case failed
-        /// Explicit denial, rejection and refusal count as failures for every reader.
         case refused
         case cancelled
         case timeout
@@ -248,33 +240,26 @@ public enum ChatToolOutcome {
         "saved", "updated", "sent", "delivered", "configured", "already_configured",
         "connected", "disconnected", "replied", "read",
         "reviewed", "withdrawn", "archived", "recorded", "no_change",
-        // The workspace facade's admission: its selected reads and sends end under their own names.
         "prepared",
     ]
 
     package static let failureStatuses: Set<String> = [
         "denied", "error", "failed", "failure", "rejected", "refused", "blocked", "unavailable", "needs_permission", "not_found",
-        // A setup this build cannot do, and a send with no route out: nothing ran.
         "not_supported", "no_outbound_route", "readback_unavailable", "blocked_by_trust", "record_changed", "file_changed",
         "needs_setup", "needs_authentication", "auth-required", "authentication-required", "chat_failed", "no_reply", "reconnect_required",
             "session_unavailable", "needs_topic",
     ]
 
-    /// An owner's explicit progress is distinct from an unconfirmed effect.
     package static let inProgressStatuses: Set<String> = [
         "accepted", "held", "pending", "queued", "running", "scheduled", "submitted", "waiting",
-        // The contact doors' own progress words: an A2A task working, a message enqueued, a helper joined.
         "working", "enqueued", "joined",
     ]
 
-    /// Non-final statuses cannot establish completion.
     package static let pendingStatuses: Set<String> = inProgressStatuses.union([
         "attention", "awaiting_approval", "dry_run",
-        // An inline question ran nothing and belongs with non-terminal envelopes.
         "needs_input",
         "pending_approval", "partial", "ready",
         "started", "waiting_approval", "skipped", "unknown", "warning",
-        // Unconfirmed effects and interrupted handoffs remain non-terminal.
         "interrupted", "outcome_unknown", "needs_attention", "approval_required", "approval_filed", "requires_interaction",
     ])
 
@@ -300,7 +285,6 @@ public enum ChatToolOutcome {
         return ExactResultClass(rawValue: original)
     }
 
-    /// Every projection shares this classification; pending, partial and ambiguous evidence stays unknown.
     public static func exactResultClass(_ output: JSONValue) -> ExactResultClass {
         exactResultClass(output, inspectWrappedResult: true)
     }
@@ -310,7 +294,6 @@ public enum ChatToolOutcome {
         guard case .object(let object) = output else {
             return output == .null ? .unknown : .succeeded
         }
-        // Operation evidence is authoritative; transport errors remain diagnostic.
         switch MacControlReceiptOutcome.projecting(envelope: output) {
         case .succeeded?: return .succeeded
         case .failed?: return .failed
@@ -327,7 +310,6 @@ public enum ChatToolOutcome {
         }()
         // A tool that says its call completed owns its outcome: a command's exit code and timeout are then the command's answer, not the call's.
         let completed = status.map(successStatuses.contains) == true
-        // For unowned envelopes, explicit failures outrank pending states and dry runs.
         if case .bool(true)? = object["refused"] { return .refused }
         if let status, ["denied", "rejected", "refused"].contains(status) { return .refused }
         if let status, ["cancelled", "canceled", "stopped"].contains(status) { return .cancelled }
@@ -361,7 +343,6 @@ public enum ChatToolOutcome {
         if completed || object["ok"] == .bool(true) || object["success"] == .bool(true)
             || object["outcome"] == .string("succeeded") || object["execution"] == .string("executed") { return .succeeded }
         if object["exit_code"]?.doubleValue == 0 { return .succeeded }
-        // Plain data with no ending named and no effect left unseen. An unfamiliar status word still proves nothing.
         let namesAnEnding = ["status", "state", "outcome", "verification", "original_result_class"].contains { object[$0] != nil }
         return namesAnEnding ? .unknown : .succeeded
     }

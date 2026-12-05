@@ -2,11 +2,8 @@ import Foundation
 
 // Blueprint: | `CognitiveSubstrate+CaringAppraisal.swift` | `CaringAppraisalRequest`: caring judgment and distinctness contracts |
 
-// Caring appraisal uses the Memory route; relays require explicit attribution to the human.
 
-// Appraisal judges caring from both sides of the exchange; Encounter owns one dose per encounter.
 
-// MARK: - The request
 
 /// Keep appraisal input text-only; opaque scope serves deduplication, not judgment.
 public struct CaringAppraisalRequest: Codable, Sendable, Equatable {
@@ -41,13 +38,10 @@ public struct CaringAppraisalRequest: Codable, Sendable, Equatable {
     public let userMessage: String
     /// The originating turn's clock anchors dosing and recent-encounter ages.
     public let at: Date
-    /// Recent turns from both sides, oldest first, excluding the turn being judged.
     public let context: [ContextTurn]
-    /// True when this arrived over the bridge — another agent in the user seat, which may or may not be relaying the human.
     public let relayed: Bool
     /// Recent dosed encounters establish relay distinctness; locally typed human turns leave this empty.
     public let recentEncounters: [RecentEncounter]
-    /// The configured person name grounds relay attribution.
     public let personName: String?
     public let session: String
     public let turn: String
@@ -74,17 +68,12 @@ public struct CaringAppraisalRequest: Codable, Sendable, Equatable {
     }
 }
 
-/// A valid nil kind means no caring moment; it is not a failed call.
 public struct CaringAppraisalVerdict: Codable, Sendable, Equatable {
     /// Relays are judged against recent encounters; only `.unstated` uses the six-hour window.
     public enum Distinctness: String, Codable, Sendable, Equatable {
-        /// A moment of its own: nothing in the recent encounters is this.
         case distinct
-        /// A retelling of one of them. Never doses, whatever the clock says.
         case retelling
-        /// The model could not tell. Never doses.
         case unsure
-        /// Not asked (a direct turn) or not answered.
         case unstated
     }
 
@@ -107,19 +96,16 @@ public struct CaringAppraisalVerdict: Codable, Sendable, Equatable {
 }
 
 
-/// Records the session, turn and reason for a verdict refused before the body sink.
 public typealias CaringRefusalRecording = @Sendable (
     String,
     String,
     String
 ) async -> Void
 
-// MARK: - The lane
 
 public enum CaringAppraisalLane {
     /// Bound prompt input to a caring exchange; pasted logs must not dominate appraisal.
     public static let messageCap = 2_000
-    /// Six turns cover roughly three exchanges, enough to distinguish care from diagnostics in one small call.
     public static let contextTurns = 6
     public static func clip(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -127,9 +113,7 @@ public enum CaringAppraisalLane {
         return String(trimmed.prefix(messageCap)) + "…"
     }
 
-    // MARK: parse
 
-    /// Only declared wire values are valid; malformed or missing fields fail the call and dose nothing.
     static let wireKinds: [String: OrganismCaringEvent.Kind] = [
         "cared_for": .caredFor,
         "room_made": .roomMade,

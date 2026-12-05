@@ -8,9 +8,7 @@ import PersistenceCore
 import ProviderRouting
 // Blueprint: | `AppToolExecutor+QuietSelfAdmin.swift` | `AppToolExecutor`, `performMacSelfAppRoute`, `behind`, `quietPosture`, `freshQuietPosture`; posture |
 
-/// Core owns admission, catalog reads and receipts; mounted rendering and controls stay behind presentation ports.
 extension AppToolExecutor {
-    /// Finish self-window handoffs inside the originating gated call through the same app-door checks as direct calls.
     public static func performMacSelfAppRoute(
         _ result: JSONValue,
         run: ([String: JSONValue]) async -> JSONValue
@@ -51,26 +49,20 @@ extension AppToolExecutor {
         }
         guard case .object(var response) = outcome else { return outcome }
         response["ok"] = .bool(response["status"] == .string("ok"))
-        // Self-window look retains the app behind it so observation does not lose the user's context.
         if case .string(let behind)? = detail["behind"] { response["behind"] = .string(behind) }
         if case .string(let behindApp)? = detail["behind_app"] { response["behind_app"] = .string(behindApp) }
         return .object(response)
     }
 
-    // MARK: - Posture
 
     /// Work and Builder share balanced permissionLevel; outside-workspace writes (deny/ask) distinguish them.
-    /// App settings admission uses ownerOnly and each row's direction check independently of Mac effects and workspace fences.
-    /// Permission acquisition follows docs/ONE_DOOR.md#authority-and-receipts.
     public struct QuietPosture: Sendable {
         public let name: String
         let changesAllowed: Bool
     }
 
-    /// One Full Mac name keeps catalog writability and write refusals aligned.
     public static let fullMacModeName = "Full Mac"
 
-    /// Name the saved PermissionLaw posture; Work with outside-workspace writes on ask is Builder.
     public static func quietPosture(_ policy: [String: JSONValue]) -> QuietPosture {
         switch PermissionLaw.posture(policy) {
         case .fullMac: return QuietPosture(name: fullMacModeName, changesAllowed: true)
@@ -99,16 +91,15 @@ extension AppToolExecutor {
         failure(
             "trust_mode_unreadable",
             "The saved Trust policy does not say which mode this Mac is in, so nothing is changed. "
-            + "The person can set the mode in Trust.",
+            + "The user can set the mode in Trust.",
             extra: extra
         )
     }
 
-    /// Other app writes share setting.set's posture gate; nil means changes are allowed.
     static func readOnlyFailure(_ posture: QuietPosture) -> JSONValue {
         failure(
             "trust_mode_read_only",
-            "\(posture.name) is the posture that changes nothing at all, and only the person lifts it. "
+            "\(posture.name) is the posture that changes nothing at all, and only the user lifts it. "
             + "Ask them to choose Work mode or above in Trust.",
             extra: ["trust_mode": .string(posture.name)]
         )
@@ -121,7 +112,6 @@ extension AppToolExecutor {
             "reason": .string(reason),
             "detail": .string(detail),
         ]
-        // The code, status and detail stand: extra never overwrites them.
         body.merge(extra) { own, _ in own }
         return ChatToolOutcome.refusedBeforeRunning(.object(body))
     }
@@ -136,14 +126,12 @@ extension AppToolExecutor {
     }
 
     public static func unknownPageFailure(_ raw: String, pages: [String]) -> JSONValue {
-        doorRefusal("unknown_page", "No page is called that.", remedy: "read_index",
-            "Read the page index, then select a listed page id.", next: [:],
+        doorRefusal("unknown_page", "No page is called that.", remedy: "select_page",
+            "Choose a listed page id.",
             extra: ["requested": .string(raw), "pages": .array(pages.map { .string($0) })])
     }
 
-    // MARK: - Chat
 
-    /// Full Mac permits user effects. Below it, only verified user-started turns may move their screen, speak or touch their conversation.
     static func reachesUser(surface: String, fullMac: Bool, dataRoot: URL, turn: Turn) async throws -> Bool {
         if fullMac { return true }
         let envelope = TurnEnvelope.current(turn: turn, surface: surface)
@@ -157,7 +145,6 @@ extension AppToolExecutor {
         return user
     }
 
-    /// Chat actions re-read posture for receipts; app-owned screen and conversation fences still apply.
     @MainActor
     func runChatSessionAction(
         verb: String, input: [String: JSONValue], surface: String, host: any QuietToolHost, turn: Turn
@@ -184,7 +171,6 @@ extension AppToolExecutor {
         return .object(body)
     }
 
-    // MARK: - Page read
 
     public static func pageReadResult(page: String, fields: [String: JSONValue]) -> JSONValue {
         var fields = fields
@@ -208,22 +194,14 @@ extension AppToolExecutor {
         ]) { _, receipt in receipt })
     }
 
-    /// A page read of more than this many settings lists each compactly (`pageSettingRows`).
     static let compactSettingsAfter = 8
 
-    /// The page's setting rows, one producer for the page read's `settings` list and for an item read of one row (`only`, matched like
-    /// setting.get matches an id): types, choices and notes make setting.set's contract complete (a long list's rows carry them through
-    /// their item reads), and a row that cannot be read stays listed, unavailable, so one row's failure never removes its siblings. A list
-    /// of choices is said once per read: a later row offering the same list (several groups on one account, and that account's default)
-    /// carries `choices_same_as`, the id of the row that gave it.
     @MainActor
     func pageSettingRows(page: QuietToolPage, host: any QuietToolHost, turn: Turn, only item: String? = nil) async throws -> [JSONValue] {
         var rows: [JSONValue] = []
         var given: [(choices: JSONValue, id: String)] = []
         let wanted = item?.lowercased()
         let settings = try QuietSettings.settings(forPage: page.id, host: host)
-        // A long list reads as what a change needs: id, value, choices, owner_only and writable when false; the label, type and note read
-        // with the setting's item. A setting that is the agent's own keeps the note that says so.
         let compact = wanted == nil && settings.count > Self.compactSettingsAfter
         for setting in settings where wanted == nil || setting.id.lowercased() == wanted {
             do {
@@ -248,15 +226,12 @@ extension AppToolExecutor {
                     if let choices, row["choices"] != nil { given.append((choices, setting.id)) }
                 }
             } catch {
-                // A row in the list is that setting, unavailable: it keeps its id like its siblings.
                 rows.append(.object(["id": .string(setting.id), "unavailable": Self.settingReadFailure(error, setting: setting)]))
             }
         }
         return rows
     }
 
-    /// Setting rows carry types, choices and notes so page reads supply the complete setting.set contract; a long list carries them through
-    /// each setting's item read (`settings_read`).
     @MainActor
     func runAppPageRead(input: [String: JSONValue], turn: Turn) async -> JSONValue {
         let requested = JSONValue.trimmedStringOrEmpty(input["page"])
@@ -297,7 +272,6 @@ extension AppToolExecutor {
         return Self.pageReadResult(page: page.id, fields: fields)
     }
 
-    // MARK: - Setting set
 
     private struct GatedSetting {
         let setting: QuietSetting
@@ -306,12 +280,10 @@ extension AppToolExecutor {
         let value: JSONValue
         let request: String?
         let restoresPrevious: Bool
-        /// The person decided this exact call (`QuietSettings.personDecided`).
         let decided: Bool
         let write: @MainActor @Sendable (any QuietSettingsHost, JSONValue, QuietSettingWrite) async throws -> Void
     }
 
-    /// Resolve settings, posture, row fences and value before mutation.
     @MainActor
     private func settingGate(input: [String: JSONValue], turn: Turn, execution: AppActionExecution) async -> Result<GatedSetting, GateRefusal> {
         func refuse(_ answer: JSONValue) -> Result<GatedSetting, GateRefusal> { .failure(GateRefusal(answer: answer)) }
@@ -367,7 +339,7 @@ extension AppToolExecutor {
             restoresPrevious = true
         } else if !setting.mindOwned, !decided,
                   await Self.freshQuietPosture()?.name != Self.fullMacModeName {
-            // Under Full Mac the agent's own dials are its own; below it the agent's change needs someone's ask: in the person's own turn,
+            // Under Full Mac the agent's own dials are its own; below it the agent's change needs someone's ask: in the user's own turn,
             // their ask (`Turn.personsAsk`); in any other turn, words asking for it quoted in because, said in this conversation by someone
             // whose words count.
             let quoted = JSONValue.trimmedStringOrEmpty(input["because"] ?? input["__because"])
@@ -406,7 +378,7 @@ extension AppToolExecutor {
         if let posture, !posture.changesAllowed, !decided {
             return refuse(Self.failure(
                 "trust_mode_read_only",
-                "\(posture.name) is the posture that changes nothing at all — it is the person's "
+                "\(posture.name) is the posture that changes nothing at all — it is the user's "
                 + "standing choice to be read from and not written to, and only they lift it.",
                 extra: [
                     "trust_mode": .string(posture.name),
@@ -417,7 +389,6 @@ extension AppToolExecutor {
                 ]
             ))
         }
-        // A Trust posture row is the agent's to lower at any posture; its own check asks the person for a raise.
         guard let write = setting.write else {
             return refuse(Self.failure(
                 "not_writable",
@@ -448,7 +419,6 @@ extension AppToolExecutor {
             restoresPrevious: restoresPrevious, decided: decided, write: write))
     }
 
-    /// Preview shares every pre-write check; each write rechecks its lower/narrow-only value rule against current state.
     @MainActor
     func settingRefusal(input: [String: JSONValue], turn: Turn, execution: AppActionExecution) async -> JSONValue? {
         switch await settingGate(input: input, turn: turn, execution: execution) {
@@ -468,14 +438,14 @@ extension AppToolExecutor {
         } else if let requestedSetting {
             extra["setting"] = .string(requestedSetting)
         }
-        if let failure = error as? ToolFailureError, let owner = failure.owner {
-            extra["remedy"] = Repair.remedy(owner: owner,
-                nextCall: failure.nextCall.flatMap { try? JSONValue.parse(Data($0.utf8)) }, tap: failure.tap)
+        if let failure = error as? ToolFailureError {
+            extra["argument_path"] = failure.argumentPath.map(JSONValue.string)
+            extra["accepted"] = failure.accepted.map(JSONValue.string)
+            extra["remedy"] = failure.remedy()
         }
         return failure("read_unavailable", error.localizedDescription, extra: extra)
     }
 
-    /// Failed settings writes retain requested/current values; Trust raises below Full Mac remain owners_call.
     @MainActor
     private static func settingWriteFailure(
         _ error: Error, _ setting: QuietSetting, _ requestedValue: JSONValue, host: any QuietToolHost,
@@ -494,12 +464,13 @@ extension AppToolExecutor {
         default: extra["effects"] = .string("unknown")
         }
         for (key, value) in detail { extra[key] = value }
-        if let failure = error as? ToolFailureError, let owner = failure.owner {
+        if let failure = error as? ToolFailureError {
             extra["effects"] = .string(failure.effects.rawValue)
-            extra["remedy"] = Repair.remedy(owner: owner,
-                nextCall: failure.nextCall.flatMap { try? JSONValue.parse(Data($0.utf8)) }, tap: failure.tap)
+            extra["argument_path"] = failure.argumentPath.map(JSONValue.string)
+            extra["accepted"] = failure.accepted.map(JSONValue.string)
+            extra["remedy"] = failure.remedy()
         }
-        // A raise of the agent's own reach is the person's: the reply asks for this exact call, and the gate puts it on the person's card.
+        // A raise of the agent's own reach is the user's: the reply asks for this exact call, and the gate puts it on the user's card.
         if case QuietSettingError.users = error {
             var ask = extra
             ask["status"] = .string("needs_person"); ask["reason"] = .string("owners_call"); ask["effects"] = .string("none")
@@ -509,7 +480,6 @@ extension AppToolExecutor {
         return failure("write_refused", error.localizedDescription, extra: extra)
     }
 
-    /// setting.get reads the same page-owned state and names as setting.set.
     @MainActor
     func runAppSettingGet(input: [String: JSONValue], turn: Turn) async -> JSONValue {
         let requested = JSONValue.trimmedStringOrEmpty(input["setting"])
@@ -539,7 +509,7 @@ extension AppToolExecutor {
             if !setting.mindOwned, let posture {
                 if !posture.changesAllowed {
                     reply["writable"] = .bool(false)
-                    reply["refusal"] = .string("\(posture.name) permits reads only. The person changes this in Trust.")
+                    reply["refusal"] = .string("\(posture.name) permits reads only. The user changes this in Trust.")
                 }
             } else if !setting.mindOwned {
                 reply["writable"] = .bool(false)
@@ -559,7 +529,7 @@ extension AppToolExecutor {
         }
         let (setting, appModel, posture, requestedValue, write) = (gated.setting, gated.host, gated.posture, gated.value, gated.write)
 
-        // The receipt's "before" is read from the page's own state, immediately before the write, so it is what the person would have seen.
+        // The receipt's "before" is read from the page's own state, immediately before the write, so it is what the user would have seen.
         let before: JSONValue
         do { before = try await setting.read(appModel) }
         catch { return Self.settingReadFailure(error, setting: setting) }
@@ -571,7 +541,6 @@ extension AppToolExecutor {
             }
             try await write(appModel, requestedValue, QuietSettingWrite(turn: turn, detail: writeDetail))
         } catch {
-            // Multi-surface failures report every surface already touched so rollback cannot understate actual reach.
             let touched = writeDetail.take()
             return await Self.settingWriteFailure(error, setting, requestedValue, host: appModel, detail: touched)
         }
@@ -583,7 +552,6 @@ extension AppToolExecutor {
                 detail: detail.merging(["effects": .string("unknown")]) { _, new in new })
         }
 
-        // The tool result is the receipt persisted in the transcript; a second ledger would diverge.
         var receipt: [String: JSONValue] = [
             "status": .string("ok"),
             "changed": .bool(before != after),
@@ -603,11 +571,11 @@ extension AppToolExecutor {
             receipt["user_request"] = .string(request)
             receipt["decided_by"] = .string("agent")
         }
-        // The person's own change is theirs to change back (their tap, their card, or their word); the agent's undo never restores what the
-        // person decided.
+        // The user's own change is theirs to change back (their tap, their card, or their word); the agent's undo never restores what the
+        // user decided.
         if gated.decided {
             receipt["decided_by"] = .string("person")
-            receipt["undo_unavailable"] = .string("The person decided this change; changing it back is theirs to decide.")
+            receipt["undo_unavailable"] = .string("The user decided this change; changing it back is theirs to decide.")
         }
         return .object(receipt)
     }

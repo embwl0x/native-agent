@@ -7,7 +7,6 @@ import DeskCore
 import ProviderRouting
 // Blueprint: | `RuntimeReadProjection.swift` | Checked activity and observed context usage; unknown measurements stay unavailable |
 
-/// Use canonical execution identity for Mac-local activity.
 public struct ActivityEvent: Identifiable, Codable, Hashable, Sendable {
     public var id: String
     public var kind: String
@@ -55,7 +54,6 @@ public struct ActivityTailReadout: Sendable {
     public let malformedRowCount: Int
 }
 
-/// Share read decisions between local and remote surfaces.
 public enum RuntimeReadouts {
     public static func getSessionContext(
         sessionId: String,

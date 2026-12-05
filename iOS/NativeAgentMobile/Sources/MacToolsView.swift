@@ -116,10 +116,11 @@ struct MacToolsView: View {
                 case .double(let value): percent = value
                 default: percent = nil
                 }
-                guard let percent, percent.isFinite, (0...100).contains(percent), percent.rounded() == percent else {
+                guard let percent, percent.isFinite, percent.rounded() == percent,
+                      let whole = Int(exactly: percent), MacVolumeRequest.percentRange.contains(whole) else {
                     return refused("Choose a whole volume target between 0% and 100%.")
                 }
-                kind = .volume(Int(percent))
+                kind = .volume(whole)
             case .spotlight:
                 guard let query = values["query"]?.stringValue, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     return refused("Enter a Spotlight query.")

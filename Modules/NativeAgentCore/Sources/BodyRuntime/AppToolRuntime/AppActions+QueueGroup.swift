@@ -12,11 +12,11 @@ import MindCore
 extension AppActions {
     static func queueGroup() throws -> [AppAction] {
         try [
-        // Version-exempt: done/drop close an exact id idempotently; add appends or updates the open step's ref, retaining its prior ref.
         AppAction("undo", "desk", "Undo this conversation's last layout, recipe or setting change",
                   tool: "undo", versionExempt: true),
         AppAction("queue.add", "desk", """
-            Mean to do something later (an intention, reminder, check-in or habit): it comes back at its moment, in your own words
+            Put a step on my own list for later (an intention, reminder, check-in or habit of mine, not the user's Reminders app): it comes \
+            back at its moment, in your own words
             """, ToolSignature.doorArgs(queueAddSchema.parametersJSON).map { ["until?", "action?"].contains($0) ? $0 + ":any" : $0 }.map(DoorActionArguments.Field.init(admitted:)),
                  warn: "when is next_turn (the default), own_turn, when_user_messages with an optional door (\(MyQueue.Door.listed)), "
                       + """
@@ -33,11 +33,11 @@ extension AppActions {
                           then); also words you check when it comes up, or standing (a rhythm's default).\u{20}
                           """
                       + """
-                          say is fixed words said to the person as they are at its moment, and the step still comes back to you. \
-                          action:{action:\"authored.<id>\",args:{…}} binds a habit: it runs through your \
+                          say is fixed words said to the user as they are at its moment, and the step still comes back to me. \
+                          action:{action:\"authored.<id>\",args:{…}} binds a habit: it runs through the app \
                           door at its moment, waking you only for needs_me or an unfinished/refused run. An action id string also works. With say, the habit \
                           runs first. A read as action (action:{action:\"agent.read\",args:{…}}, desk.read, files.read…) has already run when the \
-                          step comes back: the step wakes you with that read's receipt and when it ran, so you start from it.\u{20}
+                          step comes back: the step wakes me with that read's receipt and when it ran, so I start from it.\u{20}
                           """
                       + "The receipt shows the next times the clock heard",
                   tool: "my_queue", input: verb("add"), versionExempt: true,
@@ -46,32 +46,31 @@ extension AppActions {
             subject: ["id"],
                   warn: """
                       Only named fields change. action:{action:\"authored.<id>\",args:{…}} binds a habit; action:null drops it. \
-                      say is said at its moment and the step still comes back to you; say:null clears it. \
+                      say is said at its moment and the step still comes back to me; say:null clears it. \
                       when and until use queue.add's grammar. The receipt names the stored habit.
                       With id and wait_for alone, park an open pursuit or carried work step until {at:"<ISO 8601 instant>"},
                       {happening:{kind:"returned",subject:"<exact subject>"}}, or {desk:"<desk.N or exact handle>"}.
-                      The cause comes back once in your own Thoughts. wait_for:null clears the declaration.
+                      The cause comes back once in Thoughts. wait_for:null clears the declaration.
                       """,
                   tool: "my_queue", input: verb("update"), versionExempt: true, schema: queueUpdateSchema),
         AppAction("queue.done", "desk", "Mark a MY QUEUE step done; put why it is done in reason", [.required("id"), .optional("reason")], subject: ["id"],tool: "my_queue",
                   input: verb("done"), argumentNames: ["reason": ["evidence", "summary"]], versionExempt: true),
         AppAction("queue.drop", "desk", "Drop a MY QUEUE step", [.required("id"), .optional("reason")], subject: ["id"],tool: "my_queue",
                   input: verb("drop"), versionExempt: true),
-        // Her turn frame names queue.list for the steps it does not show.
         .fold("desk_read", "desk", id: "queue.list", "Read MY QUEUE: every open step with its handle, words and moment",
               [.optional("limit", .integer), .optional("offset", .integer)], input: ["query": .string(MyQueue.project)], read: true),
         // Owed repair settles only when its operation works again or an explicit reason releases it.
         AppAction("repair.let_go", "desk", """
-            Let go of something you owe (a repair on your home's OWED line, or a reply no door can carry), saying why. \
+            Let go of something I owe (a repair on Home's OWED line, or a reply no door can carry), saying why. \
             operation_prefix instead of id lets go of every open repair whose operation starts with it, each through the same checks
             """, [.optional("id"), .optional("operation_prefix"), .required("reason")], subject: ["id"],
                   tool: "repair_let_go", versionExempt: true),
         AppAction("record.read", "desk", """
-            Read your own committed experiences or details, newest first. of selects experiences or details; filters combine. \
+            Read my own committed experiences or details, newest first. of selects experiences or details; filters combine. \
             Experiences take id, id_prefix, kind and open_only (default false). Details take subject, subject_prefix, kind, source and \
-            since (inclusive ISO 8601 time). Prefixes are literal. limit defaults to 20; raise it for more. matched_total and returned \
+            since (inclusive local date word or ISO 8601 time). Prefixes are literal. limit defaults to 20; raise it for more. matched_total and returned \
             distinguish the page from all matches. Detail rows return whole parsed JSON up to the store's 8 MiB row cap; unreadable rows name gaps
-            """, [.required("of", .options("experiences", "details")), .optional("id"), .optional("id_prefix"), .optional("kind"), .optional("open_only", .boolean), .optional("subject"), .optional("subject_prefix"), .optional("source"), .optional("since"),
+            """, [.required("of", .options("experiences", "details")), .optional("id"), .optional("id_prefix"), .optional("kind"), .optional("open_only", .boolean), .optional("subject"), .optional("subject_prefix"), .optional("source"), .optional("since", .dateTime),
                   .optional("limit", .integer)],
             capabilities: [.appDataRead], tool: "record_read", read: true),
         AppAction("abilities.restore_state", "diagnostics",

@@ -2,13 +2,10 @@ import Foundation
 import CoreGraphics
 // Blueprint: | `VisionColorRegionLayer.swift` | `VisionColorRegionResult`, `VisionPixelGrid`, `VisionColorRegionLayer` |
 
-// MARK: - ELEMENT LAYER (a): structure from pixels, no model
 
 public struct VisionColorRegionResult: Sendable, Equatable {
     public let candidates: [VisionCandidate]
-    /// Expose background colour so disabled-state guesses share the candidate detector’s reference.
     public let backgroundLuminance: Double
-    /// Report candidate caps so incomplete evidence cannot look complete.
     public let capped: Bool
 
     public init(candidates: [VisionCandidate], backgroundLuminance: Double, capped: Bool) {
@@ -18,7 +15,6 @@ public struct VisionColorRegionResult: Sendable, Equatable {
     }
 }
 
-/// Share one decoded coarse grid across region and state heuristics.
 public struct VisionPixelGrid: Sendable {
     public let columns: Int
     public let rows: Int
@@ -55,7 +51,6 @@ public struct VisionPixelGrid: Sendable {
         return VisionRect(x: x, y: y, w: max(0, right - x), h: max(0, bottom - y))
     }
 
-    /// Rec. 709 luminance over the coarse grid is sufficient for approximate greyed-control comparison.
     public func meanLuminance(in rect: VisionRect) -> Double? {
         let c0 = max(0, Int(rect.x / stepX))
         let c1 = min(columns - 1, Int((rect.maxX - 1) / stepX))
@@ -96,7 +91,6 @@ public struct VisionPixelGrid: Sendable {
         return highest - lowest
     }
 
-    /// Decode once per frame so every heuristic sees the same grid.
     public static func sample(
         image: CGImage,
         longAxisSamples: Int
@@ -155,19 +149,13 @@ public struct VisionPixelGrid: Sendable {
 
 public enum VisionColorRegionLayer {
     static let gridLongAxisSamples: Int = 320
-    /// Squared RGB distance defines approximate shared fill colour.
     private static let colorTolerance: Double = 0.02
-    /// Require fill contrast against the background before emitting a candidate.
     private static let backgroundTolerance: Double = 0.006
     private static let minAreaFraction: Double = 0.00015
-    /// Exclude window backgrounds and full-bleed panels from control candidates.
     private static let maxAreaFraction: Double = 0.5
     private static let minSidePixels: Double = 8
-    /// Accept majority fill so caption glyphs cannot stop growth at the first text row.
     private static let growMatchFraction: Double = 0.65
-    /// Merge substantial overlap so border and interior do not become duplicate controls.
     private static let dedupeIoU: Double = 0.55
-    /// Cap texture-heavy scenes and report truncation rather than implying thousands of fragments are complete.
     static let maxCandidates: Int = 200
 
     static func distanceSquared(_ lhs: SIMD3<Double>, _ rhs: SIMD3<Double>) -> Double {
@@ -178,7 +166,6 @@ public enum VisionColorRegionLayer {
         return red * red + green * green + blue * blue
     }
 
-    /// Text bands cover rows whose pixels lack fill contrast.
     public static func candidates(
         grid: VisionPixelGrid
     ) -> VisionColorRegionResult {
@@ -207,7 +194,6 @@ public enum VisionColorRegionLayer {
         // Compute the frame-local background centroid once because growth revisits boundary cells.
         let backgroundDistances = grid.samples.map { distanceSquared($0, background) }
 
-        // Grow rectangles so candidate bounds and action points share a box with observed edges.
         var visited = [Bool](repeating: false, count: grid.columns * grid.rows)
         var raw: [VisionCandidate] = []
         var capped = false
@@ -273,7 +259,6 @@ public enum VisionColorRegionLayer {
                 let contrast = min(1, backgroundDistances[index] / 0.08)
                 let boundsConfidence = (touchesEdge ? 0.45 : 0.75) + 0.2 * contrast
                 let luminance = 0.2126 * seed.x + 0.7152 * seed.y + 0.0722 * seed.z
-                // Rectangular bounds cannot distinguish disks from squares; inspect the connected component for a conservative silhouette only.
                 let visualShape: String? = {
                     var queue: [(column: Int, row: Int)] = [(column, row)]
                     var cursor = 0
@@ -348,7 +333,6 @@ public enum VisionColorRegionLayer {
         )
     }
 
-    /// Deterministic reading order keeps identical scenes from changing handles.
     static func readingOrder(_ candidates: [VisionCandidate]) -> [VisionCandidate] {
         VisionRect.readingOrder(candidates, rect: \.rect, tolerance: 2, geometryPrecedes: { $0.rect.geometryPrecedes($1.rect) }) {
             $0.rect.area == $1.rect.area ? $0.rect.geometryPrecedes($1.rect) : $0.rect.area > $1.rect.area

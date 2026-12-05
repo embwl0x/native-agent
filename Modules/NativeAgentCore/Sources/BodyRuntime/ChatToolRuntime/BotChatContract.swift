@@ -6,13 +6,11 @@ import ProviderRouting
 import SenseCore
 // Blueprint: | `BotChatContract.swift` | Follow Chat unless pinned; reject conflicting settings. |
 
-/// Every door into a helper uses its current brief and the same checked choice.
 public struct BotChatContract: Sendable, Equatable {
     public let name: String
     public let instructions: String
     public var model: String? { choice?.model }
     public var reasoningEffort: String? { choice?.reasoningEffort }
-    /// Nil only when the choice is unavailable and the turn must be refused.
     public var choice: ProviderTurnChoice?
     public var modelChoiceProblem: String? = nil
 

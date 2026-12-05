@@ -5,7 +5,7 @@ and mark the Chrome relay pulse failed. Listener and extension staging cleanup
 failures retain both the original cause and the cleanup cause.
 
 The Chrome `NativeAgent` tab group is the resident agent's workspace and ownership state.
-Every other tab belongs to the person. Activation, the person's trusted pointer/keyboard/wheel/touch
+Every other tab belongs to the user. Activation, the user's trusted pointer/keyboard/wheel/touch
 input, or an address-bar navigation ungroups one of their tabs immediately and
 stops their pending actions. App and extension restarts recover tabs directly
 from the group. Nothing closes a tab except an explicit close of their own tab.
@@ -83,8 +83,7 @@ and PDF embed evidence, or a minimal `document.contentType` read injected into
 the exact top document when there is no ready DOM reader. Chrome filters its
 extension viewer URLs from webNavigation; they cannot identify the PDF here.
 The injected result must name the admitted document. No URL suffix or failed DOM
-read selects a picture; missing document evidence stays a reader failure. DOM reads never
-attach the debugger. PDF snapshots retain Chrome's `document.status: "unread"`
+read selects a picture. Missing document evidence stays a reader failure. PDF snapshots retain Chrome's `document.status: "unread"`
 and explicitly report that document text is unavailable from the picture
 reader. The picture is the verified Chrome view (`chrome_view_verified`
 reports delivery); its URL, title and document classification come from Chrome.
@@ -95,15 +94,15 @@ the same ownership, hidden-tab rendering and transport limits as `chrome.look`.
 
 `chrome.look` reads the picture Chrome renders of an owned tab, including image
 documents that have no DOM text. It never activates, focuses, raises, moves or
-scrolls the tab and can run while the person uses the window. The debugger is
-attached only for one JPEG capture; Chrome shows its debugging infobar during
-that capture. Ownership is checked again before delivery. If Chrome cannot
+scrolls the tab and can run while the user uses the window. It reuses a held debugger session or attaches for the capture. Chrome shows its debugging infobar while attached. Ownership is checked again before delivery. If Chrome cannot
 paint a hidden tab, `tab_not_painted` says so; the tab is never activated to get
 a picture. The capture is clipped to the viewport and scaled to at most 2048
 device pixels on the long side; a JPEG above the image slot's 8 MiB is refused
 explicitly.
 NativeAgent delivers the picture through the same model-turn image slot as
-`files.read`, bounded to 2048 pixels and retaining source dimensions. Text-only
+`files.read`, bounded to 2048 pixels and retaining source dimensions. The
+result names the image ID to pass to `reply.attach {image:"<id>"}` to show it
+to the user in the same turn. Text-only
 calls succeed with verified dimensions, byte size and encoded type,
 `image_pixels:false`, and guidance to use Chrome's reader from a turn. They
 never claim an image was displayed. Omit `tab_id` to look at this
@@ -114,7 +113,7 @@ an internal extension error. A tab drag left unfinished in any Chrome window
 can block tab APIs everywhere. Finish the drag or restart Chrome; repeating
 the call does not clear it.
 
-An ownership refusal keeps `tab_not_owned` and names its cause: the person
+An ownership refusal keeps `tab_not_owned` and names its cause: the user
 selected the tab (`tab_active`), it left the group (`outside_group` or
 `group_changed`), or it no longer exists (`tab_missing`). The cause also travels
 in the error's `details.reason`. A yielded event carries its URL and reason;
@@ -140,15 +139,12 @@ query's busy flag describes that rule; DOM snapshots omit it. `rendering.loaded`
 reports Chrome resource completion, which also does not establish feed completion.
 A page with no readable prose has arrived when Chrome reports its document
 loaded (webNavigation.onCompleted).
-Main-world hooks are installed only at document start, so an existing page
-without them has unknown network evidence until its next document navigation.
-History and fragment navigation reset the current route's content and quiet
-evidence. The page reader observes Navigation API `currententrychange` and
-drains pre-route mutation records and counts only readable text added or changed
-by later MutationObserver records. Attachment and unrelated attribute changes
-cannot reuse prose already on screen; removal can clear the content verdict.
-The arrival owner requires current-route content or observed requests draining,
-so a preceding route's content verdict cannot admit a replacement shell.
+A reference-fragment move within an arrived route carries the original arrival time
+when the same document's reader confirms an element ID, named anchor or the top of the page.
+Other fragment moves and history updates start a new route. The reader drains pending
+mutations at `currententrychange` and counts prose added or changed after that route begins.
+Removing prose can clear content readiness on a confirmed anchor move as well.
+A loaded document can also satisfy content readiness through a visible content control.
 
 The navigation watcher is armed before dispatch. Its current document must
 match Chrome's frame and tab, with no pending URL. Navigation, DOM reads and
@@ -172,8 +168,7 @@ workspace navigation with no readback or a readback refused by Trust. Times
 measure events; they never decide readiness. Events preceding this navigation
 retain null stage times. Each stage is recorded at its event and retained if a later stage
 fails or the request is cancelled.
-Content and network timestamps come from the document's clock; worker
-reattachment preserves their original event times.
+The reader timestamps content presence. The extension worker timestamps the commit and Chrome's document-load event.
 
 Chrome suppresses animation frames in background tabs and throttles their
 timers ([Chrome policy](https://developer.chrome.com/blog/background_tabs)).
@@ -204,6 +199,7 @@ control. The returned `more` address needs no repeated `tab_id`. An unchanged
 element and content anchor follows its moved position; a recycled or removed
 row continues at the next current position. If the viewport or its scroller has
 changed, reading starts from the current view and says the page moved.
+A changed top URL restarts at top-frame content and drops a search inherited from the old continuation.
 Defaults are 400 nodes and 32,000 text characters; explicit limits reach 2,000
 and 200,000, within the unchanged 1,000,000-byte snapshot transport window.
 The extension protocol is the sole owner of default bounds. Direct snapshots,
@@ -215,7 +211,8 @@ the most recently served view. The serialized view writer compares against
 session storage and writes only a changed map; a failed read or write remains
 a persistence failure and a later call checks storage again.
 `find:"text"` starts at the first case-insensitive matching element in reading
-order without scrolling; omit `more`. An unobserved match speaks only for the
+order without scrolling; omit `more`. A match outside the read's scope (navigation,
+footers under `main_content`) is still found: the search covers the whole page. An unobserved match speaks only for the
 bounded rendered walk. If the walk folds before a match, its continuation keeps
 the search across frame boundaries. A top-document capture used only for page
 identity cannot consume that search. Once found, normal read-more continues
@@ -266,8 +263,8 @@ layout is not itself a cover. A fixed body/document root used to lock scrolling 
 still the page, not its covering dialog. It changes reading order, never consent or action
 authority: nothing is clicked or dismissed. Embedded readers resolve their
 embedding element by the parent/child Window identity, including across origins,
-and inherit its cover classification. The layout observation ends on the
-nonce-matched parent reply, request/capture cancellation or reader teardown.
+and inherit its cover classification. Each document in the chain acknowledges a private extension port for that frame read.
+A missing reader, document replacement, disconnection or cancellation settles the read and releases the chain.
 A parent that cannot find the embedding element replies with that cause and
 `frame_overlay_unavailable`; no missing reply is interpreted as uncovered.
 Images, canvases and SVG graphics
@@ -306,9 +303,9 @@ bounded typing, document arrival and action outcome receipts. Prose rows
 spend node, text and transport budgets together with every inline link's action
 proof. A split advances its text offset; a budget too small for the next unit
 refuses explicitly instead of returning the same continuation forever. HTTP(S) host access
-is needed for page readers. Temporary debugger focus emulation remains available
-for a hidden-tab scroll when the app confirms the person is away: infinite
-feeds can require rendering before scroll callbacks load more content.
+is needed for page readers. Navigation, snapshots, waits and scrolls renew an owned tab's debugger focus hold.
+After 60 idle seconds, the last active input, history or picture operation releases the session. With no active operation, expiry releases it immediately.
+Ownership loss ends the session. Cancelling Chrome's debugging bar disables further automatic holds until the extension restarts.
 
 Text fill, type and every advertised keypress use Chrome's trusted input:
 `Input.insertText` for text and `Input.dispatchKeyEvent` for keys and shortcuts.
@@ -332,21 +329,20 @@ Chrome and the page's editor own editing, selection movement, submission and
 scrolling. The page agent resolves the exact observed editing host, focuses it
 once with `preventScroll`, places type at its end or selects its contents for
 fill, then reads that same host after input. Existing rich-editor nodes survive
-unless the editor itself changes them. One debugger attachment owns focus
-emulation for the hidden tab and detaches in settlement. An attach or focus
-failure never switches to synthetic keys, a DOM text writer or another tab.
+unless the editor itself changes them. Input borrows the tab's debugger session and attaches when needed.
+A renewed rendering hold keeps that session. Without a hold, the last borrower releases it.
+An attach or focus failure ends the input operation.
 The sender arms one expected keydown on the admitted, focused host before
 dispatch. The page consumes that record against the exact focused element,
 following open and closed roots, rather than its retargeted event path.
 Unrelated trusted input and activation still yield the tab.
 
-Sequential text controls advertise type and fill. Atomic date/time/color/range/
-file controls advertise fill, use their native value setter and input/change
-events, and read back the result; only an empty file value is legal. Native
-selects retain the exact-value select action. Checkboxes/radios activate with
-one `click()` when a change is needed, then read their checked state.
-An observed state that differs from the request stays in the result as a refusal;
-an unreadable or replaced control remains unknown.
+Sequential text controls advertise type and fill. Atomic date, time, color, range and file controls send one cancellable
+`beforeinput` without the requested value. A veto skips the setter and both notifications and acknowledges zero characters.
+On acceptance, fill uses the native setter, sends `input` and `change`, and reads back the value. Each handler must leave the same
+control admitted for the next step. File inputs accept only an empty value.
+Native selects retain the exact-value select action. A checkable control whose state differs from the request receives
+one native HTML `click()` or one bubbling SVG `click` event. A mismatch on the same control returns a refusal with its observed state.
 Text receipts distinguish `landed`, `changed_by_page` and `not_landed` with
 bounded observed values. A legitimate rewrite remains changed evidence.
 Acknowledged character counts are progress, not proof of retained text; uncertain
@@ -355,7 +351,7 @@ failure beside a completed effect or picture, through the Swift picture result.
 Back/Forward reach only the exact neighboring history entry; attach failure
 refuses, and Stop/takeover/supersession is checked again before navigation.
 
-After a checkbox or switch dispatch, a missing immediate state or changed
+After a checkable control receives a click, a missing immediate state or changed
 control identity is an unknown outcome. Observe before retrying; the action
 receipt forbids automatic repetition, as it does for uncertain fill and select.
 

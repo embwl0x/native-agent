@@ -1,4 +1,5 @@
 import UIKit
+// Blueprint: | `Haptics.swift` | Phone interaction and reply haptics scoped to capture state |
 
 // Send/finalization haptics are independent of Reduce Motion.
 @MainActor

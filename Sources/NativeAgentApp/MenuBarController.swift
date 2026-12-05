@@ -177,7 +177,6 @@ struct GlobalHotkeyPressState: Sendable {
     }
 }
 
-// MARK: - Four-char code helper
 
 func hotKeyID(of event: EventRef) -> EventHotKeyID? {
     var id = EventHotKeyID()

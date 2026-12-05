@@ -1,11 +1,11 @@
+import CoreFoundation
 import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import ApplicationServices
 import AppKit
-// Blueprint: | `MacAccessibilityReader.swift` | `SystemMacAXElementSource`: Bounded read-only walker; exact window/menu roots |
-// The walker is read-only: structured AX data needs no input synthesis. Renderer preparation may enable an advertised mode without emitting UI input.
+// Blueprint: | `MacAccessibilityReader.swift` | MacAccessibilityReader strict bounded AX tree walk, traversal limits and cut evidence |
 public enum MacAccessibilityReader {
     enum StrictReadCut: Error {
         case secureField(MacAXAttributes)
@@ -150,7 +150,6 @@ public enum MacAccessibilityReader {
         "NativeAgent does not have Accessibility permission yet. Grant it in "
         + "System Settings → Privacy & Security → Accessibility (toggle NativeAgent on), "
         + "then retry. Only you can grant this — the app cannot toggle it."
-    /// The ellipsis replaces a kept character so the result never exceeds its character cap.
     public static func truncate(_ raw: String, to limit: Int) -> String {
         let cap = max(1, limit)
         guard raw.count > cap else { return raw }
@@ -180,7 +179,6 @@ public enum MacAccessibilityReader {
         var stack: [(ref: MacAXElementRef, path: [Int], depth: Int)] = [(root, [], 1)]
         var seen: [Int: [MacAXElementRef]] = [:]
         while let item = stack.popLast() {
-            // A caller that only needs to know whether the walk was whole stops at the first cut.
             if stopAtCut, !reasons.isEmpty { break }
             if shouldStop() || Task.isCancelled || Date() >= deadline {
                 skipped += 1 + stack.count
@@ -224,8 +222,7 @@ public enum MacAccessibilityReader {
                 onUnreadable?(item.ref, item.path)
                 continue
             }
-            if strict, MacActClosedLoop.secureFieldRoles.contains(attributes.role)
-                || attributes.subrole.map(MacActClosedLoop.secureFieldRoles.contains) == true {
+            if strict, MacActClosedLoop.isSecureField(role: attributes.role, subrole: attributes.subrole) {
                 reasons.insert("protected_content")
                 continue
             }
@@ -274,7 +271,6 @@ public enum MacAccessibilityReader {
                 // Fewer than the budget allowed is the copy failing, not the cap.
                 reasons.insert(children.count < min(total, budget) ? "ax_error" : "node_cap")
             }
-            // Reverse-push so pop order is left-to-right preorder.
             for (index, child) in children.enumerated().reversed() {
                 stack.append((child, item.path + [index], item.depth + 1))
             }
@@ -292,20 +288,17 @@ public enum MacAccessibilityReader {
     /// in one bookmark branch.
     public static let findFirstMaxDepth = 24
     public static let findFirstNodeBudget = 160
-    /// Absence requires a complete search; exhausted budgets and unreadable branches carry named reasons.
     public enum FindFirstResult: Sendable, Equatable {
         case found(ref: MacAXElementRef, path: [Int])
         case notFound
         case depthCap
         case nodeCap
         case interrupted
-        /// An unanswered child read leaves unseen branches, not proven absence.
         case axError
         public var hit: (ref: MacAXElementRef, path: [Int])? {
             guard case .found(let ref, let path) = self else { return nil }
             return (ref, path)
         }
-        /// Report unfinished searches with a reason; found results need none.
         public var truncationReason: String? {
             switch self {
             case .found, .notFound: return nil
@@ -385,14 +378,12 @@ public enum MacAccessibilityReader {
                 if childList(item.ref, attributes)?.count != 0 { hitNodeCap = true }
                 continue
             }
-            // An unanswered child list leaves the search unfinished, never "not found".
             guard let list = childList(item.ref, attributes) else { continue }
             let total = list.count
             if shouldStop() { return .interrupted }
             let children: [MacAXElementRef]
             do { children = try node() { context in try source.checkedChildren(of: item.ref, list: list, limit: remaining, context: context) } }
             catch { hitAXError = true; continue }
-            // Fewer than the budget allowed is the copy failing, not the cap.
             if total > remaining {
                 if children.count < remaining { hitAXError = true } else { hitNodeCap = true }
             }
@@ -400,7 +391,6 @@ public enum MacAccessibilityReader {
                 queue.append((child, item.path + [childIndex], item.depth + 1))
             }
         }
-        // Report unanswered reads before caps, then node cap before depth cap.
         if hitAXError { return .axError }
         if hitNodeCap { return .nodeCap }
         if hitDepthCap { return .depthCap }

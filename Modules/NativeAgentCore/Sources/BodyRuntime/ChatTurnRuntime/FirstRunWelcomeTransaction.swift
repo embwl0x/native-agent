@@ -4,12 +4,10 @@ import DeskCore
 import NativeAgentCore
 import NativeAgentShared
 // Blueprint: | `FirstRunWelcomeTransaction.swift` | Claimed public welcome; checked receipt settlement |
-// Keep welcome receipts local and in off-disk backup; exclude them from local backup, public export and phone sync.
 
 /// Only chat-owner acceptance proves greeting delivery; deferred and rejected handoffs must not present success.
 public enum FirstRunGreetingOutcome: Equatable, Sendable {
     case notArmed
-    /// An existing persona needs no greeting, deferral or failure notice.
     case existingPersona
     case priorOutcomeUnknown
     case noActiveSession
@@ -36,10 +34,6 @@ public enum FirstRunGreetingOutcome: Equatable, Sendable {
     }
 }
 
-// MARK: - First-run welcome greeting
-// Only public-release onboarding may mark a fresh persona for welcome; upgrades and development installs never greet.
-// Persist only the agent's reply. The opener uses the supplied user name, writes one requested-role line through persona writers,
-// and leaves later preferences to conversation. Both marker and first-conversation evidence gate delivery.
 
 /// Project transcript evidence through a protocol to avoid an EngineRuntime dependency.
 public protocol FirstRunWelcomeMessage {
@@ -84,7 +78,6 @@ public final class FirstRunWelcomeTransaction {
             .appendingPathComponent(".needs_welcome.inflight", isDirectory: false)
     }
 
-    // MARK: - The first conversation: fresh personas only
 
     /// Markers, write tokens, unreadable persona, role headings and conversation rows all defeat freshness.
     /// An absent SOUL.md remains fresh because the opener may precede its first append.
@@ -110,7 +103,6 @@ public final class FirstRunWelcomeTransaction {
         return !Self.hasConversationRows(port.chatMessages, syntheticErrorIDPrefix: port.firstRunSyntheticErrorIDPrefix)
     }
 
-    /// The opener requires an idle conversation with no real user or assistant rows.
     private func firstConversationSessionIsIdleAndEmpty(port: some FirstRunWelcomePort) -> Bool {
         !port.firstRunSessionIsBusy && !Self.hasConversationRows(port.chatMessages, syntheticErrorIDPrefix: port.firstRunSyntheticErrorIDPrefix)
     }
@@ -216,7 +208,6 @@ public final class FirstRunWelcomeTransaction {
         return .absent
     }
 
-    /// Only public-release bundles arm welcome; calling this elsewhere does not imply a marker was written.
     @MainActor
     public func markFirstRunWelcomePending(port: some FirstRunWelcomePort) {
         guard port.firstRunIsPublicRelease else { return }
@@ -262,10 +253,9 @@ public final class FirstRunWelcomeTransaction {
         }
     }
 
-    /// The durable marker and in-flight flag let onboarding and view triggers share one greeting.
     private static func kickoff(title: String) -> String {
         """
-        [SYSTEM: First run. The person has just set you up and this is the first thing in an \
+        [SYSTEM: First run. The user has just set you up and this is the first thing in an \
         empty transcript — you are opening the conversation, they have not typed yet.
 
         A guide, not a route: there are TWO things worth capturing, who you are to them and \
@@ -389,11 +379,11 @@ public final class FirstRunWelcomeTransaction {
                     """)
         }
         guard !personName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return .rejected(message: "The saved person's name is empty. Repair memory/profile.json.userName before sending the greeting.")
+            return .rejected(message: "The saved user's name is empty. Repair memory/profile.json.userName before sending the greeting.")
         }
         let title = FirstConversationPersonaProgression.roleSectionTitle(personName: personName)
         guard !title.contains("\n"), !title.contains("\r") else {
-            return .rejected(message: "The saved person's name must fit on one line before sending the greeting.")
+            return .rejected(message: "The saved user's name must fit on one line before sending the greeting.")
         }
         guard claimFirstRunWelcomeMarker(port: port) else { return .claimFailed }
 

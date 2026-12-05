@@ -11,7 +11,6 @@ import DeskCore
 /// text, never dead controls. Shared setup routes serve cards and the wizard.
 public enum InlineInteractionRegistry {
 
-    // MARK: - Descriptors
 
     public static func descriptor(
         kind: InlineInteraction.Kind,
@@ -57,7 +56,6 @@ public enum InlineInteractionRegistry {
                 MacIntegrationID.all.contains($0) || isMacControlCategory($0)
                     || SystemPermissionPreflight.cardSettingsCapability($0) != nil
             }
-            // Cards cannot change the person's saved posture; a forbidden category offers only its owning settings page.
             let posturePermits: Bool
             do {
                 if known && targets.contains(where: isMacControlCategory) {
@@ -82,7 +80,7 @@ public enum InlineInteractionRegistry {
                 displayName: macCapabilityDisplayName(target),
                 icon: "lock.shield",
                 control: control,
-                // A macOS permission prompt happens on the Mac, by the person.
+                // A macOS permission prompt happens on the Mac, by the user.
                 location: .macRequired,
                 unavailableReason: known ? nil : "No such Mac capability on this build. A macOS grant is privacy:<grant>, grant one of "
                     + SystemPermissionCapability.requestable + "; Automation for one app is applescript:<bundle_id>."
@@ -101,7 +99,7 @@ public enum InlineInteractionRegistry {
             )
 
         case .apiKey where target.hasPrefix("secret:"):
-            // A keyring secret one of the agent's abilities names: no registry knows it, and none needs to. The person grants it once.
+            // A keyring secret one of the agent's abilities names: no registry knows it, and none needs to. The user grants it once.
             let name = String(target.dropFirst("secret:".count))
             return InlineInteractionDescriptor(
                 kind: .apiKey, target: target, displayName: name, icon: "key",
@@ -128,11 +126,10 @@ public enum InlineInteractionRegistry {
                 target: target,
                 displayName: flag?.displayName ?? target,
                 icon: "switch.2",
-                // NOT a universal flag writer: only catalogued, user-configurable flags have a control.
                 control: flag == nil ? .unavailable : .capabilityFlag,
                 location: .anywhere,
                 unavailableReason: flag == nil
-                    ? "That is not a switch a person can turn on here."
+                    ? "That is not a switch the user can turn on here."
                     : nil
             )
 
@@ -157,23 +154,19 @@ public enum InlineInteractionRegistry {
         }
     }
 
-    // MARK: - Display names
 
-    /// Use the connector catalog's display name so new entries need no renderer branch.
     public static func connectorDisplayName(_ id: String, dataRoot: URL) -> String {
         let canonical = ConnectorSetup.canonicalID(id)
         do {
             let rows = try ConnectorOAuthRegistry.readRegistry(at: ConnectorOAuthRegistry.connectorRegistryPath(root: dataRoot))
             if let row = rows.first(where: { $0["id"]?.stringValue == canonical }),
                let name = row["name"]?.stringValue, !name.isEmpty { return name }
-            // No registered display name is an optional fact, not a reason to manufacture a second name. The exact connector ID is usable.
             return canonical
         } catch {
             return "\(canonical) (registry name unavailable: \(error.localizedDescription); repair connectors/registry.json)"
         }
     }
 
-    /// Mac Integration ids own their display names; the five Mac Control approval categories carry Trust's own titles.
     public static func macCapabilityDisplayName(_ id: String) -> String {
         if id.hasPrefix("privacy:"), let gate = SystemPermissionPreflight.cardSettingsCapability(id) { return gate.displayName }
         if MacIntegrationID.all.contains(id) {
@@ -182,7 +175,6 @@ public enum InlineInteractionRegistry {
         if let bundleID = AppleScriptExecution.automationTarget(id) {
             return "Automation for " + (AppleScriptExecution.automationTargetBundleIDs.first { $0.value == bundleID }?.key ?? bundleID)
         }
-        // Name the access being granted so a read permission never appears to authorize only changes.
         if let noun = macControlCategoryGrantNouns[id] {
             return noun.prefix(1).uppercased() + noun.dropFirst()
         }
@@ -225,7 +217,6 @@ public enum InlineInteractionRegistry {
         return PermissionLaw.posture(trust) == .fullMac
     }
 
-    /// Whether the saved policy already allows a category — the same question the dispatch gate asks, so a settled card and a working call agree.
     public static func macControlCategoryAllowed(_ category: String, dataRoot: URL) throws -> Bool {
         let policy = try macControlPolicySnapshot(dataRoot: dataRoot)
         guard let trust = policy.trustPolicy, PermissionLaw.posture(trust) == .fullMac else {
@@ -241,7 +232,7 @@ public enum InlineInteractionRegistry {
         } catch {
             let path = SwiftNativeTrustCenter.policyURL(dataRoot: dataRoot).path
             throw ToolFailureError("""
-                Saved Trust policy at \(path) could not be read or validated. Preserve the damaged file and ask the owner to repair it in Trust > \
+                Saved Trust policy at \(path) could not be read or validated. Preserve the damaged file and ask the user to repair it in Trust > \
                 Access and policy.
                 """,
                 effects: .none, owner: path,
@@ -265,11 +256,12 @@ public enum InlineInteractionRegistry {
         "xai_oauth_direct": "xAI Grok",
         "openrouter": "OpenRouter",
         "moonshot": "Moonshot",
+        "amazon_bedrock": "Amazon Bedrock",
         "kimi-code": "Kimi Code",
         "meta": "Meta",
+        "google": "Google Gemini",
     ]
 
-    // MARK: - Providers you sign into
 
     /// Use ProviderRouting's sign-in IDs; xai denotes the sign-in provider, not an API-key route.
     public static func canonicalProviderID(_ rawID: String) -> String {
@@ -277,6 +269,7 @@ public enum InlineInteractionRegistry {
         case "chatgpt", "openai_codex_oauth", "openai_oauth", "codex_oauth": return "openai_oauth_direct"
         case "claude", "anthropic_oauth", "claude_oauth": return "anthropic_oauth_direct"
         case "xai", "grok", "xai_oauth": return "xai_oauth_direct"
+        case "gemini", "google_gemini": return "google"
         case let other: return other
         }
     }
@@ -302,7 +295,6 @@ public enum InlineInteractionRegistry {
         }
     }
 
-    // MARK: - Capability catalog
 
     /// Only catalogued user-configurable capability flags may have controls; needs_capability must not become a universal policy writer.
     public struct CapabilityFlag: Sendable, Equatable {
@@ -337,8 +329,6 @@ public enum InlineInteractionRegistry {
         ),
     ]
 
-    // MARK: - Builders
-    // All cards need an outcome, a reason, a primary action and a decline consequence; construction requires the consequence.
 
     public static func connector(
         _ rawID: String,
@@ -365,7 +355,6 @@ public enum InlineInteractionRegistry {
         )
     }
 
-    /// Combine capabilities known in advance into one grant; ask again only when a later need could not have been known.
     public static func permission(
         _ capabilities: [String],
         why: String,
@@ -373,7 +362,6 @@ public enum InlineInteractionRegistry {
         declineConsequence: String? = nil
     ) -> InlineInteraction? {
         guard let primary = capabilities.first else { return nil }
-        // Name the access being granted, using Mac Control capability nouns or MacIntegration's own display name.
         let grantPhrase = englishList(capabilities.map {
             macControlCategoryGrantNouns[$0] ?? macCapabilityDisplayName($0)
         })
@@ -387,7 +375,7 @@ public enum InlineInteractionRegistry {
             primaryActionLabel: "Allow \(grantPhrase)",
             declineConsequence: declineConsequence
                 ?? "I'll leave \(grantPhrase) " + InlineInteraction.ConsequenceCopy.permissionLeaveAlone,
-            // Explain that a grant persists beyond the current turn before the person chooses it.
+            // Explain that a grant persists beyond the current turn before the user chooses it.
             persistenceNote: capabilities.allSatisfy { !MacIntegrationID.all.contains($0) && !isMacControlCategory($0)
                 && SystemPermissionPreflight.cardSettingsCapability($0) != nil }
                 ? "macOS keeps your decision until you change it in System Settings."
@@ -403,7 +391,6 @@ public enum InlineInteractionRegistry {
     /// The words a card's own buttons answer with (the Mac's card actions read them before any pick); no choose option may take one as its id.
     public static let cardControlWords: Set<String> = ["answer", "begin", "full_setup", "restart", "signIn"]
 
-    /// Read image-capable options from the same checked provider catalog and image-route table as Providers; hide accounts absent from the routing snapshot.
     public static func imageCapableModelOptions(
         providerIDs: [String], dataRoot: URL
     ) throws -> [InlineInteraction.Option] {
@@ -413,7 +400,6 @@ public enum InlineInteractionRegistry {
             guard let route = FirstPartyModelCatalog.imageRoute(forProviderID: providerID)
             else { continue }
             let catalog = try SwiftNativeProviderRouting(dataRoot: dataRoot).checkedCatalogModels(for: providerID)
-            // The card offers only what each account offers; an account whose provider has not listed its models adds nothing.
             for model in catalog where model.isOffered {
                 // Qualify and deduplicate by account/model pair; a bare model ID cannot identify the correct connected account.
                 guard seen.insert("\(providerID.lowercased())::\(model.id.lowercased())").inserted
@@ -421,7 +407,6 @@ public enum InlineInteractionRegistry {
                 rows.append((providerID, model, route.model))
             }
         }
-        // Show the account name only when needed to distinguish model options, as the Providers page names it.
         var countsByModel: [String: Int] = [:]
         for row in rows { countsByModel[row.model.id.lowercased(), default: 0] += 1 }
         let routing = SwiftNativeProviderRouting(dataRoot: dataRoot)
@@ -450,7 +435,6 @@ public enum InlineInteractionRegistry {
         return (providerID, modelID)
     }
 
-    /// A request-scoped choice changes only the resumed work; a permanent group change requires explicit selection.
     public static func modelChoice(
         group: String,
         why: String,
@@ -525,7 +509,6 @@ public enum InlineInteractionRegistry {
         )
     }
 
-    /// Name the secret's allowed destination so granting it does not imply unrestricted disclosure.
     public static func secret(
         _ name: String, ask: InlineInteraction.SecretAsk, why: String, declineConsequence: String? = nil
     ) -> InlineInteraction {
@@ -592,7 +575,6 @@ public enum InlineInteractionRegistry {
         )
     }
 
-    // MARK: - Prose helpers
 
     public static func englishList(_ items: [String]) -> String {
         switch items.count {

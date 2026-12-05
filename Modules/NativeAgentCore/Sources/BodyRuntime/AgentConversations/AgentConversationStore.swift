@@ -1,6 +1,5 @@
 import NativeAgentShared
 import Foundation
-import CryptoKit
 import NativeAgentCore
 import PersistenceCore
 import MacNerves
@@ -34,9 +33,8 @@ public struct AgentConversationStore: Sendable {
     }
 
     func records(reconcilingApprovals: Bool) throws -> [AgentConversationRecord] {
-        try locked {
-            var rows = try load()
-            if reconcilingApprovals, try reconcileDeniedApprovals(&rows) { try save(rows) }
+        try locked { rows, committed in
+            if reconcilingApprovals, try reconcileDeniedApprovals(&rows) { try save(rows, committed: committed) }
             return rows
         }
     }
@@ -49,13 +47,12 @@ public struct AgentConversationStore: Sendable {
     }
 
     func continuingSend(_ id: String, scope: String, turn: Turn, peer: AgentPeerContact?) throws -> AgentConversationRecord? {
-        try locked {
-            var rows = try load()
+        try locked { rows, committed in
             guard let index = rows.firstIndex(where: { $0.id == id }) else { return nil }
             let row = rows[index]
             try Self.requireCurrentSend(agent: row.agent, name: row.name, record: id, conversation: Self.destination(row.conversationID, peer: peer),
                 in: rows, scope: scope, turn: turn)
-            if try reconcileDeniedApprovals(&rows) { try save(rows) }
+            if try reconcileDeniedApprovals(&rows) { try save(rows, committed: committed) }
             return rows[index]
         }
     }
@@ -90,13 +87,23 @@ public struct AgentConversationStore: Sendable {
     /// Unlocked glance reads must not block; a file caught mid-write remains a decode failure.
     public func recordsUnlocked() throws -> [AgentConversationRecord] { try load() }
 
+    func namedLabels(for agents: Set<String>) throws -> [String] {
+        guard !agents.isEmpty else { return [] }
+        return try loadCommitted().compactMap { row in
+            guard agents.contains(row.agent),
+                  row.takenName == true else { return nil }
+            return row.label
+        }
+    }
+
+    private static func unnamedLabel(_ id: String) -> String { "Conversation " + String(id.prefix(8)) }
+
     public func find(scopeSessionID: String, agent: String, label: String?, in snapshot: [AgentConversationRecord]? = nil) throws -> AgentConversationRecord? {
         let rows = try snapshot ?? records()
         return try select(rows, scope: scopeSessionID, agent: agent, label: label)
             ?? (label == nil && Self.ownThread(scope: scopeSessionID, agent: agent) != nil ? nil : Self.continuing(rows, agent: agent, label: label))
     }
 
-    /// Resolve conversation identities through their owners, including contacts whose send record has no chat/messages file of its own.
     public func containsConversation(_ id: String) throws -> Bool {
         try resolveConversation(id) != nil
     }
@@ -106,7 +113,6 @@ public struct AgentConversationStore: Sendable {
         case agent(AgentConversationRecord)
     }
 
-    /// Page reads and Desk waits share the exact identity resolver used for agent.read's record, protocol and contact-session ids.
     package func resolveConversation(_ id: String, scope: String? = nil, matchingTitle: Bool = false) throws -> ConversationIdentity? {
         let root = fileURL.deletingLastPathComponent().deletingLastPathComponent()
         let session = Result { try SessionConversation.checkedRow(id, dataRoot: root) }
@@ -119,7 +125,6 @@ public struct AgentConversationStore: Sendable {
         return nil
     }
 
-    /// The same exact IDs select an agent.read conversation and admit a Desk wait. Labels remain scoped to their named contact.
     static func conversation(_ id: String, scope: String?, in rows: [AgentConversationRecord]) -> AgentConversationRecord? {
         if let exact = rows.first(where: { $0.id == id }) { return exact }
         return rows.filter { row in
@@ -137,8 +142,6 @@ public struct AgentConversationStore: Sendable {
         return ContactThread.session(owner: owner, conversation: held) == scope ? held : nil
     }
 
-    /// A held conversation's name, the same for every send in it: the name its caller took, else the contact and when that caller opened; the
-    /// contact's own conversation carries the contact's name.
     static func heldName(_ conversation: String, agent: String, contact: String, in rows: [AgentConversationRecord]) -> String {
         takenName(conversation, agent: agent, in: rows)
             ?? ContactCaller(conversation: conversation, peer: String(agent.dropFirst(5))).map { $0.name(contact: contact) } ?? contact
@@ -148,15 +151,12 @@ public struct AgentConversationStore: Sendable {
         rows.first { $0.agent == agent && $0.conversationID == conversation && $0.takenName == true }?.label
     }
 
-    /// A caller takes a name for its own conversation with the contact: every conversation the name labels moves to it, with what is still held
-    /// there. A name labelling a conversation no caller took (the contact's own, "Main") is refused.
     public func take(_ name: String, conversation: String, contact: AgentPeerContact) throws {
         let agent = "peer:" + contact.id
         guard ContactCaller(conversation: conversation, peer: contact.id) != nil else {
             throw Failure(message: "Only a session that names its caller can take a name; nothing was named.")
         }
-        try locked {
-            var rows = try load()
+        try locked { rows, committed in
             let before = rows
             func named(_ row: AgentConversationRecord) -> Bool { row.label.caseInsensitiveCompare(name) == .orderedSame }
             if let other = rows.first(where: { row in
@@ -180,7 +180,7 @@ public struct AgentConversationStore: Sendable {
                 row.takenName = true
                 rows.append(row)
             }
-            if rows != before { try save(rows) }
+            if rows != before { try save(rows, committed: committed) }
         }
     }
 
@@ -207,7 +207,6 @@ public struct AgentConversationStore: Sendable {
             throw ToolFailureError("message_id must be a non-empty protocol message string.",
                 argumentPath: "message_id", effects: .none)
         }
-        // Every record names its contact; replies are attributed by it.
         guard !agent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw Failure(message: "Name the contact this conversation is with. Nothing was sent.")
         }
@@ -215,9 +214,7 @@ public struct AgentConversationStore: Sendable {
               label == nil || (label!.count <= 120 && !label!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) else {
             throw Failure(message: "Choose a short conversation name.")
         }
-        return try locked {
-            var rows = try load()
-            // Continue the exact record resolved by the caller.
+        return try locked { rows, committed in
             let ownHeld = label == nil ? Self.ownThread(scope: scopeSessionID, agent: agent) : nil
             var old = try record.flatMap { id in rows.first { $0.id == id && $0.agent == agent } }
                 ?? select(rows, scope: scopeSessionID, agent: agent, label: label)
@@ -228,8 +225,9 @@ public struct AgentConversationStore: Sendable {
                 try Self.requireCurrentSend(agent: agent, name: name, record: fresh ? nil : old?.id, conversation: destination,
                     in: rows, scope: scopeSessionID, turn: continuingTurn)
             }
-            if try reconcileDeniedApprovals(&rows) {
-                try save(rows)
+            let reconciled = try reconcileDeniedApprovals(&rows)
+            if reconciled {
+                try save(rows, committed: committed)
                 if let id = old?.id { old = rows.first { $0.id == id } }
             }
             // An accepted ask its peer never answered (Grok Bot) may be superseded; an unsettled send never is.
@@ -255,19 +253,17 @@ public struct AgentConversationStore: Sendable {
             var row: AgentConversationRecord
             if !fresh, let old {
                 row = old
-                // Continuing from another chat transfers the thread’s scope to that chat.
                 row.scopeSessionID = scopeSessionID
             } else {
                 guard rows.count < 512 else { throw Failure(message: "The saved conversation limit has been reached.") }
                 let id = UUID().uuidString.lowercased()
                 row = AgentConversationRecord(id: id, scopeSessionID: scopeSessionID, agent: agent, name: name,
-                    label: label ?? (fresh ? "Conversation " + String(id.prefix(8))
+                    label: label ?? (fresh ? Self.unnamedLabel(id)
                         : ownHeld.map { Self.heldName($0, agent: agent, contact: name, in: rows) } ?? "Main"),
                     phase: "ready", operationID: id, updatedAt: Date(), sourceSurface: sourceSurface)
             }
             try Self.absorbExchange(into: &row, file: fileURL)
             row.conversationID = destination
-            // Queued promotion retains the original experience.
             row.operationID = reservation ?? UUID().uuidString.lowercased()
             row.lifeID = try DataRootLife.current(in: fileURL.deletingLastPathComponent().deletingLastPathComponent())
             row.phase = "sending"
@@ -300,20 +296,18 @@ public struct AgentConversationStore: Sendable {
             row.queueReservation = nil
             if let i = rows.firstIndex(where: { $0.id == row.id }) { rows[i] = row }
             else { rows.append(row) }
-            try save(rows, birth: (row.operationID, steeredBy))
+            try save(rows, committed: reconciled ? loadCommitted() : committed, birth: (row.operationID, steeredBy))
             return row
         }
     }
 
-    /// If the reply settled meanwhile, leave the send to the caller instead of queuing it.
     public func enqueue(id: String, scopeSessionID: String, text: String, byPerson: Bool, steeredBy: [String], arguments: [String: JSONValue]? = nil,
                         continuingTurn: Turn? = nil, peer: AgentPeerContact? = nil,
                         stillInFlight: (AgentConversationRecord) throws -> Bool) throws -> (AgentConversationRecord, AgentConversationQueued)? {
         guard !scopeSessionID.isEmpty, scopeSessionID.utf8.count <= 256 else {
             throw Failure(message: "The queued message needs its caller's conversation; nothing was queued.")
         }
-        return try locked {
-            var rows = try load()
+        return try locked { rows, _ in
             guard let i = rows.firstIndex(where: { $0.id == id }) else { return nil }
             let row = rows[i]
             if !byPerson, let continuingTurn {
@@ -330,15 +324,13 @@ public struct AgentConversationStore: Sendable {
             item.lifeID = try DataRootLife.current(in: fileURL.deletingLastPathComponent().deletingLastPathComponent())
             rows[i].queued = (rows[i].queued ?? []) + [item]
             rows[i].updatedAt = Date()
-            try save(rows, birth: (item.id, steeredBy))
+            try save(rows, committed: loadCommitted(), birth: (item.id, steeredBy))
             return (rows[i], item)
         }
     }
 
-    /// Reserve only the oldest queued send after settlement, keeping the thread occupied until begin or release.
     public func takeQueued(id: String, item: String, ready: (AgentConversationRecord) throws -> Bool) throws -> AgentConversationQueued? {
-        try locked {
-            var rows = try load()
+        try locked { rows, _ in
             guard let i = rows.firstIndex(where: { $0.id == id }), rows[i].queueReservation == nil, try ready(rows[i]),
                   let head = rows[i].queued?.first(where: { $0.held == nil || $0.waitingForMac == true }),
                   head.held == nil, head.id == item else { return nil }
@@ -346,31 +338,29 @@ public struct AgentConversationStore: Sendable {
             if held.read(head.id).withdrawn != nil {
                 rows[i].queued?.removeAll { $0.id == head.id }
                 if rows[i].queued?.isEmpty == true { rows[i].queued = nil }
-                try save(rows)
+                try save(rows, committed: loadCommitted())
                 return nil
             }
             // Keep a reservation visible in the queue until its send begins.
             rows[i].queueReservation = item
-            try save(rows)
+            try save(rows, committed: loadCommitted())
             return head
         }
     }
 
     /// Releasing an unused reservation proves its send never began.
     public func releaseReservation(id: String, item: String) throws -> Bool {
-        try locked {
-            var rows = try load()
+        try locked { rows, committed in
             guard let i = rows.firstIndex(where: { $0.id == id }), rows[i].queueReservation == item else { return false }
             rows[i].queueReservation = nil
-            try save(rows)
+            try save(rows, committed: committed)
             return true
         }
     }
 
     /// A refusal before begin settles this queued send; withdrawal or a begun send cannot be reinserted.
     public func refuseQueued(id: String, item: AgentConversationQueued, reason: String, reserved: Bool = false) throws {
-        let saved: (row: AgentConversationRecord, item: AgentConversationQueued)? = try locked {
-            var rows = try load()
+        let saved: (row: AgentConversationRecord, item: AgentConversationQueued)? = try locked { rows, committed in
             guard let i = rows.firstIndex(where: { $0.id == id }) else {
                 throw Failure(message: "The refused message's conversation is missing; its settlement could not be saved.")
             }
@@ -386,7 +376,7 @@ public struct AgentConversationStore: Sendable {
                     "detail": .string(reason)])
             }
             rows[i].updatedAt = Date()
-            try save(rows)
+            try save(rows, committed: committed)
             return (rows[i], queued[j])
         }
         if let saved, saved.item.byPerson != true {
@@ -403,8 +393,7 @@ public struct AgentConversationStore: Sendable {
 
     /// The desktop route calls only before emitting Return. Full text stays in this owner's existing queue, under the same send id and original age.
     public func holdForMac(id: String, operation: String, text: String, conversation: String?, detail: String) throws {
-        try locked {
-            var rows = try load()
+        try locked { rows, committed in
             guard let i = rows.firstIndex(where: { $0.id == id && $0.operationID == operation }),
                   rows[i].phase == "sending" || AgentConversationSession.backgroundSend(rows[i]),
                   let started = rows[i].exchanges?.first(where: { $0.id == operation })?.sentAt else {
@@ -420,14 +409,13 @@ public struct AgentConversationStore: Sendable {
             item.lifeID = rows[i].lifeID
             item.waitingForMac = true
             rows[i].queued = [item] + (rows[i].queued ?? []).filter { $0.id != operation }
-            try save(rows)
+            try save(rows, committed: committed)
         }
     }
 
     /// Late replies settle their own exchange, never the current send. Only committed reply storage can settle its repair debt.
     public func settleExchange(id: String, exchange: String, reply: String?, receipt: JSONValue? = nil) throws {
-        try locked {
-            var rows = try load()
+        try locked { rows, committed in
             guard let i = rows.firstIndex(where: { $0.id == id }), var history = rows[i].exchanges,
                   let j = history.firstIndex(where: { $0.id == exchange }) else {
                 throw Failure(message: "This conversation exchange is no longer retained; its reply was not saved.")
@@ -447,6 +435,7 @@ public struct AgentConversationStore: Sendable {
                     history[j].reply = text.text; history[j].replyTruncated = text.truncated
                 }
                 if case .object(let fields)? = receipt {
+                    history[j].replyEvidenceID = reply == nil ? nil : fields["reply_evidence_id"]?.nonblankString
                     if case .string(let entryID)? = fields["entry_id"] { history[j].resultID = UUID(uuidString: entryID) }
                     if case .string(let partial)? = fields["partial_reply"] {
                         history[j].partialReply = AgentConversationExchange.clipped(partial, limit: AgentConversationExchange.textLimit).text
@@ -457,8 +446,7 @@ public struct AgentConversationStore: Sendable {
                 history[j].settledAt = Date()
                 rows[i].exchanges = try AgentConversationExchange.bounded(history, file: fileURL)
             }
-            try save(rows)
-            // The route read attests the reply’s provenance.
+            try save(rows, committed: committed)
             noteReplies(was: before, now: rows[i], from: rows[i].agent,
                         answer: reply.map { (exchange, $0) }, retained: receipt.flatMap {
                             if case .object(let fields) = $0, fields["reply_location"] != nil { exchange } else { nil }
@@ -468,10 +456,8 @@ public struct AgentConversationStore: Sendable {
             operation: "agent.reply.settlement:" + exchange, evidence: .init(source: fileURL.path, id: exchange))
     }
 
-    /// Contacts with direct sessions or no saved recipient cannot settle records here; archive dropped records whole before removal.
     @discardableResult public func dropUnsettleable(dot: Set<String>, saved: Set<String>) throws -> Int {
-        try locked {
-            let rows = try load()
+        try locked { rows, committed in
             let dropped = rows.filter { row in
                 if dot.contains(row.agent) { return true }
                 guard row.agent.hasPrefix("peer:"), !saved.contains(row.agent) else { return false }
@@ -485,7 +471,7 @@ public struct AgentConversationStore: Sendable {
             for row in dropped { lines += try encoder.encode(row) + Data([0x0A]) }
             try SwiftNativePersistenceCore.appendOwnedBytes(lines, to: archive, durable: true)
             let ids = Set(dropped.map(\.id))
-            try save(rows.filter { !ids.contains($0.id) })
+            try save(rows.filter { !ids.contains($0.id) }, committed: committed)
             recordExperiences(dropped, dropped: true)
             return dropped.count
         }
@@ -494,8 +480,7 @@ public struct AgentConversationStore: Sendable {
     /// `onlyHeld` names the one send held for the Mac to withdraw (the operation the caller read before it acted), leaving every other queued message,
     /// including a newer operation's, untouched.
     @discardableResult public func clearQueued(id: String, onlyHeld held: String? = nil) throws -> Int {
-        try locked {
-            var rows = try load()
+        try locked { rows, committed in
             guard let i = rows.firstIndex(where: { $0.id == id }) else { return 0 }
             let operation = rows[i].operationID
             let onlyHeld = held != nil
@@ -517,7 +502,7 @@ public struct AgentConversationStore: Sendable {
                 rows[i].queued = nil
                 rows[i].queueReservation = nil
             }
-            if count > 0 || reserved { rows[i].updatedAt = Date(); try save(rows) }
+            if count > 0 || reserved { rows[i].updatedAt = Date(); try save(rows, committed: committed) }
             return count
         }
     }
@@ -526,8 +511,7 @@ public struct AgentConversationStore: Sendable {
     /// opening a conversation never reads as news.
     @discardableResult public func update(id: String, operationID: String, touch: Bool = true,
         edit: (inout AgentConversationRecord) throws -> Void) throws -> AgentConversationRecord {
-        try locked {
-            var rows = try load()
+        try locked { rows, _ in
             let original = rows
             guard let i = rows.firstIndex(where: { $0.id == id && $0.operationID == operationID }) else {
                 throw Failure.movedOn
@@ -547,8 +531,7 @@ public struct AgentConversationStore: Sendable {
                 }
             }
             if rows == original { return rows[i] }
-            try save(rows)
-            // Only the route owner can attest the reply.
+            try save(rows, committed: loadCommitted())
             noteReplies(was: identity, now: rows[i], from: rows[i].agent)
             return rows[i]
         }
@@ -576,24 +559,21 @@ public struct AgentConversationStore: Sendable {
     public func moveRoute(from old: AgentPeerContact, to new: AgentPeerContact) throws {
         let was = Self.routeFingerprint(old), now = Self.routeFingerprint(new)
         guard was != now else { return }
-        try locked {
-            var rows = try load()
+        try locked { rows, committed in
             var moved = false
             for i in rows.indices where rows[i].agent == "peer:" + new.id && rows[i].peerRouteFingerprint == was {
                 rows[i].peerRouteFingerprint = now
                 if rows[i].takenName != true { rows[i].conversationID = nil }
                 moved = true
             }
-            if moved { try save(rows) }
+            if moved { try save(rows, committed: committed) }
         }
     }
 
-    // Routes include chat and workspace; reconnects verify program paths without making them route identity.
     public static func routeFingerprint(_ peer: AgentPeerContact) -> String {
         fingerprint(peer)
     }
 
-    /// A saved route must identify the complete current route.
     public static func sameRoute(_ saved: String?, _ peer: AgentPeerContact?) -> Bool {
         guard let peer else { return saved == nil }
         return saved == routeFingerprint(peer)
@@ -603,27 +583,33 @@ public struct AgentConversationStore: Sendable {
         let fields = [peer.transport.rawValue, peer.endpoint.absoluteString, peer.acpWorkingDirectory ?? "", "",
                       peer.conversationLabel ?? "", peer.hostWorkspace ?? ""]
         let data = (try? JSONEncoder().encode(fields)) ?? Data()
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return SHA256Hex.of(data)
     }
 }
 
 extension AgentConversationStore {
     /// Conversation words come from the contact’s own session; the newest send record alone cannot summarize both sides.
+    /// `tailBytes` reads only each conversation's recent end: enough for the summary and reply state; `count` then counts only that end.
     public static func lastExchanges(peers: [AgentPeerContact], records: [AgentConversationRecord],
-                                     dataRoot: URL) -> [String: (summary: String, count: Int, replyState: JSONValue?)] {
+                                     dataRoot: URL, tailBytes: Int? = nil) -> [String: (summary: String, count: Int, replyState: JSONValue?)] {
         var found: [String: (summary: String, count: Int, replyState: JSONValue?)] = [:]
         let identity = AgentContactIdentity(contacts: peers)
+        let recipes = AgentRecipeStore.snapshot()
+        let dot = ChatGPTDotIPCTransport.snapshot(at: dataRoot)
+        let transcripts = try? ChatSessionRetention.transcriptFiles(dataRoot: dataRoot,
+            archived: tailBytes == nil ? (try ChatSessionRetention.archivedTranscripts(dataRoot: dataRoot)) : [:])
         for peer in peers {
             let lines: [ContactThread.Line]
-            do { lines = try ContactThread.mergedLines(dataRoot: dataRoot, owner: peer.id, identity: identity) }
+            do { lines = try ContactThread.mergedLines(dataRoot: dataRoot, owner: peer.id, tailBytes: tailBytes, identity: identity, transcripts: transcripts) }
             catch {
                 found[peer.id] = ("History unavailable: \(error.localizedDescription)", 0, nil)
                 continue
             }
             guard let last = lines.last else { continue }
             let row = records.filter { $0.agent == "peer:" + peer.id }.max { $0.updatedAt < $1.updatedAt }
-            let receipt = ChatGPTDotIPCTransport.owns(peer)
-                ? AgentConversationView.dotReply(.object([:]), sentAt: last.mine ? last.at : nil, available: ChatGPTDotIPCTransport.snapshot(at: dataRoot).available) : row?.phase == "sending" ? nil : row?.receipt
+            let receipt = ChatGPTDotIPCTransport.owns(peer, recipes: recipes)
+                ? AgentConversationView.dotReply(.object([:]), sentAt: last.mine ? last.at : nil, available: dot.available)
+                : row?.phase == "sending" ? nil : row?.receipt
             // Its exchanges are the times it spoke, not every line both sides wrote.
             found[peer.id] = (summary(last, answering: lines.dropLast().contains(where: \.mine), row: row, receipt: receipt),
                               lines.filter { !$0.mine }.count,
@@ -644,7 +630,6 @@ extension AgentConversationStore {
         if ["waiting", "sending"].contains(current.phase) { return "last message \(when), reply still coming" }
         var detail: String?
         if case .object(let receipt)? = row.receipt, case .string(let text)? = receipt["detail"] { detail = text }
-        // Use a sentence so the state is actionable rather than an isolated status word.
         if let state = row.deliveryState, state.contains(" ") { detail = state }
         let status = current.status == "unknown" ? current.phase : current.status
         return "last send \(status.replacingOccurrences(of: "_", with: " ")) \(when)"

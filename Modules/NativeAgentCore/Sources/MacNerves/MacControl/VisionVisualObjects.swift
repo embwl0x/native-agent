@@ -8,7 +8,6 @@ import ScreenCaptureKit
 import Synchronization
 // Blueprint: | `VisionVisualObjects.swift` | `VisionLiveRegionIdentity`, `VisionLiveOccludedRegion`, `VisionPercept`: Physical evidence and spatial relations |
 
-/// The live scene owns continuity and motion; the compiler owns region meaning.
 public struct VisionLiveRegionIdentity: Sendable, Equatable {
     public let id: Int
     public let motion: String?
@@ -83,7 +82,6 @@ private struct VisionSpatialNode {
 }
 
 extension VisionPercept {
-    /// Physical admission over the caller's row scope, before consumer ranking.
     public static func physicalRowSelection(in rows: [VisionAffordanceRow], frameSize: VisionSize)
         -> (eligible: [Int], redundant: Set<Int>, indicators: Set<Int>) {
         let redundant = redundantColorlessHaloIndexes(in: rows, frameSize: frameSize)
@@ -96,7 +94,6 @@ extension VisionPercept {
         return (eligible, redundant, indicators)
     }
 
-    /// The tracker and screen adapter admit the same physical regions.
     public static func isPhysicalRegionCandidate(
         _ row: VisionAffordanceRow,
         frameSize: VisionSize? = nil
@@ -120,7 +117,6 @@ extension VisionPercept {
                 guard contrast < 0.25 else { return true }
                 guard contrast >= 0.10, let frameSize else { return false }
                 let frameArea = frameSize.width * frameSize.height
-                // Substantial bounded muted regions qualify; tiny fragments do not.
                 return frameArea > 0 && row.rect.area / frameArea >= 0.001
             }()
         return salient || boundedColor
@@ -227,7 +223,6 @@ extension VisionPercept {
         })
     }
 
-    /// Join touching aligned colour strips to expose proportions without guessing meaning.
     static func linearIndicatorValues(
         in rows: [VisionAffordanceRow],
         indexes: Set<Int>,
@@ -407,7 +402,6 @@ extension VisionPercept {
         return !compact.isEmpty && compact.allSatisfy { markers.contains($0) }
     }
 
-    /// Bounded minimum-spanning relations use stable live identities; HUD values keep priority.
     static func spatialRelationValues(
         in rows: [VisionAffordanceRow],
         indexes: Set<Int>,
@@ -475,7 +469,6 @@ extension VisionPercept {
             : (dy >= 0 ? "above" : "below")
     }
 
-    /// Physical-only confidence measures the visible point, without semantic role or label uncertainty.
     static func physicalPointConfidence(_ row: VisionAffordanceRow) -> Double {
         min(row.confidence.bounds, max(row.salience, row.visualContrast ?? 0))
     }

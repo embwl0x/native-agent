@@ -37,10 +37,8 @@ final class ChatToastQueue {
 @Observable
 final class ChatTurnCardClearance {
     var measuredHeight: CGFloat = 0
-    /// Keep the idle floor even when no card is visible.
     var showsTurnCard = false
     var showsCard: Bool { showsTurnCard || measuredHeight > 0 }
-    /// Use measured composer inset to align the Latest overlay with the frame.
     var measuredComposerHeight: CGFloat = 0
     var clearance: CGFloat {
         ChatViewportPresentation.transcriptBottomClearance(
@@ -50,7 +48,6 @@ final class ChatTurnCardClearance {
         )
     }
 
-    /// Keep idle clearance until the composer is measured.
     func idleClearance(floor: CGFloat) -> CGFloat {
         max(floor, ChatViewportPresentation.composerClearance(
             measuredComposerHeight: measuredComposerHeight))
@@ -70,7 +67,6 @@ struct ChatTurnCardClearancePadding: ViewModifier {
     }
 }
 
-/// Keep these presentation rules value-only; the viewport owns their sole state.
 enum ChatViewportPresentation {
     static func turnCardClearance(showingTurnCard: Bool, measuredHeight: CGFloat) -> CGFloat {
         guard showingTurnCard else { return MacChatTurnCardMetrics.floatingClearance }
@@ -90,7 +86,6 @@ enum ChatViewportPresentation {
         return card + composerClearance(measuredComposerHeight: measuredComposerHeight)
     }
 
-    /// Before measurement, do not invent a composer height.
     static func composerClearance(measuredComposerHeight: CGFloat) -> CGFloat {
         guard measuredComposerHeight > 0 else { return 0 }
         let sane = min(measuredComposerHeight, NativeAgentShellLayout.composerClearanceMax)
@@ -127,14 +122,15 @@ struct ChatTurnCardInset: View {
 
     var body: some View {
         ChatTurnStepsFace(sessionID: appModel.activeChatSessionId, showsStatus: showThinkingRow,
-                          onOpenScreen: layoutProfile == SimpleViewMode.simple ? nil : { WorkPaneState.shared.userShow(.screen) })
+                          onOpenScreen: layoutProfile == SimpleViewMode.simple ? nil : { WorkPaneState.shared.userShow(.screen) },
+                          holdsWindowFollow: true)
             .id(appModel.activeChatSessionId)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { store.measuredHeight = $0 }
             .onChange(of: showThinkingRow, initial: true) { _, shows in store.showsTurnCard = shows }
     }
 }
 
-private struct ChatTurnStepsFace: View {
+struct ChatTurnStepsFace: View {
     private struct TurnReading: Equatable {
         let id: String
         let isLive: Bool
@@ -153,7 +149,12 @@ private struct ChatTurnStepsFace: View {
 
     let sessionID: String
     let showsStatus: Bool
-    let onOpenScreen: (() -> Void)?
+    var onStop: (() -> Void)? = nil
+    var onOpenScreen: (() -> Void)? = nil
+    var horizontalInset: CGFloat = NativeAgentShellLayout.roomGutter
+    var topInset: CGFloat = 0
+    var bottomInset: CGFloat = ChatComposerTray.gap
+    var holdsWindowFollow: Bool = false
     @Environment(AppModel.self) private var appModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.chatPageIsVisible) private var chatPageIsVisible
@@ -178,13 +179,15 @@ private struct ChatTurnStepsFace: View {
                 card(shown, live: live, turn: turn, held: session)
                     .id(shown.turnID)
                     .transition(NativeAgentMotion.reveal(reduceMotion: reduceMotion, anchor: .bottom))
-                    .padding(.horizontal, NativeAgentShellLayout.roomGutter)
+                    .padding(.horizontal, horizontalInset)
+                    .padding(.top, topInset)
+                    .padding(.bottom, showsStatus ? 0 : bottomInset)
             }
             if showsStatus {
-                MacChatTurnCardHost(sessionId: sessionID, onOpenScreen: onOpenScreen,
+                MacChatTurnCardHost(sessionId: sessionID, onStop: onStop, onOpenScreen: onOpenScreen,
                                    coveredTurnID: reading?.turnID, coveredStepIDs: covered)
-                    .padding(.horizontal, NativeAgentShellLayout.roomGutter)
-                    .padding(.bottom, ChatComposerTray.gap)
+                    .padding(.horizontal, horizontalInset)
+                    .padding(.bottom, bottomInset)
                     .fixedSize(horizontal: false, vertical: true)
                     .transition(NativeAgentMotion.fade)
             }
@@ -196,10 +199,10 @@ private struct ChatTurnStepsFace: View {
         .onChange(of: turn) { _, next in update(live, turn: next) }
         .onChange(of: session.interactsWithText) { _, _ in update(live, turn: turn) }
         .onChange(of: holdsDissolution) { _, held in
-            FaceFollows.shared.holdChatSteps(session, held: held && reading != nil)
+            if holdsWindowFollow { FaceFollows.shared.holdChatSteps(session, held: held && reading != nil) }
             update(live, turn: turn)
         }
-        .onDisappear { FaceFollows.shared.holdChatSteps(session, held: false) }
+        .onDisappear { if holdsWindowFollow { FaceFollows.shared.holdChatSteps(session, held: false) } }
     }
 
     private var holdsDissolution: Bool { footerFocus != nil || session.holdsDissolution }
@@ -288,7 +291,7 @@ private struct ChatTurnStepsFace: View {
 
     private func replace(with live: PartFaceSnapshot?) {
         guard shown != nil || live != nil else { return }
-        FaceFollows.shared.holdChatSteps(session, held: false)
+        if holdsWindowFollow { FaceFollows.shared.holdChatSteps(session, held: false) }
         footerFocus = nil
         session = FacePageSession()
         shown = live.flatMap { snapshot in

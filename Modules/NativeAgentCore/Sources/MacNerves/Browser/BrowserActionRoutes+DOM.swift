@@ -1,18 +1,16 @@
 import Foundation
 import WebKit
-// Blueprint: | `BrowserActionRoutes+DOM.swift` | DOM reads use one 3750ms deadline; cleanup and decoding preserve unknown outcomes |
+// Blueprint: | `BrowserActionRoutes+DOM.swift` | Document-lifecycle text and link snapshots, native text-field fills with immediate target and value checks |
 
 extension BrowserActionRoutes {
-    /// Isolated-world readiness shares one observer, cleanup boundary and 3750ms deadline.
     private static func domReadScript(read: String, ready: String) -> String {
         """
         return await new Promise((resolve, reject) => {
-          let done = false, timer, observer;
+          let done = false;
           const read = () => { \(read) };
           const finish = (value, error) => {
             if (done) return;
             done = true;
-            clearTimeout(timer);
             observer.disconnect();
             document.removeEventListener('DOMContentLoaded', check);
             document.removeEventListener('readystatechange', check);
@@ -21,17 +19,18 @@ extension BrowserActionRoutes {
             if (error) reject(error); else resolve(value);
           };
           const check = () => {
-            try { const value = read(); if (\(ready)) finish(value); }
-            catch (error) { finish(undefined, error); }
+            try {
+              const value = read();
+              if ((\(ready)) || document.readyState === 'complete') finish(value);
+            } catch (error) { finish(undefined, error); }
           };
           const end = () => { try { finish(read()); } catch (error) { finish(undefined, error); } };
-          observer = new MutationObserver(check);
+          const observer = new MutationObserver(check);
           observer.observe(document, {subtree:true, childList:true, characterData:true, attributes:true});
           document.addEventListener('DOMContentLoaded', check);
           document.addEventListener('readystatechange', check);
           window.addEventListener('pageshow', check);
           window.addEventListener('pagehide', end);
-          timer = setTimeout(end, 3750);
           check();
         });
         """
@@ -73,17 +72,27 @@ extension BrowserActionRoutes {
         let jsText = try jsStringLiteral(text)
         return """
         (function(){
-          var el = document.querySelector(\(jsSel));
-          if(!el) throw new Error('Element not found: ' + \(jsSel));
+          const selector = \(jsSel);
+          const el = document.querySelector(selector);
+          if(!el) throw new Error('Element not found: ' + selector);
+          const isTextControl = () => !el.isContentEditable && (el instanceof HTMLTextAreaElement ||
+            (el instanceof HTMLInputElement && ['text', 'search', 'email', 'tel', 'url', 'password'].includes(el.type)));
           var editableContent = el.isContentEditable === true;
           if(!editableContent && !('value' in el)) {
             throw new Error('Element has no fillable value or editable content');
           }
           var requested = \(jsText);
           if(editableContent) el.textContent = requested;
-          else el.value = requested;
+          else if (isTextControl()) {
+            const prototype = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const before = new InputEvent('beforeinput', {bubbles:true, cancelable:true, inputType:'insertReplacementText'});
+            if (!el.dispatchEvent(before)) throw new Error('The page canceled the fill before writing.');
+            if (document.querySelector(selector) !== el || !isTextControl()) throw new Error('The fill target changed before writing.');
+            Object.getOwnPropertyDescriptor(prototype, 'value').set.call(el, requested);
+          } else el.value = requested;
           el.dispatchEvent(new Event('input', {bubbles:true}));
           el.dispatchEvent(new Event('change', {bubbles:true}));
+          if (!el.isConnected || el.ownerDocument !== document) throw new Error('The fill target changed during input/change events. Do not blindly retry.');
           var observed = editableContent ? el.textContent : el.value;
           if(observed !== requested) {
             throw new Error('Fill outcome mismatch after input/change events; the page did not retain the requested text. Do not blindly retry.');
@@ -124,7 +133,6 @@ extension BrowserActionRoutes {
 
 }
 
-// MARK: - Errors
 
 public enum BrowserError: LocalizedError {
     case notReady

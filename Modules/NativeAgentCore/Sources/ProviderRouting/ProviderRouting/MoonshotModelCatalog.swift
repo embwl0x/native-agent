@@ -4,11 +4,9 @@ import NativeAgentShared
 
 // Blueprint: | `MoonshotModelCatalog.swift` | `MoonshotModelCatalog`: authenticated model discovery |
 
-/// Only provider metadata supplies model capabilities; native wire support and Think controls remain explicit.
 public enum MoonshotModelCatalog {
     public static let endpoint = URL(string: "https://api.moonshot.ai/v1/models")
 
-    /// The cache owns credential binding and publication; Moonshot owns the wire format.
     static let cache = ModelCatalogCache(
         route: "moonshot",
         cachePath: { cachePath(dataRoot: $0) },
@@ -18,7 +16,6 @@ public enum MoonshotModelCatalog {
         fetchLive: { ModelCatalogFetch(models: try await fetchLiveModels(key: $0, session: $1), isComplete: true) }
     )
 
-    /// Discovery provenance must say whether the network was reached.
     public static func modelsWithFreshness(
         dataRoot: URL = PersistenceCore.defaultDataRoot(),
         session: URLSession = ProviderHTTP.session,
@@ -37,7 +34,6 @@ public enum MoonshotModelCatalog {
         return read
     }
 
-    /// Asks Moonshot again when a key is saved. Nil when the list was saved or no key is saved; otherwise why not.
     public static func refreshSaved(
         dataRoot: URL = PersistenceCore.defaultDataRoot(),
         session: URLSession = ProviderHTTP.session
@@ -48,7 +44,6 @@ public enum MoonshotModelCatalog {
         return read.freshness == .unavailable ? (read.failure ?? "the list could not be fetched") : nil
     }
 
-    /// Routing reads the same credential-bound cache without network access; shipped rows retain their own catalog authority.
     public static func isKnownCatalogModelID(
         _ id: String,
         dataRoot: URL = PersistenceCore.defaultDataRoot()
@@ -85,7 +80,6 @@ public enum MoonshotModelCatalog {
                 controls_note: controlsNote(for: id)
             )
         }
-        // Declared rows first in their declared order, then the rest by name.
         let declared = FirstPartyModelCatalog.moonshotModels.map(\.id)
         return byID.values.sorted { lhs, rhs in
             let left = declared.firstIndex(of: lhs.id) ?? declared.count
@@ -141,12 +135,9 @@ public enum MoonshotModelCatalog {
     private static let decodedCache = ModelCatalogDecodeCache()
 
     private static func readDecodedCache(dataRoot: URL) throws -> DecodedModelCatalog? {
-        try decodedCache.read(url: cachePath(dataRoot: dataRoot)) { data in
-            guard let decoded = try decodeCache(data) else {
-                throw ProviderRoutingError.configurationFailed("The saved Moonshot model catalog is malformed. Refresh its models in Providers.")
-            }
-            return decoded
-        }
+        try decodedCache.read(url: cachePath(dataRoot: dataRoot),
+            malformed: ProviderRoutingError.configurationFailed("The saved Moonshot model catalog is malformed. Refresh its models in Providers."),
+            decode: decodeCache)
     }
 
     private static func decodeCache(_ data: Data) throws -> DecodedModelCatalog? {

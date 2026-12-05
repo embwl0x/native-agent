@@ -5,8 +5,6 @@ import SenseCore
 import PersistenceCore
 // Blueprint: | `DoctorLoopHealth.swift` | `DoctorLoopHealth`, `LoopHealthVerdict`; Health and schedule rules |
 
-// Live scheduler state and bounded durable receipts distinguish persistent
-// failures from transient failures without changing scheduling or due clocks.
 
 public enum LoopHealthLevel: String, Sendable {
     case ok
@@ -16,7 +14,6 @@ public enum LoopHealthLevel: String, Sendable {
     case off
     case notNeeded
 
-    /// Shared status vocabulary keeps theme colors and badges consistent.
     public var statusText: String {
         switch self {
         case .ok: "ok"
@@ -95,7 +92,6 @@ public enum DoctorLoopHealth {
         return max(period / 2, 60)
     }
 
-    /// Only occurrences proven inside the grace window count toward persistent failure.
     public static func evaluate(
         observations: [LoopStatus],
         recentFailureDates: [String: [FailureIncident]],
@@ -117,7 +113,6 @@ public enum DoctorLoopHealth {
     /// Three consecutive ends reach the 30-second restart ceiling after over half a minute without events.
     public static let eventListenerFailureThreshold = 3
 
-    /// Missing or stable listeners contribute no event-source failure.
     public static func eventListenerVerdict(
         for observation: LoopStatus,
         now: Date
@@ -158,7 +153,6 @@ public enum DoctorLoopHealth {
             && reason != LoopTickOutcome.notDueSkipReason
     }
 
-    /// Dormancy needs expected work and elapsed time; legitimate skips remain healthy.
     /// Judge never-completed work from firstSeenAt: regular idle ticks keep lastRun fresh forever.
     /// Without first-seen evidence, remain silent rather than inventing age.
     public static func dormancyVerdict(
@@ -234,14 +228,11 @@ public enum DoctorLoopHealth {
         return LoopHealthVerdict(
             loopId: observation.name,
             level: .warn,
-            // Before any tick, the registration error explains why the loop cannot run.
             detail: activeTick + (observation.lastRun == nil ? "Cannot run: \(lastError)."
                 : "Last tick failed \(age) ago: \(lastError.trimmingCharacters(in: CharacterSet(charactersIn: ".").union(.whitespacesAndNewlines))).")
         )
     }
 
-    /// Verify scheduling and liveness before accepting a clean error record.
-    /// Missing scheduling or grace-expired deadlines fail; ordinary deadline slack only warns.
     public static func scheduleVerdict(
         for observation: LoopStatus,
         now: Date
@@ -349,12 +340,10 @@ public enum DoctorLoopHealth {
         return result
     }
 
-    // MARK: - Doctor row
 
     /// `live.` excludes this mounted fleet from offline and onboarding rollups.
     public static let doctorCheckID = "live.background_loops"
 
-    /// Error and schedule failures outrank dormancy; off and not-needed never count as healthy.
     public static func doctorCheck(
         observations: [LoopStatus],
         recentFailureDates: [String: [FailureIncident]],
@@ -409,7 +398,6 @@ public enum DoctorLoopHealth {
         if notNeeded > 0 { counts.append("\(notNeeded) not needed") }
         counts.append("\(healthy) healthy")
         var detail = "\(verdicts.count) background loop(s): \(counts.joined(separator: ", "))"
-        // Worst-first ordering lets the tooltip name the actual worst offender.
         if let worst = verdicts.first, worst.level.isFault {
             detail += "; worst: \(worst.loopId) — \(worst.detail.trimmingCharacters(in: CharacterSet(charactersIn: ".").union(.whitespacesAndNewlines)))"
         }

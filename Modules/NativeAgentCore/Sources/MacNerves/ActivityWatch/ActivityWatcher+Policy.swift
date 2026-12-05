@@ -58,7 +58,6 @@ extension ActivityWatcher {
         _ = await requestStop()
     }
 
-    /// External file changes may only tighten the current capture policy.
     static func safelyPolled(
         _ polled: ActivityPolicy, current: ActivityPolicy, currentlyEnabled: Bool
     ) -> ActivityPolicy? {

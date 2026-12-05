@@ -5,7 +5,6 @@ import NativeAgentShared
 
 // Blueprint: | `ProviderVitalsSensor.swift` | `ProviderVitalsSensor`: passive bounded lifecycle evidence |
 
-// MARK: - INTEROCEPTION: provider vitals sensor
 // Observe lifecycle evidence passively: no provider calls or turn-path I/O. Update bounded in-memory latency/error EMAs and emit only band changes;
 // persistence is explicitly off-turn.
 
@@ -27,13 +26,11 @@ public enum ProviderVitalsBand: Int, Sendable, Codable, Equatable, Comparable, C
     }
 }
 
-/// Worsening and recovery drive distinct somatic signals.
 public enum ProviderVitalsDirection: String, Sendable, Codable, Equatable {
     case worsening
     case recovering
 }
 
-/// Only successful and failed calls contribute samples.
 public struct ProviderVitalsSample: Sendable, Equatable {
     public var providerId: String
     public var occurredAt: Date
@@ -53,14 +50,12 @@ public struct ProviderVitalsSample: Sendable, Equatable {
     }
 }
 
-/// Stable bands emit nothing regardless of call volume.
 public struct ProviderVitalsTransition: Sendable, Equatable {
     public var providerId: String
     public var from: ProviderVitalsBand
     public var to: ProviderVitalsBand
     public var direction: ProviderVitalsDirection
     public var occurredAt: Date
-    /// Transition evidence retains timings, never prompt or completion text.
     public var emaLatencyMs: Double?
     public var baselineLatencyMs: Double?
     public var emaErrorRate: Double
@@ -88,14 +83,12 @@ public struct ProviderVitalsTransition: Sendable, Equatable {
         self.consecutiveFailures = consecutiveFailures
     }
 
-    /// Compare latency to this provider's own baseline.
     public var latencyRatio: Double? {
         guard let ema = emaLatencyMs, let base = baselineLatencyMs, base > 0 else { return nil }
         return ema / base
     }
 }
 
-// MARK: - Sensor
 
 public actor ProviderVitalsSensor {
     private struct State {
@@ -105,7 +98,6 @@ public actor ProviderVitalsSensor {
         var emaErrorRate: Double = 0
         var consecutiveFailures: Int = 0
         var sampleCount: Int = 0
-        /// Bound row storage by last sample.
         var lastSampleAt: Date?
     }
 
@@ -125,9 +117,7 @@ public actor ProviderVitalsSensor {
 
     public init() {}
 
-    // MARK: Lifecycle
 
-    /// Lifecycle observation updates memory only; its caller owns routing a band transition.
     @discardableResult
     public func ingest(lifecycle event: LLMCallLifecycleEvent) -> ProviderVitalsTransition? {
         switch event.phase {
@@ -150,7 +140,6 @@ public actor ProviderVitalsSensor {
         }
     }
 
-    /// One sample performs one bounded in-memory EMA/band update.
     @discardableResult
     public func observe(sample: ProviderVitalsSample) -> ProviderVitalsTransition? {
         let key = normalizedProviderId(sample.providerId)
@@ -158,7 +147,6 @@ public actor ProviderVitalsSensor {
         var state = states[key] ?? State()
         let previousBand = state.band
 
-        // Resolve this sample's band before deciding whether it may teach the slow baseline.
         if let duration = sample.durationMs {
             state.emaLatencyMs = ema(state.emaLatencyMs, duration, alpha: Self.fastAlpha)
         }
@@ -172,12 +160,10 @@ public actor ProviderVitalsSensor {
             nativeLog("Provider vitals counter exhausted for %@; count is saturated", key)
         }
 
-        // Cold-start providers need enough evidence before EMA strain can change their band.
         let strain = state.sampleCount < Self.warmupSamples ? 0 : self.strain(for: state)
         let nextBand = resolveBand(current: state.band, strain: strain)
         state.band = nextBand
 
-        // After warmup, the baseline learns only from samples nominal both before and after band resolution.
         if previousBand == .nominal, nextBand == .nominal, let duration = sample.durationMs {
             state.baselineLatencyMs = ema(
                 state.baselineLatencyMs, duration, alpha: Self.baselineAlpha)
@@ -210,7 +196,6 @@ public actor ProviderVitalsSensor {
         )
     }
 
-    // MARK: Read-only introspection / snapshot
 
     /// Persist timestamps/generation with timing-only state so old degraded bands cannot look current after restart.
     public func snapshotJSON(generatedAt: Date = Date()) -> JSONValue {
@@ -309,7 +294,6 @@ public actor ProviderVitalsSensor {
         return true
     }
 
-    /// Only explicit off-turn persistence writes disk; observation never does, and snapshot faults cannot fail calls.
     public func persistSnapshot(
         dataRoot: URL? = nil
     ) async {
@@ -326,16 +310,11 @@ public actor ProviderVitalsSensor {
         }
     }
 
-    // MARK: - Internals
 
-    /// Scale concerning strain near 1 and degraded strain near 2; take the maximum so one bad dimension is sufficient.
     private func strain(for state: State) -> Double {
         var contributors: [Double] = []
-        // Error rate: 25% → 1.0, 50% → 2.0.
         contributors.append(state.emaErrorRate / 0.25)
-        // Consecutive failures: 2 → 1.0, 4 → 2.0.
         contributors.append(Double(state.consecutiveFailures) / 2.0)
-        // Latency ratio vs baseline: 1.6× → 1.0, 2.2× → 2.0.
         if let ema = state.emaLatencyMs, let base = state.baselineLatencyMs, base > 0 {
             let ratio = ema / base
             if ratio > 1 { contributors.append((ratio - 1.0) / 0.6) }

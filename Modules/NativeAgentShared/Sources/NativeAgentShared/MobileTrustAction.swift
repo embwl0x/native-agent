@@ -1,7 +1,6 @@
 import Foundation
 // Blueprint: | `MobileTrustAction.swift` | Closed `MobileTrustAction` requests; TrustCenter retains policy authority |
 
-/// Closed, non-secret requests accepted only from a verified paired phone.
 public enum MobileTrustAction: Sendable {
     case preset(Preset, confirmed: Bool)
     case policy(Field, value: String, confirmed: Bool)
@@ -20,7 +19,6 @@ public enum MobileTrustAction: Sendable {
 
         public var summary: String {
             switch self {
-            // What the permission law does under each posture (PermissionLaw), and what only Full Mac opens (the Mac-control categories).
             case .safe: "Read files; change nothing on your side; no shell or git"
             case .workMode: "Edit approved workspaces; ask before sends or changes on your side; Mac control, shell and git need Full Mac"
             case .builder: "Edit workspaces and ask before writing elsewhere; Mac control, shell and git need Full Mac"

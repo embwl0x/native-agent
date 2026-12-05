@@ -137,7 +137,6 @@ final class UpdateController: NSObject {
         .init(availableVersion: status.availableVersion)
     }
 
-    /// Offer Check for Updates only when a check can run; name a known update directly.
     var menuTitle: String {
         if let version = status.availableVersion {
             return "Update Available — \(version)…"
@@ -145,7 +144,6 @@ final class UpdateController: NSObject {
         return updatesAreAvailable ? "Check for Updates…" : "About Software Updates…"
     }
 
-    /// Share settings copy so the row and footer cannot disagree.
     var settingsDetail: String {
         let detail = Self.settingsDetail(for: unavailability, automaticChecksEnabled: automaticChecksEnabled)
         if let failure = status.noticeFailure { return failure + " " + detail }
@@ -186,7 +184,7 @@ final class UpdateController: NSObject {
         updater.checkForUpdates()
     }
 
-    /// Use Sparkle's information-only probe; it shows and installs nothing, leaving installation to the person.
+    /// Use Sparkle's information-only probe; it shows and installs nothing, leaving installation to the user.
     func probeForUpdate() async -> (detail: String, refusal: (reason: String, detail: String)?) {
         await initialization?.value
         if let startupFailure { return ("", ("updater_unavailable", startupFailure)) }
@@ -217,7 +215,7 @@ final class UpdateController: NSObject {
             let installed = info["CFBundleShortVersionString"] as? String ?? "this version"
             return ("NativeAgent is up to date (\(installed)).", nil)
         }
-        return ("NativeAgent \(version) is available. Installing it is the owner's: \"\(menuTitle)\" in the app menu.", nil)
+        return ("NativeAgent \(version) is available. Only the user can install it, using \"\(menuTitle)\" in the app menu.", nil)
     }
 
     func request(_ command: UpdateCommand, presentation: BodyFacePresentation? = nil) async throws -> FaceActReply {

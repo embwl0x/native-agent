@@ -1,6 +1,7 @@
 import Foundation
 import PersistenceCore
 import MacNerves
+import NativeAgentCore
 // Blueprint: | `AgentWorkspaceActionReadback.swift` | `AgentWorkspaceActionReadback`: surviving item effects and exact-owner readback without replay |
 
 enum AgentWorkspaceActionReadback {
@@ -75,8 +76,9 @@ enum AgentWorkspaceActionReadback {
                     scope = "Incomplete reminders across all dates, within this reader's normal limit. Completed reminders may not appear here."
                 }
             }
-        } else if reply.outcome == .succeeded,
-           ["write_file", "desk_note", "desk_set_status", "bot_pause"].contains(tool) {
+        } else if tool == "desk_note", reply.effects == .occurred, let handle = owner["handle"] {
+            source = AgentWorkspaceEnvironment.readback(tool: tool, input: ["handle": handle])
+        } else if reply.outcome == .succeeded, ["write_file", "desk_set_status", "bot_pause"].contains(tool) {
             source = AgentWorkspaceEnvironment.readback(tool: tool, input: input)
         }
         if let source, case .record(let reader, let arguments, _) = source {

@@ -1,4 +1,5 @@
-import { ProtocolError } from "./protocol.js";
+import { ProtocolError } from "./protocol-error.js";
+// Blueprint: | `browser-workspace.js` | Chrome tab custody, group membership and ownership changes |
 
 const GROUP_TITLE = "NativeAgent";
 
@@ -19,9 +20,9 @@ export async function readActiveTab(chromeApi, windowId) {
 
 export function tabNotOwnedError(tabId, reason) {
   const message = reason === "tab_missing" ? `No tab ${tabId} exists any more (tab_missing).`
-    : reason === "tab_active" ? "The person selected this tab, so it is theirs now (tab_active)."
+    : reason === "tab_active" ? "The user selected this tab, so it belongs to them now (tab_active)."
     : reason === "outside_group" || reason === "group_changed" ? `This tab left the NativeAgent group (${reason}).`
-    : `This tab is the person's own now (${reason}).`;
+    : `This tab belongs to the user (${reason}).`;
   return new ProtocolError("tab_not_owned", message, { reason });
 }
 
@@ -190,7 +191,7 @@ export class BrowserWorkspace {
     const windows = await this.chrome.windows.getAll({ windowTypes: ["normal"] });
     let window = windows.find(candidate => candidate.focused) ?? windows[0];
     // No normal window (only DevTools, or all closed): open one in the background.
-    // Its own blank tab stays active, so her tab is still created inactive.
+    // Its own blank tab stays active, so the agent's tab is still created inactive.
     requireActive();
     let createdWindow = false;
     if (windows.length === 0) {
@@ -222,8 +223,12 @@ export class BrowserWorkspace {
       if (!groups.length) await this.chrome.tabGroups.update(groupId, { title: GROUP_TITLE, color: "purple", collapsed: false });
     } catch (error) {
       if (error.code === "action_cancelled") {
-        throw new ProtocolError("action_outcome_unknown", `Tab ${tab.id} in window ${window.id} was created before cancellation; its grouping may be incomplete. No navigation was sent. Inspect that tab before starting another request.`,
-          { tabId: tab.id, windowId: window.id, groupId });
+        try { await this.chrome.tabs.remove(tab.id); }
+        catch {
+          throw new ProtocolError("action_outcome_unknown", `Tab ${tab.id} in window ${window.id} was created before cancellation; its grouping may be incomplete. No navigation was sent. Inspect that tab before starting another request.`,
+            { tabId: tab.id, windowId: window.id, groupId });
+        }
+        throw error;
       }
       throw error;
     }

@@ -3,7 +3,6 @@ import Synchronization
 import NativeAgentCore
 // Blueprint: | `ProcessCapture.swift` | `runProcess`: `ManagedProcess` lifetime/group settlement; strict UTF-8 or caller-owned bytes |
 
-/// Launch, timeout and capture completeness remain distinct from the exit status.
 package struct FileSystemProcessRunResult {
     package var launched: Bool
     package var timedOut: Bool
@@ -13,7 +12,6 @@ package struct FileSystemProcessRunResult {
     var stdoutTruncated: Bool = false
     var stderrTruncated: Bool = false
     package var captureReadFailed: Bool = false
-    /// Present only when the caller owns record decoding. No lossy text copy.
     var rawOutput: (stdout: Data, stderr: Data)? = nil
 }
 
@@ -98,7 +96,6 @@ private func captureProcessOutput(
         rawOutput: captureAsBytes ? (out.data, err.data) : nil)
 }
 
-/// One drain writes; readback follows its completion.
 private struct ProcessPipeCapture {
     var data = Data()
     var truncated = false

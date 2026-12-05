@@ -85,7 +85,6 @@ final class PairingStore {
         static let iCloudPairingSecretLegacy = "mobile.pairing.iCloudPairingSecret"
     }
 
-    // MARK: - Keychain helpers (iCloudPairingSecret)
 
     private static let keychainAccount = "iCloudPairingSecret"
     private static let keychainService = "com.nativeagent.mobile"
@@ -204,7 +203,7 @@ final class PairingStore {
         }
     }
 
-    /// The person reads `person`; the log keeps `detail` (the Keychain status and what was left as it was).
+    /// The user reads `person`; the log keeps `detail` (the Keychain status and what was left as it was).
     private func pairingUnavailable(_ person: String, detail: String) {
         secretStorageError = person
         material = .unavailable
@@ -212,7 +211,6 @@ final class PairingStore {
     }
     /// Counts the Mac's acceptances taken here; an open pairing screen closes on the next one.
     private(set) var macAcceptances = 0
-    /// Where this phone's answer to the Mac's acceptance stands while it is not settled; nil once the Mac has it.
     private(set) var confirmationStep: String?
     private(set) var connectionRepairPending = UserDefaults.standard.bool(forKey: "mobile.pairing.connectionRepairPending")
     var isRepairingConnection = false
@@ -327,7 +325,6 @@ final class PairingStore {
         }
     }
 
-    // MARK: - Protected-data recovery and bounded KVS nudges
 
     @objc private nonisolated func protectedDataBecameAvailable() {
         Task { @MainActor [weak self] in

@@ -55,7 +55,6 @@ public enum OrganismCapabilitySelfModel {
             let cumulative = ledger.outcomeCountsByKind[kind.rawValue]
             let weights = cumulative?.weights
             let expiredWeight = weights?.expired ?? 0
-            // An unobserved kind has a neutral prior, no evidence and full uncertainty.
             let bodyPrior = 0.5
             let priorStrength = 8.0
             let posterior = weights.map {

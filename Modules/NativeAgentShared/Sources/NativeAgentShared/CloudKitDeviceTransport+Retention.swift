@@ -5,7 +5,6 @@ import Synchronization
 // Blueprint: | `CloudKitDeviceTransport+Retention.swift` | Bounded oldest-page record retention; subsequent sweeps advance through confirmed deletions |
 
 extension CloudKitDeviceTransport {
-    // MARK: retention sweep
 
     // The Mac alone sweeps expired chat/notification records by server modificationDate; pairing/status singletons are retained. Offline phones
     // recover from transcript snapshots.
@@ -34,7 +33,6 @@ extension CloudKitDeviceTransport {
         return now.timeIntervalSince(lastSweepAt) >= interval
     }
 
-    /// Mac-only and self-throttled so every drain may request bounded retention work.
     @discardableResult
     public func sweepExpiredRecords() async throws -> Int {
         guard holdsPairing else { return 0 }
@@ -65,10 +63,6 @@ extension CloudKitDeviceTransport {
         return deleted
     }
 
-    /// The Mac owns the shared container's transport records: once it holds a key, every chat/notification record whose signed envelope does not
-    /// verify under that key was written under another pairing (an earlier key, an earlier install) and can never be read, so it is deleted.
-    /// Only those two record types, only records carrying a signed inline envelope; pairing, status and snapshot records are never touched. A
-    /// record whose payload is an encrypted asset, or that carries no signature, is left to retention. Idempotent: a second pass finds nothing.
     /// `stillCurrent` is asked before every delete: a key rotated during the pass stops it, so a message signed with the new key is never
     /// judged by the old one.
     public func deleteRecordsSignedWithOtherKeys(current secret: Data, stillCurrent: @escaping @Sendable () async -> Bool = { true }) async throws -> Int {
@@ -141,7 +135,6 @@ extension CloudKitDeviceTransport {
         } onCancel: { op.cancel() }
     }
 
-    /// Claim the sweep slot under the lock. Doubles as the rate limiter and as the mutual exclusion between two concurrent drains.
     private func claimRetentionSweep(now: Date) -> Bool {
         return state.withLock { state in
             guard Self.shouldSweepRetention(

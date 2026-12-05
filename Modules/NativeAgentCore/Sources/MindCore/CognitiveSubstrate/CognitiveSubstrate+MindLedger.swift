@@ -1,5 +1,4 @@
 import NativeAgentShared
-// Bound suppressions and disposition undo; selectors honor source/context scope, and undo requires the exact value its update left.
 
 import Foundation
 import NativeAgentCore
@@ -19,9 +18,7 @@ public struct CognitiveAssociationSuppression: Sendable, Equatable {
 public struct CognitiveUndoEntry: Sendable, Equatable {
     public var key: String
     public var what: String
-    /// The item before the update; `.null` when the update created it.
     public var previous: JSONValue
-    /// The value the update left. Undo applies only over exactly that.
     public var stamp: String
     public var at: Date
 }
@@ -45,7 +42,6 @@ extension CognitiveSubstrate {
     static let maximumAssociationSuppressions = 48
     static let associationSignatureTermCap = 8
 
-    // MARK: - Association signature
 
     /// Share continuity tokenization so suppression and `mind.why` agree on turn context.
     public static func associationSignature(_ text: String) -> [String] {
@@ -65,7 +61,6 @@ extension CognitiveSubstrate {
         }
     }
 
-    /// Memory suppression signatures serve the context owner's attention read.
     func suppressedMemoryAssociations() -> [String: [[String]]] {
         var out: [String: [[String]]] = [:]
         for row in associationSuppressions where row.source.hasPrefix("memory:") {
@@ -74,19 +69,18 @@ extension CognitiveSubstrate {
         return out
     }
 
-    /// Suppression is idempotent per source and context; evict the oldest beyond the cap.
     @discardableResult
     public func rejectAssociation(
         source: String,
         terms: [String],
         seat: StudioCanonTurnProvenance
     ) async -> String? {
-        // The agent's own live turn, never a bridge.
         guard seat.isComplete else { return "a rejection is made from inside your own turn" }
         let source = String(source.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
         guard ["memory:", "care:", "dream:", "desk:", "ship:"].contains(where: source.hasPrefix), source.count > 6 else {
             return "source must be memory:<id>, care:<id>, dream:<id>, desk:<handle> or ship:<builder>[:<id>]"
         }
+        let epoch = mindEpoch
         let terms = Array(terms.prefix(Self.associationSignatureTermCap)).sorted()
         associationSuppressions.removeAll { $0.source == source && $0.terms == terms }
         associationSuppressions.append(.init(source: source, terms: terms, at: dependencies.now()))
@@ -97,22 +91,23 @@ extension CognitiveSubstrate {
         await recordReceipt(kind: "mind.reject", payload: .object([
             "source": .string(source), "terms": .array(terms.map { .string($0) }),
         ]))
-        do { try await persistMindLedger() } catch { return "kept for this session, not saved: \(error)" }
+        do { try await persistMindLedger(epoch: epoch) }
+        catch let discarded as CognitiveWriteDiscarded { return discarded.description }
+        catch { return "kept for this session, not saved: \(error)" }
         return nil
     }
 
-    // MARK: - Undo
 
     static func undoStamp(_ disposition: CognitiveDisposition) -> String {
         "\(disposition.valence)|\(disposition.updatedAt.timeIntervalSince1970)"
     }
 
-    /// Retain only the newest undertone undo.
-    func recordDispositionUndo(what: String, previous: JSONValue, stamp: String) async {
+    func recordDispositionUndo(what: String, previous: JSONValue, stamp: String, epoch: UInt64) async throws {
+        try requireMindEpoch(epoch)
         dispositionUndo = .init(
             key: "disposition", what: TextClipping.prefixOrWhole(what, maxCharacters: 160), previous: previous,
             stamp: stamp, at: dependencies.now())
-        await notingPersistence("mind_ledger") { try await persistMindLedger() }
+        await notingPersistence("mind_ledger") { try await persistMindLedger(epoch: epoch) }
     }
 
     public func undoSnapshot() -> [CognitiveUndoEntry] { dispositionUndo.map { [$0] } ?? [] }
@@ -123,7 +118,9 @@ extension CognitiveSubstrate {
         guard seat.isComplete else {
             return .refused(reason: "an undo is made from inside your own turn", current: .null)
         }
+        let epoch = mindEpoch
         await waitForMaintenanceTransition()
+        guard epoch == mindEpoch else { return .refused(reason: CognitiveWriteDiscarded().description, current: .null) }
         guard key == "disposition", let entry = dispositionUndo else {
             return .refused(reason: "nothing of yours to undo for \(key)", current: .null)
         }
@@ -161,7 +158,7 @@ extension CognitiveSubstrate {
                 payload: mindLedgerArtifactPayload(at: now, undoEntry: nil)),
         ]
         do {
-            try await persistArtifactTransition(artifacts: artifacts, at: now)
+            try await persistArtifactTransition(epoch: mindEpoch, artifacts: artifacts, at: now)
         } catch {
             if disposition == restored { disposition = current }
             if dispositionTransitions == writtenTransitions { dispositionTransitions = previousTransitions }
@@ -179,10 +176,11 @@ extension CognitiveSubstrate {
         return .undone(what: entry.what)
     }
 
-    // MARK: - Persistence (one row)
 
-    func persistMindLedger() async throws {
+    func persistMindLedger(epoch: UInt64) async throws {
+        try requireMindEpoch(epoch)
         try await persistArtifactChecked(
+            epoch: epoch,
             kind: "mind_ledger", id: stableArtifactID("mind_ledger"), status: "current", score: 0,
             payload: mindLedgerArtifactPayload(at: dependencies.now(), undoEntry: dispositionUndo))
     }

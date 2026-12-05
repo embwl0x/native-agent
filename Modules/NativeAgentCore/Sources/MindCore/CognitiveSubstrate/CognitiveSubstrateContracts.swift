@@ -10,22 +10,18 @@ public struct CognitiveSubstrateDependencies: Sendable {
     public var now: @Sendable () -> Date
     public var makeUUID: @Sendable () -> UUID
     public var decisions: @Sendable () async -> CognitiveCueRead<[String: Experience]>
-    /// Proposal-owned history, read on demand rather than copied into schemas.
     public var remReplacements: @Sendable () async -> CognitiveCueRead<[String: String]>
     /// Resolve address from profile.json `userName`; unset uses grammatical you/your and unreadable profile throws. Never hardcode a person's name.
     public var userName: @Sendable () throws -> String
     /// Publish bounded immutable projections after mutation so turn preparation need not enter the substrate actor; ownership stays here.
     public var attentionProjectionSink: @Sendable (CognitiveAttentionSignals?) -> Void
-    /// Checked live felt-layer dynamics. Failure withholds trait-dependent output.
     public var dynamics: @Sendable () throws -> PersonalityDynamicsConfiguration
     /// Use warm local dream vectors only; spent phrases perform no lookup and never become memory or provider traffic.
     public var dreamThemes: @Sendable (_ message: String, _ spent: Set<String>) async -> CognitiveCueRead<[CognitiveDreamTheme]>
     /// The warm local embedder. Nil means no resident model was requested; a resident inference or configuration failure throws its exact cause.
     public var embedTexts: @Sendable (_ texts: [String]) async throws -> CognitiveEmbeddingBatch?
     public var embeddingEpoch: @Sendable () async throws -> String?
-    /// Only an owner Trust grant elevates a peer identity; an unbound checker grants none.
     public var trustedPeers: @Sendable (_ peers: [String]) -> Set<String>
-    /// Validated AgentPeerStore identity projection, refreshed off the turn path.
     public var carePersonAliases: @Sendable () throws -> [String: String]
     /// Whether a surface is in the local-private disclosure tier (the memory disclosure law, `MemoryRecordDisclosurePolicy`). The agent's words from one
     /// conversation reach another only on such a surface. Unbound, none is.

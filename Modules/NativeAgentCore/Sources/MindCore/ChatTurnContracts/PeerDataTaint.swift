@@ -43,7 +43,6 @@ public final class PeerDataTaint: Sendable {
                         "elevated": .array(steer.elevated.map(JSONValue.string))])
     }
 
-    /// Unknown card provenance retains the peer floor rather than inventing an unsteered origin.
     public static let unrecorded = "an agent (this card predates its record of who steered it)"
 
     /// Restore only the complete current record. Missing provenance is not an
@@ -167,7 +166,6 @@ public final class PeerDataTaint: Sendable {
         return trustedTurn(turn, trust: { readTrust(turn.dataRoot, candidates) })
     }
 
-    /// The same principals follow ability writes and error text quoted later.
     public static func abilitySources(turn: Turn) -> [String] {
         let origin = turn.origin
         var sources = (turn.peerSteering?.checkpointSources ?? [])
@@ -213,7 +211,6 @@ public final class PeerDataTaint: Sendable {
         set { hooks.withLock { $0.principal = newValue } }
     }
 
-    /// A peer the person elevated retains its identity without taint.
     public func mark(dataRoot: URL, peer: String, line: String = "") {
         let trimmed = peer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -230,20 +227,26 @@ public final class PeerDataTaint: Sendable {
         state.withLock { $0.elevated }
     }
 
-    public func isTainted(trust: () -> TrustRead) -> Bool {
-        let answered = state.withLock { $0.elevated }
-        let unchecked = checkpointSources.filter { !answered.contains($0) }
-        guard !unchecked.isEmpty else { return false }
-        let read = trust()
-        return unchecked.contains { !read.ownerTrusts($0) }
+    private var unansweredEffectSources: [String] {
+        state.withLock { snapshot in snapshot.sources.filter { !snapshot.elevated.contains($0) } }
     }
 
-    public func isTainted(dataRoot: URL) -> Bool {
-        let answered = state.withLock { $0.elevated }
-        let unchecked = checkpointSources.filter { !answered.contains($0) }
-        guard !unchecked.isEmpty else { return false }
-        let read = Self.readTrust(dataRoot, unchecked)
-        return unchecked.contains { !read.ownerTrusts($0) }
+    public func hasUnansweredEffectSources(trust: () -> TrustRead) -> Bool {
+        Self.containsUntrusted(unansweredEffectSources) { _ in trust() }
+    }
+
+    public func hasUnansweredEffectSources(dataRoot: URL) -> Bool {
+        Self.containsUntrusted(unansweredEffectSources) { Self.readTrust(dataRoot, $0) }
+    }
+
+    public func hasUntrustedSteering(dataRoot: URL) -> Bool {
+        Self.containsUntrusted(checkpointSources) { Self.readTrust(dataRoot, $0) }
+    }
+
+    private static func containsUntrusted(_ sources: [String], trust: ([String]) -> TrustRead) -> Bool {
+        guard !sources.isEmpty else { return false }
+        let read = trust(sources)
+        return sources.contains { !read.ownerTrusts($0) }
     }
 
     /// Every steering principal survives carry and resume; trust is never saved.

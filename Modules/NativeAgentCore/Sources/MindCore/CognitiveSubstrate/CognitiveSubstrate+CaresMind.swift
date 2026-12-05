@@ -9,9 +9,7 @@ extension CognitiveSubstrate {
     static let dateLedgerCapacity = 16
     static let caresForHourLimit = 3
 
-    // MARK: - Pressure
 
-    /// Open gaps add half again to charge so unfinished concerns press harder.
     public static func carePressure(_ care: CognitiveCare, at now: Date) -> Double {
         care.pressure(at: now)
     }
@@ -78,6 +76,10 @@ extension CognitiveSubstrate {
             throw CognitiveCareNotSaved(detail: """
                 The resident embedder returned the wrong number of vectors; repair the embedding owner before interpreting cares.
                 """)
+        }
+        if !careEmbeddingSettled {
+            careEmbeddingSettled = true
+            RepairOwed.settle(conversationDataRoot, operation: "cognition.cares.embedding", evidence: .init(source: "memory/embedding", id: batch.epoch))
         }
         for (care, vector) in zip(stale, vectors.dropFirst(queries.count)) {
             selected[care.id] = vector
@@ -169,9 +171,7 @@ extension CognitiveSubstrate {
         }
     }
 
-    // MARK: - What attention reads
 
-    /// Every care with its story, for the runtime that posts each new judged movement. Nil while inner life is off: nothing moves then.
     public func careStories() -> [CognitiveCare]? {
         configuration.enabled ? Array(cares.values) : nil
     }
@@ -183,7 +183,7 @@ extension CognitiveSubstrate {
         guard configuration.enabled, context.mindEpoch == mindEpoch else { return }
         let ids = Set(context.careWakes.compactMap { CognitiveCare.survivorID(for: $0.careID, among: cares) })
         let admitted = judgments.filter { judgment in
-            guard judgment.by == .her, case .existing(let id) = judgment.target,
+            guard judgment.by.current == .agent, case .existing(let id) = judgment.target,
                   let survivor = CognitiveCare.survivorID(for: id, among: cares) else { return false }
             return ids.contains(survivor)
         }
@@ -195,7 +195,6 @@ extension CognitiveSubstrate {
             generation: caringAppraisalGeneration, seq: seq, momentID: momentID)
     }
 
-    // MARK: - The wander hour
 
     /// The authored care name decides where a concern belongs; similarity cannot overrule it, and life roots cannot hold open questions.
     public func pinConcern(_ text: String? = nil, in named: String? = nil, source: String) async throws -> String? {
@@ -217,30 +216,34 @@ extension CognitiveSubstrate {
         let target: CognitiveCareJudgment.Target = holder.map { .existing($0.id) }
             ?? .new(about: String((words ?? careTitle(from: concern)).prefix(CognitiveCare.aboutCharacters)), between: false)
         let saved = try await applyCareJudgments([
-            .init(target: target, moved: 0, by: .her, felt: "kept open", note: "pinned concern", open: concern)
+            .init(target: target, moved: 0, by: .agent, felt: "kept open", note: "pinned concern", open: concern)
         ], provenance: .init(speaker: CognitiveCare.ownerKey, trusted: true, appAuthored: true,
                             source: source, at: dependencies.now()), generation: generation)
         return saved.isEmpty ? nil : concern
     }
 
-    /// A break in the person's day is lived, never a request to reach the person. The felt event's usual stakes gate admits it; its story note moves exactly
+    /// A break in the user's day is lived, never a request to reach the user. The felt event's usual stakes gate admits it; its story note moves exactly
     /// zero, opens nothing, and never wakes or releases an intention. Replaying a pending break completes its story even if the event was already ingested.
     public func feelRhythmBreak(_ event: CognitiveEvent) async throws -> Bool {
         guard configuration.enabled, event.subject.type == "person_rhythm", event.kind == .organismResolutionFelt else { return false }
+        let epoch = mindEpoch
         let admitted = await ingestResident(event)
+        try requireMindEpoch(epoch)
         // An appraisal that could not run is not "nothing felt": the break stays pending until the embedder can read it.
         if case .string(let why)? = admitted.semanticMetadata["appraisalUnavailable"] {
             throw CognitiveCareNotSaved(detail: "The break could not be appraised: " + why)
         }
         guard admitted.accepted || field.hasSeenEvent(event) else { return false }
         await waitForMaintenanceTransition()
+        try requireMindEpoch(epoch)
         if let kept = cares.values.first(where: { $0.story.contains(where: { $0.source == event.id }) }) {
-            try await saveCares([kept.id], at: dependencies.now()).get()
+            try await saveCares([kept.id], at: dependencies.now())
             return true
         }
         let touched = try await appraisalCares(in: event.summary)
+        try requireMindEpoch(epoch)
         guard let target = touched.first, cares[target.id]?.fadedAt == nil else { return true }
-        let judgment = CognitiveCareJudgment(target: .existing(target.id), moved: 0, by: .her,
+        let judgment = CognitiveCareJudgment(target: .existing(target.id), moved: 0, by: .agent,
                                              felt: "noticed", note: event.summary)
         let provenance = CognitiveCareProvenance(speaker: CognitiveCare.ownerKey, trusted: true,
             appAuthored: true, source: event.id, at: event.occurredAt)
@@ -286,7 +289,7 @@ extension CognitiveSubstrate {
         await waitForMaintenanceTransition()
         // Save a repeated hour's resident story entry before acknowledging durability.
         if let kept = cares.values.first(where: { $0.story.contains(where: { $0.source == source }) }) {
-            try await saveCares([kept.id], at: dependencies.now()).get()
+            try await saveCares([kept.id], at: dependencies.now())
             return true
         }
         var match: CognitiveCare?
@@ -295,7 +298,7 @@ extension CognitiveSubstrate {
             ?? .new(about: String(careTitle(from: question).prefix(CognitiveCare.aboutCharacters)),
                     between: false)
         let judgment = CognitiveCareJudgment(
-            target: target, moved: 0.5, by: .her, felt: "curious",
+            target: target, moved: 0.5, by: .agent, felt: "curious",
             note: "my hour", open: question)
         let provenance = CognitiveCareProvenance(
             speaker: CognitiveCare.ownerKey, trusted: true, appAuthored: true, source: source, at: dependencies.now())

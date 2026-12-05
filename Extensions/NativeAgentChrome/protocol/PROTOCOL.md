@@ -15,13 +15,13 @@ tab API is not reported as a lost navigation reply or retried through history;
 the app advises against repeating a locked call.
 
 The Chrome `NativeAgent` group owns tabs. Tabs outside that group belong to
-User. Every read or action checks the tab's current Chrome group. The person's trusted input,
+the user. Every read or action checks the tab's current Chrome group. The user's trusted input,
 activation, and address-bar navigation immediately revoke control and ungroup
 that tab. Group membership survives app, service worker and extension restart.
 Only an explicit `tab.close` request closes an owned tab.
 
 `tab_not_owned` is stable across all ownership refusals. Its message and
-`error.details.reason` name the known cause: `tab_active` when the person
+`error.details.reason` name the known cause: `tab_active` when the user
 selected it, `outside_group` or `group_changed` when it left NativeAgent's
 group, and `tab_missing` when Chrome reports no such tab. The workspace keeps
 the release cause beside its user sequence until the tab is owned again or
@@ -32,17 +32,17 @@ Chrome lookup errors propagate instead of pretending that a tab is missing.
 | --- | --- | --- |
 | `attach` | Optional `clientName`, `clientVersion` | Returns `connected: true`, host/protocol/extension identity, `capabilities`, `lastExtensionError`, and `tabs` with `tabId`, `windowId`, `groupId`, `title`, `url`, `userSequence`. Reinstalls the existing readers in grouped tabs. |
 | `extension.reload` | `reloadId` | Retains the id, attempt count and 30 s reconnect bound in extension local storage so they survive reload, acknowledges `reloadId`, `beforeVersion`, `status: "acknowledged"`, drains accepted requests and queues their replies, then reloads. With no accepted attach after 10 s, reloads once more. Attach reports `reloadEvidence: {reloadId, attempts, runningVersion}` and clears the local record when its reply is queued on the native connection; only the app's accepted matching version/code confirms it. New requests refuse with `extension_reloading`; failure emits `extension.reload_failed`. Neither reload nor attach waits for page-reader installation. No tab changes. |
-| `navigate` | `url`; optional `tabId`, `expectedUserSequence`, `newTab` | Reuses the exact supplied owned tab; an explicit lost tab refuses. Creates an inactive grouped tab when tabId is omitted. `newTab:true` requires a destination and no tabId; the Swift owner does not inject the conversation's remembered tab. It becomes the conversation's remembered tab after a successful navigation receipt while still owned. The Swift conversation owner forgets released/refused tabs and remembered IDs absent from the accepted group inventory before resolving an omitted-tab navigation; a closed or replaced channel supplies no inventory. Accepts HTTP(S), `chrome:`, `about:`, `file:` and `view-source:` URLs; `back` and `forward` require an owned tab and walk its history. Unsupported schemes (including `javascript:` and `data:`) and browser process commands refuse during validation, before tab creation or navigation; the app reports `effects: none`. Watches the exact navigation before dispatch and returns on its current document’s content-present or network-quiet event, with no pending URL. Navigation has no deadline; Chrome navigation errors, tab removal and cancellation end its wait. Receipt timings identify dispatch, commit, the admitting event and the following read return; an unobserved stage is null. Non-DOM pages keep completed-tab arrival evidence. Existing `status`, `verified` and receipt verification retain resource-completion meaning; a ready document still loading returns `verified:false` and a loading note immediately. Lost post-dispatch observations remain unknown. |
+| `navigate` | `url`; optional `tabId`, `expectedUserSequence`, `newTab` | Reuses the exact supplied owned tab; an explicit lost tab refuses. Creates an inactive grouped tab when tabId is omitted. `newTab:true` requires a destination and no tabId; the Swift owner does not inject the conversation's remembered tab. It becomes the conversation's remembered tab after a successful navigation receipt while still owned. The Swift conversation owner forgets released/refused tabs and remembered IDs absent from the accepted group inventory before resolving an omitted-tab navigation; a closed or replaced channel supplies no inventory. Accepts HTTP(S), `chrome:`, `about:`, `file:` and `view-source:` URLs; `back` and `forward` require an owned tab and walk its history. Unsupported schemes (including `javascript:` and `data:`) and browser process commands refuse during validation, before tab creation or navigation; the app reports `effects: none`. Watches the exact navigation before dispatch. With no pending URL, returns on the current document’s content-present or document-loaded event, or as `non_dom_committed` on exact PDF/image MIME evidence for HTTP(S). Navigation has no deadline; Chrome navigation errors, tab removal and cancellation end its wait. Receipt timings identify dispatch, commit, the admitting event and the following read return; an unobserved stage is null. Non-HTTP pages keep completed-tab arrival evidence. Existing `status`, `verified` and receipt verification retain resource-completion meaning; a ready document still loading returns `verified:false` and a loading note immediately. Lost post-dispatch observations remain unknown. |
 | `tab.close` | `tabId`; optional `expectedUserSequence` | Explicitly closes an owned tab. |
 | `page.snapshot.read` | `tabId`; optional `expectedUserSequence`, `readCursor`, `maxNodes`, `maxTextChars`, `scope`, `find`, private `expectedDocumentId`, `expectedURL`, `screenPreviewMaxWidth`, `navigationStartedAtMs` | Waits on the shared document arrival owner, then selects its reader and reads the DOM once from the viewport outward without scrolling. There is no quiet interval, deadline, replacement capture or checkpoint reply. `capturedAt` dates the snapshot and `rendering.loaded` reports resource completion independently. Explicit and passive reads use the same DOM collector. Internal pages return the no-reader receipt below. Other pages without DOM access and Chrome's PDF viewer return the bounded JPEG picture shape instead, with `reading: {mode: "picture", domAccessible: false, reason}`. The app delivers it through the image slot and reports `read_mode: "picture"`. Reader selection precedes dispatch: a ready document supplies content-type/PDF-embed evidence; without a ready DOM reader, a minimal injected document.contentType read of the exact top document identifies PDF/image MIME types. The result's documentId must match; webNavigation filters extension viewer URLs and is not PDF evidence. No URL suffix, failed DOM read or debugger probe selects a reader. Missing or unreadable evidence remains a reader failure. |
-| `page.look` | `tabId`; optional `expectedUserSequence`, private `screenPreviewMaxWidth` | Internal pages return the no-reader receipt below. Otherwise captures the tab's existing surface as JPEG (quality 85) through a temporary debugger attachment, then detaches and rechecks ownership. Returns `tabId`, `url`, `title`, `userSequence`, `width`, `height`, `format: "jpeg"`, and base64 `data`. With `screenPreviewMaxWidth`, adds private paint-out `geometry` (or `null` when unreadable), never another image; optional geometry is omitted if it would exceed the existing relay frame budget. The original `data` and read failures are unchanged. Never activates, focuses, raises, moves or scrolls the tab; no person-away condition or focus emulation. |
+| `page.look` | `tabId`; optional `expectedUserSequence`, private `screenPreviewMaxWidth` | Internal pages return the no-reader receipt below. Otherwise captures the tab's existing surface as JPEG (quality 85) through the held debugger session or a temporary attachment, then rechecks ownership. Returns `tabId`, `url`, `title`, `userSequence`, `width`, `height`, `format: "jpeg"`, and base64 `data`. With `screenPreviewMaxWidth`, adds private paint-out `geometry` (or `null` when unreadable), never another image; optional geometry is omitted if it would exceed the existing relay frame budget. The original `data` and read failures are unchanged. Never activates, focuses, raises, moves or scrolls the tab; no person-away condition or focus emulation. |
 | `page.preview` | `tabId`, `maxWidth` (the app supplies `MacScreenPreviewFrame.maxWidth`); optional `expectedUserSequence`, `hasReadText` | Private local Screen-pane observation after a Chrome door call settles, including its form batch and follow-up reads. Returned pictures and closed tabs need no preview request. Returns tab identity plus `state: frame\|background\|unavailable`. A frame adds `format: jpeg`, `width`, `height`, base64 `data`; other states carry an honest `reason`. With `hasReadText`, a background tab returns its state without capture; the app already holds the served read. No tool result or image slot receives it. See the Screen preview contract below. |
 | `page.element.click` | `tabId`, `expectedUserSequence`, `snapshotId`, `nodeId`; optional `button` | Clicks the exact observed node. |
-| `page.element.fill` | Same observed-node identity plus `value` | Text editables select their contents and receive trusted Input.insertText. Atomic date/time/color/range/file values use the native setter with input/change; file permits clearing only. |
+| `page.element.fill` | Same observed-node identity plus `value` | Trusted text replacement or cancellable atomic fill. File inputs permit clearing only. |
 | `page.element.type` | Same observed-node identity plus `text`; optional `delayMs` | Sequential text controls only: targets the exact editing host, places its caret at the end, sends trusted Input.insertText and reads back. delayMs retains bounded per-character delivery. |
 | `page.element.select` | Same observed-node identity plus `values` | Selects exact native option values. |
 | `page.element.keypress` | Same observed-node identity plus `key` | Sends one real Input.dispatchKeyEvent keyDown then keyUp, including printable keys, Escape, navigation, editing and modifier shortcuts. Printable keyDown carries text and unmodifiedText (Enter: "\r"); nontext keys and shortcuts omit text, giving rawKeyDown semantics. No separate char event: Chrome generates the character and honors keydown.preventDefault(). Chrome owns defaults. |
-| `page.element.set_checked` | Same observed-node identity plus `checked` | Calls the exact control's click() once if its state differs, then reads checked state. No direct checked assignment. A known mismatch returns refused with checked/requestedChecked; missing state or a replaced control remains unknown. |
+| `page.element.set_checked` | Same observed-node identity plus `checked` | Activates the exact control once if its state differs, then reads checked state. |
 | `page.element.double_click` | Same observed-node identity | Performs one double click. |
 | `page.element.drag` | Same observed-node identity plus `targetNodeId` | Drags between distinct observed nodes in one frame and snapshot; drop acknowledgement is reported honestly. |
 | `page.wait` | `tabId`, `expectedUserSequence`, `condition`; optional `timeoutMs`, `settleMs` | An explicitly requested bounded content wait, or `element_state` with snapshot/node identity and `state`. `settleMs` supplies the content quiet interval (default zero); this wait does not capture a snapshot. Non-DOM pages require Chrome load completion. |
@@ -112,12 +112,10 @@ A visible target uses
 `chrome.tabs.captureVisibleTab` for its window, with exact selected-tab checks.
 Chrome requires `<all_urls>` or a user-granted `activeTab` for that API; this
 extension's existing HTTP/HTTPS permissions do not grant it. Missing capture
-permission remains unavailable. A background target uses
-`Page.captureScreenshot` only if Chrome already reports an attached debugger;
-the preview never attaches one, activates a tab or emulates focus. Without an
-attachment it returns `background` and says a picture would show a new debugging
-banner. Another debugger's attachment may refuse commands; that remains
-unavailable. No alternative capture mechanism runs after a failure.
+permission remains unavailable. A background preview borrows the tab's existing
+NativeAgent debugger session from secure-field inspection through `Page.captureScreenshot`.
+Without that session it returns `background`. The preview leaves tab selection and focus alone.
+A capture failure returns `unavailable`. A detach failure is recorded separately in `cleanupError`.
 
 Current tab ownership releases selected tabs and creates new tabs inactive.
 Consequently ordinary background Chrome reads show the page as read: the final
@@ -127,10 +125,9 @@ headings and numbered rows. The app bounds it to a conventional 80-column by
 limits drawn lines to 24 as narrower widths can wrap rows. The caption names
 the read's site/title and says it is a background tab. The visible-capture
 branch is conditional on a visible owned target
-and Chrome's capture permission; this change grants neither. Existing debugger
-leases for Chrome input/history/explicit looks end with their own operation,
-before the door's preview request. No lease survives its operation for a later
-preview request; a picture read already supplies Screen's masked local copy.
+and Chrome's capture permission. A rendering hold can still be attached when preview runs.
+For a returned picture, Screen shows the locally masked copy if painting succeeds,
+or an unavailable caption if geometry, decoding or painting fails.
 
 Before a local preview capture is delivered, the extension inspects the exact top document's
 password inputs, `autocomplete` containing `password` or `cc-`, and open/closed
@@ -195,7 +192,9 @@ dialog cover on that frame. Its layout observation removes its listener on
 reply, cancellation or teardown, without a timer. A parent that cannot find
 the embedding element replies with a cause; `frame_overlay_unavailable` and
 `overlayUnknown` retain it while readable frame content and siblings proceed.
-An absent parent reply remains a pending observation with Stop available.
+The worker opens a private port to each exact document in the embedding chain before dispatch.
+A missing identity, unavailable reader, disconnect or replacement ends the affected frame read.
+Stop, supersession and ownership loss release outstanding observations at every level.
 The app offers the same tab's `chrome.look` for pixels and carries the snapshot
 owner's `nodeCount` as `node_count` in its text envelope. `page-load.js` projects
 DOM arrival for explicit reads, navigation readbacks and passive news: main/feed/
@@ -204,10 +203,11 @@ document loaded (webNavigation.onCompleted), whichever comes first. The extensio
 observes pages only from its isolated-world reader; it never wraps or replaces a
 page's own functions. Reader attachment supplies contentPresent and
 contentPresentAt on the document's absolute performance clock.
-History and fragment navigation reset the current route's content and quiet
-evidence. The reader's `currententrychange` listener drains pre-route records;
-only text added or changed in later MutationObserver records proves route
-content. Attachment cannot admit unchanged prose; removal can clear content.
+On a reference-fragment change, the current reader can confirm an in-document ID, named anchor or the top of the page.
+An arrived preceding route in the same document then carries its original evidence timestamps. The reader checks the retained prose for removals.
+History updates and ambiguous fragments require fresh route evidence.
+The reader drains pre-route records at `currententrychange` and tracks later prose mutations.
+A loaded document can also qualify through a visible content control.
 Content presence counts three qualifying prose blocks of at least 30 characters,
 or one block or a content control once document.readyState is complete. Headings,
 navigation, page chrome and control labels are excluded; visible content
@@ -250,7 +250,7 @@ meaning and exact-document picture admission is unchanged.
 
 Navigation readbacks retain the observed document ID and landed URL as arrival
 evidence. HTTP(S) watchers exclude a fresh tab's hostless blank document. The
-navigation waits for that exact document's content-present or network-quiet
+navigation waits for that exact document's content-present or document-loaded
 arrival. A committed HTTP(S) document identified by PDF/image MIME arrives as
 `non_dom_committed`, without prose or observed network history. Internal and
 other non-HTTP arrivals use completed-tab evidence. `status`, `verified` and
@@ -299,10 +299,9 @@ and reports no read error. Navigation verification remains tab-based.
 
 Pictures use `Page.captureScreenshot` with `fromSurface: true`, clipped to the
 visible viewport and scaled so the long side is at most 2048 device pixels (what
-the app's image slot shows). Chrome's debugging infobar shows while a tab of
-theirs is held rendering (navigation, reads, waits and scrolls hold focus emulation
-until 60 s after their last one, their ownership ends, or the person cancels the bar,
-which stands until the extension restarts), and otherwise for the capture attachment. A capture error or empty data returns `tab_not_painted`:
+the app's image slot shows). Chrome shows its debugging infobar during a capture attachment or a rendering hold.
+Navigation, reads, waits and scrolls renew the hold for 60 seconds. On idle expiry, active debugger operations retain the session through settlement.
+Ownership loss ends the session. Cancelling the bar disables automatic holds until extension restart. A capture error or empty data returns `tab_not_painted`:
 Chrome did not render this hidden tab; nothing was changed and it was not
 activated. A JPEG above the image slot's 8 MiB returns `picture_too_large`.
 Looking never switches tabs to obtain pixels.
@@ -341,8 +340,8 @@ recycled rows continue at the next current position with the moved-page note.
 Readable `site:` addresses include tab, document, layer and anchor, so `more`
 alone resolves its tab even when another tab holds the same URL. Raw cursors
 also supply their own tab; a mismatching explicit tab is refused. Top-document
-replacement starts at new content; an embedded-document replacement starts at
-that frame's new content, both with a moved-page note. A changed scroll
+replacement or a changed top URL starts at top-frame content. An explicit search still applies. An embedded-document replacement starts at
+that frame's new content. Each restart carries a moved-page note. A changed scroll
 offset, missing scroller or replaced page starts in the current view with the
 same moved-page note. Scroll receipts return a local `viewportObservationId`
 bound to that tab and target; the following read reports actual viewport
@@ -350,7 +349,13 @@ change; it may accompany a positional continuation for a scrolled element.
 Every read reports `reading.fromViewport: true`. `rendering` reports visibility,
 readiness and `rendered_dom_only`.
 
-Click and double-click replies report `targetChanged` for the exact node after
+Click and double-click include controls with the combobox, option, switch, treeitem, menuitemcheckbox and menuitemradio roles.
+The two menu roles advertise `set_checked` for Boolean checked states. A checked-state mismatch after activation returns
+`refused` with the requested and observed state. A changed control identity or missing Boolean readback returns `outcome_unknown`.
+HTML controls use native click activation. SVG controls receive one bubbling, composed, cancellable click per activation.
+A double click checks the observed target and visible dialogs before each click and the dblclick. An incomplete modal check
+refuses the gesture before the first click. Losing admission after a click returns `outcome_unknown`.
+Completed click and double-click replies report `targetChanged` for the exact node after
 the full gesture. Detachment or a change to `checked`, `aria-checked`,
 `aria-expanded`, `aria-pressed` or `aria-selected` gives the receipt
 `verification: "verified"`. Otherwise the receipt says `page_acknowledged`.
@@ -378,9 +383,10 @@ admitted focused host. The page consumes it once using the exact active element
 through open and closed roots; the window's retargeted event path is not an
 input-origin proof. Other trusted input still yields custody.
 
-The page agent only targets, focuses once (preventScroll), places a selection
-and reads back. The trusted-input owner attaches once, enables hidden-tab focus
-emulation, emits input and detaches once in finally. The protocol key owner uses
+For keyboard editing, the page agent targets, focuses once (preventScroll), places the selection and reads back.
+Text fill selects the editing host's contents for trusted insertion. Trusted input borrows the tab's debugger session
+with focus emulation, attaching when needed. A renewed rendering hold keeps the session across operations.
+Without a hold, the last borrower releases the session. The protocol key owner uses
 the complete [Playwright macEditingCommands table](https://github.com/microsoft/playwright/blob/main/packages/playwright-core/src/server/macEditingCommands.ts)
 plus Chromium's [macOS Paste and Match Style accelerator](https://chromium.googlesource.com/chromium/src/+/main/chrome/browser/ui/cocoa/accelerators_cocoa.mm).
 The lookup spelling is enabled modifiers in Shift/Control/Alt/Meta order followed
@@ -395,8 +401,13 @@ Alt/Control/Meta/Shift modifiers. Named keys also include F5, NumpadEnter,
 Numpad5 and NumpadSubtract; keypad events retain location 3 and isKeypad.
 The page agent has no keyboard defaults.
 `input` is `chrome_trusted` for keyboard/text or `native_value` for atomic fill.
+Atomic fill sends one cancellable, composed `beforeinput` with no data. A veto skips the setter and its `input` and `change` events.
+The receipt records `vetoed`, zero acknowledged characters and `completed: false`. A readable handler rewrite reports `changed_by_page`.
+Fill rechecks the control and modal admission after `beforeinput`, between `input` and `change`, and before readback. Loss of safe readback reports
+`outcome_unknown` without values. An acknowledged setter still counts the dispatched characters.
+Stop before atomic dispatch reports `not_landed`. A lost atomic reply reports `unknown` with zero acknowledged characters.
 `landed` is `landed`, `changed_by_page`, `not_landed`, `no_value_change` (a key
-without a value change) or `unknown` (a detached target). `valueBefore` and
+without a value change) or `unknown` when the retained value cannot be safely confirmed. `valueBefore` and
 `valueAfter` retain up to 2000 characters each, with `valueTruncated`.
 A page rewrite returns changed evidence, never an invented refusal.
 `characterCount` counts acknowledged code points, `nextUTF16Offset` counts

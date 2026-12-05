@@ -4,7 +4,6 @@ import NativeAgentShared
 import SwiftUI
 // Blueprint: | `InboxStore.swift` | Inbox refresh; the Mac's routed alert is the phone's only inbox alert |
 
-// MARK: - Store
 
 @MainActor
 @Observable
@@ -12,7 +11,6 @@ final class InboxStore {
     var items: [InboxItemRecord] { iCloudSyncEngine.shared.inboxItems }
     var isLoading = false
 
-    // MARK: - Fetch
 
     func refresh(pairingStore: PairingStore) async {
         isLoading = true

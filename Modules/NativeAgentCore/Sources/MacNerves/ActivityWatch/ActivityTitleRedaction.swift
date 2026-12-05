@@ -12,7 +12,6 @@ public enum ActivityTitleRedaction {
     /// Keep a secret-shaped window’s existence but no string or recoverable digest fingerprint.
     public static let redactedPlaceholder = "[redacted]"
 
-    /// Return nil for empty titles, a redaction marker for secrets, and capped text otherwise.
     public static func redact(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)

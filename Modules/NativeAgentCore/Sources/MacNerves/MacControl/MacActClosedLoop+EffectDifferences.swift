@@ -6,7 +6,6 @@ import ApplicationServices
 // Blueprint: | `MacActClosedLoop+EffectDifferences.swift` | `MacActClosedLoop`, `diff`: Redacted diff and target-owned press evidence |
 
 extension MacActClosedLoop {
-    // MARK: the diff
 
     public struct ChangedAffordance: Sendable, Equatable {
         public let handle: String
@@ -17,7 +16,6 @@ extension MacActClosedLoop {
         public let afterValue: String?
         public let beforeEnabled: Bool?
         public let afterEnabled: Bool?
-        /// Each text side retains its own compile's enclosing-caption redaction.
         public let beforeLabelJSON: JSONValue?
         public let afterLabelJSON: JSONValue?
         public let beforeValueJSON: JSONValue?
@@ -84,7 +82,6 @@ extension MacActClosedLoop {
         }
     }
 
-    /// Read-only value changes are observable effects and retain the changed display text.
     public struct ReadoutChange: Sendable, Equatable {
         public let handle: String?
         public let path: [Int]
@@ -118,7 +115,6 @@ extension MacActClosedLoop {
         }
 
         public func toJSON() -> JSONValue {
-            /// Raw values leave the comparison only as count and digest when canonically redacted.
             func emit(_ json: JSONValue?, raw: String?) -> JSONValue {
                 if let json { return json }
                 guard let raw else { return .null }
@@ -131,13 +127,11 @@ extension MacActClosedLoop {
                 "after": emit(afterJSON, raw: afterText),
             ]
             if let handle { object["handle"] = .string(handle) }
-            // Omit false flags so ordinary changed rows carry no extra metadata.
             if renamed { object["renamed"] = .bool(true) }
             return .object(object)
         }
     }
 
-    /// Added/removed readout rows retain comparison evidence and use the same context-aware redaction as changed readouts.
     public struct ReadoutRow: Sendable, Equatable {
         public let handle: String?
         public let path: [Int]
@@ -187,7 +181,6 @@ extension MacActClosedLoop {
         public let focusChanged: Bool
         public let focusHandleAfter: String?
         public let focusLabelAfter: String?
-        /// The focused element's label retains the after-percept's redaction.
         public let focusLabelJSONAfter: JSONValue?
         public let focusRoleAfter: String?
         public let modalAppeared: Bool
@@ -195,12 +188,10 @@ extension MacActClosedLoop {
         public let modalLabelAfter: String?
         public let windowTitleChanged: Bool
         public let windowTitleAfter: String?
-        // Frames without readouts report none rather than fabricate values.
         public let readoutsChanged: [ReadoutChange]
         public var readoutsChangedTotal: Int { readoutsChanged.count }
         public var readoutsAddedTotal: Int { readoutsAdded.count }
         public var readoutsRemovedTotal: Int { readoutsRemoved.count }
-        /// All rows behind those totals; only receipt rendering caps them.
         public let readoutsAdded: [ReadoutRow]
         public let readoutsRemoved: [ReadoutRow]
         /// Set-difference censuses require complete walks under matching bounds; otherwise report incomparability instead of claiming additions or removals.
@@ -253,7 +244,6 @@ extension MacActClosedLoop {
 
         public var isEmpty: Bool { changeReasons.isEmpty }
 
-        /// Name every changed channel; set-membership deltas require comparable walks, while identity-bound channels remain observable under truncation.
         public var changeReasons: [String] {
             var out: [String] = []
             if diffComparable {
@@ -312,7 +302,6 @@ extension MacActClosedLoop {
         return (own, structural || readoutOnly, readoutOnly)
     }
 
-    /// Both walks supply current caps; truncation or differing known bounds excludes their census.
     public static func comparability(
         before: MacLookCompileCaps,
         after: MacLookCompileCaps
@@ -339,7 +328,8 @@ extension MacActClosedLoop {
         before: MacLookFrame,
         after: MacLookPercept,
         afterWindowTitle: String?,
-        afterCaps: MacLookCompileCaps
+        afterCaps: MacLookCompileCaps, beforeCoversModals: Bool, afterCoversModals: Bool,
+        beforeSheetless: Bool?, afterSheetless: Bool?, pressedPath: [Int]?
     ) -> EffectDiff {
         var afterByHandle: [String: MacLookAffordance] = [:]
         for affordance in after.affordances where !affordance.handle.isEmpty {
@@ -432,11 +422,9 @@ extension MacActClosedLoop {
         }
         var readoutsRemoved = beforeReadouts.values
             .filter { !afterReadoutKeys.contains($0.key) }
-            // Retain removed readouts' own contextual redaction; the new frame cannot rejudge them.
             .map { ReadoutRow(handle: $0.handle, path: $0.path, role: $0.role, text: normalizedLabel($0.text), textJSON: $0.textJSON) }
             .sorted { MacPerceptionCompiler.pathIsBefore($0.path, $1.path) }
 
-        // Pair by path and role, consuming duplicate identities in original order.
         var removedByPath: [[Int]: [String: [Int]]] = [:]
         for index in readoutsRemoved.indices.reversed() {
             let row = readoutsRemoved[index]
@@ -457,7 +445,6 @@ extension MacActClosedLoop {
                 role: row.role,
                 beforeText: was.text,
                 afterText: row.text,
-                // Each side retains its own complete-context redaction verdict.
                 beforeJSON: was.textJSON,
                 afterJSON: row.textJSON,
                 renamed: true
@@ -487,8 +474,11 @@ extension MacActClosedLoop {
             focusLabelAfter: normalizedLabel(after.focus?.label),
             focusLabelJSONAfter: after.focus?.labelJSON,
             focusRoleAfter: after.focus?.role,
-            modalAppeared: hasModal && !hadModal,
-            modalDisappeared: !hasModal && hadModal && afterComplete,
+            modalAppeared: hasModal && !hadModal && beforeCoversModals
+                && (after.modal?.role == "AXSheet" || after.modal?.subrole == "AXSheet" ? beforeSheetless == true : beforeSheetless != false),
+            modalDisappeared: !hasModal && hadModal && beforeCoversModals && afterCoversModals && comparable.comparable
+                && afterSheetless != false
+                && before.modalPath.flatMap { path in pressedPath?.starts(with: path) } == true,
             modalLabelAfter: modalAfterLabel,
             windowTitleChanged: titleBefore != titleAfter,
             windowTitleAfter: titleAfter,

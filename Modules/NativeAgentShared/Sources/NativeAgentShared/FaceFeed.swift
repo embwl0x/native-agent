@@ -3,7 +3,6 @@ import Observation
 import Synchronization
 // Blueprint: | `FaceFeed.swift` | Finished values for faces, replayable connection sinks and remote applied-frame barriers |
 
-/// Where a finished value lives on a face. One key, one slot: a change at a key redraws only what reads that key.
 public enum FaceKey: Hashable, Sendable, Codable {
     case transcript(session: String)
     case sessions
@@ -44,10 +43,9 @@ public enum FaceKey: Hashable, Sendable, Codable {
     case voice(UUID)
 }
 
-/// A value a face draws. Codable because the same values cross the process wall when her body runs apart from the window.
+/// A value a face draws. Codable because the same values cross the process wall when the agent's body runs apart from the window.
 public protocol FaceValue: Sendable, Equatable, Codable {}
 
-/// A type-erased value that still knows how to compare itself, so an unchanged value never reaches a view.
 public struct AnyFaceValue: Sendable {
     public let base: any FaceValue
     private let equals: @Sendable (any FaceValue) -> Bool
@@ -60,7 +58,6 @@ public struct AnyFaceValue: Sendable {
     public func same(as other: AnyFaceValue) -> Bool { equals(other.base) }
 }
 
-/// Everything that arrived since a face last drew: the latest value per key.
 public struct FaceBatch: Sendable, Codable {
     public var values: [FaceKey: AnyFaceValue] = [:]
     public var barriers: [UUID] = []
@@ -72,8 +69,6 @@ public struct FaceBatch: Sendable, Codable {
     public init() {}
 }
 
-/// The agent's side. Her owners post finished values from wherever they run; nothing here touches a face's thread. A value replaces
-/// the pending one at its key. The first post into an empty batch signals the face once.
 public actor FaceFeedSource {
     private var pending = FaceBatch()
     private var retained = FaceBatch()
@@ -206,7 +201,6 @@ public actor FaceFeedSource {
     }
 }
 
-/// One key's current value on a face. Views observe a slot, so only the views reading this key redraw when it changes.
 @MainActor @Observable
 public final class FaceSlot {
     public private(set) var value: AnyFaceValue?
@@ -225,6 +219,7 @@ public final class FaceSlot {
     }
 
     fileprivate func clear() {
+        guard value != nil || current != nil else { return }
         current = nil
         value = nil
         refreshSelections(nil)
@@ -241,7 +236,6 @@ public final class FaceSlot {
         return selection
     }
 
-    /// The one part of this key's value a view draws. The view redraws when that part changes, never for the rest of the value.
     /// A name is one projection: the same name always selects the same part.
     public func select<Value: FaceValue, Part: Equatable>(_ name: String, as type: Value.Type,
                                                           _ part: @escaping (Value?) -> Part) -> Part {
@@ -265,7 +259,6 @@ private protocol FaceSelectionBox: AnyObject {
     func refresh(_ value: AnyFaceValue?)
 }
 
-/// A selection observes only its part; the slot refreshes it with each new value and it changes only when the part does.
 @MainActor @Observable
 public final class FaceSelection<Value: FaceValue, Part: Equatable>: NSObject, FaceSelectionBox {
     fileprivate let name: NSString
@@ -284,8 +277,6 @@ public final class FaceSelection<Value: FaceValue, Part: Equatable>: NSObject, F
     }
 }
 
-/// The face's side: the only agent state its views read. It waits for the source's arrival signal, then for the face's next frame,
-/// and applies everything that arrived in one pass. A burst of updates is one redraw.
 @MainActor
 public final class FaceFeed {
     private var slots: [FaceKey: FaceSlot] = [:]
@@ -294,7 +285,6 @@ public final class FaceFeed {
 
     public init() {}
 
-    /// `nextFrame` is the face's own display rhythm (a display link on the Mac, CADisplayLink on the phone).
     public init(source: FaceFeedSource, nextFrame: @escaping @MainActor () async -> Void) {
         // The drain ends with the feed: it holds the feed weakly and returns at the next arrival after the feed is gone.
         Task { @MainActor [weak self, source] in

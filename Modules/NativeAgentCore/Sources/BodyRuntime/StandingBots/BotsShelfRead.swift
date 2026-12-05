@@ -42,14 +42,12 @@ public enum BotsShelfUnattended {
     public static let cardLine = "Won\u{2019}t run on its own: unattended work is off"
 }
 
-/// Shelf projection cannot write stores, acknowledgements, scheduling or budgets.
 public struct BotsShelfRecord: Identifiable, Equatable, Sendable {
     public var definition: BotDefinition
     public var entries: [ShelfEntry]
     public var nextRun: Date?
     public var missed: BotMissedRun?
     public var lastEvent: BotEventRecord? = nil
-    /// Unattended refusal suppresses scheduled dates while explicit manual requests remain runnable.
     public var unattendedAllowed: Bool = true
     public var followingModel: String? = nil
     public var running = false
@@ -81,7 +79,6 @@ public struct BotsShelfRecord: Identifiable, Equatable, Sendable {
     public var statusWord: String {
         status.rawValue
     }
-    /// Whether the helper waits on the person: for their answer, their approval or their choice of model.
     public var needsYou: Bool { [.waitingOnPerson, .waitingForApproval, .needsModelChoice].contains(status) }
     public var sortedEntries: [ShelfEntry] { entries.sorted { $0.runAt > $1.runAt } }
     /// Equal timestamps retain the first entry in recorded order.

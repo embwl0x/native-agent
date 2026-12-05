@@ -9,9 +9,7 @@ import Carbon
 
 // Blueprint: | `MacHandRepertoire.swift` | `MacHandRepertoire`: Bounded gestures with interpolated drags, balanced holds and residual releases |
 
-// Plans are pure; callers own admission, timing, emission and effect verification.
 
-/// Timing belongs in gesture steps so callers can perform dwells without blocking the pure planner.
 public enum MacHandStep: Sendable, Equatable {
     case mouse(MacMouseEvent)
     case key(MacKeyEvent)
@@ -26,19 +24,14 @@ extension MacHandStep {
     }
 }
 
-// MARK: - The repertoire
 
 public enum MacHandRepertoire {
 
-    // MARK: Bounds
-    // Safety bounds prevent model-supplied sizes from flooding the host with events.
 
     /// Two-point drags need interpolation to avoid teleporting; authored paths already choose their own density.
     public static let minimumDragSteps = 2
     public static let maximumDragSteps = 240
-    /// Bound path complexity so one gesture cannot become an unbounded drawing.
     public static let maximumPathPoints = 64
-    /// Longer waits belong to the caller.
     public static let maximumWaitMilliseconds = 60_000
 
     /// Holds need physical key down/up and flags on inner events: games watch keys while text fields watch flags.
@@ -50,7 +43,6 @@ public enum MacHandRepertoire {
         public static let function: UInt16 = 63
     }
 
-    /// Stable modifier ordering keeps plans deterministic.
     public static func modifierKeyCodes(_ modifiers: MacKeyModifiers) -> [UInt16] {
         var codes: [UInt16] = []
         if modifiers.contains(.command) { codes.append(ModifierKeyCode.command) }
@@ -61,7 +53,6 @@ public enum MacHandRepertoire {
         return codes
     }
 
-    // MARK: - Pointer
 
     public static func move(to point: CGPoint, button: MacMouseButton = .left) -> [MacHandStep] {
         [.mouse(MacMouseEvent(phase: .move, button: button, x: point.x, y: point.y))]
@@ -141,7 +132,6 @@ public enum MacHandRepertoire {
         let path = Array(points.prefix(maximumPathPoints))
         let perSegment = max(1, min(stepsPerSegment, maximumDragSteps))
         let dwell = clampWait(holdMs)
-        // Optional elapsed travel is distributed across moves, not substituted with a pause at either endpoint.
         let travel = clampWait(travelMs)
         let moveCount = (path.count - 1) * perSegment
         var moveIndex = 0
@@ -178,12 +168,10 @@ public enum MacHandRepertoire {
         case needsAtLeastTwoPoints(Int)
     }
 
-    /// Keep deltas in the sink’s declared wheel or pixel units.
     public static func scroll(dx: Int32, dy: Int32, unit: MacScrollUnit = .line) -> [MacHandStep] {
         [.scroll(MacScrollEvent(deltaX: dx, deltaY: dy, unit: unit))]
     }
 
-    // MARK: - Keyboard
 
     public static func type(text: String) -> [MacHandStep] {
         text.flatMap { character in
@@ -203,7 +191,6 @@ public enum MacHandRepertoire {
         ]
     }
 
-    /// Reverse-order releases balance nested holds.
     public static func hold(
         modifiers: MacKeyModifiers = [],
         keys: [UInt16] = [],
@@ -249,8 +236,6 @@ public enum MacHandRepertoire {
         }
     }
 
-    // MARK: - Invariants
-    // Production callers can check balance before posting to prevent stuck keys or buttons.
 
     public static func residualHeldKeys(in plan: [MacHandStep]) -> [UInt16] {
         var down: [UInt16] = []
@@ -286,7 +271,6 @@ public enum MacHandRepertoire {
         residualHeldKeys(in: plan).isEmpty && residualHeldButtons(in: plan).isEmpty
     }
 
-    // MARK: - Private
 
     private static func clampWait(_ milliseconds: Int) -> Int {
         max(0, min(milliseconds, maximumWaitMilliseconds))

@@ -46,7 +46,6 @@ extension TelegramPollLoop {
         }
     }
 
-    /// Plain words first, what to do next; the raw cause only at the end, in parentheses.
     static func voiceTranscriptionNotice(for error: Error) -> String {
         let cause = TurnSecretRedactor.redactText(error.localizedDescription)
             .trimmingCharacters(in: CharacterSet(charactersIn: ". \n"))

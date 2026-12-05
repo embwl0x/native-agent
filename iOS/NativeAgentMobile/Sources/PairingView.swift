@@ -1,5 +1,7 @@
+import Foundation
 import SwiftUI
 import NativeAgentShared
+// Blueprint: | `PairingView.swift` | Phone pairing entry, connection status and repair guidance |
 
 enum IOSPairingPresentation {
     private static var appName: String {
@@ -9,7 +11,6 @@ enum IOSPairingPresentation {
         \(appName) on your Mac → Connectors → iPhone (in Simple view, ask your agent to pair this phone and open the pairing \
         card)
         """ }
-    /// Explain at pairing that the phone depends on the Mac being awake.
     static var macDependence: String {
         "I run on your Mac. Keep it awake with \(appName) open and I can answer you here."
     }
@@ -155,7 +156,6 @@ struct PairingView: View {
             .onAppear { bridge.setup() }
             .onDisappear { connectionTask?.cancel() }
             .onChange(of: pairingStore.macAcceptances) { _, _ in
-                // The Mac's acceptance, by its answer or its own confirmation, ends any wait here and closes the screen.
                 connectionTask?.cancel()
                 connectionTask = nil
                 connectionID = nil

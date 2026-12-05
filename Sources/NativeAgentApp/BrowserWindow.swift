@@ -10,7 +10,6 @@ import NativeAgentCore
 import NativeAgentShared
 // Blueprint: | `BrowserWindow.swift` | MainActor WebKit event waits; interruptions retire exact views, preserving unknown outcomes |
 
-// MARK: - Navigation delegate
 
 @MainActor
 final class BrowserNavDelegate: NSObject, WKNavigationDelegate {
@@ -106,7 +105,6 @@ final class BrowserNavDelegate: NSObject, WKNavigationDelegate {
     }
 }
 
-// MARK: - BrowserWindowController
 
 /// Settle callbacks and cancellation on the window actor; late replies cannot resume retired waits or reuse unknown renderer work.
 @MainActor
@@ -125,7 +123,6 @@ private final class BrowserCallbackWait<Value: Sendable> {
 final class BrowserWindowController: NSObject, ObservableObject, NSWindowDelegate {
     static let shared = BrowserWindowController()
 
-    /// The production controller must use the canonical data root.
     init(dataRoot: URL = PersistenceCore.defaultDataRoot()) {
         self.dataRoot = dataRoot
         super.init()
@@ -144,10 +141,9 @@ final class BrowserWindowController: NSObject, ObservableObject, NSWindowDelegat
     private let dataRoot: URL
     var ipcListenerSnapshot: (failure: String?, boundPort: UInt16?, isActive: Bool, port: UInt16) { ipcServer.listenerSnapshot }
     var ipcPort: UInt16 { ipcServer.ipcPort }
-    func startIPCServer() { ipcServer.start() }
+    func startIPCServer(settled: AsyncStream<String>.Continuation? = nil) { ipcServer.start(settled: settled) }
     func stopIPCServer() { ipcServer.stop() }
 
-    // MARK: - Window lifecycle
 
     func ensureWindow() {
         guard webView == nil else { return }
@@ -207,7 +203,6 @@ final class BrowserWindowController: NSObject, ObservableObject, NSWindowDelegat
         window?.orderOut(nil)
     }
 
-    // MARK: - Browser actions
 
     func acquireBrowser(runID: String) throws {
         guard browserOwnerID == nil, navDelegate.onFinish == nil,
@@ -357,7 +352,6 @@ final class BrowserWindowController: NSObject, ObservableObject, NSWindowDelegat
         try await BrowserActionRoutes.readLinks(runDOMRead: runDOMRead)
     }
 
-    /// Bound DOM waits natively because a blocked renderer cannot run its own timer; retire the view without a second JavaScript dispatch.
     private func runDOMRead(_ script: String) async throws -> Any? {
         guard let webView else { throw BrowserError.notReady }
         // WebKit delivers the JavaScript result as Any on the callback.
@@ -391,7 +385,6 @@ final class BrowserWindowController: NSObject, ObservableObject, NSWindowDelegat
 
 }
 
-// MARK: - Browser route effects
 
 extension BrowserActionRoutes {
     static var app: BrowserActionRoutes { BrowserActionRoutes(effects: AppBrowserRouteEffects()) }

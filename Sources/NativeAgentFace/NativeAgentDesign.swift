@@ -152,7 +152,6 @@ struct PulsingDot: View {
     }
 }
 
-// MARK: - The shell
 
 enum NativeAgentShell {
     static let room       = Color.adaptive(dark: 0x12161F, light: 0xF7F6F3)
@@ -161,7 +160,6 @@ enum NativeAgentShell {
     static let text       = Color(nsColor: .labelColor)
     static let secondary  = Color(nsColor: .secondaryLabelColor)
     static let tertiary   = Color(nsColor: .tertiaryLabelColor)
-    // Clear 4.5:1 on every shell surface; reserve teal for approvals.
     static let needsYou   = Color.adaptive(dark: 0x06B6D4, light: 0x0B5F76)
     static let trouble    = Color.adaptive(dark: 0xFF9F0A, light: 0x864800)
     static let calm       = Color.adaptive(dark: 0x34C759, light: 0x136224)

@@ -6,7 +6,6 @@ import NativeAgentShared
 import UniformTypeIdentifiers
 // Blueprint: | `ChatView.swift` | Conversation state, session navigation and anchor reconciliation; composes thread, composer, choices and notices |
 
-// MARK: - View
 
 struct ChatView: View {
     @Binding var notifiedSessionID: String?
@@ -20,7 +19,6 @@ struct ChatView: View {
     @Environment(\.scenePhase) var scenePhase
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.accessibilityReduceTransparency) var reduceTransparency
-    // Composer motion must respect Reduce Motion.
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     @Environment(ChatStore.self) var store
     let sync = iCloudSyncEngine.shared
@@ -336,7 +334,6 @@ struct ChatView: View {
         }
     }
 
-    // MARK: - Chat actions
 
     var chatActionsMenu: some View {
         Menu {

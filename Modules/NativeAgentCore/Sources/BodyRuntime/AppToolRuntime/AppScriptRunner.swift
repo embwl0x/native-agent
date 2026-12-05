@@ -6,16 +6,14 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import DeskCore
-// Blueprint: | `AppScriptRunner.swift` | Gated program host, live contracts and shared normalization |
+// Blueprint: | `AppScriptRunner.swift` | Gated JavaScript host and live argument contracts |
 
-/// The door supplies registry and gate re-entry; receipt classification, replay, quotas and VM execution stay shared.
 enum AppScriptRunner {
     static let sourceLimit = OwnedProgramRunner.sourceLimit
     static let actionLimit = OwnedProgramRunner.actionLimit
     typealias Perform = @Sendable ([String: JSONValue], Turn, AppActionExecution) async -> JSONValue
     typealias ScriptError = OwnedProgramRunner.ScriptError
 
-    /// The named call envelope is shared by source admission and live execution. Unknown expressions are checked when they arrive.
     private static func namedCallProblem(_ given: [OwnedProgram.Calls.Argument]) -> (reason: String, detail: String)? {
         guard let first = given.first else { return nil }
         let named: Bool
@@ -56,7 +54,6 @@ enum AppScriptRunner {
             execution: execution.programExecution(turn: turn, surface: surface, preview: preview))
     }
 
-    /// The receipt's own bookkeeping around what an action returned.
     static func doorInput(id: String, given: [JSONValue], dataRoot: URL = PersistenceCore.defaultDataRoot(),
                           turn: Turn?) -> Result<[String: JSONValue], ScriptError> {
         let checked: AppAction?
@@ -65,7 +62,6 @@ enum AppScriptRunner {
             The action catalog could not be read: \(error.localizedDescription). Repair its owner before running this call.
             """)) }
         guard let action = checked else {
-            // Unknown actions return the door's ranked recovery without execution.
             return .success(["action": .string(id), "args": given.first ?? .object([:]),
                              AppToolExecutor.doorScriptKey: .bool(true)])
         }
@@ -119,7 +115,6 @@ enum AppScriptRunner {
 
 
     struct Host: OwnedProgramToolHost {
-        /// All unwired host reach shares an explicit refusal.
         static let unwiredReach: @Sendable (String, JSONValue, Turn) async throws -> JSONValue = { operation, _, _ in
             throw SenseFailure(code: "unavailable", message: "The app has not wired reach \(operation).")
         }
@@ -129,8 +124,6 @@ enum AppScriptRunner {
         var dataRoot: URL
         let jobStore: AgentJobStore
         var execution: AppActionExecution
-        /// Synchronous registry lookups use the held conversation's served view;
-        /// each live call still receives its own explicit turn below.
         var catalogTurn: Turn?
         func admitModel(turn: Turn?) async throws -> Turn {
             if let admit = execution.admitModel { return try await admit(turn) }
@@ -144,11 +137,48 @@ enum AppScriptRunner {
             AppToolExecutor.failure("door_unavailable", "Authored execution requires the originating Trust gate.")
         }
         func dependencyRevision(_ dependencies: [String]) throws -> [String] {
-            try [String(SwiftToolDispatcher.nativeToolDescriptors.count + AppToolExecutor.buckets.count),
-                AppActions.senses(dataRoot: dataRoot, turn: catalogTurn).map { $0.id + ":" + $0.page }.sorted().joined(separator: ","),
+            let records = try FileSenseRegistry(dataRoot: dataRoot).presentationRecords()
+            return try dependencyRevision(records: records)
+        }
+        func dependencyRevision(_ dependencies: [String], snapshot: AbilityStore.SelectedPart) throws -> [String] {
+            let records = try FileSenseRegistry(dataRoot: dataRoot).presentationRecords(snapshot)
+            return try dependencyRevision(records: records)
+        }
+        private func dependencyRevision(records: [SenseRecord]) throws -> [String] {
+            let scope = catalogTurn?.verifiedSessionID ?? ""
+            var entries: [String] = []
+            for record in records where record.status == .on && record.disabledBy != "owner" {
+                let id: String = switch record.corner {
+                case .app: "mac.look"
+                case .fileKind: "files.read"
+                case .site: "web.read"
+                default: "sense.versions"
+                }
+                entries.append(id + ":" + AppDoorNames.resolve(record.corner.key))
+            }
+            var seen: Set<String> = []
+            for view in SenseDoorViews.shared.latest where view.scope == scope && view.record.verbsEnabled {
+                guard records.contains(where: {
+                    $0.id == view.record.id && $0.version == view.record.version && $0.verbsEnabled && $0.disabledBy != "owner"
+                }) else { continue }
+                let page = AppDoorNames.resolve(view.page.corner.key)
+                for thing in view.page.things {
+                    for verb in thing.verbs {
+                        let id = "sense.\(view.record.id).\(verb)"
+                        guard seen.insert(id).inserted else { continue }
+                        entries.append(id + ":" + page)
+                    }
+                }
+            }
+            return try [String(SwiftToolDispatcher.nativeToolDescriptors.count + AppToolExecutor.buckets.count),
+                entries.sorted().joined(separator: ","),
                 AbilityStore.fileRevision(SwiftNativeManifestSigner(dataRoot: dataRoot).keyPath)]
         }
         var actionIDs: [String] { get throws { try AppActions.checkedInventory(dataRoot: dataRoot, turn: catalogTurn).actions.map(\.id) } }
+        func bindingNames() throws -> @Sendable (String) -> [String] {
+            let actions = try AppActions.checkedInventory(dataRoot: dataRoot, turn: catalogTurn).actions
+            return { AppActions.scriptActionIDs(in: actions, space: $0) }
+        }
         var floorReasons: Set<String> { AppToolExecutor.doorFloorReasons }
         var scriptKey: String { AppToolExecutor.doorScriptKey }
         func callAdvice(_ id: String, given: [OwnedProgram.Calls.Argument]?) async throws -> JSONValue {
@@ -172,7 +202,6 @@ enum AppScriptRunner {
         }
         func canonicalAction(_ id: String) throws -> String { try resolved(id)?.id ?? AppActions.pagePrefixedAction(id, dataRoot: dataRoot,
             turn: catalogTurn)?.id ?? id }
-        /// Part calls accept named arguments or the positional order declared by their action.
         func doorInput(id: String, given: [JSONValue]) -> Result<[String: JSONValue], ScriptError> {
             AppScriptRunner.doorInput(id: id, given: given, dataRoot: dataRoot, turn: catalogTurn)
         }
@@ -233,7 +262,6 @@ enum AppScriptRunner {
         func resolved(_ id: String) throws -> AppAction? {
             try AppActions.action(id, dataRoot: dataRoot, turn: catalogTurn)
         }
-        /// Only a current action has a dependency contract.
         func dependencyShape(_ id: String) throws -> JSONValue? {
             if let action = try resolved(id) { return try AppActions.dependencyContract(action) }
             return nil
@@ -308,7 +336,6 @@ enum AppScriptRunner {
             let checked = normalize(.object(corrected), schema: schema, root: true)
             return checked.problem(schema: schema)
         }
-        /// Only primitive admissions supply a body; the gate decides when it runs.
         func admitTool(_ id: String, input: [String: JSONValue], execution: OwnedProgramExecution,
                        effect: (@Sendable () async throws -> JSONValue)?) async -> JSONValue? {
             guard execution.turn != nil else {
@@ -339,25 +366,5 @@ enum AppScriptRunner {
                 return .init(output: .failure(error), effects: await scoped.effects)
             }
         }
-    }
-}
-
-extension AppToolExecutor {
-    /// The door from inside an owned program: the originating turn's gate chain answers each call.
-    static func doorCall() -> AppScriptRunner.Perform {
-        return { input, turn, execution in
-            guard let reentry = execution.perform else { return Self.failure("door_unavailable",
-                "An authored app call needs the originating turn's gate chain.") }
-            do { return try await reentry("app", input, turn, execution) }
-            catch { return ChatToolOutcome.failure(error: error, tool: "app") }
-        }
-    }
-
-    public static func authoredProgramHost(dataRoot: URL, jobStore: AgentJobStore, turn: Turn?, execution: AppActionExecution,
-        reach: (@Sendable (String, JSONValue, Turn) async throws -> JSONValue)? = nil,
-        admit: @escaping @Sendable (String, [String: JSONValue], OwnedProgramExecution, (
-            @Sendable () async throws -> JSONValue)?) async -> JSONValue?) -> any OwnedProgramToolHost {
-        AppScriptRunner.Host(call: doorCall(), reach: reach ?? AppScriptRunner.Host.unwiredReach, dataRoot: dataRoot, jobStore: jobStore, execution: execution,
-                             catalogTurn: turn, admit: admit)
     }
 }

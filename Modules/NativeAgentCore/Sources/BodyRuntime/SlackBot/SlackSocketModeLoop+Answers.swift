@@ -5,168 +5,13 @@ import MindCore
 import PersistenceCore
 import ProviderRouting
 import NativeAgentShared
-// Blueprint: | `SlackSocketModeLoop+Answers.swift` | `SlackSocketModeLoop`: durable replies, live publication and reconciliation |
-
-/// One notice per kind per turn. Repeated progress notices share a claim; an unconfirmed post must not be repeated.
-private actor SlackTurnNoticeMemory {
-    private var announced: Set<String> = []
-    func claim(_ kind: String) -> Bool { announced.insert(kind).inserted }
-    /// Release only after Slack positively proves non-acceptance.
-    func release(_ kind: String) { announced.remove(kind) }
-}
+// Blueprint: | `SlackSocketModeLoop+Answers.swift` | Claimed Slack ingress, prepared answers and durable delivery settlement. |
 
 extension SlackSocketModeLoop {
     /// The journal owns accepted turns independently of socket lifetime and utility priority; closing or recycling a socket changes only reply delivery.
     func spawnInboundHandling(_ inbound: SlackInboundMessage) async {
         await deliveryJournal.startHandler(eventId: inbound.eventId) {
             _ = await handleClaimedInbound(inbound)
-        }
-    }
-
-    public func recoverReply(_ response: ChatResponse, originRunId: String,
-                             route: AgentBridgeCompletionRoute? = nil) async throws -> String {
-        var indexed = try await deliveryJournal.answerRecord(runId: response.runId, originRunId: originRunId)
-        if response.isSilentCompletion {
-            if let indexed, let session = response.sessionId {
-                guard try await settleSilentInbound(indexed.inbound, sessionId: session, runId: response.runId) else {
-                    throw SlackInboundJournalError.malformed
-                }
-            }
-            return "completed"
-        }
-        if indexed == nil, let route, let session = response.sessionId, let channel = route.destinationId, !channel.isEmpty {
-            let inbound = SlackInboundMessage(eventId: "answer:" + response.runId, teamId: config.teamId ?? "",
-                channelId: channel, userId: route.requesterUserId ?? "", eventType: "answer", text: "",
-                ts: "", threadTs: route.threadId, channelType: nil,
-                isDirectMessage: channel.hasPrefix("D"), files: [], opensReplyThread: false)
-            try requireReplyAuthorization(for: inbound)
-            indexed = try await deliveryJournal.reserveReply(inbound,
-                reply: Self.preparedReply(text: Self.replyText(response), attachments: response.attachments ?? []),
-                runId: response.runId, sessionId: session)
-        }
-        guard let indexed else {
-            throw SlackInboundJournalError.missingClaim(response.runId)
-        }
-        guard route == nil || indexed.inbound.channelId == route?.destinationId
-            && indexed.inbound.replyThreadTs == route?.threadId else { throw SlackInboundJournalError.malformed }
-        let eventId = indexed.inbound.eventId
-        guard await deliveryJournal.acquireHandler(eventId: eventId) else { return "owed" }
-        do {
-            let verdict = try await recoverClaimedReply(response, eventId: eventId)
-            await deliveryJournal.releaseHandler(eventId: eventId)
-            return verdict
-        } catch {
-            await deliveryJournal.releaseHandler(eventId: eventId)
-            throw error
-        }
-    }
-
-    private func recoverClaimedReply(_ response: ChatResponse, eventId: String) async throws -> String {
-        guard let record = try await deliveryJournal.record(eventId: eventId),
-              let session = response.sessionId, record.assistantSessionId == session else {
-            throw SlackInboundJournalError.missingClaim(response.runId)
-        }
-        let inbound = record.inbound
-        if let phase = record.settledAssistantRuns?[response.runId] {
-            guard ["delivered", "completed_without_post", "sent_unconfirmed", "failed_before_answer"].contains(phase) else {
-                throw SlackInboundJournalError.malformed
-            }
-            let verdict = ["delivered", "completed_without_post"].contains(phase) ? "completed" : phase
-            try await SwiftNativeChatOrchestrationClient.settleReplyCheckpoint(dataRoot: dataRoot, sessionId: session,
-                                                                               runId: response.runId, verdict: verdict)
-            return verdict
-        }
-        if record.assistantRunId == response.runId, record.phase.isTerminal, record.phase != .interrupted {
-            let verdict = Self.replyVerdict(record)
-            guard verdict != "owed" else { return verdict }
-            try await settleCheckpoint(record, verdict: verdict)
-            return verdict
-        }
-        try requireReplyAuthorization(for: inbound)
-        if record.assistantRunId != response.runId {
-            guard record.phase.isTerminal else { return "owed" }
-            try await deliveryJournal.prepareSuccessor(eventId: record.inbound.eventId,
-                response: Self.preparedReply(text: Self.replyText(response), attachments: response.attachments ?? []),
-                runId: response.runId, sessionId: session)
-        }
-        if record.assistantRunId == response.runId,
-           record.phase == .generating || record.phase == .claimed || record.phase == .interrupted {
-            _ = try await deliveryJournal.prepare(
-                eventId: record.inbound.eventId,
-                reply: Self.preparedReply(text: Self.replyText(response), attachments: response.attachments ?? [])
-            )
-        }
-        guard await handleClaimedInbound(inbound) else { return "owed" }
-        guard let settled = try await deliveryJournal.record(eventId: record.inbound.eventId),
-              settled.assistantRunId == response.runId else {
-            throw SlackInboundJournalError.missingClaim(response.runId)
-        }
-        return Self.replyVerdict(settled)
-    }
-
-    private static func replyVerdict(_ record: SlackInboundDeliveryRecord) -> String {
-        switch record.phase {
-        case .delivered, .completedWithoutPost: "completed"
-        case .failedBeforeAnswer: "failed_before_answer"
-        case .sentUnconfirmed: "sent_unconfirmed"
-        default: "owed"
-        }
-    }
-
-    private static func preparedReply(text: String, attachments: [MultimodalAttachment]) -> SlackPreparedReply {
-        let uploads = uploadableImageAttachments(attachments).map {
-            SlackPreparedUpload(path: $0.path ?? "", name: $0.name ?? URL(fileURLWithPath: $0.path ?? "").lastPathComponent, mime: $0.mime)
-        }
-        return .make(text: text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !uploads.isEmpty
-            ? "Generated image" : text, uploads: uploads)
-    }
-
-    /// A stopped or failed turn's saved words go out once, closed by the words this door already uses for a stop or a failure.
-    private static func replyText(_ response: ChatResponse) -> String {
-        let ending: String
-        switch response.terminalState {
-        case .stopped?: ending = "Stopped."
-        case .failed?: ending = response.statusDetail ?? "Couldn't finish the reply."
-        default: return response.output
-        }
-        return [response.output, ending].filter { !$0.isEmpty }.joined(separator: "\n\n")
-    }
-
-    private func settleCheckpoint(_ record: SlackInboundDeliveryRecord, verdict: String) async throws {
-        if let session = record.assistantSessionId, let run = record.assistantRunId {
-            try await SwiftNativeChatOrchestrationClient.settleReplyCheckpoint(dataRoot: dataRoot, sessionId: session,
-                                                                               runId: run, verdict: verdict)
-        }
-    }
-
-    public func reconcileSavedReplies() async throws {
-        let records = try await deliveryJournal.unresolved()
-        guard !records.isEmpty else { return }
-        let policy = try TransportAllowlist.slackPolicy(dataRoot: dataRoot)
-        for record in records {
-            guard !Task.isCancelled else { throw CancellationError() }
-            let inbound = record.inbound
-            // A credential/workspace change must not replay old workspace work into the newly selected Slack installation.
-            guard Self.permitsReply(to: inbound, policy: policy) else {
-                await recordError(
-                    context: "inbound_recovery_policy_mismatch",
-                    error: SlackSocketModeError.api("Recovery paused: current Slack workspace or admission policy no longer matches the accepted message"),
-                    inbound: inbound
-                )
-                continue
-            }
-            await spawnInboundHandling(inbound)
-        }
-    }
-
-    private static func permitsReply(to inbound: SlackInboundMessage, policy: TransportAllowlist.SlackPolicy) -> Bool {
-        return (policy.teamId == nil || policy.teamId == inbound.teamId)
-            && (policy.allowlist.chatIds.contains(inbound.channelId) || policy.allowlist.userIds.contains(inbound.userId))
-    }
-
-    private func requireReplyAuthorization(for inbound: SlackInboundMessage) throws {
-        guard Self.permitsReply(to: inbound, policy: try TransportAllowlist.slackPolicy(dataRoot: dataRoot)) else {
-            throw SlackSocketModeError.api("Delivery paused: current Slack workspace or admission policy no longer matches the accepted message")
         }
     }
 
@@ -180,7 +25,7 @@ extension SlackSocketModeLoop {
         return delivered
     }
 
-    private func handleClaimedInbound(_ received: SlackInboundMessage) async -> Bool {
+    func handleClaimedInbound(_ received: SlackInboundMessage) async -> Bool {
         do {
             let claim = try await deliveryJournal.claim(received)
             guard case .claimed(let record) = claim else { return true }
@@ -234,10 +79,8 @@ extension SlackSocketModeLoop {
         case finished(Bool)
     }
 
-    /// Process retry commands and recover a saved generation before preparing to deliver.
     private func prepareClaimedInbound(_ record: SlackInboundDeliveryRecord, inbound: SlackInboundMessage) async throws -> InboundPreparation {
         var record = record
-        // Durable claims prevent socket and recovery from repeating bot fan-out.
         if try await deliveryJournal.claimBotEvent(eventId: inbound.eventId) {
             do { try await botEventIntake(inbound.channelId, inbound.text, inbound.userId, inbound.eventId) }
             catch is CancellationError { throw CancellationError() }
@@ -295,7 +138,6 @@ extension SlackSocketModeLoop {
         return .ready(record)
     }
 
-    /// Generate and retain a reply while the Stop registration owns the running turn.
     private func generateClaimedReply(_ record: SlackInboundDeliveryRecord, inbound: SlackInboundMessage,
                                       handling: InboundHandling) async throws -> InboundPreparation {
         var record = record
@@ -334,14 +176,13 @@ extension SlackSocketModeLoop {
             // Persist error notices too: their external delivery must not multiply on retry.
             let detail = error is SlackSessionStorageError
                 ? "Slack conversation storage needs repair before this message can be answered. Existing conversation bindings were preserved."
-                : ProviderRecoveryPolicy.personMessage(error) ?? "Couldn't finish the reply."
-            // A failed turn's saved words lead its notice and replace its preview, so they reach the person once.
+                : ProviderRecoveryPolicy.userMessage(error) ?? "Couldn't finish the reply."
+            // A failed turn's saved words lead its notice and replace its preview, so they reach the user once.
             var words = "", ending = detail
             do {
                 if let saved = try await SwiftNativeChatOrchestrationClient.savedReply(dataRoot: dataRoot, sessionId: sessionId,
                     runId: runId), saved.terminalState == .failed || saved.terminalState == .stopped {
                     words = saved.output
-                    // A turn stopped from another door ends here as a stop, not as a failure.
                     if saved.terminalState == .stopped { ending = "Stopped." }
                 }
             } catch { await recordError(context: "saved_partial_read", error: error, inbound: inbound) }
@@ -350,7 +191,6 @@ extension SlackSocketModeLoop {
                 + [words, ending].filter { !$0.isEmpty }.joined(separator: "\n\n"))
         }
         if let readBy = reply.readBy {
-            // The agent's turn in progress read it; that turn's reply answers it, so this event posts nothing.
             _ = try await deliveryJournal.markSteered(eventId: inbound.eventId, turnID: readBy)
             await recordReceipt(inbound: inbound)
             return .finished(true)
@@ -369,7 +209,6 @@ extension SlackSocketModeLoop {
         return .ready(record)
     }
 
-    /// Dispatch the prepared text and uploads, confirming each part before settling.
     private func deliverPreparedInbound(_ record: SlackInboundDeliveryRecord, inbound: SlackInboundMessage) async throws -> Bool {
         var record = record
         guard let prepared = record.prepared else { throw SlackInboundJournalError.malformed }
@@ -489,7 +328,7 @@ extension SlackSocketModeLoop {
         return await recordUnknownDelivery(inbound, detail: "Reply dispatch outcome is unknown: \(Self.redact(String(describing: error)))")
     }
 
-    private func settleSilentInbound(_ inbound: SlackInboundMessage, sessionId: String, runId: String) async throws -> Bool {
+    func settleSilentInbound(_ inbound: SlackInboundMessage, sessionId: String, runId: String) async throws -> Bool {
         guard let turnID = try SwiftNativeChatOrchestrationClient.silentTurn(
             dataRoot: dataRoot, sessionId: sessionId, runId: runId) else { return false }
         _ = try await deliveryJournal.markSilent(eventId: inbound.eventId, turnID: turnID)
@@ -506,79 +345,8 @@ extension SlackSocketModeLoop {
         throw SlackSocketModeError.api("no Slack chat handler configured")
     }
 
-    /// Prose updates one reply; notices retain their per-kind thread posts.
-    func replyPreview(for inbound: SlackInboundMessage, sessionId: String) -> SlackReplyPreview {
-        SlackReplyPreview(publish: { text in
-            guard !Task.isCancelled,
-                  let record = try await deliveryJournal.record(eventId: inbound.eventId),
-                  !record.phase.isTerminal, record.phase == .generating,
-                  record.previewCreationUnknown != true,
-                  let turn = ChatCancelFlag.inFlightTurns(dataRoot: dataRoot).first(where: {
-                      $0.sessionId == sessionId && $0.runId == record.assistantRunId
-                  }), !ChatCancelFlag.isRaised(turn.stop),
-                  try CodexCompletionReadout.permitsDelivery(sessionId: sessionId, runId: record.assistantRunId,
-                    configRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot), dataRoot: dataRoot)
-            else { return }
-            // A blank preview is never sent, so it must never record that one may exist (that record would hold the final reply).
-            guard let safe = SlackWebAPI.messageParts(text).first, !safe.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            var input: [String: JSONValue] = ["channel": .string(inbound.channelId), "text": .string(safe)]
-            if let thread = inbound.replyThreadTs { input["thread_ts"] = .string(thread) }
-            if record.previewMessageTs == nil {
-                try await deliveryJournal.recordPreview(eventId: inbound.eventId, messageTs: nil, creationUnknown: true)
-            }
-            if ChatCancelFlag.isRaised(turn.stop) {
-                if record.previewMessageTs == nil {
-                    try await deliveryJournal.recordPreview(eventId: inbound.eventId, messageTs: nil, creationUnknown: false)
-                }
-                return
-            }
-            let posted = try await SlackWebAPI.postMessage(input: input, dataRoot: dataRoot,
-                tokenOverride: config.botToken, updatingMessageTs: record.previewMessageTs)
-            guard Self.envelopeOK(posted) else {
-                if record.previewMessageTs == nil, try SlackWebAPI.isProvenMessageRejection(posted) {
-                    try await deliveryJournal.recordPreview(eventId: inbound.eventId, messageTs: nil, creationUnknown: false)
-                }
-                throw SlackSocketModeError.api("Live reply publication failed: \(posted)")
-            }
-            guard let ts = record.previewMessageTs ?? posted.objectValue?["response"]?.objectValue?["ts"]?.stringValue,
-                  !ts.isEmpty else { throw SlackSocketModeError.api("Live reply acceptance has no message timestamp") }
-            try await deliveryJournal.recordPreview(eventId: inbound.eventId, messageTs: ts, creationUnknown: false)
-        }, failure: { error in
-            await recordError(context: "reply_preview", error: error, inbound: inbound)
-        })
-    }
 
-    func noticeSink(for inbound: SlackInboundMessage, preview: SlackReplyPreview) -> SlackChatProgressSink {
-        let memory = SlackTurnNoticeMemory()
-        // Notices use the same captured credential snapshot as reply delivery.
-        let botToken = config.botToken
-        let dataRoot = self.dataRoot
-        let channelId = inbound.channelId
-        let threadTs = inbound.replyThreadTs
-        return { event in
-            if case .delta(let chunk) = event { await preview.append(chunk); return }
-            guard case .notice(let kind, let text) = event else { return }
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, await memory.claim(kind) else { return }
-            var input: [String: JSONValue] = [
-                "channel": .string(channelId),
-                "text": .string(trimmed),
-            ]
-            if let threadTs { input["thread_ts"] = .string(threadTs) }
-            do {
-                let posted = try await SlackWebAPI.postMessage(input: input, dataRoot: dataRoot, tokenOverride: botToken)
-                if try SlackWebAPI.isProvenMessageRejection(posted) { await memory.release(kind) }
-                if !Self.envelopeOK(posted) {
-                    await recordError(context: "turn_notice", error: SlackSocketModeError.api("Notice \(kind): \(posted)"), inbound: inbound)
-                }
-            } catch {
-                // The request may have reached Slack. Retain the claim so a later notice cannot repeat an unconfirmed external effect.
-                await recordError(context: "turn_notice", error: error, inbound: inbound)
-            }
-        }
-    }
-
-    private func recordUnknownDelivery(_ inbound: SlackInboundMessage, detail: String) async -> Bool {
+    func recordUnknownDelivery(_ inbound: SlackInboundMessage, detail: String) async -> Bool {
         do {
             _ = try await deliveryJournal.markOutcomeUnknown(eventId: inbound.eventId, detail: detail)
         } catch {
@@ -596,7 +364,7 @@ extension SlackSocketModeLoop {
         } catch { return false }
     }
 
-    private func reconcileDurableReply(_ record: SlackInboundDeliveryRecord) async -> Bool {
+    func reconcileDurableReply(_ record: SlackInboundDeliveryRecord) async -> Bool {
         let inbound = record.inbound
         guard let prepared = record.prepared, let botUserId = config.botUserId, !botUserId.isEmpty else {
             return await settleUnconfirmedReply(record, detail: "Cannot reconcile reply without its prepared artifact and bot identity")
@@ -632,7 +400,6 @@ extension SlackSocketModeLoop {
             }
             _ = try await deliveryJournal.confirmReplyPart(eventId: inbound.eventId, isText: true)
             await recordReceipt(inbound: inbound)
-            // Continue the saved artifact at the next unconfirmed part, under the same handler claim.
             return await handleClaimedInbound(inbound)
         } catch {
             guard !Task.isCancelled else { return false }
@@ -640,7 +407,7 @@ extension SlackSocketModeLoop {
         }
     }
 
-    private func settleUnconfirmedReply(_ record: SlackInboundDeliveryRecord, detail: String) async -> Bool {
+    func settleUnconfirmedReply(_ record: SlackInboundDeliveryRecord, detail: String) async -> Bool {
         do {
             _ = try await deliveryJournal.markOutcomeUnknown(eventId: record.inbound.eventId, detail: detail)
             _ = try await deliveryJournal.settleUnconfirmed(eventId: record.inbound.eventId)
@@ -698,7 +465,7 @@ extension SlackSocketModeLoop {
         return matches == 1
     }
 
-    private static func envelopeOK(_ value: JSONValue) -> Bool {
+    static func envelopeOK(_ value: JSONValue) -> Bool {
         JSONValue.boolOrFalse(value.objectValue?["ok"])
     }
 }

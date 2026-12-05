@@ -5,7 +5,6 @@ import OSLog
 // Blueprint: | `CloudKitDeviceTransport+Pull.swift` | Paginated record pulls with call-local traversal cursors up to the durable server-date watermark |
 
 extension CloudKitDeviceTransport {
-    // MARK: pull (cursor-paginated)
 
     /// The deployed container does not permit range predicates on either the private `___modTime` field or our ISO-string `createdAt` field. Filter
     /// by the indexed direction, sort newest-first by the server modificationDate (the same clock as the watermark — see `pullPages`), and page until
@@ -128,7 +127,6 @@ extension CloudKitDeviceTransport {
         return combined
     }
 
-    /// The one decoding of a chat or notification record, whether the query or the bell found it.
     static func chatFields(in ck: CKRecord, assetSecret: Data?) throws -> NAChatMessageFields {
         guard let direction = ck["direction"] as? String,
               let text = ck["text"] as? String,

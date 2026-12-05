@@ -2,7 +2,7 @@ import Foundation
 // Blueprint: | `FaceEnvelope.swift` | Complete typed act/call vocabulary and correlated replies on the body–face pipe |
 
 public enum FaceEnvelope: Sendable {
-    public static let protocolVersion = 2
+    public static let protocolVersion = 4
     case feed(FaceBatch)
     case call(id: UInt64, FaceCall)
     case reply(id: UInt64, FaceReply)
@@ -31,8 +31,8 @@ public enum FaceAct: Codable, Sendable {
     case send(SendRequest)
     case stop(session: String, expectedTurn: String?)
     case regenerate(session: String, message: String, choice: RetryChoice)
-    /// The user's revision of her message: `from` is the text the editor started from (both sides of the comparison read it), `text` their
-    /// version, sent as their message; her next turn there is handed both.
+    /// The user's revision of the agent's message: `from` is the text the editor started from (both sides of the comparison read it), `text` their
+    /// version, sent as their message; the agent's next turn there is handed both.
     case revise(session: String, message: String, from: String, text: String)
     case exportConversation(ConversationExportRequest)
     case appendSlashHelp(session: String)
@@ -61,7 +61,6 @@ public enum FaceAct: Codable, Sendable {
     case saveConnectorCredentials(ConnectorCredentialWrite)
     case importGrokCredentials(GrokCredentialWrite)
     case inboxAction(id: String, action: String, value: PartFace.Value?)
-    /// A `card:` link followed: the conversation the card was raised in opens, and nothing about the card is answered or read.
     case openCard(id: String)
     case applyTrustPreset(TrustPresetRequest)
     case runMacControl(MacControlRequest)
@@ -152,6 +151,9 @@ public enum FaceActReply: Codable, Sendable {
     case accepted(session: String, turn: String?, operation: UUID?)
     case committed(CommittedResult)
     case result(PartFace.Value)
+    case pageRead(PartFace)
+    case documentPresentation(FaceDocumentPresentation)
+    case pageOutcome(FaceActOutcome)
     case artifact(ArtifactGrant)
     case makeExportChoice(MakeExportChoice)
     case provider(ProviderSettingsFace)
@@ -161,6 +163,7 @@ public enum FaceActReply: Codable, Sendable {
     case card(CardActionResult)
     case observation(id: UUID)
     case voice(VoiceFace)
+    case cancelled
     case refused(WireFailure)
     case failed(WireFailure)
 }
@@ -186,7 +189,6 @@ public enum FaceCall: Codable, Sendable {
     case prepareChatDraft(text: String)
     case showProviderSetup(provider: String, operation: UUID)
     case showGrokSetup(contact: String, operation: UUID)
-    /// Close the secure Grok window open for this contact, if any (the agent's paste finished its setup).
     case closeGrokSetup(contact: String)
     case showMacControlWorkbench
     case chooseSharedFolder(operation: UUID)

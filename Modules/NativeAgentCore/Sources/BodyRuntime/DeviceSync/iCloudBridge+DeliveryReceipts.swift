@@ -18,12 +18,11 @@ extension iCloudBridge {
     ) async -> Bool {
         if direction == "mac_to_ios",
            let kind = message.metadata?["kind"],
-           ["text_delta", "progress", "notice", "tool_use", "tool_result"].contains(kind) {
+           kind == "progress" || isTurnMovement(message.metadata) {
             return true
         }
         var fields: [String: JSONValue] = [
             "at": .string(ISO8601DateFormatter().string(from: Date())),
-            // The sender's own clock: with the chat transaction's createdAt it times each leg of the trip.
             "sentAt": .string(NativeTimestampFormat.fractionalZulu(message.timestamp)),
             "messageId": .string(message.id),
             "correlationId": message.correlationID.map { .string($0) } ?? .null,

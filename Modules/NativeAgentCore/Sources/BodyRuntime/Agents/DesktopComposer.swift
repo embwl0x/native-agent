@@ -6,12 +6,9 @@ import SenseCore
 import AppKit
 // Blueprint: | `DesktopComposer.swift` | The compiled desktop routes' shared step failure and exact composer read. |
 
-/// The pieces the compiled desktop routes (`DesktopChatRoute`, the courier's fence, `DesktopRouteObservation`) share: a step's failure in the
-/// person's words and the exact composer read.
 enum DesktopComposer {
     struct Failure: Error, LocalizedError {
         let detail: String
-        /// The observed step it stopped at, in the person's words, when a step gave up.
         let step: String?
         init(detail: String, step: String? = nil) { self.detail = detail; self.step = step }
         var errorDescription: String? { detail }

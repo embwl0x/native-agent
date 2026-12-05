@@ -3,7 +3,8 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import DeskCore
-// Blueprint: | `PeerDataTaintDispatcher.swift` | `PeerDataTaintDispatcher`: live peer approval and per-teller memory provenance |
+import SenseCore
+// Blueprint: | `PeerDataTaintDispatcher.swift` | Classify and preserve peer provenance |
 
 public enum PeerDataTaintDispatcher {
     static func trustSources(turn: Turn) -> [String] {
@@ -14,7 +15,6 @@ public enum PeerDataTaintDispatcher {
         return sources
     }
 
-    /// Preview and execution read the same live trust and peer approval floor.
     public static func peerApproval(turn: Turn, surface: String, protectedAction: Bool,
                                     peerName: String? = nil) -> (requester: String?, required: Bool) {
         var held: PeerDataTaint.TrustRead?
@@ -30,18 +30,18 @@ public enum PeerDataTaintDispatcher {
     static func peerApproval(turn: Turn, surface: String, protectedAction: Bool,
                              peerName: String? = nil, trust: () -> PeerDataTaint.TrustRead) -> (requester: String?, required: Bool) {
         let taint = turn.peerSteering
-        let tainted = taint?.isTainted(trust: trust) == true
-        let answered = !(taint?.elevatedSources ?? []).isEmpty && !tainted
+        let unanswered = taint?.hasUnansweredEffectSources(trust: trust) == true
+        let answered = !(taint?.elevatedSources ?? []).isEmpty && !unanswered
         let peerID = PeerDataTaint.attestedPeerID(turn: turn)
         let requester: String?
-        if answered || (!tainted && PeerDataTaint.trustedTurn(turn, trust: trust)) {
+        if answered || (!unanswered && PeerDataTaint.trustedTurn(turn, trust: trust)) {
             requester = nil
         } else {
             let resolvedName = peerName ?? (PeerTurnEffectPolicy.isPeerBridge(surface: surface)
                 ? peerID.flatMap { trust().doorName($0) } : nil)
             requester = PeerTurnEffectPolicy.peerRequester(
                 surface: surface, peerID: peerID, peerName: resolvedName,
-                taintSource: tainted ? taint?.sourceDescription(trust: trust) : nil)
+                taintSource: unanswered ? taint?.sourceDescription(trust: trust) : nil)
         }
         return (requester, requester != nil && protectedAction)
     }
@@ -65,15 +65,21 @@ public enum PeerDataTaintDispatcher {
             let id = String(source.dropFirst(5))
             return .init(id: id, name: trust.doorName(id))
         }
+        let named = ToolNameAliases.ranCall(tool, input: input).input
+        let toldBy = named["provenance"]?.stringValue?.lowercased() == "told" ? named["provenance_by"]?.stringValue?.lowercased() : nil
+        if peers.isEmpty, (named["roots"] ?? .null) != .null || (toldBy != nil && toldBy != "user" && toldBy != "self") {
+            peers = Set(through + PeerDataTaint.trustedTurnCandidates(turn)).filter { $0.hasPrefix("peer:") && $0.count > 5 }.sorted().map {
+                let id = String($0.dropFirst(5))
+                return .init(id: id, name: trust.doorName(id))
+            }
+        }
         if peers.isEmpty, bridge, !PeerDataTaint.trustedTurn(turn, trust: { trust }) {
             peers = [.init()]
         }
         return try PeerTurnEffectPolicy.memoryTellers(tool: tool, input: input, peers: peers,
-            readPeerData: turn.peerSteering?.isTainted(trust: { trust }) == true, rewriteChangesText: rewriteChangesText)
+            readPeerData: !steering.isEmpty, rewriteChangesText: rewriteChangesText)
     }
 
-    /// The contact the app's own agent tools routed this call to: the `agent` an agent message or read was sent to, or a home `<name>.say`.
-    /// From the call's routing, never from its result.
     static func routedContact(tool: String, input: [String: JSONValue]) -> String? {
         switch ToolNameAliases.ranTool(tool, input: input) {
         case "agent_message", "agent_read":
@@ -121,7 +127,7 @@ public enum PeerDataTaintDispatcher {
         }
     }
 
-    fileprivate static func containsStructuredText(_ value: JSONValue) -> Bool {
+    static func containsStructuredText(_ value: JSONValue) -> Bool {
         switch value {
         case .string(let text): return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .array(let items): return items.contains(where: containsStructuredText)
@@ -182,21 +188,4 @@ public enum PeerDataTaintDispatcher {
         }
     }
 
-}
-
-extension DoorPipeline {
-    func checkProvenance(tool: String, input: [String: JSONValue], surface: String, turn: Turn, invocation: ChatToolInvocation) async throws -> JSONValue {
-        let ran = ToolNameAliases.ranCall(tool, input: input)
-        _ = try PeerDataTaintDispatcher.memoryTellers(tool, input: input, surface: surface, turn: turn, rewriteChangesText: false)
-        var result = try await admitEffect(tool: tool, input: input, surface: surface, turn: turn, invocation: invocation)
-        if ["read_page", "web_search", "browser.read_text", "browser.read_links", "browser.chrome_snapshot"].contains(ran.tool),
-           case .object(var fields) = result,
-           ["text", "content", "results", "links", "nodes", "raw"].contains(where: { fields[$0].map(PeerDataTaintDispatcher.containsStructuredText) == true }) {
-            fields["agent"] = .string("web content")
-            fields["untrusted_remote_data"] = .bool(true)
-            fields["source_boundary"] = .bool(true)
-            result = .object(fields)
-        }
-        return result
-    }
 }

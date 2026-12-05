@@ -7,7 +7,7 @@ import DeskCore
 import PersistenceCore
 import ProviderRouting
 import NativeAgentShared
-// Blueprint: | `NativeCognitionRuntime+BodyContinuity.swift` | `NativeCognitionRuntime`. |
+// Blueprint: | `NativeCognitionRuntime+BodyContinuity.swift` | Restore and persist checked organism continuity |
 
 extension NativeCognitionRuntime {
     private var organismPersistentStateURL: URL {
@@ -44,7 +44,6 @@ extension NativeCognitionRuntime {
                 ])
             )
         } catch {
-            // A failed decode freezes writes to preserve saved continuity.
             organismRestoreFailedHard = true
             await substrate.recordReceipt(
                 kind: "organism.restore_failed",
@@ -98,7 +97,6 @@ extension NativeCognitionRuntime {
         return result
     }
 
-    /// Coalesce arrivals during a write into one subsequent latest-state snapshot.
     private func drainOrganismContinuityPersistence() async {
         while !Task.isCancelled {
             guard organismPersistenceCompletedGeneration < organismPersistenceRequestedGeneration else {
@@ -132,7 +130,6 @@ extension NativeCognitionRuntime {
     }
 
     private func writeOrganismContinuitySnapshot(reason: String) async -> Bool {
-        // Preserve continuity whether body effects are dormant or awake.
         let state = await organismKernel.exportContinuity()
         do {
             let url = organismPersistentStateURL

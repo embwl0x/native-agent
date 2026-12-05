@@ -44,7 +44,7 @@ Use readable roles from the format and ordinal text names in reading order;
 archive identifiers belong in addresses, never labels. A NativeKit item with
 `aggregate: true` keeps its content as detail while its descendants print it
 once. An item with `addressedOnly: true` stays in things and prints only on a
-direct read of its address. DOCX uses this for table rows and cells. PPTX
+direct read of its address. DOCX, RTF and RTFD use this for table rows and cells. PPTX
 shapes own separate paragraph things. Numbers reports the populated data
 extent and omits empty cells, rather than presenting the allocated grid as data.
 
@@ -76,7 +76,7 @@ on one. Preserve source redaction. Keep extraction and expansion bounded.
 Site material is `{kind:"page", snapshot}` from Agent's existing Chrome
 tab. `snapshot.summary.text` is the independent text view. Preserve it;
 derive things and verbs from `snapshot.nodes`, never from guessed controls.
-`builtin/site.js` is the worked live site example. Its readable addresses use
+`builtin/site.js` also reads captured fetched and visible documents. Only a live tab supplies a watch and actionable controls. Its readable addresses use
 `site:<host><path>#<addressFragment>` from Chrome's captured nodes; preserve that
 convention in grown site senses. `elementPath` and `elementIdentity` stay private
 resolution proofs. Resolve focus and folded cursors against the current snapshot
@@ -99,8 +99,6 @@ material change. Ignore snapshot IDs and capture times in this comparison;
 use Chrome's stable element identities. Initial or identical snapshots are
 not news. Never poll or act in `watch` or `changed`, and never notify during `read`.
 
-Compare only the same reading scope, node/text limits and transport coverage.
-`snapshot.reading` carries these bounds. If the view configuration changes,
-or its transport bound changes while `encoded_size_limit` is present in
-`summary.truncationReasons`, establish a new baseline without news. A
-different capture window is not evidence that the site changed.
+On the same URL, compare snapshots only when scope, node and text limits, cursor,
+transport byte limit, truncation reasons and frame coverage match. A change to
+any of those starts a new baseline. A changed URL is itself a material change.

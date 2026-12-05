@@ -13,7 +13,6 @@ final class OnboardingWizardState {
         /// Only profile repair needs a Done step; fresh setup finishes with the greeting.
         case done = 3
         case error = 4
-        /// Missing-profile repair has its own action, without progress dots or shared navigation.
         case profileRepair = 5
     }
 
@@ -35,6 +34,13 @@ final class OnboardingWizardState {
     }
     var personaType: String = "ai"
     var providers: [ProviderInfo] { draftOwner?.providerAccounts ?? [] }
+    var modelOptions: [PartFace.Control.Option] {
+        providers.filter { $0.auth_status.eligible }.flatMap { provider in
+            provider.offeredModels.filter { $0.supported_reasoning_efforts != nil }.map {
+                PartFace.Control.Option(id: provider.provider_id + "::" + $0.id, label: provider.display_name + " · " + $0.name)
+            }
+        }
+    }
     var providersLoading = false
     var savingModel: Bool {
         guard let operation = forms.operation(for: "onboarding.model") else { return false }
@@ -57,7 +63,7 @@ final class OnboardingWizardState {
         defer { providersLoading = false }
         _ = await refresh()
     }
-    // Names come from the person, never the macOS account.
+    // Names come from the user, never the macOS account.
     var userName: String {
         get { draftOwner?.editDraft("persona/new/userName", seed: savedUserName) ?? savedUserName }
         set {
@@ -113,9 +119,7 @@ final class OnboardingWizardState {
         case .identity:
             return missingNamesMessage == nil
         case .provider:
-            // A connected account that offers no model yet must not hold setup: the model is chosen later in Providers.
-            return !providersLoading && !savingModel && (!providerConnected || chatModelReady
-                || !providers.contains { $0.auth_status.eligible && !$0.offeredModels.isEmpty })
+            return !providersLoading && !savingModel && (!providerConnected || chatModelReady || modelOptions.isEmpty)
         case .building, .done, .error, .profileRepair:
             return false
         }

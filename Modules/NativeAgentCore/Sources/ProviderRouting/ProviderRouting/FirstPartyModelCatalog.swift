@@ -2,10 +2,8 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-
 // Blueprint: | `FirstPartyModelCatalog.swift` | `FirstPartyModelCatalog`: shipped floor rows, route contracts, effective lookups and one output allowance |
 
-/// One route-specific catalog keeps pickers, validation and serialization aligned; account discovery owns account-scoped rows.
 public struct FirstPartyModelDescriptor: Sendable, Equatable {
     public let id: String
     public let name: String
@@ -19,19 +17,15 @@ public struct FirstPartyModelDescriptor: Sendable, Equatable {
     public let supportsFast: Bool
     /// Mid-conversation system support is distinct from the turn's user-leading context block.
     public let supportsMidConversationSystem: Bool
-    /// Anthropic adaptive thinking; the pinned 4.5 rows predate it.
     public let adaptiveThinking: Bool
     /// The public OpenAI API serves this model through Responses, not Chat Completions.
     public let usesResponses: Bool
     public let reasoningWire: ReasoningWire
-    /// The model's output ceiling: the tighter of what its shipped row and its provider's list state; nil when neither states one.
     public let maxOutputTokens: Int?
-    /// Why a model this build does not know runs on borrowed or minimal controls; nil for a shipped row.
     public let controlsNote: String?
 
     public enum ReasoningWire: Sendable, Equatable {
         case effort
-        /// Binary thinking disables only at none.
         case thinkingSwitch
     }
 
@@ -71,7 +65,6 @@ public struct FirstPartyModelDescriptor: Sendable, Equatable {
         self.controlsNote = controlsNote
     }
 
-    /// This row's controls under the provider's spelling of the same model, each limit the tighter of this row's and the provider's statement.
     func withLimits(id: String, contextLength stated: Int?, maxOutputTokens statedOutput: Int?) -> FirstPartyModelDescriptor {
         FirstPartyModelDescriptor(
             id: id, name: name, contextLength: Self.tighter(contextLength, stated) ?? 0, supportsStreaming: supportsStreaming,
@@ -81,7 +74,6 @@ public struct FirstPartyModelDescriptor: Sendable, Equatable {
             reasoningWire: reasoningWire, maxOutputTokens: Self.tighter(maxOutputTokens, statedOutput), controlsNote: controlsNote)
     }
 
-    /// The tighter of two stated limits; nil when neither states one.
     static func tighter(_ lhs: Int?, _ rhs: Int?) -> Int? {
         switch (lhs, rhs) {
         case let (left?, right?): min(left, right)
@@ -91,7 +83,6 @@ public struct FirstPartyModelDescriptor: Sendable, Equatable {
         }
     }
 
-    /// The picker row: the contract the route runs this model with.
     public var providerModelInfo: ProviderModelInfo {
         ProviderModelInfo(
             id: id, name: name, context_length: contextLength, supports_streaming: supportsStreaming, supports_vision: supportsVision,
@@ -140,7 +131,6 @@ public enum FirstPartyModelCatalog {
             supportedReasoningEfforts: publicGPT56Efforts, supportsFast: true),
         .init(id: "gpt-6.1-sol", name: "GPT-6.1-Sol", contextLength: 1_050_000, supportsJSONMode: true, defaultReasoningEffort: "medium",
             supportedReasoningEfforts: publicGPT6AstraEfforts, supportsFast: true, usesResponses: true),
-        // Terra's 1.05M window allows 922K input and 128K output.
         .init(id: "gpt-6.1-terra", name: "GPT-6.1-Terra", contextLength: 1_050_000, supportsJSONMode: true, defaultReasoningEffort: "medium",
             supportedReasoningEfforts: publicGPT56Efforts, supportsFast: true, usesResponses: true, maxOutputTokens: 128_000),
         .init(id: "gpt-6-sol", name: "GPT-6-Sol", contextLength: 1_050_000, supportsJSONMode: true, defaultReasoningEffort: "medium",
@@ -149,7 +139,6 @@ public enum FirstPartyModelCatalog {
             supportedReasoningEfforts: publicGPT6AstraEfforts, supportsFast: true, usesResponses: true),
         .init(id: "gpt-6-luna", name: "GPT-6-Luna", contextLength: 1_050_000, supportsJSONMode: true, defaultReasoningEffort: "medium",
             supportedReasoningEfforts: publicGPT56Efforts, supportsFast: true, usesResponses: true),
-        // From OpenAI's model pages on 11-13, not exercised by this build: every row allows 128K output; Pro rows serve only through Responses.
         .init(id: "gpt-5.5", name: "GPT-5.5", contextLength: 1_050_000, supportsJSONMode: true, defaultReasoningEffort: "medium",
             supportedReasoningEfforts: publicGPT5Efforts, supportsFast: true, maxOutputTokens: 128_000),
         .init(id: "gpt-5.5-pro", name: "GPT-5.5 Pro", contextLength: 1_050_000, supportsJSONMode: true, defaultReasoningEffort: "medium",
@@ -167,8 +156,6 @@ public enum FirstPartyModelCatalog {
     ]
 
     public static let anthropicModels: [FirstPartyModelDescriptor] = [
-        // The first row becomes a new account's saved default. Opus requires thinking and rejects forced tools; Sonnet capability flags follow Sonnet 5
-        // without independent verification.
         .init(id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", contextLength: 1_000_000, defaultReasoningEffort: "high",
             supportedReasoningEfforts: fullClaudeEfforts),
         .init(id: "claude-opus-5-5", name: "Claude Opus 5.5", contextLength: 1_000_000, defaultReasoningEffort: "medium",
@@ -183,7 +170,6 @@ public enum FirstPartyModelCatalog {
         // Fable 5.1 allows 128K output and requires adaptive thinking without explicit budgets, forced tools or prefill.
         .init(id: "claude-fable-5-1", name: "Claude Fable 5.1", contextLength: 1_000_000, defaultReasoningEffort: "high",
             supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true, maxOutputTokens: 128_000),
-        // Capability/window fields INHERITED verbatim from claude-opus-4-8 and not independently verified for opus-5.
         .init(id: "claude-opus-5", name: "Claude Opus 5", contextLength: 1_000_000, defaultReasoningEffort: "high",
             supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true),
         .init(id: "claude-fable-5", name: "Claude Fable 5", contextLength: 1_000_000, defaultReasoningEffort: "high",
@@ -204,7 +190,6 @@ public enum FirstPartyModelCatalog {
             supportedReasoningEfforts: ["none"], adaptiveThinking: false),
     ]
 
-    /// Priority processing applies to xAI text inference.
     public static let xAIModels: [FirstPartyModelDescriptor] = [
         .init(id: "grok-4.7", name: "Grok 4.7", contextLength: 500_000, supportsJSONMode: true, defaultReasoningEffort: "high",
             supportedReasoningEfforts: ["low", "medium", "high", "xhigh"], supportsFast: true),
@@ -224,7 +209,6 @@ public enum FirstPartyModelCatalog {
             supportedReasoningEfforts: ["high"], supportsFast: true),
     ]
 
-    /// Shipped Moonshot rows provide conservative context/control evidence before authenticated discovery; the live catalog may add account-visible rows.
     public static let moonshotModels: [FirstPartyModelDescriptor] = [
         // Kimi K3.1 Pro uses top-level reasoning_effort with always-on thinking.
         .init(id: "kimi-k3.1-pro", name: "Kimi K3.1 Pro", contextLength: 1_048_576, supportsJSONMode: true, defaultReasoningEffort: "max",
@@ -239,6 +223,12 @@ public enum FirstPartyModelCatalog {
             supportedReasoningEfforts: ["max"]),
         .init(id: "kimi-k2.6", name: "Kimi K2.6", contextLength: 262_144, supportsJSONMode: true, defaultReasoningEffort: "high",
             supportedReasoningEfforts: ["none", "high"], reasoningWire: .thinkingSwitch),
+    ]
+
+    public static let amazonBedrockModels: [FirstPartyModelDescriptor] = [
+        .init(id: "global.amazon.ergo-1.0", name: "Amazon Ergo", contextLength: 1_048_568, supportsVision: false,
+              supportsTools: true, defaultReasoningEffort: "medium", supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+              adaptiveThinking: false, maxOutputTokens: 131_072),
     ]
 
     /// Kimi Code uses the subscription Anthropic endpoint, distinct from Moonshot billing. With no live models endpoint, this tier-superset catalog owns
@@ -256,7 +246,6 @@ public enum FirstPartyModelCatalog {
             "high", "max"]),
         .init(id: "kimi-for-coding-highspeed", name: "Kimi for Coding (Highspeed)", contextLength: 262_144, supportsJSONMode: true,
             defaultReasoningEffort: "high", supportedReasoningEfforts: ["low", "high", "max"]),
-        // From Kimi Code's model page on 11-13, not exercised by this build.
         .init(id: "k3-256k", name: "Kimi K3 (256K)", contextLength: 262_144, supportsJSONMode: true, defaultReasoningEffort: "high",
             supportedReasoningEfforts: ["low", "high", "max"]),
     ]
@@ -271,8 +260,6 @@ public enum FirstPartyModelCatalog {
             defaultReasoningEffort: "high", supportedReasoningEfforts: ["low", "medium", "high", "xhigh"]),
         .init(id: "muse-spark-1.3", name: "Muse Spark 1.3", contextLength: 1_048_576, supportsJSONMode: true,
             defaultReasoningEffort: "high", supportedReasoningEfforts: ["low", "medium", "high", "xhigh"]),
-        // From Meta's model pages on 11-13, not exercised by this build. Meta lists minimal through max for Ember; this build maps only the four
-        // levels the other Muse rows carry.
         .init(id: "muse-ember-1.0", name: "Muse Ember 1.0", contextLength: 1_048_576, supportsJSONMode: true,
             defaultReasoningEffort: "high", supportedReasoningEfforts: ["low", "medium", "high", "xhigh"]),
         .init(id: "muse-spark-1.2", name: "Muse Spark 1.2", contextLength: 1_048_576, supportsJSONMode: true,
@@ -285,15 +272,11 @@ public enum FirstPartyModelCatalog {
         let id = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         // Provider-neutral context budgeting must be conservative when the same model id has different public/account windows. Provider pickers still use
         // their exact catalog; this lookup chooses the smallest verified window so Fluid Context cannot overfill either transport.
-        return (publicOpenAIModels + anthropicModels + xAIModels + moonshotModels + kimiCodeModels + metaModels)
+        return (publicOpenAIModels + anthropicModels + xAIModels + moonshotModels + kimiCodeModels + metaModels + amazonBedrockModels)
             .filter { $0.id.lowercased() == id }
             .min { $0.contextLength < $1.contextLength }
     }
 
-    /// The effective contract of a model on a selected transport: the row its provider listed for this credential (the same model whichever spelling
-    /// names it, controls from the shipped row of that model, limits the tightest either states, resolved by `FirstPartyModelDiscovery`), else its
-    /// exact shipped row. The same model id can have different account/public controls, so command surfaces must not use the provider-neutral
-    /// context-budget lookup above.
     public static func descriptor(
         for modelID: String,
         providerID: String,
@@ -312,7 +295,6 @@ public enum FirstPartyModelCatalog {
                                                 dataRoot: dataRoot)?.id
     }
 
-    /// The exact shipped row only.
     static func shippedDescriptor(for modelID: String, providerID: String) -> FirstPartyModelDescriptor? {
         let id = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return models(forProviderID: providerID).first { $0.id.lowercased() == id }
@@ -328,16 +310,15 @@ public enum FirstPartyModelCatalog {
         case "xai_oauth_direct":
             return xAIModels
         case "moonshot": return moonshotModels
+        case "amazon_bedrock": return amazonBedrockModels
         case "kimi-code": return kimiCodeModels
         case "meta": return metaModels
         default: return []
         }
     }
 
-    /// Absent non-text capabilities must be refused by callers.
     public struct FirstPartyImageRoute: Sendable, Equatable {
         public let backend: String
-        /// The requested image model does not prove which model generated an image.
         public let model: String
         public init(backend: String, model: String) {
             self.backend = backend
@@ -369,7 +350,7 @@ public enum FirstPartyModelCatalog {
     public static func routeCarries(_ modelID: String, providerID: String?, dataRoot: URL = PersistenceCore.defaultDataRoot()) -> Bool {
         guard let providerID else { return true }
         let catalog = models(forProviderID: providerID)
-        guard !catalog.isEmpty else { return true }
+        guard hasCatalog(providerID) else { return true }
         let id = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let route = providerID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if FirstPartyModelDiscovery.isLiveRoute(route) {
@@ -379,8 +360,6 @@ public enum FirstPartyModelCatalog {
         return catalog.contains { $0.id.lowercased() == id }
     }
 
-    /// The row a picker list holds for a model, through the one answer: on a route holding its provider's complete list, the listed row of the same
-    /// model whichever spelling names it (from every spelling the provider listed, not only the ones a picker shows); else the list's exact row.
     public static func pickerRow(_ modelID: String, providerID: String, rows: [JSONValue], dataRoot: URL) -> [String: JSONValue]? {
         let route = providerID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let listed = FirstPartyModelDiscovery.liveDescriptor(for: modelID, route: route, dataRoot: dataRoot) { return listed.providerJSON() }
@@ -396,23 +375,22 @@ public enum FirstPartyModelCatalog {
             .contains { FirstPartyModelDiscovery.sameModel($0, id) }
     }
 
-    /// Missing catalog evidence leaves supported efforts unknown.
+    public static func hasCatalog(_ providerID: String) -> Bool {
+        !models(forProviderID: providerID).isEmpty
+            || FirstPartyModelDiscovery.isLiveRoute(providerID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
     public static func routeSupportedEfforts(
         _ modelID: String,
         providerID: String,
         dataRoot: URL = PersistenceCore.defaultDataRoot()
     ) -> [String]? {
-        guard !models(forProviderID: providerID).isEmpty else { return nil }
+        guard hasCatalog(providerID) else { return nil }
         return descriptor(for: modelID, providerID: providerID, dataRoot: dataRoot)?.supportedReasoningEfforts
     }
 }
 
-/// Provider-specific request controls. A picker capability is not considered implemented until the corresponding adapter emits it here.
 public enum FirstPartyExecutionControls {
-    /// One request's output allowance while a run's budget is bound: what is left of that aggregate budget, never above the model's effective
-    /// ceiling on this route (the tighter of its row's and its provider's statement, and the transport's own cap when it has one). Nil when no budget
-    /// is bound: the transport writes its own unbudgeted cap, or none. Every adapter that writes an output-cap field reads it here; a transport that
-    /// writes none leaves the provider's own ceiling in force while the routing stream holds the budget.
     public static func budgetedOutputTokens(
         model: String, providerID: String, call: LLMCall, transportCap: Int? = nil, dataRoot: URL = PersistenceCore.defaultDataRoot()
     ) -> Int? {
@@ -447,7 +425,6 @@ public enum FirstPartyExecutionControls {
         let budget: Int
         switch effort {
         case "default":
-            // No think level is sent: the provider's own ceiling when its list states one, else the conservative default.
             return descriptor.maxOutputTokens ?? 8_192
         case "xhigh", "max":
             budget = 65_536
@@ -464,7 +441,6 @@ public enum FirstPartyExecutionControls {
             // Non-adaptive models still need room for builder tool arguments.
             budget = 8_192
         }
-        // A stated ceiling bounds a budget borrowed from a sibling.
         return min(budget, descriptor.maxOutputTokens ?? budget)
     }
 
@@ -497,7 +473,6 @@ public enum FirstPartyExecutionControls {
         guard descriptor.supportedReasoningEfforts.contains(normalized) else {
             throw LLMError.providerError(message: "Think level '\(requested)' is unsupported for \(model). Choose a supported level in Providers.")
         }
-        // "default" is the provider's own default: no effort field at all.
         return normalized == "none" || normalized == "default" ? nil : normalized
     }
 

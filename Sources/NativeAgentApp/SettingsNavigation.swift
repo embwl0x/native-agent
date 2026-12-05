@@ -8,7 +8,6 @@ import NativeAgentShared
 @MainActor
 enum SettingsLink {
     static func open(_ item: SidebarItem, tab: String? = nil) {
-        // The window opens the page and its tab; her body keeps no window state of its own.
         var destination = NativeAgentNavigationDestination.sidebar(item).faceDestination
         destination?.item = tab
         AppDelegate.requestFaceWindowIfInstalled(destination: destination)

@@ -1,35 +1,9 @@
 import Foundation
-import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
 import MacNerves
-import ImageIO
-import DeskCore
-import SenseCore
-// Blueprint: | `SwiftOpenAIImageGenerationClient.swift` | Admit only declared routes; report per-item response failures. |
-
-struct OpenAIImageGenerationRequest: Sendable, Equatable {
-    var prompt: String
-    var model: String
-    var size: String?
-    var quality: String?
-    var outputFormat: String
-    var count: Int
-}
-
-struct OpenAIImageGenerationResult: Sendable, Equatable {
-    struct Image: Sendable, Equatable {
-        var index: Int
-        var data: Data
-        var revisedPrompt: String?
-    }
-
-    var model: String
-    var images: [Image]
-    var failures: [JSONValue]
-    var usage: JSONValue?
-}
+// Blueprint: | `SwiftOpenAIImageGenerationClient.swift` | Admit declared OpenAI image routes and report per-item failures |
 
 final class SwiftOpenAIImageGenerationClient: Sendable {
     static let endpoint = URL(string: "https://api.openai.com/v1/images/generations")!

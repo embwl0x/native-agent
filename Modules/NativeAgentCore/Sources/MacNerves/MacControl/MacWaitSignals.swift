@@ -30,7 +30,6 @@ public struct SystemMacAppActivationObserverSource: MacAppActivationObserverSour
     }
 }
 
-/// Release the workspace subscription exactly once on every wait exit.
 final class MacWorkspaceObservation: MacAXEffectObservation, Sendable {
     private let center: NotificationCenter
     private let token: Mutex<NSObjectProtocol?>
@@ -55,7 +54,6 @@ public func defaultMacAppActivationObserverSource() -> any MacAppActivationObser
     return SystemMacAppActivationObserverSource()
 }
 
-/// Coalesce AX and activation signals until drained.
 public final class MacWaitSignals: Sendable {
     let collector: MacAXEffectCollector
     let startedAt: Date
@@ -92,7 +90,6 @@ public final class MacWaitSignals: Sendable {
             : nil
     }
 
-    /// Borrow a caller's signal sink without installing or owning its observers.
     init(collector: MacAXEffectCollector, startedAt: Date = Date()) {
         self.startedAt = startedAt
         self.collector = collector
@@ -110,7 +107,6 @@ public final class MacWaitSignals: Sendable {
         await collector.waitForSignal(seconds: seconds)
     }
 
-    /// Release both observers and pending waits exactly once.
     public func stop() {
         guard !stopped.exchange(true, ordering: .acquiringAndReleasing) else { return }
         effects?.stop()

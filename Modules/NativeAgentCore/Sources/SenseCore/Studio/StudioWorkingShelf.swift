@@ -3,7 +3,6 @@ import NaturalLanguage
 import PersistenceCore
 // Blueprint: | `StudioWorkingShelf.swift` | Shelf quotes preserve corrections and read gaps |
 
-/// Shelf selections reference the additive journal without caching artifacts or usage state.
 public struct StudioWorkingShelf: Sendable {
     public let dataRoot: URL
     public var path: URL { dataRoot.appendingPathComponent("studio/working_shelf.json") }
@@ -112,11 +111,8 @@ public struct StudioWorkingShelf: Sendable {
         return first
     }
 
-    /// Preserve the selected sentence with its overlapping amendments.
     struct Supersession {
-        /// Keep amendments in document order; a superseded sentence always has at least one.
         let amendments: [StudioAmendment]
-        /// Strike only corrected words so unchanged words retain their meaning.
         let correctedSentence: String
 
         var first: StudioAmendment { amendments[0] }
@@ -174,7 +170,6 @@ public struct StudioWorkingShelf: Sendable {
                     multiple sentences are not accepted. Choose a shorter existing sentence rather than clipping or rewriting it. The shelf is unchanged.
                     """)
             }
-            // Historical presence does not make a superseded sentence current.
             if case .original(let superseded?) = source {
                 let amendment = superseded.first
                 throw Refusal(message: """

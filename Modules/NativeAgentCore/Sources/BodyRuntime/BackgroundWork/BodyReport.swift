@@ -30,7 +30,6 @@ extension BodyReport {
         }
         action.sa_flags = SA_RESETHAND | SA_NODEFER
         sigemptyset(&action.sa_mask)
-        // TERM/HUP name an outside kill; a clean exit leaves its own line, so silence after the launch row means SIGKILL.
         for signum in [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGTERM, SIGHUP] { sigaction(signum, &action, nil) }
         atexit {
             let line = "\n" + BodyReport.exitMark + " " + Date().ISO8601Format() + "\n"

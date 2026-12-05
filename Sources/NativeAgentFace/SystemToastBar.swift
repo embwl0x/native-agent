@@ -5,12 +5,11 @@ import SwiftUI
 // Blueprint: | `SystemToastBar.swift` | Platform notice rendering; values, queue and timers belong to NativeAgentShared |
 
 
-/// Share one notice column while each owner retains its severity-based durations.
 struct NoticeLane: View {
     let centers: [SystemToastCenter]
 
     var body: some View {
-        GlassEffectContainer(spacing: 0) {
+        HouseGlassContainer(spacing: 0) {
             VStack(spacing: NativeAgentSpacing.sm) {
                 ForEach(centers, id: \.id) { center in
                     NoticeLaneColumn(center: center)

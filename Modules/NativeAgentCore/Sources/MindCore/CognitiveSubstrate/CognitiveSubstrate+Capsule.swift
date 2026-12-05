@@ -6,7 +6,6 @@ import SenseCore
 // Blueprint: | `CognitiveSubstrate+Capsule.swift` | `CognitiveSubstrate`: frozen cues, shared presence and presentation commits |
 
 extension CognitiveSubstrate {
-    /// Pure frozen render plus the presentation mutation that would become valid only if this exact capsule is accepted into provider context.
     public func compileFrozenCapsulePresentation(
         _ request: CognitiveCapsuleRequest,
         from read: CognitiveFrozenRead,
@@ -79,7 +78,7 @@ extension CognitiveSubstrate {
             turn: turn
         )
         let candidateLines = expression.lines
-        // Who she is, every live turn: one trait she has shown and who she is with this person, outside the felt-cue competition.
+        // Who the agent is, every live turn: one trait it has shown and who it is with this speaker, outside the felt-cue competition.
         let selfReading: CognitiveTurnSelf? = request.mode == .inject && request.resolvedTurnKind == .live
             ? turnSelf(for: request.speaker, from: read, among: Self.capsuleReachableCares(for: request, from: read)) : nil
         let selfLines = [selfReading?.trait.map { "- Who you are: " + $0 }, selfReading?.withPerson.map { "- With them: " + $0 }]
@@ -89,7 +88,7 @@ extension CognitiveSubstrate {
             guard chosen.isActive(in: request.sessionId, at: read.fixedAt) else { return nil }
             return "Your chosen register: " + capsuleLineText(chosen.choice.name, maxCharacters: 80) + "."
         }
-        // Who she is outlasts the cues on a tight turn: a cue that loses its room stays owed and returns, a self line cut is simply gone.
+        // Who the agent is outlasts the cues on a tight turn: a cue that loses its room stays owed and returns, a self line cut is simply gone.
         // The feeling frame still comes first and whole.
         let presented = Self.capsulePresentationLines(candidateLines, surface: request.surface)
         let framed = presented.prefix { $0.hasPrefix(CognitiveFeelingFrame.header) }.count
@@ -181,7 +180,6 @@ extension CognitiveSubstrate {
             next.fingerprintFamily = expected.fingerprintFamily
             next.feltShown = expected.feltShown
         }
-        // A dream phrase that lost its slot remains unread.
         if !shown.contains("- Dream:") {
             next.dreamThemeSurfaced = expected.dreamThemeSurfaced
         }
@@ -218,7 +216,6 @@ extension CognitiveSubstrate {
             request: request,
             frozenRead: frozenRead
         )
-        // Felt mode selects an attested exemplar without adding prompt text.
         let mode = frozenRead.configuration.enabled
             ? signals.flatMap { Self.feltMode($0, intensityFloor: dyn.feltIntensityFloor) }
             : nil
@@ -238,7 +235,6 @@ extension CognitiveSubstrate {
         if let since, let gapOpened {
             why.sources[since] = "gap:\(String(format: "%.0f", (now.timeIntervalSince(gapOpened) / 3_600).rounded()))h"
         }
-        // Voice selection reads this turn's felt register without deciding whether feeling is present.
         let echo = signals.map { signals in soundEchoSelection(
             from: frozenRead,
             mode: mode,
@@ -258,7 +254,6 @@ extension CognitiveSubstrate {
         )
         let rutLine = rutSpeaks ? echo.rutLine : nil
 
-        // Association keeps the same felt object and counter-reading as the frame.
         let fingerprint: FeltLineRender?
         if let felt {
             fingerprint = felt.fingerprint
@@ -292,7 +287,6 @@ extension CognitiveSubstrate {
             presentationState.remindedOfLastSurfacedAt = now
             presentationState.remindedOfTurnsSinceSurfaced = 0
         }
-        // Dream cues require a connection to this message and explicitly identify themselves as associations.
         var dreamSpoken: String?
         if let dreamTheme, let line = dreamCapsuleLine(for: dreamTheme) {
             dreamSpoken = line
@@ -316,7 +310,6 @@ extension CognitiveSubstrate {
         var scores: [String: Double] = [:]
     }
 
-    /// Traces retain every candidate and whether its own lane reached the delivered capsule.
     static func cueWhyPayload(
         candidateLines: [String],
         shown: String,
@@ -351,7 +344,6 @@ extension CognitiveSubstrate {
         ])
     }
 
-    /// Each lane is selected before fitting; the frame always spends the budget first.
     static func capsulePresentationLines(_ ordered: [String], surface: String) -> [String] {
         guard surface != cadenceExemptCapsuleSurface else { return ordered }
         let frame = ordered.filter { $0.hasPrefix(CognitiveFeelingFrame.header) }
@@ -373,7 +365,6 @@ extension CognitiveSubstrate {
         return out
     }
 
-    /// Production preparation seam: one immutable cognition epoch plus a pure presentation commit for the accepted-turn boundary.
     public func prepareFrozenCapsulePresentation(
         _ request: CognitiveCapsuleRequest,
         at fixedAt: Date,
@@ -391,7 +382,6 @@ extension CognitiveSubstrate {
             let moment = await self.remindedOfMoment(for: request, from: read, among: reachableCares, felt: &felt, unreadable: &unreadable, turn: turn)
             return (moment, felt, unreadable)
         }()
-        // Local continuity lookups keep their dream cooldown and first-turn gap gates.
         async let dreamRead = {
             var unreadable: [String] = []
             let cue = await self.dreamThemeCue(for: request, from: read, unreadable: &unreadable)
@@ -460,7 +450,6 @@ extension CognitiveSubstrate {
         guard !forgettingInFlight, commit.mindEpoch == mindEpoch, commit.feelingFrameShown else { return }
         capsulePresentationState.fingerprintFamily = commit.next.fingerprintFamily
         capsulePresentationState.feltShown = commit.next.feltShown
-        // Her own record of what she read, as the frame said it: a change of words is kept, a repeat is not.
         guard let words = commit.next.feltShown else { return }
         let history = capsulePresentationState.feltHistory
         guard history.max(by: { $0.key < $1.key })?.value != words else { return }
@@ -471,7 +460,6 @@ extension CognitiveSubstrate {
         capsulePresentationDirty = true
     }
 
-    // MARK: - Durable capsule cadence
 
     /// Bounded, content-free presentation payload. Everything here is a counter, a digest, or a timestamp — no line text reaches disk.
     func capsulePresentationArtifactPayload(at now: Date) -> JSONValue {
@@ -495,7 +483,6 @@ extension CognitiveSubstrate {
         if capsulePresentationState.soundRutEarlyRepeatSpent {
             object["soundRutEarlyRepeatSpent"] = .bool(true)
         }
-        // Gap and dream cadence survive relaunch as timestamps and ids.
         if let owedSinceGap = capsulePresentationState.owedSinceGap {
             object["owedSinceGap"] = .double(owedSinceGap.timeIntervalSince1970)
         }
@@ -505,7 +492,7 @@ extension CognitiveSubstrate {
         if !capsulePresentationState.dreamThemeSurfaced.isEmpty {
             object["dreamThemeSurfaced"] = .object(capsulePresentationState.dreamThemeSurfaced.mapValues { .double($0.timeIntervalSince1970) })
         }
-        // Her feeling words are vocabulary, not line text: the one exception to content-free, kept so her drift survives a relaunch.
+        // Feeling words are vocabulary, the one exception to content-free storage, kept so changes in the agent's feelings survive a relaunch.
         if !capsulePresentationState.feltHistory.isEmpty {
             object["feltHistory"] = .object(Dictionary(uniqueKeysWithValues: capsulePresentationState.feltHistory.map {
                 (String(Int($0.key)), JSONValue.string($0.value))
@@ -519,7 +506,6 @@ extension CognitiveSubstrate {
         await flushCapsulePresentationIfNeeded(at: now)
     }
 
-    /// Persist only changed accepted-turn cadence; previews cannot spend it.
     func flushCapsulePresentationIfNeeded(at now: Date) async {
         guard capsulePresentationDirty else { return }
         do { try await persistCapsulePresentationChecked(at: now) }
@@ -529,17 +515,21 @@ extension CognitiveSubstrate {
     /// A journal fold awaits its own durable write even if another cadence flush has already cleared the dirty flag while saving.
     func persistCapsulePresentationChecked(at now: Date) async throws {
         // Clear before suspension so a concurrent update keeps its own dirty flag.
+        let epoch = mindEpoch
         capsulePresentationDirty = false
         do {
             try await persistArtifactChecked(
+                epoch: epoch,
                 kind: "capsule_presentation",
                 id: stableArtifactID("capsule_presentation"),
                 status: "current",
                 score: 0,
                 payload: capsulePresentationArtifactPayload(at: now)
             )
+            try requireMindEpoch(epoch)
             await notingPersistence("capsule_presentation") { }
         } catch {
+            try requireMindEpoch(epoch)
             capsulePresentationDirty = true
             await notingPersistence("capsule_presentation") { throw error }
             throw error
@@ -549,7 +539,6 @@ extension CognitiveSubstrate {
     /// Only a fully validated present payload reaches this projection. An absent artifact leaves the empty cadence; damaged bytes fail restore.
     func restoreCapsulePresentation(from payloads: [JSONValue]) {
         guard case .object(let object)? = payloads.first else { return }
-        // Only named "kind:phrase" rut signatures carry cadence.
         capsulePresentationState.soundRutSignature = object["soundRutSignature"]?.stringValue
             .flatMap { $0.contains(":") ? $0 : nil }
         capsulePresentationState.soundRutLastSurfacedAt = dateValue(object["soundRutLastSurfacedAt"])
@@ -589,7 +578,6 @@ extension CognitiveSubstrate {
         }
     }
 
-    /// Accepted-turn counters and the completed-reply reference have independent write boundaries.
     static func presentationCommitIdentity(
         _ state: CognitiveCapsulePresentationState
     ) -> CognitiveCapsulePresentationState {
@@ -619,7 +607,6 @@ extension CognitiveSubstrate {
             }
 
             let available = maxCharacters - used - separatorCost
-            // Sound echoes stay whole; other lines may use sentence-aware clipping.
             if available >= 24, !line.hasPrefix("- Sound:") {
                 let clipped = capsuleLineText(line, maxCharacters: available)
                 if !clipped.isEmpty {

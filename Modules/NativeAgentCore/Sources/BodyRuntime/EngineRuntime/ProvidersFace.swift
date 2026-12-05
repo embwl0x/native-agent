@@ -38,8 +38,6 @@ extension ProvidersFacade {
             ]), epoch)
         }
         let selections = faceSelections(settings)
-        // A picker lists the rows each account offers; a not-offered row shows only as a group's own current model.
-        // Nested like Chat's menu: account, then vendor for a long vendor-named list.
         let options = settings.providers.filter(\.auth_status.eligible).flatMap { account in
             let split = ChatComposerModelGroup.splitsByVendor(account.offeredModels.map(\.id))
             return account.offeredModels.map { model in
@@ -49,7 +47,33 @@ extension ProvidersFacade {
                                                                              name: model.name, splitByVendor: split))
             }
         }
-        var sections = ProviderSurfaceGroups.all.map { faceGroup($0, settings: settings, selections: selections, options: options) }
+        var accounts: [PartFace.Row] = []
+        var unconnected: [PartFace.Row] = []
+        for provider in settings.providers.sorted(by: {
+            ($0.auth_status.eligible ? 0 : 1, $0.display_name) < ($1.auth_status.eligible ? 0 : 1, $1.display_name)
+        }) {
+            let row = faceAccount(provider, started: state.probes[provider.provider_id])
+            if provider.connectionRevision != "absent" || provider.auth_status.eligible || Self.holdsCredential(provider.auth_status) {
+                accounts.append(row)
+            } else {
+                unconnected.append(row)
+            }
+        }
+        if settings.providers.isEmpty {
+            accounts.append(.init(id: "accounts-empty", title: "No accounts listed",
+                                  detail: "Refresh Models to read the account catalog.", tone: .attention))
+        }
+        let showGroups = !accounts.isEmpty || !settings.activeProviders.isEmpty || !settings.routing.pinnedModels.isEmpty
+            || !settings.routing.unusablePicks.isEmpty || !settings.rowSet.unsupportedStoredKeys.isEmpty
+            || settings.preferences.values.contains { !$0.reasoningEffort.isEmpty || $0.serviceTier != "default" }
+        if let offer = settings.codexCLISessionOffer { accounts.append(faceCLIOffer(offer)) }
+        if !unconnected.isEmpty {
+            accounts.append(.init(id: "accounts-add", title: "Add a provider", value: "\(unconnected.count) available", rows: unconnected))
+        }
+        var sections: [PartFace.Section] = [.init(id: "accounts", title: "Accounts", style: .list, rows: accounts)]
+        if showGroups {
+            sections += ProviderSurfaceGroups.all.map { faceGroup($0, settings: settings, selections: selections, options: options) }
+        }
         if !settings.rowSet.unsupportedStoredKeys.isEmpty {
             sections.append(.init(id: "routing", title: "Saved routing needs repair", style: .values, rows: [
                 .init(id: "routing-repair", title: "Unrecognized activities",
@@ -57,24 +81,6 @@ extension ProvidersFacade {
                         + ". Tell me in chat to reconstruct the saved routing explicitly.", tone: .attention)
             ]))
         }
-        // Connected accounts lead, one row each; the ones still waiting for a key or sign-in open from one row.
-        var accounts: [PartFace.Row] = []
-        var unconnected: [PartFace.Row] = []
-        for provider in settings.providers.sorted(by: {
-            ($0.auth_status.eligible ? 0 : 1, $0.display_name) < ($1.auth_status.eligible ? 0 : 1, $1.display_name)
-        }) {
-            let row = faceAccount(provider, started: state.probes[provider.provider_id])
-            if provider.auth_status.eligible || Self.holdsCredential(provider.auth_status) { accounts.append(row) } else { unconnected.append(row) }
-        }
-        if settings.providers.isEmpty {
-            accounts.append(.init(id: "accounts-empty", title: "No accounts listed",
-                                  detail: "Refresh Models to read the account catalog.", tone: .attention))
-        }
-        if let offer = settings.codexCLISessionOffer { accounts.append(faceCLIOffer(offer)) }
-        if !unconnected.isEmpty {
-            accounts.append(.init(id: "accounts-add", title: "Add a provider", value: "\(unconnected.count) available", rows: unconnected))
-        }
-        sections.append(.init(id: "accounts", title: "Accounts", style: .list, rows: accounts))
         sections.append(.init(id: "catalog", title: "Catalog", style: .values, rows: [faceCatalog(settings, started: state.started)]))
         return (PartFace(title: "Providers", line: faceLine(settings, selections: selections), sections: sections), epoch)
     }
@@ -89,7 +95,6 @@ extension ProvidersFacade {
 
     nonisolated private func faceLine(_ settings: ProviderSettingsSnapshot, selections: [String: ProviderTurnChoice]) -> String {
         guard let chat = selections["chat"], !chat.model.isEmpty else { return "Chat has no readable model and account choice." }
-        // A model reads by its catalog name; its id stands only where the account's catalog has no row for it.
         func words(_ pick: ProviderTurnChoice) -> String {
             let account = settings.providers.first { $0.provider_id == pick.provider }?.display_name ?? pick.provider
             let name = Self.modelsForProvider(pick.provider, providers: settings.providers).first { $0.id == pick.model }?.name
@@ -128,15 +133,12 @@ extension ProvidersFacade {
             options.insert(.init(id: selected, label: label), at: 0)
         }
         let unresolvedSelection = selected.map { selected in !offered.contains { $0.id == selected } } ?? true
-        // A picker with nothing offered says each connected account's own sentence.
         let waiting = settings.providers.filter { $0.auth_status.eligible && $0.offeredModels.isEmpty }.compactMap(\.models_note)
         let emptyWords = waiting.isEmpty ? "No eligible account offers models. Connect an account or refresh Models."
             : "No models to choose yet: " + waiting.joined(separator: " ")
-        // Each control of the group calls provider.choose with its setting; its new value arrives as the call's value.
         func choose(_ setting: String) -> PartFace.Call {
             .init("provider.choose", ["group": .string(group.id), "setting": .string(setting)])
         }
-        // A picker names its choice; only without one does the row say the saved model itself.
         var rows: [PartFace.Row] = [
             .init(id: prefix + "model", title: "Model", detail: offered.isEmpty ? emptyWords
                     : "A new model resets thinking and Fast.",
@@ -164,9 +166,10 @@ extension ProvidersFacade {
             }
         }
         if group.id != ProviderSurfaceGroups.chat.id {
+            let followsChat = !Self.groupHasOverride(group, explicitSurfaces: settings.routing.modelOverrideSurfaces)
             rows.append(.init(id: prefix + "use_chat", title: "Same as Chat",
-                detail: "Off: this group keeps its own model and settings.",
-                control: .toggle(!Self.groupHasOverride(group, explicitSurfaces: settings.routing.modelOverrideSurfaces), call: choose("use_chat"))))
+                detail: followsChat ? "On: this group uses Chat’s model and settings." : "Off: this group keeps its own model and settings.",
+                control: .toggle(followsChat, call: choose("use_chat"))))
         }
         for surface in group.surfaces {
             let problem: String?
@@ -231,7 +234,7 @@ extension ProvidersFacade {
         case .available(let email, let alreadyDeclined):
             var actions: [PartFace.Action] = [.init(id: "codex.use_session", label: "Use it", call: Self.codexAnswer("use"))]
             if !alreadyDeclined { actions.append(.init(id: "codex.ignore_session", label: "Ignore", call: Self.codexAnswer("ignore"))) }
-            // Unanswered, the offer is a question waiting on the person; once ignored it stays a quiet row that can still be used.
+            // Unanswered, the offer is a question waiting on the user; once ignored it stays a quiet row that can still be used.
             return .init(id: "codex-cli-session", title: "Codex CLI sign-in",
                          detail: email.map { "Found an existing sign-in on this Mac (\($0))." } ?? "Found an existing sign-in on this Mac.",
                          value: alreadyDeclined ? "Ignored" : "Available", tone: alreadyDeclined ? nil : .attention, actions: actions)
@@ -242,7 +245,6 @@ extension ProvidersFacade {
         }
     }
 
-    /// The Codex CLI offer's answers are one verb, provider.codex_session, with the answer the row's action gives.
     nonisolated private static func codexAnswer(_ answer: String) -> PartFace.Call { .init("provider.codex_session", ["answer": .string(answer)]) }
 
     nonisolated func faceCatalog(_ settings: ProviderSettingsSnapshot, started: Date?) -> PartFace.Row {
@@ -271,8 +273,6 @@ extension ProvidersFacade {
 }
 
 extension NativeAgentEngine {
-    /// `provider.choose`: one group's model (an account and model as the page's option id), thinking, Fast or Same as Chat, through the
-    /// group transaction. Choosing a model uses its declared thinking default and turns Fast off.
     @MainActor
     func chooseProviderFace(group id: String, setting field: String, value: JSONValue?) async throws -> HostVerbEffect {
         try await providersVerb { settings in
@@ -284,19 +284,16 @@ extension NativeAgentEngine {
         }
     }
 
-    /// The person's own request opens protected entry directly; it needs neither a conversation nor a new ask.
+    /// The user's own request opens protected entry directly; it needs neither a conversation nor a new ask.
     @MainActor
     public func signInProviderFace(_ provider: String, renderer: UUID? = nil) async throws -> String? {
         try await providerSignIn(provider, renderer: renderer)()
     }
 
-    /// `provider.sign_in`: the account listed in the settings read now, one with a sign-in, and the Mac that opens its protected entry (the
-    /// lookups); the entry opening (the effect).
     @MainActor
     func providerSignIn(_ provider: String, renderer: UUID?) async throws -> HostVerbEffect {
         try await providersVerb { settings in
             guard let account = settings.providers.first(where: { $0.provider_id == provider }) else {
-                // An id that is not listed is named, with the ids there are.
                 let ids = settings.providers.map(\.provider_id)
                 let named = provider.isEmpty ? "Pass provider" : "No account called \(provider) is listed"
                 throw PartCallError(code: "provider_row_unavailable", message: named
@@ -328,15 +325,11 @@ extension NativeAgentEngine {
         }
     }
 
-    /// `provider.codex_session`: the person's answer to the Codex CLI sign-in found on this Mac (use, ignore, or back up and reset an
-    /// unreadable consent).
     @MainActor
     func answerCodexSession(_ answer: String) async throws -> HostVerbEffect {
         try await providersVerb { settings in try codexOfferAction(answer, settings: settings) }
     }
 
-    /// Every Providers verb reads the checked settings first, then its own lookups; a failure there or in its effect is the owner's words,
-    /// and any other error is redacted.
     @MainActor
     private func providersVerb(_ body: (ProviderSettingsSnapshot) async throws -> HostVerbEffect) async throws -> HostVerbEffect {
         let effect: HostVerbEffect
@@ -370,23 +363,27 @@ extension NativeAgentEngine {
         }
         switch field {
         case "model":
-            guard let option = value.stringValue.flatMap(InlineInteractionRegistry.splitModelOptionID),
-                  let account = settings.providers.first(where: { $0.provider_id == option.providerID && $0.auth_status.eligible }),
-                  let model = ProvidersFacade.modelsForProvider(account.provider_id, providers: [account]).first(where: { $0.id == option.modelID }) else {
+            let asked = value.stringValue
+            let option = asked.flatMap(InlineInteractionRegistry.splitModelOptionID)
+            let lead = ProvidersFacade.leadSurface(group, selections: providers.faceSelections(settings))
+            guard let modelID = option?.modelID ?? asked,
+                  let providerID = option?.providerID ?? settings.activeProviders[lead],
+                  let account = settings.providers.first(where: { $0.provider_id == providerID && $0.auth_status.eligible }),
+                  let model = account.models.first(where: { $0.id == modelID }) else {
                 throw PartCallError(code: "provider_model_unavailable", message: "That account and model are no longer offered. Refresh Models.")
             }
-            // A model choice: offered, or the model this group holds now (`ModelSlot.mayHold`).
             let held = group.surfaces.lazy.compactMap { settings.activeProviders[$0] == account.provider_id ? settings.preferences[$0]?.model : nil }.first
-            guard ModelSlot.mayHold(model.id, row: account.models.first { $0.id == model.id }, savedInSlot: held) else {
+            guard ModelSlot.mayHold(model.id, row: model, savedInSlot: held) else {
                 throw PartCallError(code: "provider_model_unavailable",
                                     message: ModelSlot.refusal(note: account.models_note, accountName: account.display_name))
             }
-            guard model.reasoningCapabilitiesKnown,
-                  model.supportedReasoningEfforts.isEmpty || model.supportedReasoningEfforts.contains(model.defaultReasoningEffort) else {
+            let defaultEffort = model.default_reasoning_effort ?? ""
+            guard let efforts = model.supported_reasoning_efforts,
+                  efforts.isEmpty || efforts.contains(defaultEffort) else {
                 throw PartCallError(code: "provider_controls_unavailable",
                     message: "\(model.name)'s thinking default is unavailable. Refresh Models before choosing it.")
             }
-            let effort = account.provider_id == "openrouter" && model.supportedReasoningEfforts.isEmpty ? "default" : model.defaultReasoningEffort
+            let effort = account.provider_id == "openrouter" && efforts.isEmpty ? "default" : defaultEffort
             return { [self] in
                 _ = try await saveProviderGroupSelection(group: group, providerID: account.provider_id, model: model.id,
                                                          reasoningEffort: effort, serviceTier: "default")

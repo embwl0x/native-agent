@@ -5,14 +5,11 @@ import UIKit
 
 // Blueprint: | `MobileTranscriptAttachments.swift` | The phone's hosted attachment views on the Shared hosts: message and Inbox data, box, host, model and what each attachment draws |
 
-/// The phone's hosted views: each block's box reads the conversation's messages and Inbox rows by its reference, and acts through the
-/// thread's actions.
 @MainActor final class TranscriptAttachments: TranscriptAttachmentHosts<TranscriptAttachmentBox, TranscriptAttachmentRoot> {
     private var data: TranscriptAttachmentData?
     private var environment: EnvironmentValues?
     private var actions = MobileTranscriptActions()
 
-    /// The same block id returns the same attachment while the block lives.
     func attachment(blockID: String, ref: TranscriptAttachmentRef, role: String) -> NSTextAttachment {
         retained(blockID: blockID, ref: ref, role: role, rebind: { box in
             box.model = data.map { TranscriptAttachmentModel(ref, in: $0) } ?? .unavailable("Waiting on transcript data")
@@ -29,7 +26,6 @@ import UIKit
         }
     }
 
-    /// Fresh data, SwiftUI environment, actions and column width before every document edit; live hosted views refresh from it.
     func update(_ data: TranscriptAttachmentData, environment: EnvironmentValues, actions: MobileTranscriptActions, columnWidth: CGFloat) {
         self.data = data
         self.environment = environment
@@ -45,18 +41,13 @@ import UIKit
     }
 }
 
-/// What the attachment side reads when it builds or refreshes a hosted view, keyed as the references name them.
 struct TranscriptAttachmentData: Sendable {
-    /// By `ChatMessage.id.uuidString`.
     var messages: [String: ChatMessage]
     var rowContent: [String: String] = [:]
-    /// The matter each asking block shows, seated by the press's input preparation.
     var asked: [String: String]
-    /// The Inbox face's rows by matter id.
     var inbox: [String: PartFace.Row]
-    /// Each card's own face by its matter id, read on the Mac from the card itself.
     var cards: [String: PartFace.Row] = [:]
-    /// The matters the Inbox still owes the person; nil until the Inbox has been read.
+    /// The matters the Inbox still owes the user; nil until the Inbox has been read.
     var waiting: Set<String>? = nil
 }
 
@@ -77,9 +68,7 @@ final class TranscriptAttachmentBox {
     }
 }
 
-/// An attachment's inputs, read from the document's data by its reference: exactly what the phone's view for that kind takes.
 enum TranscriptAttachmentModel: Equatable {
-    /// A card or an ask: its matter's row of the Inbox face.
     case matter(PartFace.Row)
     case table(ChatMarkdownTable)
     case image(ChatAttachmentSummary)
@@ -136,7 +125,6 @@ enum TranscriptAttachmentModel: Equatable {
         }
     }
 
-    /// Indexes count into the message's `attachments`, as the reference says.
     private static func attachment(_ messageID: String, _ index: Int, in data: TranscriptAttachmentData)
         -> (message: ChatMessage, attachment: ChatAttachmentSummary)? {
         guard let message = data.messages[messageID], message.attachments.indices.contains(index) else { return nil }
@@ -144,7 +132,6 @@ enum TranscriptAttachmentModel: Equatable {
     }
 }
 
-// MARK: - What each attachment draws
 
 /// The hosted root. It carries the conversation's whole environment, so the stores, pairing and appearance reach every attachment
 /// as they reach the rest of the chat.

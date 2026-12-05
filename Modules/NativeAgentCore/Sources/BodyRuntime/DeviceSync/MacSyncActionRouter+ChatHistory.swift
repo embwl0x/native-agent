@@ -29,9 +29,11 @@ extension MacSyncActionRouter {
             result["transcriptGeneration"] = generation.map(String.init)
             return result
         }
+        if page.messages.isEmpty { return try response([], start: 0) }
+        let secret = try sync.engine.pairingSecret()
         func fits(_ response: [String: String]) throws -> Bool {
-            let body = try sync.engine.actionResponse(response, for: action)
-            let message = try sync.bridge.cloudKitActionResponseMessage(body, correlationID: action.msgId)
+            let body = try sync.engine.actionResponse(response, for: action, secret: secret)
+            let message = try sync.bridge.cloudKitActionResponseMessage(body, correlationID: action.msgId, secret: secret)
             do {
                 return try NAChatMessageCodec.recordValueBytes(NAChatMessageCodec.encode(message)) <= Self.historyPageByteBudget
             } catch DeviceSyncError.payloadTooLarge { return false }

@@ -9,7 +9,6 @@ import PersistenceCore
 // Blueprint: | `NativeAgentAppCoordinator.swift` | `ApplicationLifetime`: bootstrap and scene navigation; delivery proves acceptance only |
 
 enum NativeAgentNavigationDestination: Equatable, Sendable {
-    /// The window process's page for this destination; nil opens the window where it is.
     var faceDestination: FaceDestination? {
         switch self {
         case .sidebar(let item):
@@ -48,7 +47,6 @@ enum NativeAgentNavigationDestination: Equatable, Sendable {
     }
 
     case sidebar(SidebarItem)
-    /// A page of the agent's own, by its id.
     case ownPage(String)
     case activity(ActivitySection)
 
@@ -127,14 +125,11 @@ final class ApplicationLifetime {
 
     static let shared = ApplicationLifetime()
 
-    private let notificationCenter = NotificationCenter.default
     private var didFinishLaunching = false
     private var didBootstrapProcessServices = false
-    private var routeObserverTokens: [NotificationCenter.ObservationToken] = []
     func applicationDidFinishLaunching() {
         guard !didFinishLaunching else { return }
         didFinishLaunching = true
-        installRouteObservers()
         bootstrapProcessServicesIfReady()
     }
 
@@ -153,15 +148,5 @@ final class ApplicationLifetime {
             await EmbeddingModelDownloadController.shared.start()
             await SwiftNativeMemoryV2.shared.warmUpEmbeddingsAtLaunch()
         }
-    }
-
-    private func installRouteObservers() {
-        guard routeObserverTokens.isEmpty else { return }
-
-        routeObserverTokens = [
-            notificationCenter.addObserver(of: nil, for: OpenApprovalsRequest.self) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.request(.activity(.approvals)) }
-            }
-        ]
     }
 }

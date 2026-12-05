@@ -1,75 +1,44 @@
 # iOS Share extension
 
-Share text, a URL, an image or a PDF from another app using **Share to
-NativeAgent**. The compose sheet uses **Share to [agent name]**, from the name
-in the current pairing's shared identity, or NativeAgent before one is available.
+Share text, a URL, an image, or a PDF into the phone's Chat queue.
+`ShareViewController` presents the sheet, `SharedChatInbox` owns the local
+handoff, and `ChatStore` imports it.
 
-The iPhone needs a saved Mac pairing. Without one, the sheet says the iPhone
-is not paired with a Mac yet and leaves **Cancel** available.
-
-Add an optional note, tap **Save**, then **Done**, and open NativeAgent. The app
-selects Chat and imports the item into the selected conversation's durable send
-queue. A paused queue stays paused. The extension saves locally; it does not
-launch NativeAgent or send through CloudKit itself.
+Choose **Share to NativeAgent** in the source app. Add an optional note, tap
+**Save**, then **Done**, and open NativeAgent. The sheet uses the paired
+agent's cached name when available and requires the cached pairing fingerprint
+to save. The companion opens Chat and imports the item into the selected
+conversation's durable queue. A paused queue stays paused.
 
 ## Storage and limits
 
-Handoffs are atomic `ChatShareInbox/*.json` files in the App Group container.
-The app checkpoints its send queue and import receipt before deleting a
-handoff; the share UUID becomes the queued message ID. Unreadable files are
-moved intact to `ChatShareInbox/Unreadable` and reported while valid files
-continue importing. Queue capacity becoming available triggers another import.
+`SharedChatInbox` writes an atomic file under `ChatShareInbox/` in the
+shared App Group. The phone app handles transport after it imports the file.
+`ChatStore` retains the share UUID and pairing in the queued send and
+checkpoints the import before deleting the handoff. An unreadable handoff is
+reported and moved intact to `ChatShareInbox/Unreadable` if possible.
+`ChatStore` removes and reports an unimported handoff missing a saved pairing.
+A full queue leaves the handoff waiting. The importer retries when space opens.
 
 | Limit | Value |
-|---|---|
-| Items per share | 4 |
-| Waiting shares | 20 |
+| --- | --- |
+| Incoming item providers per share, including text and URLs | 4 |
+| Waiting handoffs | 20 |
 | Combined text and note | 64 KiB UTF-8 |
-| Each prepared image or PDF | 10 MB (shared chat file limit) |
-| Encoded envelope | Shared bridge codec limits, including a 16 KiB reserve for send metadata |
+| Encoded envelope | Shared bridge budget, with 16 KiB reserved for send metadata |
 
-Images use the photo composer's shared JPEG preparation helper, bounded to 1400
-pixels on the longest side. Oversized PDFs and encoded envelopes fail visibly
-before Save succeeds; PDFs are not truncated.
-The codec uses an 800 KiB inline record budget; qualifying larger attachment
-envelopes travel as encrypted assets up to 48 MiB. Pickers and the Share extension
-retain the shared per-file limit; the codec owns envelope sizing and the
-transport selects inline records or encrypted assets. See
-[mobile transport](mobile_companion.md#transport-architecture).
+`MobileChatAttachmentPreparation` prepares JPEGs with a longest side of
+at most 1,400 pixels. Attachments obey the shared chat per-file limit.
+Oversized PDFs or envelopes surface an error before Save succeeds.
+[Mobile transport](mobile_companion.md#transport-architecture)
 
-## Apple developer portal setup (account owner)
+## Signing and installed check
 
-The configured identifiers are:
+`iOS/NativeAgentMobile/Config/CanonicalIdentifiers.xcconfig` declares the app,
+Share extension, and App Group IDs. Provision both targets for that group.
+The Share target's entitlement requests the App Group, and the mobile project
+embeds `NativeAgentShare.appex`. [iOS archive workflow](app_store_submission.md#archive-and-submission)
 
-- app: `io.github.embwl0x.nativeagent.ios`;
-- extension: `io.github.embwl0x.nativeagent.ios.share`;
-- shared App Group: `group.io.github.embwl0x.nativeagent.ios`.
-
-Register the group and assign it to both App IDs on the same team. Provision
-both targets with that group, preserving the main app's other capabilities.
-The Share extension's entitlement file requests only the App Group.
-
-Identifiers live in `iOS/NativeAgentMobile/Config/CanonicalIdentifiers.xcconfig`.
-`iOS/NativeAgentMobile/project.yml` generates the project, entitlements and
-Info.plists and embeds `NativeAgentShare.appex` in the app.
-
-## Build and installed check
-
-Generate the project before building the app:
-
-```sh
-xcodegen --spec iOS/NativeAgentMobile/project.yml
-xcodebuild -project iOS/NativeAgentMobile/NativeAgentMobile.xcodeproj \
-  -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates \
-  -scheme NativeAgentMobile -destination 'generic/platform=iOS' build
-```
-
-Install the resulting app on the intended device. Share one Safari URL with a
-short note, save it, then open NativeAgent. Confirm the queued message retains
-both, and that reopening does not import it twice. With a paired Mac, confirm
-delivery in that conversation. Check one image or PDF when changing attachment
-handling; a saved handoff alone does not prove delivery.
-
-Source: `ShareExtension/ShareViewController.swift`, `Shared/SharedChatInbox.swift`,
-`Shared/MobileChatAttachmentPreparation.swift`, and
-`Sources/ChatStore+SharedInbox.swift`, all under `iOS/NativeAgentMobile/`.
+On the installed companion, save one Safari URL with a note and open
+NativeAgent. Look for both in the queued message, then confirm that pairing
+delivers it to the selected conversation. The handoff confirms local Save.

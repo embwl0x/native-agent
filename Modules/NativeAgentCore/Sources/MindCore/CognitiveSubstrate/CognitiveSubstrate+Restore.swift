@@ -255,6 +255,7 @@ extension CognitiveSubstrate {
         markDirty(at: now)
         // Ordinary writes remain blocked until this recovery transaction lands.
         try await store.commitMaintenance(
+            epoch: mindEpoch,
             nodes: field.snapshot(at: now, configuration: configuration),
             artifacts: artifacts, deletedArtifactIDs: deletedIDs, receipts: [],
             maxArtifacts: artifactCap(configuration), at: now
@@ -271,7 +272,6 @@ extension CognitiveSubstrate {
                 limit: 1
             ),
             CognitiveArtifactFamilyLoad(key: "disposition", kindPrefix: "disposition", limit: 1),
-            // A committed dream leaves exactly one residue across restarts.
             CognitiveArtifactFamilyLoad(key: "dream_residue", kindPrefix: "dream_residue", limit: 1),
             CognitiveArtifactFamilyLoad(
                 key: "emotional_consolidation",
@@ -455,7 +455,6 @@ extension CognitiveSubstrate {
         return "sqlite_read"
     }
 
-    /// Restore the consolidation clock; an absent artifact leaves the sweep due.
     private func restoreEmotionalConsolidation(from payloads: [JSONValue]) {
         lastEmotionalConsolidationAt = nil
         guard case .object(let object)? = payloads.first,

@@ -3,19 +3,7 @@ import Synchronization
 import NativeAgentCore
 import PersistenceCore
 import DeskCore
-import MindCore
-// Blueprint: | `ActionDescriptor.swift` | Native execution, input contracts and offered schemas |
-
-struct ActionContext: Sendable {
-    let client: SwiftToolDispatcher
-    var runtime: ActionRuntime { client.runtime }
-    let turn: Turn
-    let invocation: ChatToolInvocation
-    let tool: String
-    let surface: String
-    let deskState: DeskState?
-    let transportMetadata: [String: JSONValue]
-}
+// Blueprint: | `ActionDescriptor.swift` | Bind checked argument shapes, descriptions and executors |
 
 struct ActionDescriptor: Sendable {
     enum Availability { case always, files, system, accessibility, activity }

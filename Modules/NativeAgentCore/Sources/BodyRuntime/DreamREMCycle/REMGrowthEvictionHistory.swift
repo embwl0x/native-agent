@@ -1,9 +1,8 @@
 import Foundation
 import PersistenceCore
+// Blueprint: | `REMGrowthEvictionHistory.swift` | Retain and reconcile exact displaced Growth passages |
 
-// Blueprint: | `REMGrowthEvictionHistory.swift` | `REMGrowthEvictionHistory`. |
 
-// MARK: - GROWTH eviction history (item 5)
 // Retain exact evicted writing beside its compressed graph node under the same identity so the summary remains expandable.
 // Keep history outside the persona root so retention cannot return reclaimed prompt weight.
 
@@ -11,7 +10,6 @@ import PersistenceCore
 public enum REMGrowthEvictionState: String, Sendable, Codable, Equatable {
     /// Pending means retained only; the source may still be in GROWTH.
     case pending
-    /// Committed certifies a successful splice.
     case committed
 }
 
@@ -20,10 +18,8 @@ public struct REMGrowthEvictionRecord: Sendable, Codable, Equatable {
     public var id: String
     public var evictedAt: String
     public var summary: String
-    /// Preserve the evicted passage byte-for-byte.
     public var passage: String
     public var sourceLines: Int
-    /// Keep originating approval IDs so retained growth remains traceable to its authorization.
     public var proposalRefs: [REMGrowthEvictionProposalRef]
     /// Unknown state cannot certify removal; only committed history can.
     public var state: REMGrowthEvictionState
@@ -50,7 +46,6 @@ public struct REMGrowthEvictionRecord: Sendable, Codable, Equatable {
         self.reconciled = reconciled
     }
 
-    /// Pending alone means retention, never eviction; require observed or corroborated commit.
     public var isCommitted: Bool { state == .committed }
 }
 
@@ -76,7 +71,6 @@ public struct REMGrowthEvictionProposalRef: Sendable, Codable, Equatable {
     }
 }
 
-/// Append and deduplicate under the file lock so retained history remains ordered and durable.
 public enum REMGrowthEvictionHistory {
     public static func fileURL(dataRoot: URL) -> URL {
         dataRoot
@@ -84,7 +78,6 @@ public enum REMGrowthEvictionHistory {
             .appendingPathComponent("evictions.jsonl")
     }
 
-    /// Use a bounded source-hash pointer so expansion identity remains stable across retries.
     public static func pointer(id: String) -> String {
         "(full passage retained: growth_history/evictions.jsonl#\(id))"
     }

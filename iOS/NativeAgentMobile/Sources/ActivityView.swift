@@ -1,13 +1,14 @@
+import Foundation
 import SwiftUI
 import NativeAgentShared
+// Blueprint: | `ActivityView.swift` | Phone Activity and Inbox review, signed decisions and navigation |
 
 enum ActivitySection: String, CaseIterable, Hashable {
-    /// Approvals and notes are one Inbox, as on the Mac.
     case inbox
 }
 
 enum ActivityScreenPresentation {
-    /// Signed paired phones may decide owner cards; studio canon remains the agent's, as enforced by the Mac.
+    /// Signed paired phones may decide the user's cards; studio canon remains the agent's, as enforced by the Mac.
     static func canDecideRemotely(action: String) -> Bool {
         action != "studio.canon"
     }
@@ -24,10 +25,9 @@ enum ActivityScreenPresentation {
 struct ActivityView: View {
     private let sync = iCloudSyncEngine.shared
     @Binding var navigationTarget: ActivitySection?
-    /// A card a link elsewhere asked to open.
     @Binding var cardTarget: String?
 
-    @State private var pushed: FaceDestination?
+    @State private var pushed: MobileFaceDestination?
 
     init(
         navigationTarget: Binding<ActivitySection?> = .constant(nil),
@@ -37,10 +37,8 @@ struct ActivityView: View {
         self._cardTarget = cardTarget
     }
 
-    /// Today as the Mac published it.
     private var today: PartFace? { sync.faces["today"]?.face }
 
-    // MARK: - Body
 
     var body: some View {
         AlivePage(title: today?.title ?? "Today", line: today?.line) {
@@ -59,7 +57,6 @@ struct ActivityView: View {
             openRequestedSection(section)
         }
         .onChange(of: cardTarget, initial: true) { _, id in
-            // A card is a matter in the Inbox; the face reads it in place, with no selected row.
             guard id != nil else { return }
             openRequestedSection(.inbox)
             cardTarget = nil
@@ -88,7 +85,6 @@ struct ActivityView: View {
     }
 
     #if DEBUG
-    /// Process-local visual fixture: Today as the agent's ability writes it, with every section style it uses.
     static let sampleToday = PartFaceSnapshot(part: "today", version: nil, sourceEpoch: 1, status: .ready, face: PartFace(
         title: "Today", line: "A quiet morning so far; one thing waits on you.", sections: [
             .init(id: "waiting:0", title: "Waiting for you", style: .list, rows: [

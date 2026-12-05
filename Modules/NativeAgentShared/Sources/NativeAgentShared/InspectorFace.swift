@@ -32,7 +32,6 @@ public struct InspectorEventRow: Identifiable, Equatable, Sendable, Codable {
     public let durationMs: Int?
     public let isExpandable: Bool
     public let detailLines: [DetailLine]
-    /// The engine's name for the call this row is; nil for an event that is no call.
     public let call: String?
     public let timestampRole: TimestampRole?
 
@@ -101,7 +100,6 @@ extension InspectorTurnCard {
         guard !overflow else {
             throw PartCallError(code: "inspector_cursor_invalid", message: "The Inspector event position exceeds this window's range.")
         }
-        // A row is one line: a timed row shows its duration, an untimed one its time.
         var meterStart = 0.0
         var meterEnd = Double(wallMs)
         for event in rows {
@@ -115,7 +113,6 @@ extension InspectorTurnCard {
             .init(id: event.id, title: event.title, detail: event.call ?? event.kindChip,
                   value: event.durationMs.map(Self.duration), at: event.durationMs == nil ? event.ts.formatted(.iso8601) : nil,
                   tone: event.faceTone, expands: event.isExpandable, read: event.isExpandable ? event.detailCall(turn: id) : nil,
-                  // A call's bar sits where the call ran within its turn.
                   meter: event.durationMs.map { .init(value: Double($0), max: meterSpan,
                                                       start: event.meterStart(relativeTo: startedAt, duration: $0) - meterStart) })
         }
@@ -123,7 +120,6 @@ extension InspectorTurnCard {
             : "on " + startedAt.formatted(date: .abbreviated, time: .shortened)
         let title = "Turn " + when
         let shortID = String(id.prefix(8))
-        // The turn's own row leads a reading that starts the turn; a continuation adds only the rows after it.
         return PartFace(sections: [
             .init(id: "turn:" + id, footer: shortID, rows: cursor == nil ? [turnRow(title: title)] + projected : projected,
                   more: next < rows.count ? .init(next: String(next), total: rows.count + 1, revision: pageRevision, read: collectionCall) : nil,
@@ -131,7 +127,6 @@ extension InspectorTurnCard {
         ])
     }
 
-    /// The turn in one line: when it started, its whole time and how many calls it made, led by its slowest call.
     private func turnRow(title: String) -> PartFace.Row {
         let calls = rows.filter { $0.call != nil }
         let slowest = calls.compactMap { call in call.durationMs.map { (title: call.title, ms: $0) } }.max { $0.ms < $1.ms }
@@ -145,7 +140,6 @@ extension InspectorTurnCard {
                      value: Self.duration(wallMs) + " · " + count)
     }
 
-    /// Under a second in milliseconds, under ten with a tenth, longer as the chat card reads it.
     private static func duration(_ ms: Int) -> String {
         if ms < 1_000 { return "\(ms)ms" }
         if ms < 10_000 { return (Double(ms) / 1_000).formatted(.number.precision(.fractionLength(1))) + "s" }

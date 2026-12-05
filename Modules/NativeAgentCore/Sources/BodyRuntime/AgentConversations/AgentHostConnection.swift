@@ -54,7 +54,7 @@ public enum AgentHostConnection {
                 return """
                     Helper check failed: \
                     \(Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("nativeagent-link").path ?? "app executable unavailable") \
-                    must be a regular installed nativeagent-link file. Tell the person this copy of NativeAgent has a missing or invalid contact \
+                    must be a regular installed nativeagent-link file. Tell the user this copy of NativeAgent has a missing or invalid contact \
                     helper. Nothing was changed.
                     """
             case .notInApplications:
@@ -66,7 +66,6 @@ public enum AgentHostConnection {
         }
     }
 
-    /// Compute disclosed setup before writing; the proposal must carry no secret.
     public struct Proposal: Sendable {
         public let row: AgentHostRow
         public let command: String
@@ -80,7 +79,6 @@ public enum AgentHostConnection {
         public var executablePath: String? = nil
     }
 
-    // MARK: - Look it up
 
     public static func propose(name: String, store: AgentPeerStore, dataRoot: URL, workspace: String? = nil,
         workingDirectory: String? = nil) throws -> Proposal {
@@ -150,9 +148,7 @@ public enum AgentHostConnection {
         return row.requiresWorkspace ? contact.hostWorkspace.map { $0 + "/" + row.configPath } : row.expandedConfigPath
     }
 
-    // MARK: - The card
 
-    /// The card and result must disclose exactly the same setup.
     public static func cardText(_ proposal: Proposal, appName: String, agentName: String = "this agent") -> String {
         let row = proposal.row
         if row.format == .shellEnvironment {
@@ -254,9 +250,7 @@ public enum AgentHostConnection {
             + "for nothing to be read, changed or run."
     }
 
-    // MARK: - Do it
 
-    /// Mint, store, write and save in order; unwind incomplete setup without exposing the key.
     public static func connect(proposal: Proposal, store: AgentPeerStore) throws
         -> (contact: AgentPeerContact, outcome: AgentHostConfigWriter.Outcome, permissionsChanged: Bool) {
         let configuration = AgentHostConfigWriter.Operation()
@@ -362,7 +356,6 @@ public enum AgentHostConnection {
             }
             contact.hostWorkspace = proposal.workspace
             contact.approvedExecutablePath = proposal.executable?.path ?? proposal.executablePath
-            // The launch receipt identifies exactly what Full Mac may run.
             if row.acp == nil, row.commandLine != nil, let path = contact.approvedExecutablePath {
                 contact.acpExecutable = try? AgentACPExecutable.capture(path: path)
             }
@@ -431,7 +424,6 @@ public enum AgentHostConnection {
         }
     }
 
-    /// Dry setup must stop before writes or credential minting.
     package static func verifySetup(name: String, store: AgentPeerStore, dataRoot: URL, workspace: String? = nil) -> JSONValue {
         var checked = "agents/recipes/\(name).json host.id/displayName/aliases"
         var host = name
@@ -470,7 +462,6 @@ public enum AgentHostConnection {
                         """)])
             }
         } catch AgentHostConfigWriter.Failure.staleEntry(let at, let helper, let gone) {
-            // Another install’s entry needs reconnection, not recipe repair.
             return .object(["status": .string("failed"), "dry_run": .bool(true), "sent": .bool(false), "changed": .bool(false),
                 "reason": .string("stale_entry"),
                 "detail": .string(AgentHostConfigWriter.Failure.staleEntry(at: at, helper: helper, gone: gone).localizedDescription),
@@ -510,7 +501,6 @@ public enum AgentHostConnection {
         }
     }
 
-    /// Disconnect may remove only our entry and revoke only its own key.
     public static func disconnect(contact: AgentPeerContact, store: AgentPeerStore) throws
         -> AgentHostConfigWriter.Outcome? {
         let configuration = AgentHostConfigWriter.Operation()
@@ -527,7 +517,7 @@ public enum AgentHostConnection {
         }
         guard row.settingsSupported || row.format == .shellEnvironment else { throw Refusal.unknownHost(row.displayName) }
         if let path = settingsPath(contact: contact) { row.configPath = path }
-        // Keep the person's no before revoking anything. Discovery and dismissal use this same lock, so an in-flight scan cannot erase the decision.
+        // Keep the user's no before revoking anything. Discovery and dismissal use this same lock, so an in-flight scan cannot erase the decision.
         let root = store.fileURL.deletingLastPathComponent().deletingLastPathComponent()
         try CredentialFileLock.withLock(AgentDiscoveryOffer.url(root)) {
             guard var offers = AgentDiscoveryOffer.read(root) else { throw AgentHostConfigWriter.Failure.unreadable(AgentDiscoveryOffer.url(root).path) }
@@ -589,7 +579,6 @@ public enum AgentHostConnection {
     }
 
     private static func permissionRecord(_ contact: AgentPeerContact, _ store: AgentPeerStore) -> URL {
-        // Receipt namespaces stay stable across host types.
         store.fileURL.deletingLastPathComponent().appendingPathComponent("antigravity-\(contact.id)-permission-backups.json")
     }
 
@@ -635,11 +624,11 @@ public enum AgentHostConnection {
             throw ToolFailureError("Contact credential generation failed: macOS secure random generator returned \(status).", effects: .none,
                 owner: "macOS secure random generator",
                 tap: """
-                    Tell the person: macOS secure random generation failed with status \(status) while creating a contact credential; no credential \
+                    Tell the user: macOS secure random generation failed with status \(status) while creating a contact credential; no credential \
                     was created.
                     """,
                 code: "agent_credential_generation_failed",
-                    instruction: "Report the macOS random-generator failure to the person before connecting; no credential was created.", recovery: .repair)
+                    instruction: "Report the macOS random-generator failure to the user before connecting; no credential was created.", recovery: .repair)
         }
         return Data(bytes).base64URLEncodedString()
     }

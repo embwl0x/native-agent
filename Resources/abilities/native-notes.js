@@ -3,8 +3,16 @@
  "reach":{"capabilities":["app_write:com.apple.Notes"]},
  "face":{"page":"notes"},
  "answers":{
- "notes.search":{"description":"Find and read Apple Notes: blank query lists recent notes, query matches title or text, title (exact) or id returns a body page. Each note reports truncated; continue with its id and next_body_offset as body_offset until false. Read-only; requires Notes → Read permission.","class":"read","irreversible":false,"screen":false,"args":{"type":"object","properties":{"query":{"type":"string","description":"Words to find in titles or text; blank lists recent notes."},"title":{"type":"string","description":"Exact note title: returns a body page."},"id":{"type":"string","description":"A note's id from an earlier result: returns a body page of that exact note."},"body_offset":{"type":"integer","description":"UTF-16 offset from next_body_offset; requires the same note id. Omit to read from the start."},"limit":{"type":"integer","description":"Maximum notes to return (1-50, default 10)."}},"required":[],"additionalProperties":false}},
- "notes.create":{"description":"Create a new Apple Note with title + body, optionally in a named folder. Requires Notes → Write permission (off by default).","class":"write","irreversible":false,"screen":false,"args":{"type":"object","properties":{"title":{"type":"string","description":"Note title (required)."},"body":{"type":"string","description":"Note body content (required)."},"folder":{"type":"string","description":"Optional folder name; omitted, the note goes where Notes puts new notes (the default account's default folder). A named folder that does not exist is an error listing the folders that do — it is never silently swapped for the default; make it with notes.folder_create."}},"required":["title","body"],"additionalProperties":false}},
+ "notes.search":{
+  "description":"Find Apple Notes by text, exact title or id, or list recent notes. Continue a truncated body by id and next_body_offset. Requires Notes Read.",
+  "class":"read","irreversible":false,"screen":false,"args":{"type":"object","properties":{
+   "query":{"type":"string","description":"Words to find in titles or text; blank lists recent notes."},
+   "title":{"type":"string","description":"Exact note title: returns a body page."},
+   "id":{"type":"string","description":"A note's id from an earlier result: returns a body page of that exact note."},
+   "folder":{"type":"string","description":"Search only the visible folder with this name. The name must identify one folder across accounts."},
+   "body_offset":{"type":"integer","description":"UTF-16 offset from next_body_offset; requires the same note id. Omit to read from the start."},
+   "limit":{"type":"integer","description":"Maximum notes to return (1-50, default 10)."}},"required":[],"additionalProperties":false}},
+ "notes.create":{"description":"Create a new Apple Note with title + body, optionally in a named folder. Requires Notes → Write permission (off by default).","class":"write","irreversible":false,"screen":false,"args":{"type":"object","properties":{"title":{"type":"string","description":"Note title (required)."},"body":{"type":"string","description":"Note body content (required)."},"folder":{"type":"string","description":"Optional folder name; omitted, the note goes to the default account's default folder (the first account's when Notes' default account is turned off). A named folder that does not exist is an error listing the folders that do — it is never silently swapped for the default; make it with notes.folder_create."}},"required":["title","body"],"additionalProperties":false}},
  "notes.update":{"description":"Update one Apple Note by id from notes.search or a unique exact title. Supply body, append, new_title or clear_fields:[\"body\"]. Clearing empties the body and cannot be combined with body/append. Requires Notes → Write permission (off by default).","class":"write","irreversible":false,"screen":false,"args":{"type":"object","properties":{"id":{"type":"string","description":"The note's id from notes.search; use it when two notes share a title."},"title":{"type":"string","description":"Exact title of the note to update (as notes.search shows it)."},"body":{"type":"string","description":"Replace the note's text under its title; the title stays unless new_title is given."},"append":{"type":"string","description":"Add this as a new line at the end of the note."},"new_title":{"type":"string","description":"Rename the note to this title."},"clear_fields":{"type":"array","items":{"type":"string","enum":["body"]},"description":"[\"body\"] is a valid update by itself; empties the body. Cannot combine with body or append."}},"required":[],"additionalProperties":false}},
  "notes.delete":{"description":"Delete one Apple Note by id or an exact title only one note has. Moves it to Recently Deleted, where it can be restored; returns that reversible outcome. Requires Notes → Write permission (off by default).","class":"write","irreversible":false,"screen":false,"args":{"type":"object","properties":{"id":{"type":"string","description":"The note's id from notes.search; use it when two notes share a title."},"title":{"type":"string","description":"Exact title of the note to delete; duplicate titles refuse without changing anything."}},"required":[],"additionalProperties":false,"allOf":[{"anyOf":[{"required":["id"]},{"required":["title"]}]}]}},
  "notes.folder_create":{"description":"Make a Notes folder by name in the default Notes account; a folder already named that in that account is returned, not doubled. Requires Notes → Write permission (off by default).","class":"write","irreversible":false,"screen":false,"args":{"type":"object","properties":{"name":{"type":"string","description":"The new folder's name (required)."}},"required":["name"],"additionalProperties":false}}},
@@ -19,6 +27,9 @@ const PASSED_UP = "{-1743, -1744, -600, -609, -1712, -128}";
 const WORDS = {
     "missing_body": "Nothing to send or save: put the text in body.",
     "missing_title": "Give the note's title.",
+    "folder_not_found": "No visible Notes folder has the requested name.",
+    "ambiguous_folder": "Multiple visible Notes folders have the requested name. Use a unique folder name.",
+    "folder_lookup_incomplete": "Notes could not establish the folder search scope. See the reported gaps.",
     "no_matching_note": "No note has that exact id or title; find it with notes.search and copy its full id or title.",
     "invalid_note_body_offset": "Use body_offset with the same note id and next_body_offset from its last read; the offset must be within the current text.",
     "missing_body_append_or_new_title": "Say what to change: body (replace), append, or new_title.",
@@ -115,14 +126,19 @@ function pageOf(body, name, offset, previewChars) {
     return {start, end, total, elided};
 }
 
-function readScript(selection, limit) { return `
+function readScript(selection, limit, folder) { return `
 if (count of accounts) is 0 then return "${NOT_CONFIGURED}"
-set folderRefs to folders
-if class of folderRefs is not list then error "Notes returned an invalid folder list."
-if (count of folderRefs) is 0 then return "${NOT_CONFIGURED}"
+set wantedFolder to ${folder === undefined ? "missing value" : '"' + escape(folder) + '"'}
+try
+    set folderRefs to folders
+    if class of folderRefs is not list then error "Notes returned an invalid folder list."
+on error errorText number errorNumber
+    if wantedFolder is missing value or errorNumber is in ${PASSED_UP} then error errorText number errorNumber
+    return {"folder_lookup_incomplete", {("folders: " & errorText & " (" & errorNumber & ")")}}
+end try
+if wantedFolder is missing value and (count of folderRefs) is 0 then return "${NOT_CONFIGURED}"
 set gaps to {}
-set hits to ${selection === "notes" ? "(id of notes)" : selection}
-if class of hits is not list then error "Notes returned an invalid candidate list."
+set matchingNames to 0
 -- A deleted note stays readable in Recently Deleted; it is not one of the person's notes.
 -- A note's folder comes from the folders' own note ids: Notes can't coerce
 -- "name of container" of an account note (-1700), so that read was never a source.
@@ -136,16 +152,19 @@ repeat with fi from 1 to (count of folderRefs)
         set folderName to name of f
         if class of folderName is not text or folderName is "" then error "Notes returned an invalid folder name."
         set fName to folderName
-        set fIDs to (id of notes of f)
-        if class of fIDs is not list then error "Notes returned an invalid folder note id list."
-        repeat with folderNoteID in fIDs
-            set fid to contents of folderNoteID
-            if class of fid is not text or fid is "" then error "Notes returned an invalid folder note id."
-        end repeat
-        if fName is "Recently Deleted" then
-            set deletedIDs to deletedIDs & fIDs
-        else
-            set end of readableFolders to {f, fName, fIDs}
+        if wantedFolder is missing value or fName is wantedFolder or fName is "Recently Deleted" then
+            if fName is wantedFolder and fName is not "Recently Deleted" then set matchingNames to matchingNames + 1
+            set fIDs to (id of notes of f)
+            if class of fIDs is not list then error "Notes returned an invalid folder note id list."
+            repeat with folderNoteID in fIDs
+                set fid to contents of folderNoteID
+                if class of fid is not text or fid is "" then error "Notes returned an invalid folder note id."
+            end repeat
+            if fName is "Recently Deleted" then
+                set deletedIDs to deletedIDs & fIDs
+            else
+                set end of readableFolders to {f, fName, fIDs}
+            end if
         end if
     on error errorText number errorNumber
         if errorNumber is in ${PASSED_UP} then error errorText number errorNumber
@@ -157,7 +176,18 @@ repeat with fi from 1 to (count of folderRefs)
         end if
     end try
 end repeat
-if (count of deletionGaps) > 0 then return {0, {}, gaps & deletionGaps & {"Recently Deleted membership could not be read."}}
+if wantedFolder is not missing value then
+    if matchingNames > 1 then return {"ambiguous_folder", {}}
+    if (count of gaps) + (count of deletionGaps) > 0 then return {"folder_lookup_incomplete", gaps & deletionGaps}
+    if matchingNames is 0 then return {"folder_not_found", {}}
+    set targetRow to item 1 of readableFolders
+    set targetFolder to item 1 of targetRow
+    ${selection === "notes" ? "set hits to item 3 of targetRow" : "tell targetFolder to set hits to (" + selection + ")"}
+else
+    if (count of deletionGaps) > 0 then return {0, {}, gaps & deletionGaps & {"Recently Deleted membership could not be read."}}
+    set hits to ${selection === "notes" ? "(id of notes)" : selection}
+end if
+if class of hits is not list then error "Notes returned an invalid candidate list."
 set keptHits to {}
 repeat with i from 1 to (count of hits)
     try
@@ -217,10 +247,15 @@ return {totalHits, rows, gaps}
 
 // Read gaps stay named: a note that cannot be read never hides the others, and the total is then incomplete. A note whose date cannot be
 // read is not a gap: it returns with modified_at null and modified_at_unknown saying why.
-function read(selection, limit, whole, offset) {
-    const value = script(readScript(selection, limit), true);
+function read(selection, limit, whole, offset, folder) {
+    const value = script(readScript(selection, limit, folder), true);
     if (typeof value === "string" && trim(value) === NOT_CONFIGURED) {
         return {status:"failed", integration:"notes", reason:"not_configured", fix:"Open Notes and enable an iCloud or local Notes account."};
+    }
+    if (folder !== undefined && Array.isArray(value) && value.length === 2
+        && ["folder_not_found", "ambiguous_folder", "folder_lookup_incomplete"].includes(value[0])
+        && Array.isArray(value[1]) && value[1].every(gap => typeof gap === "string" && gap !== "")) {
+        return Object.assign(failed(value[0]), {requested_folder:folder, gaps:value[1]});
     }
     if (!Array.isArray(value) || value.length !== 3 || !Number.isInteger(value[0]) || value[0] < 0 || !Array.isArray(value[1])
         || value[1].length > value[0] || !Array.isArray(value[2]) || !value[2].every(gap => typeof gap === "string" && gap !== "")) {
@@ -236,7 +271,7 @@ function read(selection, limit, whole, offset) {
             continue;
         }
         const [id, name, modified, folder, body] = row;
-        const page = pageOf(body, name, offset, wide ? 4000 : 200);
+        const page = pageOf(body, name, offset, wide ? 16000 : 200);
         if (!page) return failed("invalid_note_body_offset");
         // A date that does not read keeps its note: the date is unknown, never a guess, and the note is not a missing note.
         let modifiedAt = null, dateUnknown;
@@ -253,7 +288,9 @@ function read(selection, limit, whole, offset) {
         count:rows.length, total, notes:rows, gaps, total_is_complete:gaps.length === 0};
     if (total > rows.length) result.message = "Showing " + rows.length + " of " + total + "; narrow with query, or read one with title.";
     // No matching title or id is a successful empty read.
-    if (whole && rows.length === 0 && gaps.length === 0) result.message = "No note has that title or id.";
+    if (whole && rows.length === 0 && gaps.length === 0) {
+        result.message = folder === undefined ? "No note has that title or id." : "No note in the requested folder has that title or id.";
+    }
     if (gaps.length) result.message = "At least " + total + " matches. The complete total is unknown because of the reported Notes read gaps.";
     return result;
 }
@@ -268,13 +305,13 @@ function search(input) {
         offset = input.body_offset;
     }
     // A note's own id reads exactly that note, whatever else shares its title.
-    if (id !== "") return read('notes whose id is "' + escape(id) + '"', 1, true, offset);
+    if (id !== "") return read('notes whose id is "' + escape(id) + '"', 1, true, offset, input.folder);
     const title = trim(text(input.title) || "");
-    if (title !== "") return read('notes whose name is "' + escape(title) + '"', 1, true, 0);
+    if (title !== "") return read('notes whose name is "' + escape(title) + '"', 1, true, 0, input.folder);
     const query = trim(text(input.query) || "");
-    if (query === "") return read("notes", limit, false, 0);
+    if (query === "") return read("notes", limit, false, 0, input.folder);
     const q = escape(query);
-    return read('notes whose (name contains "' + q + '") or (body contains "' + q + '")', limit, false, 0);
+    return read('notes whose (name contains "' + q + '") or (body contains "' + q + '")', limit, false, 0, input.folder);
 }
 
 // An omitted or blank folder leaves the place to Notes: a note made with no location goes where Notes puts every new note, the default
@@ -304,9 +341,15 @@ if (count of matchingFolders) is not 1 then error "Several Notes folders have th
 tell item 1 of matchingFolders
     set newNote to ${make}
 end tell
-return "created|" & (id of newNote as string)` : `
-set newNote to ${make}
-return "created|" & (id of newNote as string)`, false);
+return "created|" & (get id of newNote)` : `
+set targetAccount to account 1
+try
+    if (name of default account) is in (name of every account) then set targetAccount to account (name of default account)
+end try
+tell default folder of targetAccount
+    set newNote to ${make}
+end tell
+return "created|" & (get id of newNote) & "|" & (name of targetAccount)`, false);
     if (named && typeof value === "string" && value.startsWith(FOLDER_MISSING)) {
         const names = value.slice(FOLDER_MISSING.length).split("###").map(trim).filter(name => name !== "");
         return {status:"failed", integration:"notes", effects:"none", reason:"folder_not_found",
@@ -318,27 +361,32 @@ return "created|" & (id of newNote as string)`, false);
         return {status:"outcome_unknown", integration:"notes", effects:"unknown", reason:"unexpected_note_create_result",
             message:"Notes returned an unrecognized creation result. Read the intended folder before trying again."};
     }
-    return {status:"completed", action:"created", title, id:value.slice("created|".length)};
+    const made = value.slice("created|".length).split("|");
+    return {status:"completed", action:"created", title, id:made[0], ...(made[1] ? {account:made[1]} : {})};
 }
 
-// The folder is made in the default account, and only that account is looked in first: a folder of that name already there is the
+// The folder is made in the default account (the first account when Notes names a disabled one), and only that account is looked in first: a folder of that name already there is the
 // folder asked for and is returned, never doubled; one of that name in another account is another folder.
 function createFolder(input) {
     const name = trim(text(input.name) || "");
     if (name === "") return {status:"failed", integration:"notes", reason:"missing_name", effects:"none", message:"Give the folder's name."};
     const value = script(`
-tell default account
+set targetAccount to account 1
+try
+    if (name of default account) is in (name of every account) then set targetAccount to account (name of default account)
+end try
+tell targetAccount
     set matchingFolders to folders whose name is "${escape(name)}"
-    if (count of matchingFolders) > 0 then return "exists|" & ((id of item 1 of matchingFolders) as string)
+    if (count of matchingFolders) > 0 then return "exists|" & (get id of item 1 of matchingFolders) & "|" & (name of targetAccount)
     set newFolder to make new folder with properties {name:"${escape(name)}"}
 end tell
-return "created|" & ((id of newFolder) as string)`, false);
-    const done = typeof value === "string" ? /^(exists|created)\|(.+)$/.exec(value) : null;
+return "created|" & (get id of newFolder) & "|" & (name of targetAccount)`, false);
+    const done = typeof value === "string" ? /^(exists|created)\|([^|]+)\|(.*)$/.exec(value) : null;
     if (!done) {
         return {status:"outcome_unknown", integration:"notes", effects:"unknown", reason:"unexpected_folder_create_result",
-            message:"Notes returned an unrecognized folder result. Read the folders with notes.search before trying again."};
+            message:"Notes returned an unrecognized folder result. Check the folder in the default account in Notes before trying again."};
     }
-    return {status:"completed", action:done[1] === "created" ? "created" : "already_exists", name, id:done[2]};
+    return {status:"completed", action:done[1] === "created" ? "created" : "already_exists", name, id:done[2], account:done[3]};
 }
 
 function mutationUnknown(input, deleting) {
@@ -412,10 +460,11 @@ else
     ${renameStatement}
     try
         set finalName to (name of targetNote) as text
+        set modifiedDate to modification date of targetNote
+        return {targetID, "ok", finalName, ${DATE_PARTS("modifiedDate")}}
     on error errText number errNum
         return {targetID, "readback_failed", errText, errNum}
     end try
-    return {targetID, "ok", finalName}
 end if`, false);
     const raw = typeof value === "string" ? trim(value) : undefined;
     if (raw === "0") return failed("no_matching_note");
@@ -428,12 +477,15 @@ end if`, false);
     // This is after the effect: a reply of any other shape cannot prove no match or no change.
     if (!Array.isArray(value) || typeof value[0] !== "string" || value[0] === "") return mutationUnknown(input, deleting);
     const result = {id:value[0]};
-    if (value.length === 3 && value[1] === "ok" && typeof value[2] === "string") result.title = value[2];
-    else if (!deleting && value.length === 4 && value[1] === "readback_failed" && typeof value[2] === "string" && Number.isInteger(value[3])) {
+    if (deleting && value.length === 3 && value[1] === "ok" && typeof value[2] === "string") result.title = value[2];
+    else if (!deleting && value.length === 4 && value[1] === "ok" && typeof value[2] === "string") {
+        result.title = value[2];
+        try { result.modified_at = appleDate(value[3]); }
+        catch (error) { result.readback = {status:"failed", error:error.message}; }
+    } else if (!deleting && value.length === 4 && value[1] === "readback_failed" && typeof value[2] === "string" && Number.isInteger(value[3])) {
         result.readback = {status:"failed", error:value[2], error_code:value[3]};
-        result.message = "The note was updated, but Notes could not read its resulting title. Read this exact id before relying on its current "
-            + "metadata; do not repeat the update.";
     } else return mutationUnknown(input, deleting);
+    if (result.readback) result.message = "The note was updated. Read this exact id to confirm its title and modification time. Do not repeat the update.";
     result.status = "completed";
     result.action = deleting ? "moved_to_recently_deleted" : "updated";
     result.recovery = deleting ? "Restore the note from Recently Deleted in Notes." : null;

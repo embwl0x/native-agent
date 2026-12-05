@@ -80,7 +80,6 @@ extension MacFourVerbs {
         return smaller > 0 && intersection / smaller >= 0.65
     }
 
-    // MARK: - JSON primitives
 
     static func object(_ value: JSONValue?) -> [String: JSONValue] { value?.objectValue ?? [:] }
 

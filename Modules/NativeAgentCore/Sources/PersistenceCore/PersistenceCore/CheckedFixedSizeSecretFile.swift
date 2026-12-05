@@ -54,7 +54,6 @@ public enum CheckedFixedSizeSecretFile {
         } }
     }
 
-    /// Every failure of a public operation reaches its caller as Unavailable, naming the file.
     private static func checked<T>(at url: URL, _ access: () throws -> T) throws(Unavailable) -> T {
         do { return try access() }
         catch let unavailable as Unavailable { throw unavailable }

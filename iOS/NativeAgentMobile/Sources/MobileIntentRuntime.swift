@@ -1,6 +1,6 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `MobileIntentRuntime.swift` | `MobileIntentRuntime` enum; `prepare`, `agent` |
+// Blueprint: | `MobileIntentRuntime.swift` | Paired Shortcuts agent validation, chat replies and approval settlement |
 
 /// Use shared signed transport for Siri and notifications even before a scene mounts.
 @MainActor
@@ -116,7 +116,6 @@ enum MobileIntentRuntime {
         guard try await pendingApprovals().contains(where: { $0.id == id }) else {
             throw failure("This approval is no longer pending in the synced snapshot.")
         }
-        // The approval's card is its Inbox row (an approval's matter is its own id): the Mac runs that row's action, or refuses it.
         let decision = try await iCloudSyncEngine.shared.inboxDecision(id: id, approve: approve)
         try await decide(decision.submission)
     }

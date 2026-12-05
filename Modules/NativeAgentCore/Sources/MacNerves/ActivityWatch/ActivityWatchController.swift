@@ -20,8 +20,6 @@ public struct ActivityCaptureIssue: Identifiable, Equatable, Sendable {
     public let message: String
 }
 
-/// One owner serves launch, Trust and the indicator so stopping capture cannot leave another owner running.
-/// Read isCapturing from the watcher; required observation failure is degraded even with recovery sources installed.
 @MainActor
 @Observable
 public final class ActivityWatchController {
@@ -110,7 +108,6 @@ public final class ActivityWatchController {
         }
     }
 
-    // MARK: - Lifecycle
 
     /// Gate before store construction as well as observer installation: capture-off must create no activity database.
     public func startAtLaunch() {
@@ -325,7 +322,6 @@ public final class ActivityWatchController {
         return store
     }
 
-    // MARK: - Policy mutation
 
     /// Settings readers await the same serialized policy owner; stale checked
     /// choices are never presented as current consent while authority is unavailable.
@@ -400,7 +396,6 @@ public final class ActivityWatchController {
         scheduleRetention()
     }
 
-    // MARK: - Exclusions (W5 layer 3 — retro-delete)
 
     /// Hold policy order through purge and physical WAL/VACUUM cleanup; logically hidden rows are not private deletion.
     public func addExclusion(bundleID: String) async {
@@ -420,7 +415,6 @@ public final class ActivityWatchController {
                 if let watcher {
                     lastPurgedRowCount = try await watcher.purgeExcluded(bundleID: trimmed)
                 } else {
-                    // An absent store has no rows; an unavailable store throws.
                     lastPurgedRowCount = try await existingStore()?.purge(bundleID: trimmed) ?? 0
                 }
             } catch {
@@ -446,7 +440,6 @@ public final class ActivityWatchController {
             .sorted()
     }
 
-    // MARK: - Wipe / retention
 
     /// Wiping history preserves settings so forgetting observations cannot reset the user’s consent.
     @discardableResult

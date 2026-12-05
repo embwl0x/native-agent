@@ -2,14 +2,12 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `MacVisionTextRedaction.swift` | `VisionTextRedaction`, `VisionRedactedText`: Shared OCR caption/proximity and overlap redaction |
 
-// MARK: - Shared positional OCR redaction
 // OCR text reaches trace, persistence and sync, so share AX’s redactor rather than a drifting copy. Use pixel units for caption geometry; this owner handles
 // fragment overlap rather than AX ancestry.
 
 public struct VisionRedactedText: Sendable, Equatable {
     /// Keep raw strings only for in-memory geometry and matching; outbound text must use redacted JSON.
     public let raw: String
-    /// Emit approved clear text or the shared redaction object, never unchecked raw text.
     public let json: JSONValue
     public var secret: Bool {
         if case .string = json { return false }
@@ -21,17 +19,14 @@ public struct VisionRedactedText: Sendable, Equatable {
         self.json = json
     }
 
-    /// Every prose and summary channel uses approved display text, never raw OCR.
     public var display: String? { secret ? nil : raw }
 }
 
 public enum VisionTextRedaction {
-    /// Bound secret captions to 32 characters and measure proximity in image pixels.
     private static let maxCaptionChars = 32
     private static let proximityFraction = 0.25
     private static let proximityFloorPixels = 120.0
 
-    /// Caption adjacency and value bounds must share coordinate units.
     public static func isCaption(
         _ caption: VisionRect,
         forValueAt value: VisionRect,

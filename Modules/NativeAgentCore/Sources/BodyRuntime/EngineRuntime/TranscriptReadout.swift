@@ -63,7 +63,6 @@ public enum ChatMessageClearError: Error, LocalizedError, Sendable {
         }
     }
 }
-/// Read displayed messages and cards from the same transcript.
 public struct TranscriptReadout: Sendable {
     public enum ReadStatus: Equatable, Sendable {
         case loading, current
@@ -130,7 +129,6 @@ public struct TranscriptReadout: Sendable {
         self.messages = messages
     }
 }
-/// A Mac conversation's groups are the shared transcript groups over its rows.
 public typealias MessageGroup = TranscriptGroup<ChatMessage>
 public enum MessageGrouper {
     /// Share immutable history while streaming changes so visible-page materialization cannot copy the whole cache per delta.

@@ -95,7 +95,6 @@ extension TelegramPollLoop {
     /// A day-long username cache corrects renames without wasteful hourly getMe requests.
     static let botUsernameCacheSeconds: TimeInterval = 24 * 60 * 60
 
-    /// Cache bot usernames by token fingerprint and expiry; failed lookups leave required mentions unaddressed.
     func resolveBotUsername() async -> String? {
         let root: [String: JSONValue]
         do {
@@ -138,7 +137,6 @@ extension TelegramPollLoop {
             await recordError(context: "state_read", error: String(describing: error))
             return
         }
-        // Gate command-menu attempts on backoff; success resets the curve.
         guard await commandMenuBackoff.shouldAttempt() else { return }
         do {
             let projection = try await bot.commandProjection()
@@ -188,29 +186,28 @@ extension TelegramPollLoop {
         ])
     }
 
+    private static func receiptRow(_ fields: [String: JSONValue], update: TelegramUpdate?,
+                                   message: TelegramMessage?, text: String?) -> [String: JSONValue] {
+        var row = fields
+        row["at"] = .string(NativeTimestampFormat.fractionalZulu(Date()))
+        row["id"] = .string(UUID().uuidString)
+        if let update { row["updateId"] = .int(Int64(update.updateId)) }
+        if let message {
+            row["chatId"] = .string(String(message.chatId))
+            row["messageId"] = .int(Int64(message.messageId))
+            if let userId = message.fromUserId { row["userId"] = .string(String(userId)) }
+        }
+        if let preview = _tgPreview(text) { row["textPreview"] = .string(preview) }
+        return row
+    }
+
     func recordBlocked(
         reason: String,
         update: TelegramUpdate,
         message: TelegramMessage?,
         text: String?
     ) async {
-        let at = NativeTimestampFormat.fractionalZulu(Date())
-        var row: [String: JSONValue] = [
-            "id": .string(UUID().uuidString),
-            "at": .string(at),
-            "reason": .string(reason),
-            "updateId": .int(Int64(update.updateId)),
-        ]
-        if let message {
-            row["chatId"] = .string(String(message.chatId))
-            row["messageId"] = .int(Int64(message.messageId))
-            if let userId = message.fromUserId {
-                row["userId"] = .string(String(userId))
-            }
-        }
-        if let preview = _tgPreview(text) {
-            row["textPreview"] = .string(preview)
-        }
+        let row = Self.receiptRow(["reason": .string(reason)], update: update, message: message, text: text)
         do {
             try await appendJSONLCapped(
                 .object(row),
@@ -256,26 +253,8 @@ extension TelegramPollLoop {
         text: String? = nil
     ) async {
         let error = TurnSecretRedactor.redactText(rawError)
-        let at = NativeTimestampFormat.fractionalZulu(Date())
-        var row: [String: JSONValue] = [
-            "id": .string(UUID().uuidString),
-            "at": .string(at),
-            "context": .string(context),
-            "error": .string(error),
-        ]
-        if let update {
-            row["updateId"] = .int(Int64(update.updateId))
-        }
-        if let message {
-            row["chatId"] = .string(String(message.chatId))
-            row["messageId"] = .int(Int64(message.messageId))
-            if let userId = message.fromUserId {
-                row["userId"] = .string(String(userId))
-            }
-        }
-        if let preview = _tgPreview(text) {
-            row["textPreview"] = .string(preview)
-        }
+        let row = Self.receiptRow(["context": .string(context), "error": .string(error)],
+                                  update: update, message: message, text: text)
         await appendErrorLog(
             .object(row),
             to: telegramDir.appendingPathComponent("errors.jsonl")
@@ -285,16 +264,13 @@ extension TelegramPollLoop {
         ])
     }
 
-    /// Polling reports log-storage failure without attempting another writer.
     private func appendErrorLog(_ row: JSONValue, to path: URL) async {
         do { try await TelegramErrorLog.append(row, to: path) }
         catch {
-            // No second write mechanism: polling reports the storage cause here.
             FileHandle.standardError.write(Data("Telegram error log unavailable at \(path.path): \(error.localizedDescription)\n".utf8))
         }
     }
 
-    /// The update's assistant-delivery journal owns its one failure notice.
     func deliverTurnNotice(
         _ notice: String,
         delivery: TelegramAssistantDeliveryDriver,

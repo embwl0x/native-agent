@@ -2,7 +2,6 @@ import Foundation
 import SwiftUI
 // Blueprint: | `MobileHelpers.swift` | Revisioned helper edits and reading copies; explicit Fast intent |
 
-/// AgentScreen's reading copy of a concluded exchange, never a chat message.
 public struct OtherRoomExchange: Codable, Hashable, Identifiable, Sendable {
     public let id: String
     public let sessionID: String
@@ -35,7 +34,6 @@ public struct OtherRoomExchange: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
-/// One reading shape in both transcripts. The surface opens the contact thread.
 public struct OtherRoomExchangePreview: View {
     public let exchange: OtherRoomExchange
     public init(exchange: OtherRoomExchange) { self.exchange = exchange }
@@ -65,7 +63,6 @@ public struct OtherRoomExchangePreview: View {
     }
 }
 
-/// Reading copies and explicit edits only. The Mac's helper and contact stores own all state.
 public struct MobileHelpersSnapshot: Codable, Sendable {
     public var experienceRevision: Int? = 1
     public var helpers: [MobileHelperRow] = []
@@ -104,7 +101,6 @@ public struct MobileAgentRow: Codable, Identifiable, Sendable, Equatable {
     public var lastExchange: String
     public var status: String
     public var sendRestriction: String?
-    /// Plain state projected from the contact owner's evidence, not diagnostic text.
     public var stateLine: String? = nil
     public var lastActivityAt: Double? = nil
     public init(id: String, name: String, via: String, lastExchange: String, status: String, sendRestriction: String? = nil) {
@@ -119,6 +115,7 @@ public struct MobileAgentThread: Codable, Sendable {
     public var agent: MobileAgentRow
     public var lines: [MobileAgentLine]
     public var truncated: Bool
+    public var messageFacts: PartFace.Value?
     public init(agent: MobileAgentRow, lines: [MobileAgentLine], truncated: Bool) {
         self.agent = agent; self.lines = lines; self.truncated = truncated
     }

@@ -3,7 +3,6 @@ import SenseCore
 import PersistenceCore
 
 // Blueprint: | `CognitiveReflection.swift` | Captured reflection provenance, judgment, request, receipts and observatory values |
-/// Material and captured provenance travel together from a committed wake to reflection.
 public struct CognitiveReflectionCause: Codable, Sendable, Equatable {
     public var text: String
     public var sourcePeerIds: [String]?
@@ -27,7 +26,6 @@ public struct CognitiveReflectionCause: Codable, Sendable, Equatable {
         return Array(Set(inputs.compactMap { $0 }.flatMap { $0 })).sorted()
     }
 }
-/// One thinking call owns both the conclusion and its optional felt meaning.
 public struct CognitiveReflectionJudgment: Codable, Sendable, Equatable {
     public var reflection: String
     public var affect: Double?
@@ -71,7 +69,6 @@ public struct CognitiveReflectionRequest: Codable, Sendable, Equatable {
 
     /// Full peer identities carry provenance; labels are presentation only and nil remains unknown.
     public var sourcePeerIds: [String]?
-    /// Full source material keyed by its canonical reference, frozen for this call.
     public var material: [String: CognitiveReflectionCause]
     /// The cares the call was shown, by key, for naming the one its thought belongs to. Retained with the judgment until care integration lands.
     public var cares: [CognitiveCareLine]
@@ -117,7 +114,6 @@ public struct CognitiveReflectionReceipt: Codable, Sendable, Equatable, Identifi
     /// SQLite uses `proposalIds` for affected care identities.
     public var affectedCareIDs: [UUID]
     public var judgment: CognitiveReflectionJudgment?
-    /// The returned judgment remains available even if its undertone failed to save.
     public var dispositionSaveFailed: Bool
     /// Only unfinished effects remain pending; a recorded completion is not applied again.
     public var careIntegrationPending: Bool?

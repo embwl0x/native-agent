@@ -109,27 +109,25 @@ struct AttachmentChip: View {
 
 struct ChatProviderConnectEmptyState: View {
     static let title = "Connect an AI provider to start chatting"
-    static let detail = """
-    Nothing is connected yet, so a message sent now would not get a reply. \
-    Open Providers to get connected. Sign in with an account you already use, \
-    or add an API key.
-    """
+    static let detail = "Sign in with an account you already use, or open Providers to add an API key or repair a connection."
     static let actionTitle = "Open Providers"
 
+    let needsConnection: Bool
     var onConnect: () -> Void
 
     var body: some View {
         VStack(spacing: NativeAgentSpacing.xl) {
-            NativeEmptyState(
-                title: Self.title,
-                detail: Self.detail
-            )
-
-            Button(Self.actionTitle, action: onConnect)
-                .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier("chat.empty-state.connect-provider")
+            if needsConnection {
+                NativeEmptyState(title: Self.title, detail: Self.detail)
+            }
+            OAuthSignInButton.accountButtons(offered: needsConnection)
+            if needsConnection {
+                Button(Self.actionTitle, action: onConnect)
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("chat.empty-state.connect-provider")
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .modifier(FaceObservation(demand: needsConnection ? .key(.settings) : nil))
     }
 }
 
@@ -191,13 +189,11 @@ func composerCardRequestedForCapture() -> ChatComposerCard? {
 }
 #endif
 
-/// Keep Stop and Send immediately visible because live-turn timing matters; share secondary actions across composers.
 struct MacChatComposerControlStrip<InputContent: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
 
-    /// Detached chat has no settings menu or context receipt.
     @Environment(ComposerShellState.self) private var composerCardState: ComposerShellState?
 
     let isListening: Bool
@@ -303,9 +299,14 @@ struct MacChatComposerControlStrip<InputContent: View>: View {
                         if pendingAttachmentCount > 0 {
                             Text("\(pendingAttachmentCount)")
                                 .font(NativeAgentFont.tag)
-                                .foregroundStyle(.white)
+                                .foregroundStyle(NativeAgentShell.room)
+                                .contentTransition(reduceMotion ? .identity : .numericText(value: Double(pendingAttachmentCount)))
+                                .animation(
+                                    Animation.respecting(NativeAgentMotion.quick, reduceMotion: reduceMotion),
+                                    value: pendingAttachmentCount
+                                )
                                 .padding(3)
-                                .background(NativeAgentBrand.accent, in: Circle())
+                                .background(NativeAgentShell.text, in: Circle())
                                 .offset(x: 4, y: -2)
                         }
                     }
@@ -413,7 +414,6 @@ struct MacChatComposerControlStrip<InputContent: View>: View {
             }
         }
         #endif
-        // Reaching for the draft dismisses its open card.
         .onChange(of: isFocused) { _, focused in
             if focused { composerCardState?.dismiss() }
         }
@@ -436,13 +436,11 @@ private struct MacChatComposerSendButton: View {
 
     /// Keep the circle stable while swapping Send and Stop; Reduce Motion disables the glyph animation.
     private var glyphSwap: AnyTransition {
-        reduceMotion ? .identity
-            : .scale(scale: 0.5).combined(with: .opacity).animation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.2))
+        reduceMotion ? .identity : .scale(scale: 0.5).combined(with: .opacity)
     }
 
     var body: some View {
         let canSend = self.canSend()
-        // Return sends into the live conversation while Stop keeps its button.
         let lit = isRunning || canSend
         Button(action: isRunning ? onStop : onSend) {
             ZStack {
@@ -456,6 +454,10 @@ private struct MacChatComposerSendButton: View {
                         .transition(glyphSwap)
                 }
             }
+            .animation(
+                Animation.respecting(NativeAgentMotion.quick, reduceMotion: reduceMotion),
+                value: [isRunning, lit]
+            )
             .frame(width: 36, height: 36)
             .background(lit ? Color.primary.opacity(0.12) : NativeAgentShell.quietFill, in: Circle())
             .foregroundStyle(lit ? NativeAgentShell.text : NativeAgentShell.tertiary)
@@ -500,16 +502,20 @@ struct ChatComposerTray: View {
     /// Animate tray identity changes only so a chip's wording cannot move the tray.
     private struct Contents: Equatable {
         var attachments: [String]
-        var others: [String]
+        var hasOthers: Bool
         var isEmpty: Bool {
-            attachments.isEmpty && others.isEmpty
+            attachments.isEmpty && !hasOthers
         }
     }
 
     private var contents: Contents {
-        Contents(
+        let activeSession = appModel.activeChatSessionId
+        let hasOthers = appModel.face.slot(.turns).select("composerTray.hasOthers:\(activeSession)", as: TurnSessionsFace.self) { face in
+            face?.movements?.contains { $0.identity.sessionId != activeSession } == true
+        }
+        return Contents(
             attachments: attachments.map(\.id),
-            others: appModel.turnSessionsFace?.movements(outside: appModel.activeChatSessionId).map(\.id) ?? []
+            hasOthers: hasOthers
         )
     }
 
@@ -565,7 +571,7 @@ struct ChatComposerTray: View {
                 }
                 .transition(.opacity)
             }
-            if !contents.others.isEmpty {
+            if contents.hasOthers {
                 MacChatOtherSessionsBanner(
                     sessionID: appModel.activeChatSessionId,
                     onGoTo: onGoTo

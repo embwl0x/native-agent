@@ -8,7 +8,7 @@ import NativeAgentShared
 // Blueprint: | `NativeContextFlowRuntime+QueryEmbedding.swift` | `NativeContextFlowRuntime`: actor-owned joined embeddings and epoch-checked cache |
 
 extension NativeContextFlowRuntime {
-    public func beginQueryEmbedding(_ text: String, ownWords: String?, turn: Turn) async -> ContextQueryEmbeddingTicket? {
+    public func beginQueryEmbedding(_ text: String, incoming: (turn: Turn, ownWords: String?)?) async -> ContextQueryEmbeddingTicket? {
         let epoch = semanticQueryEpoch
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return nil }
@@ -54,23 +54,28 @@ extension NativeContextFlowRuntime {
         let normalized = query.split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
             .lowercased()
-        // Rewrite only this turn's words with its speaker/addressee; composite queries stay intact.
-        let names: MemoryRecallQueryExpansion.Names
+        let names: MemoryRecallQueryExpansion.Names?
         do {
-            names = try MemoryRecallQueryExpansion.names(
-                storeDirectory: dataRoot.appendingPathComponent("memory", isDirectory: true))
+            names = try incoming.map { _ in
+                try MemoryRecallQueryExpansion.names(
+                    storeDirectory: dataRoot.appendingPathComponent("memory", isDirectory: true))
+            }
         } catch {
             return ContextQueryEmbeddingTicket(
                 unavailable: "Saved identity is unreadable: \(error.localizedDescription). Repair memory/profile.json before name-aware recall.")
         }
-        let alternateQuery = ownWords == nil ? MemoryRecallQueryExpansion.rewriteIncoming(query, names: names, turn: turn) : nil
-        // A follow-up's own words and other voice share the further-readings batch.
+        func namedReading(_ words: String) -> String? {
+            guard let incoming, let names else { return nil }
+            return MemoryRecallQueryExpansion.rewriteIncoming(words, names: names, turn: incoming.turn)
+        }
+        let ownWords = incoming?.ownWords
+        let alternateQuery = ownWords == nil ? namedReading(query) : nil
         let own = ownWords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .flatMap { $0.isEmpty || $0 == query ? nil : $0 }
         if let own, own.utf8.count > 8 * 1_024 {
             return ContextQueryEmbeddingTicket(unavailable: "The follow-up's own words exceed the semantic reader's 8 KB bound.", repairRequired: false)
         }
-        let ownTexts = own.map { [$0] + (MemoryRecallQueryExpansion.rewriteIncoming($0, names: names, turn: turn).map { [$0] } ?? []) } ?? []
+        let ownTexts = own.map { [$0] + (namedReading($0).map { [$0] } ?? []) } ?? []
         // Use the snapshot's vector-space identity without rereading backend/mode files.
         guard let embeddingEpoch = runtime.embeddingEpoch else {
             return ContextQueryEmbeddingTicket(unavailable: "the memory-search model named no vector space")
@@ -138,8 +143,6 @@ extension NativeContextFlowRuntime {
         let ticket = semanticQueryTickets.removeValue(forKey: key)
         switch result {
         case .failure(let error):
-            // A fault may arrive after the turn's bounded wait. Owe it here too;
-            // RepairOwed folds it with a turn's report of this same owner.
             if !(error is CancellationError) {
                 RepairOwed.owe(dataRoot, id: UUID().uuidString, kind: .run,
                     operation: "context.semantic_query", owner: "memory.embedding",

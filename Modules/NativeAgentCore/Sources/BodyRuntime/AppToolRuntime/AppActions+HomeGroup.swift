@@ -16,19 +16,19 @@ extension AppActions {
                   warn: "The same discovery as app {find:\"words\"}. Pass what or query inside args.",
                   tool: "app_find", read: true),
         AppAction("photos.count", "files", "Count how many photos, pictures or recorded videos are in Photos by creation date and media type",
-                  [.optional("start"), .optional("end"), .optional("media_type")],
+                  [.optional("start", .dateTime), .optional("end", .dateTime), .optional("media_type")],
                   warn: """
-                      start/end: ISO 8601 with timezone, start inclusive/end exclusive. media_type: all (default), image or video. Missing macOS Photos \
-                      access raises a permission card; only the person taps Allow. Limited access counts only shared assets.
+                      start/end: local date words or ISO 8601 with timezone, start inclusive/end exclusive. media_type: all (default), image (photo or photos), or video (videos). Missing macOS Photos \
+                      access raises a permission card; only the user taps Allow. Limited access counts only shared assets.
                       """,
                   tool: "photos_read", input: verb("count"), read: true),
         AppAction("photos.recent", "files", """
             Read recent photos, pictures and recorded videos in Photos: creation date, media type, dimensions, favorite and stored location coordinates
             """,
-                  [.optional("limit", .integer), .optional("start"), .optional("end"), .optional("media_type")],
+                  [.optional("limit", .integer), .optional("start", .dateTime), .optional("end", .dateTime), .optional("media_type")],
                   warn: """
-                      limit: 1–100, default 10, newest creation first. start/end: ISO 8601 with timezone, start inclusive/end exclusive. media_type: all \
-                      (default), image or video. Metadata only; missing macOS Photos access raises a permission card for the person's Allow tap.
+                      limit: 1–100, default 10, newest creation first. start/end: local date words or ISO 8601 with timezone, start inclusive/end exclusive. media_type: all \
+                      (default), image (photo or photos), or video (videos). Metadata only; missing macOS Photos access raises a permission card for the user's Allow tap.
                       """,
                   tool: "photos_read", input: verb("recent"), read: true),
         // Inbox action ids must match the button ids published by each note read.
@@ -44,25 +44,25 @@ extension AppActions {
         AppAction("inbox.open_approvals", "inbox", "Open Approvals", [.required("id")], subject: ["id"], tool: "inbox", input: press("open_approvals")),
         AppAction("inbox.not_now", "inbox", "Not now", [.required("id"), .optional("reason")], subject: ["id"], irreversible: true,
                   capabilities: [.appDataWrite, .safeRead, .toolCall], warn: """
-                      declines the card. The owner's own Not now wakes the conversation that raised it; yours does not:\u{20}
+                      declines the card. The user's own Not now wakes the conversation that raised it; mine does not:\u{20}
                       """
                       + "the card retires and that request does not run again",
                   tool: "inbox", input: verb("not_now")),
         AppAction("inbox.withdraw", "inbox", "Withdraw my own pending approval", [.required("id"), .optional("reason")], subject: ["id"], irreversible: true,
                   capabilities: [.appDataWrite, .safeRead, .toolCall], tool: "inbox", input: verb("withdraw")),
-        AppAction("inbox.open_on_mac", "inbox", "Open on Mac", [.required("id")], subject: ["id"], owner: .person("it opens the card for the owner at the Mac",
+        AppAction("inbox.open_on_mac", "inbox", "Open on Mac", [.required("id")], subject: ["id"], owner: .person("it opens the card for the user at the Mac",
                   instead: "inbox.not_now declines it; inbox.archive retires a stale one", asks: false,
                       name: "Opening an approval on the Mac"), tool: "inbox", input: press("act")),
         AppAction("inbox.approve", "inbox", "Approve", [.required("id")], subject: ["id"], irreversible: true,
                   capabilities: [.appDataWrite, .safeRead, .toolCall], tool: "inbox", input: press("approve"), scope: """
-                  Approve this exact waiting card when the person tells you in their own Mac chat, paired-phone or allowlisted Telegram message. \
+                  Approve this exact waiting card when the user tells you in their own Mac chat, paired-phone or allowlisted Telegram message. \
                   Read the Inbox card first: any other call in this turn requires a fresh message or their tap. \
                   A message joining a running turn needs a fresh message after that turn ends so the decision can name its authorizing message. \
                   Peer-steered turns, helpers and wakes cannot decide it; permanent deletion needs their tap
                   """),
         AppAction("inbox.deny", "inbox", "Deny", [.required("id")], subject: ["id"], irreversible: true,
                   capabilities: [.appDataWrite, .safeRead, .toolCall], tool: "inbox", input: press("reject"), scope: """
-                  Deny this exact waiting card on the person's own authenticated message, under the same authority as inbox.approve
+                  Deny this exact waiting card on the user's own authenticated message, under the same authority as inbox.approve
                   """),
         ]
     }

@@ -24,7 +24,6 @@ enum ConversationPrefixSeeding {
         let context: TurnContext
         let messages: [LLMMessage]
         let delivery: VolatileDelivery
-        /// Everything before this index is the reusable history prefix.
         let currentUserIndex: Int
         let textToolCatalogRidesVolatileBlock: Bool
         let sentContext: SentTurnContext
@@ -102,7 +101,6 @@ enum ConversationPrefixSeeding {
         }
     }
 
-    // Preserve the current turn while replacing only its prior-history prefix.
     static func additionalMessages(in messages: [LLMMessage], after seed: Seed) throws -> [LLMMessage] {
         let index = seed.currentUserIndex
         guard messages.indices.contains(index), seed.messages.indices.contains(index),
@@ -163,8 +161,6 @@ enum ConversationPrefixSeeding {
     /// Six messages cover prefix-head drift without turning the trace into a transcript.
     static let messageDigestCount = 6
 
-    /// Hash stable material, the tool contract and messages before the volatile block to measure reusable provider prefixes.
-    /// Only sizes and digests leave this boundary; no prompt content.
     static func prefixFingerprint(
         stable: String,
         toolSchemaFingerprint: String,
@@ -218,12 +214,10 @@ enum ConversationPrefixSeeding {
         return preview
     }
 
-    /// Trace only seeded sizes and fingerprints, never prompt payloads.
     static func telemetry(
         _ seed: Seed,
         toolSchemaFingerprint: String
     ) -> ConversationPrefixTelemetrySnapshot {
-        // Exclude the current user message so per-turn content does not make the reusable-prefix fingerprint change every turn.
         let before = Array(seed.messages.prefix(seed.currentUserIndex))
         let digests = seed.messages.prefix(max(messageDigestCount, before.count)).map(messageDigest)
         let segments = seed.context.systemSegments
@@ -255,7 +249,6 @@ enum ConversationPrefixSeeding {
             messageCount: seed.messages.count,
             messageDigests: Array(digests.prefix(messageDigestCount)),
             prefixMessageDigests: Array(digests.prefix(before.count)),
-            // Component fingerprints identify which part of the request changed.
             stablePrefixFingerprintSHA256: Self.componentFingerprint(
                 "stablePrefix",
                 [segments?.stable ?? seed.context.systemPrompt ?? "", ""]

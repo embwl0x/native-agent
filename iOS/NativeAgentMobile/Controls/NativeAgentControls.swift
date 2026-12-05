@@ -1,5 +1,6 @@
 import SwiftUI
 import WidgetKit
+// Blueprint: | `NativeAgentControls.swift` | Phone Control Center entries for agent actions |
 
 @main
 struct NativeAgentControls: WidgetBundle {

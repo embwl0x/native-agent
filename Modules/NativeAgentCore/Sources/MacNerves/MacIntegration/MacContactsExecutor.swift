@@ -6,7 +6,6 @@ import PersistenceCore
 // Blueprint: | `MacContactsExecutor.swift` | `CNContactStore`: checked Contacts reads and labeled mutations |
 
 public enum MacContactsExecutor {
-    // MARK: - One caller contract (forms, app door and native dispatch)
 
     private static func textSchema(_ description: String) -> JSONValue {
         .object(["type": .string("string"), "pattern": .string(#"\S"#), "description": .string(description)])
@@ -14,6 +13,11 @@ public enum MacContactsExecutor {
 
     private enum SearchKind: String { case identifier, name, phone, email }
     private static let searchKinds: [SearchKind] = [.identifier, .name, .phone, .email]
+
+    private static var contactKeys: [CNKeyDescriptor] {
+        [CNContactGivenNameKey, CNContactFamilyNameKey, CNContactOrganizationNameKey,
+         CNContactPhoneNumbersKey, CNContactEmailAddressesKey, CNContactIdentifierKey] as [CNKeyDescriptor]
+    }
 
     public static let searchParameters: JSONValue = .object([
         "type": .string("object"), "additionalProperties": .bool(false),
@@ -82,7 +86,6 @@ public enum MacContactsExecutor {
         }
     }
 
-    // MARK: - TCC status (for Mac Integration permission wizard)
 
     /// Status reads never prompt; limited access is available only on macOS 15 and later.
     public static func currentAuthorizationStatus() -> String {
@@ -97,9 +100,7 @@ public enum MacContactsExecutor {
         }
     }
 
-    // MARK: - Public API
 
-    /// Select a query once, before reading Contacts. A miss never selects another route.
     @concurrent public static func search(input: [String: JSONValue], context: MacOperationContext) async throws -> JSONValue {
         try validateArguments(tool: "contacts_search", input: input)
         let selected = try selectedSearch(input)
@@ -109,15 +110,8 @@ public enum MacContactsExecutor {
             return permissionDeniedEnvelope(context: context)
         }
 
-        let keys: [CNKeyDescriptor] = [
-            CNContactGivenNameKey,
-            CNContactFamilyNameKey,
-            CNContactOrganizationNameKey,
-            CNContactPhoneNumbersKey,
-            CNContactEmailAddressesKey,
-            CNContactIdentifierKey,
-        ] as [CNKeyDescriptor]
-
+        let readDetails = [CNContactPostalAddressesKey, CNContactBirthdayKey, CNContactRelationsKey, CNContactUrlAddressesKey] as [CNKeyDescriptor]
+        let keys = contactKeys + readDetails
         do {
             let matches: [CNContact]
             switch selected.kind {
@@ -132,7 +126,7 @@ public enum MacContactsExecutor {
                 matches = try store.unifiedContacts(matching: CNContact.predicateForContacts(matchingName: selected.text), keysToFetch: keys)
             }
             let bounded = Array(matches.prefix(limit))
-            let serialized: [JSONValue] = bounded.map { contactJSON($0) }
+            let serialized = bounded.map { contactJSON($0, includeReadDetails: true) }
             var result: [String: JSONValue] = [
                 "status": .string("completed"),
                 "count": .int(Int64(serialized.count)),
@@ -150,7 +144,6 @@ public enum MacContactsExecutor {
         }
     }
 
-    /// Validate the entire request before reading or saving; arrays contain only labeled entries.
     @concurrent public static func createOrUpdate(input: [String: JSONValue], context: MacOperationContext) async throws -> JSONValue {
         try validateArguments(tool: "contacts_create_or_update", input: input)
         let phones = try parseLabeledValues(input["phones"], field: "phones")
@@ -167,7 +160,6 @@ public enum MacContactsExecutor {
 
         let identifier = input["identifier"]?.stringValue?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        // An update by identifier needs no name; a new contact does.
         guard !givenName.isEmpty || !familyName.isEmpty || !identifier.isEmpty else {
             return failedEnvelope(reason: "Give given_name or family_name for a new contact, or identifier (from contacts_search) to update one.")
         }
@@ -175,20 +167,11 @@ public enum MacContactsExecutor {
         let organization = input["organization"]?.stringValue?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
-        let writeKeys: [CNKeyDescriptor] = [
-            CNContactGivenNameKey,
-            CNContactFamilyNameKey,
-            CNContactOrganizationNameKey,
-            CNContactPhoneNumbersKey,
-            CNContactEmailAddressesKey,
-            CNContactIdentifierKey,
-        ] as [CNKeyDescriptor]
-
+        let writeKeys = contactKeys
         let mutable: CNMutableContact
         let action: String
 
         do {
-        // Without an identifier, one exact full-name match is updated.
         let sameName = identifier.isEmpty
             ? try exactNameMatches(store: store, name: [givenName, familyName].filter { !$0.isEmpty }.joined(separator: " "), keys: writeKeys)
             : []
@@ -211,7 +194,6 @@ public enum MacContactsExecutor {
         if !givenName.isEmpty { mutable.givenName = givenName }
         if !familyName.isEmpty { mutable.familyName = familyName }
         if !organization.isEmpty { mutable.organizationName = organization }
-        // Phones and emails extend existing values without replacing them.
         func digits(_ text: String) -> String { text.filter(\.isNumber) }
         var havePhones = Set(mutable.phoneNumbers.map { digits($0.value.stringValue) })
         mutable.phoneNumbers += phones.filter { havePhones.insert(digits($0.value)).inserted }.map { entry in
@@ -268,7 +250,6 @@ public enum MacContactsExecutor {
         ])
     }
 
-    /// Deletion requires an identifier from a prior search and contacts write admission.
     @concurrent public static func delete(input: [String: JSONValue], context: MacOperationContext) async throws -> JSONValue {
         try validateArguments(tool: "contacts_delete", input: input)
         let store = CNContactStore()
@@ -304,7 +285,6 @@ public enum MacContactsExecutor {
         }
     }
 
-    // MARK: - Finding one contact
 
     private static func exactNameMatches(store: CNContactStore, name: String, keys: [CNKeyDescriptor]) throws -> [CNContact] {
         let wanted = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -314,7 +294,6 @@ public enum MacContactsExecutor {
         }
     }
 
-    // MARK: - Authorization
 
     private static func permissionDeniedEnvelope(context: MacOperationContext) -> JSONValue {
         if context.handsBack { return SkillRunContext.handBack("macOS Contacts permission") }
@@ -326,9 +305,8 @@ public enum MacContactsExecutor {
         ])
     }
 
-    // MARK: - Serialization
 
-    private static func contactJSON(_ contact: CNContact) -> JSONValue {
+    private static func contactJSON(_ contact: CNContact, includeReadDetails: Bool = false) -> JSONValue {
         let phones: [JSONValue] = contact.phoneNumbers.map { labeled in
             .object([
                 "label": .string(labelString(labeled.label)),
@@ -341,7 +319,7 @@ public enum MacContactsExecutor {
                 "value": .string(labeled.value as String),
             ])
         }
-        return .object([
+        var row: [String: JSONValue] = [
             "name": .string([contact.givenName, contact.familyName].filter { !$0.isEmpty }.joined(separator: " ")),
             "identifier": .string(contact.identifier),
             "givenName": .string(contact.givenName),
@@ -349,10 +327,32 @@ public enum MacContactsExecutor {
             "organizationName": .string(contact.organizationName),
             "phones": .array(phones),
             "emails": .array(emails),
-        ])
+        ]
+        guard includeReadDetails else { return .object(row) }
+        func labeled(_ label: String?, _ raw: String) -> JSONValue? {
+            let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty else { return nil }
+            return .object(["label": .string(labelString(label)), "value": .string(value)])
+        }
+        if contact.isKeyAvailable(CNContactPostalAddressesKey) {
+            let addresses = contact.postalAddresses.compactMap { labeled($0.label, CNPostalAddressFormatter.string(from: $0.value, style: .mailingAddress)) }
+            if !addresses.isEmpty { row["postalAddresses"] = .array(addresses) }
+        }
+        if contact.isKeyAvailable(CNContactBirthdayKey), let birthday = contact.birthday, let month = birthday.month, let day = birthday.day {
+            let year = birthday.year.map { String(format: "%04d", $0) } ?? "-"
+            row["birthday"] = .string(year + String(format: "-%02d-%02d", month, day))
+        }
+        if contact.isKeyAvailable(CNContactRelationsKey) {
+            let relations = contact.contactRelations.compactMap { labeled($0.label, $0.value.name) }
+            if !relations.isEmpty { row["contactRelations"] = .array(relations) }
+        }
+        if contact.isKeyAvailable(CNContactUrlAddressesKey) {
+            let urls = contact.urlAddresses.compactMap { labeled($0.label, NativeAppSecretRedactor.redactText($0.value as String)) }
+            if !urls.isEmpty { row["urlAddresses"] = .array(urls) }
+        }
+        return .object(row)
     }
 
-    // MARK: - Input helpers
 
     private static func selectedSearch(_ input: [String: JSONValue]) throws -> (kind: SearchKind, text: String) {
         for kind in searchKinds {
@@ -384,7 +384,6 @@ public enum MacContactsExecutor {
         }
     }
 
-    // MARK: - Heuristics
 
     private static func looksLikePhone(_ s: String) -> Bool {
         let allowed = CharacterSet(charactersIn: "0123456789-+() .")
@@ -400,7 +399,6 @@ public enum MacContactsExecutor {
         s.contains("@")
     }
 
-    // MARK: - CN label conversion
 
     /// Contacts accepts custom labels, so unknown labels retain their spelling.
     private static func contactLabel(forPhone label: String) -> String {

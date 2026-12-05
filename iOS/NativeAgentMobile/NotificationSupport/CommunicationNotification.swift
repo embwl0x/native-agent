@@ -4,6 +4,7 @@ import Intents
 import NativeAgentShared
 import UIKit
 import UserNotifications
+// Blueprint: | `CommunicationNotification.swift` | Verified remote notification fields and communication presentation |
 
 enum NativeAgentRemoteNotificationPayload {
     static func string(

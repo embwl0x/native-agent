@@ -4,17 +4,16 @@ import DeskCore
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `WorkOverviewRead.swift` | `WorkOverviewRead`, `project`, `row`, `text`; owner attention and the agent's jobs at work |
+// Blueprint: | `WorkOverviewRead.swift` | `WorkOverviewRead`, `project`, `row`, `text`; items needing the user's attention and the agent's jobs at work |
 
 /// Collapse rows only with explicit approval links; a shared Desk parent cannot prove two asks are the same. A job is a row of the work it does.
 public enum WorkOverviewRead {
     /// Bound overview copies because phone snapshot groups carry them; open details through canonical records.
     static let needsYouLimit = 12
 
-    /// Apply OwnerAttentionPolicy once here for every overview.
     static func project(board: DeskBoardRead, approvals: [ApprovalRecord], inbox: [InboxItemRecord],
                         experiences: [Experience] = [], unavailable: [String], now: Date) -> WorkOverview {
-        let pending = approvals.filter { OwnerAttentionPolicy.approvalWaits(status: $0.status, agentOwned: $0.isAgentsOwnDecision) }
+        let pending = waitingApprovals(approvals)
         let pendingByID = Dictionary(grouping: pending, by: \.id)
         typealias Candidate = (reference: WorkOverviewReference, updatedAt: String, render: () -> WorkOverviewRow)
         var needs: [Candidate] = pending.map { approval in
@@ -50,7 +49,6 @@ public enum WorkOverviewRead {
         }
 
         var current: [Candidate] = [], recent: [Candidate] = []
-        // A Desk item a working job carries reads as that job.
         let carriedDeskIDs = Set(board.agentJobs.items.filter { !$0.state.isTerminal }.compactMap(\.desk))
         for job in board.agentJobs.items where job.state != .needsYou {
             let result: Candidate = (.init(kind: .execution, id: job.id), NativeTimestampFormat.fractionalZulu(job.updatedAt), {
@@ -90,13 +88,13 @@ public enum WorkOverviewRead {
               location: location.map(NativeAppSecretRedactor.redactText), movementAt: movement)
     }
 
-    /// Overview and id-based detail read the same job record.
     public static func row(for job: AgentJob) -> WorkOverviewRow {
         let updated = NativeTimestampFormat.fractionalZulu(job.updatedAt)
         let state = switch job.state {
         case .working: "running"
         case .needsYou: "Decision needed"
-        default: job.state.rawValue.capitalized + (job.check.map { " · check: \($0.verdict.rawValue)" } ?? " · no check set")
+        default: job.state.rawValue.capitalized + (job.check.map { " · check: \($0.verdict.rawValue)" }
+            ?? (job.done == nil ? " · no check set" : " · no check result recorded"))
         }
         let first = job.brief.split(whereSeparator: \.isNewline).first.map(String.init) ?? job.brief
         return row(.execution, job.id, (job.isOwn ? "Your line: " : job.name + ": ") + first, text(for: job), state, updated,
@@ -115,7 +113,6 @@ public enum WorkOverviewRead {
             state.label, item.closedAt ?? item.updatedAt, location: item.project)
     }
 
-    /// The brief and its latest working line until the job ends, then its answer, its check and how it ended.
     public static func text(for job: AgentJob) -> String {
         guard job.state.isTerminal else { return job.note.map { job.brief + "\n\nNow: " + $0 } ?? job.brief }
         var text = job.report?.text ?? "No answer was recorded."

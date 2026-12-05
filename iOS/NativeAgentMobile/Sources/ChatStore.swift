@@ -1,10 +1,12 @@
+import Dispatch
+import Foundation
 import SwiftUI
 import Synchronization
 import Observation
 import UIKit
 import NativeAgentShared
+// Blueprint: | `ChatStore.swift` | Local conversations, disk-backed chat state and retained outbound queue |
 
-// The defaults queue owns UserDefaults writes and their saved errors.
 final class MobileLocalStorage: @unchecked Sendable {
     /// Missing is first use; an existing value must decode before any replacement.
     static func restore<Value: Decodable>(_ type: Value.Type, key: String, defaults: UserDefaults) throws -> Value? {
@@ -151,7 +153,7 @@ extension QueuedChatSend {
     }
 
     /// Entries an earlier build saved lack the fields added since: they decode with those fields' defaults, never failing the whole queue.
-    /// An entry saved before pairing was recorded has an empty fingerprint, so it is held for the person, never sent to whichever Mac is paired now.
+    /// An entry saved before pairing was recorded has an empty fingerprint, so it is held for the user, never sent to whichever Mac is paired now.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
@@ -171,7 +173,6 @@ extension QueuedChatSend {
     }
 }
 
-// MARK: - Store
 
 @MainActor
 @Observable
@@ -228,7 +229,6 @@ final class ChatStore {
     }
     /// Persist all accepted sends with per-session admission bounds; a global cap could discard other sessions' paused queues.
     private let queuedSendsKey = "NativeAgentMobile.chatQueuedSends.v1"
-    /// One app-owned store keeps queue restoration under one owner.
     let defaults: UserDefaults
     let storage: MobileLocalStorage
     /// An unreadable owner remains unavailable for this launch; projections and mutations must not overwrite its saved bytes.
@@ -393,7 +393,6 @@ final class ChatStore {
 
     let refreshThrottleSeconds: TimeInterval = 2.0
 
-    /// Weak client for queued sends; installing it schedules any drain already owed.
     weak var pendingRetryClient: MacBridgeClient? {
         didSet {
             guard pendingRetryClient !== oldValue, pendingRetryClient != nil else { return }
@@ -426,7 +425,6 @@ final class ChatStore {
         return pausedQueueSessionKeys.contains(key) || transportPausedQueueSessionKeys.contains(key)
     }
 
-    /// A signed expiry keeps the request available for "Send now".
     func isExpiredRequest(_ message: ChatMessage) -> Bool {
         message.role == .assistant
             && !message.isStreaming

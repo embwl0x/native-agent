@@ -24,12 +24,12 @@ package enum TurnBodyAccess {
     }
 
     package static func read(_ body: BodyField?, root: URL, turn: Turn, session: String?, joint: String? = nil) async -> JSONValue {
-        guard turn.steeringStamp().isEmpty, let session else { return withheld }
+        guard !turn.untrustedSteering, let session else { return withheld }
         do {
             guard try !SessionConversation.checkedIsHelper(session, dataRoot: root) else { return withheld }
             guard let body else { return unavailable("The Mac body field is closed.") }
             let result = await body.read(root, turn: turn, session: session, joint: joint)
-            return turn.steeringStamp().isEmpty ? result : withheld
+            return turn.untrustedSteering ? withheld : result
         } catch { return unavailable(error.localizedDescription) }
     }
 }

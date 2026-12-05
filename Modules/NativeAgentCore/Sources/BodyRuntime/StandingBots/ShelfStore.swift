@@ -76,7 +76,6 @@ public struct ShelfStore: Sendable {
         return book.entry
     }
 
-    /// Open-workspace reads never acknowledge results or execute work.
     public func latestEntries(botIDs: Set<UUID>) throws -> [ShelfEntry] {
         guard botIDs.count <= 24 else { throw StandingBotsError.invalidValue("too many open helpers") }
         let entries: [ShelfEntry] = try disk.locked {
@@ -93,7 +92,6 @@ public struct ShelfStore: Sendable {
         return try reconciling(entries)
     }
 
-    /// A glance cannot wait on the store lock; unavailable evidence throws without replay.
     public func latestEntriesUnlocked(botIDs: Set<UUID>) throws -> [ShelfEntry] {
         guard let index = try disk.read(Index.self, at: indexPath) else {
             guard try disk.files(at: indexedDirectory, extension: "json").isEmpty,
@@ -133,7 +131,7 @@ public struct ShelfStore: Sendable {
                   decoded.version == 1, decoded.query == query else { throw StandingBotsError.invalidCursor }
             after = decoded.after
         } else { after = newestFirst ? UInt64.max : 0 }
-        return try disk.locked {
+        let selected = try disk.locked {
             let seen = try readerId.map { try readerState($0).readEntryIds } ?? []
             // Read one lookahead row; only returned rows can move the continuation boundary.
             let all = try books()
@@ -150,24 +148,39 @@ public struct ShelfStore: Sendable {
             }).count
             let candidates = Array(matching.dropFirst(start).prefix(limit + 1))
             let page = Array(candidates.prefix(limit))
-            let entries = try reconciling(page.map(\.entry), persist: false)
-            let rows = zip(page, entries).map { book, entry in
-                return ShelfIndexRow(id: entry.id, botId: entry.botId, briefVersion: entry.briefVersion,
-                                     runAt: entry.runAt, coverageStart: entry.coverageStart, coverageEnd: entry.coverageEnd,
-                                     headline: BotHeadline.clipped(entry.headline), headlineTruncated: entry.headline.count > 240,
-                                     runHealth: entry.runHealth)
-            }
+            let entries = page.map(\.entry)
+            let hasWaits = entries.contains { $0.runtimeStatus == .waitingForApproval }
+            let approvals = hasWaits ? try Self.approvalStates(dataRoot: dataRoot) : [:]
             let hasMore = candidates.count > limit
             let next = try page.last.map { try disk.encode(PageCursor(version: 1, query: query, after: $0.sequence)).base64EncodedString() }
             // Ascending cursors admit later appends; descending history requires a fresh cursor for new arrivals.
             let continuation = newestFirst && !hasMore ? nil : (next ?? cursor)
-            return ShelfReadPage(rows: rows, nextCursor: continuation,
-                                 truncated: hasMore || rows.contains(where: \.headlineTruncated),
-                                 nextOffset: hasMore && start <= Int.max - page.count ? start + page.count : nil)
+            return (entries: entries, approvals: approvals, cursor: continuation, hasMore: hasMore,
+                    nextOffset: hasMore && start <= Int.max - page.count ? start + page.count : nil)
         }
+        var approvalDecisions: [ShelfEntry] = []
+        let entries = try selected.entries.map { stored in
+            let entry = try Self.reconciled(stored, approvals: selected.approvals)
+            if entry.runtimeStatus != stored.runtimeStatus { approvalDecisions.append(entry) }
+            return entry
+        }
+        let rows = entries.map { entry in
+            return ShelfIndexRow(id: entry.id, botId: entry.botId, briefVersion: entry.briefVersion,
+                                 runAt: entry.runAt, coverageStart: entry.coverageStart, coverageEnd: entry.coverageEnd,
+                                 headline: BotHeadline.clipped(entry.headline), headlineTruncated: entry.headline.count > 240,
+                                 runHealth: entry.runHealth)
+        }
+        return ShelfReadPage(entries: entries, approvalDecisions: approvalDecisions, rows: rows, nextCursor: selected.cursor,
+                             truncated: selected.hasMore || rows.contains(where: \.headlineTruncated), nextOffset: selected.nextOffset)
     }
 
-    /// One checked bulk read shares shelf validation and append ordering without acknowledging results.
+    func finishRead(_ page: ShelfReadPage) throws {
+        for entry in page.approvalDecisions {
+            try settleApproval(entry.id, detail: entry.statusDetail ?? "")
+        }
+        page.entries.forEach(recordExperience)
+    }
+
     public func entriesByBot() throws -> [UUID: [ShelfEntry]] {
         let stored = try disk.locked { try books().map(\.entry) }
         var grouped: [UUID: [ShelfEntry]] = [:]
@@ -187,11 +200,11 @@ public struct ShelfStore: Sendable {
             outcome: .init(domain: "bot", status: entry.runtimeStatus.rawValue),
             face: .init(words: TurnSecretRedactor.redactText(entry.actualReply),
                 artifacts: (entry.artifacts ?? []).map { .init(source: $0.path, id: $0.name) }),
-            addressedTo: ["bot:" + entry.botId.uuidString])
+            addressedTo: ["bot:" + entry.botId.uuidString],
+            steeredBy: entry.sources)
         ExperienceStore.record(dataRoot, result.id) { try await $0.begin(result) }
     }
 
-    /// Commit verdict with identity so exact reader acknowledgement proves notification acceptance.
     public func pendingConditionNotifications() throws -> [ShelfEntry] {
         let stored = try disk.locked {
             let seen = try readerState(Self.conditionNotificationReaderID).readEntryIds
@@ -271,7 +284,6 @@ public struct ShelfStore: Sendable {
         return Index()
     }
 
-    // A pending append is settled under the store lock before publication.
     private func loadIndex() throws -> Index {
         let pending = try disk.read(Book.self, at: pendingPath)
         var index = try readIndex(allowingFirstAppend: pending)

@@ -10,17 +10,14 @@ import WebKit
 @MainActor
 final class QuietCaptureSession {
     let pane: WorkPaneSnapshot?
-    /// One Make version held for a picture: its decoded image, or the granted files a web preview loads.
     struct HeldMake {
         var image: NSImage?
         /// A table file, read whole, so a picture draws the table the window draws and not a thumbnail of its file.
         var table: SheetTable?
-        /// A board file, read whole, so a picture draws the board the window draws.
         var board: BoardDocument?
         var resources: [FaceResourceAccess.Opened] = []
     }
     private(set) var make: MakePreviewFace?
-    /// Every Make version this picture draws, the pane's and each piece a page lays out, by reference and version.
     private(set) var makes: [String: HeldMake] = [:]
     private(set) var screenData: Data?
     private(set) var screenImage: NSImage?
@@ -29,7 +26,6 @@ final class QuietCaptureSession {
     private var sense: SenseViewFace?
     private var web: [QuietWebCapture] = []
     private var thumbnails: [QuietThumbnailCapture] = []
-    /// The page whose pieces this picture draws, and the pieces it held for them.
     private let page: String?
     private var pieces: [String] = []
     private var observed: [UUID] = []
@@ -43,7 +39,6 @@ final class QuietCaptureSession {
         self.pane = pane; self.session = session; self.reader = reader; self.page = page
     }
 
-    /// The Make versions the page lays out right now, in the page's own order.
     private func laid(_ appModel: AppModel) -> [(reference: String, version: String)] {
         guard let page else { return [] }
         return appModel.face.slot(.page(page)).value(as: PartFaceSnapshot.self)?.drawnFace?.sections

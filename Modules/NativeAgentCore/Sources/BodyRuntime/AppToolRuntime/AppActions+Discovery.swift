@@ -10,7 +10,6 @@ import NativeAgentShared
 // Blueprint: | `AppActions+Discovery.swift` | Guides, schema constraints, examples and scalar-list discovery |
 
 extension AppActions {
-    /// Guides that carry their arguments' own words. Every folded action's guide is an item read (guide:<id>) its refusals point to.
     public static let guided: Set<String> = ["mac.act", "files.read", "result.page", "memory.commit", "chat.new", "chat.list"]
 
     private static let guideArgs: [String: Set<String>] = ["files.read": ["offset", "version"],
@@ -22,7 +21,6 @@ extension AppActions {
         return lines.filter { names.contains(String($0.prefix { $0 != ":" })) }
     }
 
-    /// Switched-off abilities remain readable, without runnable suggestions.
     static func disabledTools(_ asked: [String], dataRoot: URL) throws -> [JSONValue] {
         let states: Set<String> = ["off", "disabled", "stopped"]
         guard asked.contains(where: states.contains) else { return [] }
@@ -38,7 +36,6 @@ extension AppActions {
         }
     }
 
-    /// The folded tools' own schemas, built once: a fold's args and label are its tool's, and its whole description answers a call that went wrong.
     static let foldSchemas: [String: LLMToolSchema] = Dictionary(uniqueKeysWithValues:
         SwiftToolDispatcher.nativeToolDescriptors.values.filter { ToolNameAliases.foldedTools[$0.name] != nil }
             .map { ($0.name, $0.schema) } + AppToolExecutor.appToolSchemas(includeDoor: false).map { ($0.name, $0) })
@@ -67,9 +64,7 @@ extension AppActions {
         return text
     }
 
-    /// Guides translate folded tool names to action ids and retain every guided argument's description.
     public static func about(_ action: AppAction) throws -> String? {
-        // Native guides use their declaration so behavior, arguments and admission notes have one owner.
         let warn = action.warn.isEmpty ? "" : "\nBefore running: " + action.warn
         let declared = action.args.isEmpty ? "" : "\nArgs: " + action.args.joined(separator: ", ")
         guard let schema = schema(action) else { return action.label + declared + warn }
@@ -95,7 +90,6 @@ extension AppActions {
     }
 
     static func schema(_ action: AppAction) -> LLMToolSchema? {
-        // Folded/native contracts are captured at declaration; explicit door argument shapes may intentionally have no executor schema.
         action.schema
     }
 
@@ -127,7 +121,6 @@ extension AppActions {
         return properties.filter { key, value in !action.secretArgs.contains(key) && scalar(value) && !takesList(value) }.keys.sorted()
     }
 
-    /// Retain the native schema's descriptions, enums and nested constraints.
     static func project(_ action: AppAction) throws -> DoorActionArguments.Projection {
         let native = try schema(action).map { try JSONValue.parse($0.parametersJSON) }
         let properties: [String: JSONValue]
@@ -199,11 +192,11 @@ extension AppActions {
             example["subject"] = .string("<observed subject>")
         }
         if action.id == "mac.act", example.isEmpty {
-            // Each act step is checked against the screen left by the preceding step.
             example = ["app": .string("<app>"), "steps": .array([.string("<button>"), .object(["verb": .string("type"), "target": .string("<field>"),
                 "text": .string("<text>")]), .string("return")])]
         }
         if action.id == "mac.look" { example["app"] = .string("<app name or bundle ID>") }
+        if action.id == "reply.attach" { example["image"] = .string("<image id a result named>") }
         if action.id == "ability.validate", example["input"] == nil { example["input"] = .object([:]) }
         if action.id == "bot.list" { example["details"] = .bool(true) }
         if action.id == "chat.new" { example["title"] = .string("<title>") }
@@ -242,9 +235,58 @@ extension AppActions {
                      example: .object(call), plural: pluralKeys(action, properties: props))
     }
 
+    static let cognitionCapsuleRead: AppAction? = {
+        guard let title = AppDoorNames.items["cognition"]?["capsule"] else { return nil }
+        let page = JSONValue.string("cognition"), item = JSONValue.string("capsule")
+        let string = ToolSchema.strSchema(), flag = ToolSchema.boolSchema()
+        let read = resultObject([
+            "status": .object(["const": .string("ok")]), "page": .object(["const": page]), "item": .object(["const": item]),
+            "content": ToolSchema.strSchema("Rendered Thought summary text. It may contain only the heading when there are no rows."),
+            "version": string, "page_read": flag, "page_shown_by_this_call": flag,
+            "page_actions": resultObject(["ids": resultArray(string), "read": resultObject(["page": string, "item": string])]),
+        ])
+        let missing = resultObject([
+            "status": .object(["const": .string("failed")]), "reason": .object(["const": .string("unknown_item")]),
+            "detail": string, "effects": .object(["const": .string("none")]),
+            "remedy": resultObject(["kind": .object(["const": .string("read_page")]), "instruction": string,
+                "next_call": resultObject(["tool": .object(["const": .string("app")]),
+                    "input": resultObject(["page": .object(["const": page])])])]),
+        ])
+        let schema = JSONValue.object([
+            "type": .string("object"), "anyOf": .array([read, missing]), "required": .array([.string("status")]),
+            "description": .string("app.read returns the successful page read. If the section is absent it throws AppError with the unknown_item receipt."),
+        ])
+        return AppAction("cognition/capsule", "cognition", title, tool: "app_page_read", input: ["page": page, "item": item],
+            read: true, resultSchema: schema)
+    }()
+
+    static func resultShapes(_ action: AppAction) -> [String: JSONValue] {
+        var shapes = ["result_schema": action.resultSchema]
+        guard var scriptSchema = action.resultSchema.objectValue,
+              var receiptFields = scriptSchema["properties"]?.objectValue else { return shapes }
+        if var resultFields = receiptFields["result"]?.objectValue?["properties"]?.objectValue {
+            if action.id == "ability.read" {
+                resultFields["status"] = .object(["const": .string("ok")])
+                for key in ["reason", "nearest_ids", "unavailableReason"] { resultFields.removeValue(forKey: key) }
+            }
+            receiptFields["result"] = .object(resultFields)
+        } else if action.id != "memory.commit" { return shapes }
+        guard case .object(var answer) = ToolResult.stepAnswer(.object(receiptFields)) else { return shapes }
+        answer["call"] = ToolSchema.strSchema()
+        answer["effects"] = ToolSchema.strSchema()
+        scriptSchema["properties"] = .object(answer)
+        if let required = scriptSchema["required"]?.arrayValue {
+            scriptSchema["required"] = .array(required.filter { $0.stringValue.flatMap { answer[$0] } != nil }
+                + [.string("call"), .string("effects")])
+        }
+        shapes["script_result_schema"] = .object(scriptSchema)
+        return shapes
+    }
+
     static func discovery(_ action: AppAction, blocker: String? = nil) throws -> JSONValue {
         let projection = try action.arguments.projection(action)
-        var result: [String: JSONValue] = action.effectFields().merging(["page": .string(action.page), "action": .string(action.line),
+        var result = resultShapes(action).merging(action.effectFields()) { _, value in value }
+        result.merge(["page": .string(action.page), "action": .string(action.line),
             "args_schema": projection.schema,
             "read_when": .object(action.readWhen),
             "example": projection.example]) { _, value in value }
@@ -254,7 +296,7 @@ extension AppActions {
                 "max_list_arguments": .int(1),
                 "note": .string("""
                     For a folded action or read call, one eligible scalar may be a nonempty list: runs once per value with each child's validation and gates. \
-                    After a failure or person wait, only later read values run. Native array arguments stay arrays.
+                    After a failure or user wait, only later read values run. Native array arguments stay arrays.
                     """)])
         }
         if !action.returnedScope.isEmpty { result["scope"] = .string(action.returnedScope) }
@@ -268,21 +310,19 @@ extension AppActions {
         return .object(result)
     }
 
-    /// Bind only a unique meaning at the door; a collision or an unresolved name leaves the whole call for admission to refuse.
     static func boundArguments(_ action: AppAction, _ given: [String: JSONValue], schema: JSONValue?)
         -> (args: [String: JSONValue], understood: [String]) {
         boundArguments(action, given, schema: schema, known: { $0 }, make: { $0 },
             accepts: { $0.schemaProblem(schema: $1) == nil })
     }
 
-    /// Unknown expressions retain their supplied names and structural constraints; only their runtime values remain unjudged.
     static func boundArguments<Value>(_ action: AppAction, _ given: [String: Value], schema: JSONValue?,
         known: (Value) -> JSONValue?, make: (JSONValue) -> Value, accepts: (Value, JSONValue) -> Bool)
         -> (args: [String: Value], understood: [String]) {
         guard let schema, case .object(let properties)? = schema.objectValue?["properties"] else { return (given, []) }
         let address = ToolArguments.itemAddress(given, schema: schema)
         let given = address.args
-        if action.id == "ability.save", given.keys.contains(where: { Parts.saveAliases[$0] != nil }) {
+        if action.id == "ability.save", given.keys.contains(where: Parts.saveAliases.contains) {
             return (given, address.understood)
         }
         let unknown = given.keys.filter { properties[$0] == nil }.sorted { left, right in
@@ -324,6 +364,7 @@ extension AppActions {
                 }
                 translated = make(.string(text.hasPrefix(reference.prefix) ? text : reference.prefix + text))
             } else { translated = argument }
+            guard !declared.isEmpty || !action.irreversible else { return (given, address.understood) }
             let candidates = (declared.isEmpty ? Array(requiredNames(schema, in: bound)) : declared).filter { name in
                 guard bound[name] == nil, let property = properties[name] else { return false }
                 let meaning: Value
@@ -353,14 +394,13 @@ extension AppActions {
         return (bound, understood)
     }
 
-    /// The one call a refusal's remedy may name for the body to follow: an exact call built from her own values. A proposed
+    /// The one call a refusal's remedy may name for the body to follow: an exact call built from the agent's own values. A proposed
     /// form or a suggestion keeps its slots in try_instead as advice.
     static func determinedCall(_ advice: JSONValue) -> [String: JSONValue]? {
         guard let fields = advice.objectValue, fields["action"]?.stringValue != nil, fields["args"]?.objectValue != nil else { return nil }
         return fields
     }
 
-    /// Preserve supplied values in an exact call when it fits, otherwise show one proposed form beside the unresolved input.
     static func callAdvice(_ action: AppAction, input: [String: JSONValue], discovery: [String: JSONValue],
                            requiresChange: Bool = false) -> JSONValue {
         let schema = discovery["args_schema"]
@@ -402,7 +442,6 @@ extension AppActions {
         return .array([.object(shape)])
     }
 
-    /// Read an unknown id as intent words, using discovery's one checked action index. Advice never dispatches a suggestion.
     static func callAdvice(_ id: String, input: [String: JSONValue], pages: [String: QuietToolPage], dataRoot: URL,
                            memory: SwiftNativeMemoryV2, turn: Turn?) async throws -> JSONValue {
         if let action = try action(id, dataRoot: dataRoot, turn: turn) {
@@ -410,13 +449,9 @@ extension AppActions {
         }
         let intent = words(id).joined(separator: " ")
         let ranking = try await ranked(intent, pages: pages, dataRoot: dataRoot, memory: memory, intentOnly: true, turn: turn)
-        // A guess is never steered into an effect: read-only actions rank first, each suggestion says which it is,
-        // so a caller that takes the first entry cannot post, send or change anything by accident.
-        // Reads lead only among the closest by meaning, so a weak read never outranks the near match.
         let close = Array(matchedActions(ranking.actions).prefix(6))
         let nearest = close.filter(\.read) + close.filter { !$0.read }
         var suggestions: [JSONValue] = [], gaps: [JSONValue] = []
-        // A family that names a page is answered first by reading that page: its summary names its item reads and actions.
         if let family = id.split(separator: ".").first.map({ AppDoorNames.resolve(String($0)) }), let page = pages[family] {
             suggestions.append(.object(["page": .string(page.id), "effects": .string("read"), "summary": .string(page.summary),
                                         "example": .object(["page": .string(page.id)])]))
@@ -435,7 +470,6 @@ extension AppActions {
             }
             if suggestions.count >= 3 { break }
         }
-        // A gap is never a runnable suggestion and cannot consume one of the three usable shapes.
         if !gaps.isEmpty { return .object(["actions": .array(suggestions), "schema_gaps": .array(gaps)]) }
         return .array(suggestions)
     }

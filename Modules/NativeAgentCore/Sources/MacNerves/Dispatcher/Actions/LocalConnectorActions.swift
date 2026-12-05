@@ -3,8 +3,6 @@ import PersistenceCore
 import Darwin
 // Blueprint: | `LocalConnectorActions.swift` | File/system handlers; `nativeReadOnly` selects seven native/slash tools |
 
-// MARK: - Native connector-action registry
-// Native dispatch uses only the read-only registry; missing registries or handlers fail closed with a receipt.
 
 public typealias ConnectorInvocation =
     @Sendable (_ input: [String: JSONValue], _ ctx: ConnectorActionContext) -> JSONValue
@@ -71,7 +69,7 @@ public struct LocalConnectorActions: Sendable {
 
     public static let fileSystemDefault = LocalConnectorActions(
         handlers: [
-            "read_file":    { FileSystemActions.readFile($0, $1) },
+            "read_file":    { FileSystemActions.readFile($0, $1, retain: nil) },
             "file_excerpt": { FileSystemActions.fileExcerpt($0, $1) },
             "write_file":   { FileSystemActions.writeFile($0, $1) },
             "move_file":    { FileSystemActions.transferFile($0, $1, copy: false) },

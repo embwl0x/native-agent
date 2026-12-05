@@ -2,7 +2,6 @@ import Foundation
 
 // Blueprint: | `SlackReplyPreview.swift` | `SlackReplyPreview`: latest-value publication joins admitted sends before final delivery |
 
-/// One writer for the live reply. Its durable identity belongs to the inbound journal.
 actor SlackReplyPreview {
     private let publish: @Sendable (String) async throws -> Void
     private let failure: @Sendable (Error) async -> Void

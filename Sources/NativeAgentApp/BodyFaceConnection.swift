@@ -184,7 +184,7 @@ actor BodyFaceConnection {
 
     private func reply(_ reply: FaceActReply, to id: UInt64, act: FaceAct) async {
         switch reply {
-        case .failed, .refused:
+        case .cancelled, .failed, .refused:
             record("reply request=\(id) act=\(FaceLinkLog.act(act)) result=\(FaceLinkLog.reply(reply))")
         case .committed(let result):
             if result.publicationFailure != nil {

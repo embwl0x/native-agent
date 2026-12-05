@@ -6,7 +6,6 @@ import SenseCore
 import PersistenceCore
 // Blueprint: | `MacChatTurnRuntime.swift` | Canonical Mac admission, lifecycle and preview state |
 
-/// Admission and lifecycle authority for Mac chat. The face receives finished values; operational waiters observe reservations and tasks.
 @MainActor
 @Observable
 public final class MacChatTurnRuntime {
@@ -60,7 +59,6 @@ public final class MacChatTurnRuntime {
     @ObservationIgnored public var screenPreviewBySession: [String: TurnFace.Preview] = [:] {
         didSet { if screenPreviewBySession != oldValue { faceDidChange?() } }
     }
-    /// Where each running turn's attention is now (`TurnFace.nowOn`), one face link per conversation; the turn's end clears it.
     @ObservationIgnored public var nowOnBySession: [String: String] = [:] {
         didSet { if nowOnBySession != oldValue { faceDidChange?() } }
     }

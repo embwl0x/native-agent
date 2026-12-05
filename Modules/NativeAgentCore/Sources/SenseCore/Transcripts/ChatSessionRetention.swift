@@ -29,6 +29,9 @@ public enum ChatSessionRetention {
         guard !rows.isEmpty else {
             return rows
         }
+        guard rows.count > 200 || rows.contains(where: { isStaleEmpty($0, now: now) }) else {
+            return rows
+        }
 
         let protectedSessionIds = try resolvedProtectedSessionIds(dataRoot: dataRoot, rows: rows)
         let reasons = plannedArchiveReasons(
@@ -153,7 +156,6 @@ public enum ChatSessionRetention {
         return protected
     }
 
-    /// Hash contact identity so its protected session prefix is shared across surfaces.
     public static func contactSessionPrefix(owner: String) -> String {
         let digest = SHA256.hash(data: Data(owner.utf8))
         return "agent-" + digest.map { String(format: "%02x", $0) }.joined().prefix(12) + "-"
@@ -244,7 +246,6 @@ public enum ChatSessionRetention {
             if reason != .staleEmpty, ChatSessionIndexFile.hasPendingTranscriptIndexSync(at: messagesPath) {
                 return nil
             }
-            // Recheck emptiness under the transcript lock before archiving a stale-empty session.
             if reason == .staleEmpty, transcriptIsNonEmpty(messagesPath) {
                 return nil
             }

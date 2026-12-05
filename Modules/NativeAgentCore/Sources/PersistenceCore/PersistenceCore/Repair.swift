@@ -2,9 +2,7 @@ import Foundation
 import NativeAgentCore
 // Blueprint: | `Repair.swift` | Owner-issued remedies, reconciliation and honest terminal outcomes. |
 
-/// Owner-caused refusals carry a native repair call or person recovery step until fixed or explicitly let go.
 public enum Repair {
-    /// Keep the owner's whole repair lever; missing evidence never settles it.
     public static func remedy(owner: String, nextCall: JSONValue?, tap: String?, instruction: String? = nil) -> JSONValue {
         var fields: [String: JSONValue] = [
             "kind": .string("repair"), "owner": .string(owner),
@@ -13,9 +11,9 @@ public enum Repair {
             fields["tap"] = .string(tap)
             fields["next_call"] = nextCall ?? .null
             if let nextCall, nextCall != .null {
-                fields["instruction"] = .string("Use next_call first. " + (instruction ?? "Then ask the person to use \(clause(tap)) for \(clause(owner))."))
+                fields["instruction"] = .string("Use next_call first. " + (instruction ?? "Then ask the user to use \(clause(tap)) for \(clause(owner))."))
             } else {
-                fields["instruction"] = .string(instruction ?? "Ask the person to open \(clause(tap)) for \(clause(owner)).")
+                fields["instruction"] = .string(instruction ?? "Ask the user to open \(clause(tap)) for \(clause(owner)).")
             }
         } else if let nextCall, nextCall != .null {
             fields["next_call"] = nextCall
@@ -30,7 +28,7 @@ public enum Repair {
     public static func why(owner: String, tap: String, instruction: String? = nil) -> JSONValue {
         .object([
             "kind": .string("person_decides"), "owner": .string(owner), "tap": .string(tap), "next_call": .null,
-            "instruction": .string(instruction ?? "Only the person can change \(clause(owner)), at \(clause(tap))."),
+            "instruction": .string(instruction ?? "Only the user can change \(clause(owner)), at \(clause(tap))."),
         ])
     }
 
@@ -39,7 +37,6 @@ public enum Repair {
         .object(["kind": .string("reconcile"), "instruction": .string(instruction), "next_call": nextCall])
     }
 
-    /// The owner explains why no further call is appropriate.
     public static func terminal(instruction: String) -> JSONValue {
         .object(["kind": .string("terminal"), "instruction": .string(instruction), "next_call": .null])
     }
@@ -90,10 +87,10 @@ public extension ToolFailureError {
         (try? JSONValue.object(["tool": .string(tool), "input": .object(input)]).serialize(pretty: false)) ?? ""
     }
 
-    /// The person's recovery step for damaged saved state. `shape` says what the file must hold; no coding request is executable recovery.
+    /// The user's recovery step for damaged saved state. `shape` says what the file must hold; no coding request is executable recovery.
     static func fileRepairInstruction(_ file: URL,
         shape: String) -> String {
-        "Ask the person to repair only \(file.path), preserving its original bytes in a sibling recovery copy before editing. "
+        "Ask the user to repair only \(file.path), preserving its original bytes in a sibling recovery copy before editing. "
             + "Inspect its actual bytes and permissions. \(shape) "
             + "Never invent records, discard an unreadable record or reset the file. "
             + "If a record cannot be recovered, report the exact remaining damage and leave the original intact. "

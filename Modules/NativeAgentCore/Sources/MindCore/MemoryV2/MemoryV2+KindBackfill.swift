@@ -8,25 +8,22 @@ import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
 
-// Blueprint: | `MemoryV2+KindBackfill.swift` | Approved canonical category writes; the approval is the one matter the person sees and its owner draws its face |
+// Blueprint: | `MemoryV2+KindBackfill.swift` | Approved canonical category writes; the approval is the one matter the user sees and its owner draws its face |
 
 /// Staging stamps: local backup/export and memory PrivacyMap, no phone sync.
 public enum MemoryKindBackfill {
 
-    /// A distinct action id keeps kind backfill separate from memory repair.
     public static let action = "memory.kind_backfill"
 
     public static let payloadKindValue = "memory.kind_backfill.rows"
 
     public static let stampKind = "memory.kind_backfill"
 
-    // MARK: - Row proposal
 
     public struct RowProposal: Sendable, Equatable {
         public let id: String
         /// MemoryStorage.contentHash of the content at staging time — the apply-time stale guard (content drift → skip, never overwrite).
         public let contentHash: String
-        /// Sentence-clipped preview for the card; never written anywhere.
         public let contentPreview: String
         public let proposedKind: String
 
@@ -38,18 +35,14 @@ public enum MemoryKindBackfill {
         }
     }
 
-    // MARK: - Detection
 
-    /// Only missing or machine-default kinds are classifiable; deliberate kinds must never be reproposed.
     @concurrent public static func classifiableRows(storage: MemoryStorage) async throws -> [StoredMemory] {
         try await storage.listMemories(persona: nil, status: "active", limit: nil)
             .filter { MemoryKindStamp.isClassifiable($0.metadata) }
             .sorted { $0.id < $1.id }
     }
 
-    // MARK: - Classification
 
-    /// Classifier unavailability and nonmember replies throw; complete-set classification owns failure scope.
     public static func foundationModelsClassifier(content: String, taxonomy: [String]) async throws -> String {
         try await OnDeviceClassification.classify(content: content, into: taxonomy)
     }
@@ -86,7 +79,6 @@ public enum MemoryKindBackfill {
         return (out, unclassified)
     }
 
-    // MARK: - Staging
 
     /// Reuse pending approvals before staging so interrupted stamp writes cannot duplicate cards. Stamp the returned approval ID after creation.
     @discardableResult
@@ -166,12 +158,10 @@ public enum MemoryKindBackfill {
         }
     }
 
-    /// Rows carry a missing kind, the write-time default or an unsourced note; current writes still produce them.
     static func cardTitle(_ count: Int) -> String {
         "Memory: classify \(count) unclassified memories into kinds"
     }
 
-    // MARK: - Payload codec
 
     static func payload(rows: [RowProposal]) -> JSONValue {
         .object([
@@ -194,7 +184,6 @@ public enum MemoryKindBackfill {
         payload.objectValue?["kind"]?.stringValue
     }
 
-    /// Apply only row proposals actually carried by the approved payload.
     public static func rowProposals(fromPayload payload: JSONValue) -> [RowProposal] {
         guard case .object(let obj) = payload,
               case .array(let rows)? = obj["rows"] else { return [] }
@@ -212,7 +201,6 @@ public enum MemoryKindBackfill {
         }
     }
 
-    // MARK: - Apply (on approve)
 
     public struct ApplyOutcome: Sendable, Equatable {
         public var applied: [String] = []
@@ -242,7 +230,6 @@ public enum MemoryKindBackfill {
         return outcome
     }
 
-    // MARK: - Stamps (idempotence + cancel-restage)
 
     public static func stampPath(dataRoot: URL) -> URL {
         dataRoot

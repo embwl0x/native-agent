@@ -7,7 +7,6 @@ import NativeAgentCore
 import NativeAgentShared
 // Blueprint: | `EngineTelegram.swift` | `TelegramFacade.loadStatus`, `load`, `refresh`; Checked transport and diagnostic reads |
 
-/// Core owns Telegram config and transport; this projection adds bounded diagnostics and routing selection.
 @MainActor
 public final class TelegramFacade {
     public nonisolated let dataRoot: URL

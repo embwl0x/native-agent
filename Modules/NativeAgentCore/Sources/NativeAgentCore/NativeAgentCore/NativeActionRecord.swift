@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `NativeActionRecord.swift` | `NativeActionRecord` struct |
+// Blueprint: | `NativeActionRecord.swift` | Native action identity, kind, risk and dry-run support |
 
 public struct NativeActionRecord: Identifiable, Codable, Hashable, Sendable {
     public var id: String

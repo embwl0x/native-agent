@@ -13,7 +13,6 @@ public struct AgentConversationLive: Codable, Sendable, Equatable {
     public var messageID: String?
     public var lane: String
     public var state: String
-    /// False means only the working signal is real, not partial text.
     public var streams: Bool
     public var startedAt: Date
     public var lastActivityAt: Date
@@ -40,7 +39,6 @@ public struct AgentConversationLiveTarget: Sendable, Hashable {
     static func messageKey(agent: String, messageID: String) -> String { agent + ":" + messageID.lowercased() }
 }
 
-/// Publish accepted progress through one actor-owned writer.
 public actor AgentConversationLiveHub {
     public static let shared = AgentConversationLiveHub()
     static let partialLimit = 16 * 1024
@@ -77,7 +75,6 @@ public actor AgentConversationLiveHub {
             live.state = "working"
             live.partialChars = replace?.count ?? live.partialChars + (delta?.count ?? 0)
             if replace != nil { live.partialTruncated = false }
-            // Retain the newest words because only the tail is live progress.
             if whole.utf8.count > Self.partialLimit {
                 live.partial = String(whole.suffix(Self.partialLimit / 2))
                 live.partialTruncated = true
@@ -167,7 +164,6 @@ public actor AgentConversationLiveHub {
                 report(error, root: root)
             }
         }
-        // Persist settled entries; memory retains only active progress.
         for key in keys where !dirty.contains(key) && entries[key]?.live.state != "working" { entries.removeValue(forKey: key) }
     }
 
@@ -187,7 +183,6 @@ public struct AgentConversationLiveStore: Sendable {
         fileURL = dataRoot.appendingPathComponent("agents/conversation-live.json")
     }
 
-    /// Missing storage is empty; a failed or malformed read stays unavailable.
     public func all() throws -> [String: AgentConversationLive] {
         let data: Data
         do { data = try Data(contentsOf: fileURL) }
@@ -201,7 +196,6 @@ public struct AgentConversationLiveStore: Sendable {
         return try decoder.decode([String: AgentConversationLive].self, from: data)
     }
 
-    /// Prefer a retained message-level entry when one matches the send.
     public func current(for row: AgentConversationRecord) throws -> AgentConversationLive? {
         guard ["sending", "waiting"].contains(row.phase) else { return nil }
         return try Self.current(for: row, in: all())

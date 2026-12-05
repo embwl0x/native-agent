@@ -50,7 +50,6 @@ public struct WatchdogStatus: Sendable, Encodable, Equatable {
 public struct LoopState: Sendable, Equatable {
     public var loopId: String
     public var lastTickAt: Date?
-    /// Rhythms project their next tick; change-woken organs have no periodic tick.
     public var nextTickAt: Date?
     public var lastResult: String?
     public var lastError: String?
@@ -59,7 +58,6 @@ public struct LoopState: Sendable, Equatable {
     /// Failures and skips advance attempts, never the durable real-completion stamp.
     public var lastCompletedAt: Date?
 
-    /// Use first registration as the dormancy floor until real work completes.
     public var firstSeenAt: Date?
 
     public init(
@@ -83,10 +81,8 @@ public struct LoopState: Sendable, Equatable {
     }
 }
 
-/// Listener health distinguishes loops without listeners from stopped streams.
 public struct LoopEventListenerHealth: Sendable, Equatable {
     public var active: Bool
-    /// Nil means no unexpected stream end has been observed.
     public var lastEndedAt: Date?
     /// Keep restart count monotonic across the registration so repeated listener failures remain visible.
     public var restartCount: Int
@@ -111,7 +107,6 @@ public struct LoopEventListenerHealth: Sendable, Equatable {
 
 public struct LoopStatus: Sendable, Equatable {
     public let name: String
-    /// Nil means the registration is disabled or unreadable, never a guessed rhythm.
     public let wake: OrganWake?
     public let lastRun: Date?
     public let nextRun: Date?
@@ -123,12 +118,10 @@ public struct LoopStatus: Sendable, Equatable {
     public let executing: Bool
     public let executionStartedAt: Date?
     public let waitingOn: String?
-    /// Nil distinguishes non-event-driven loops from broken listeners.
     public let eventListener: LoopEventListenerHealth?
 
     public let lastResult: String?
 
-    /// Failures and skips cannot advance the durable real-completion stamp.
     public let lastSuccessfulWorkAt: Date?
     /// Measure dormancy from the later durable first registration or real completion, never skipped work.
     public let firstSeenAt: Date?

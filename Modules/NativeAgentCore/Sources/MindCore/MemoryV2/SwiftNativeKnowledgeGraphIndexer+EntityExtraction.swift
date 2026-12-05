@@ -3,25 +3,27 @@ import NaturalLanguage
 // Blueprint: | `SwiftNativeKnowledgeGraphIndexer+EntityExtraction.swift` | `SwiftNativeKnowledgeGraphIndexer`: `extractCorpus`, `taggedNameIsCredible` |
 
 extension SwiftNativeKnowledgeGraphIndexer {
-    /// Lowercased alias to the one entity it names: that entity's name and its one type, and the alias as the text wrote it.
     typealias StatedAliases = [String: (name: String, type: String, alias: String)]
+    typealias TermMatcher = (name: String, regex: NSRegularExpression)
 
-    /// Each text's entities, with every alias any of the texts states merged into one entity wherever either name is written.
     nonisolated static func extractCorpus(_ contents: [String], knownPeople: [String],
                                           knownAgents: [String: String]) -> [[KnowledgeGraphExtractedEntity]] {
-        let found = contents.map { namesIn($0, knownPeople: knownPeople, knownAgents: knownAgents) }
+        let matchers = nameMatchers(people: knownPeople, agents: knownAgents)
+        let found = contents.map { namesIn($0, knownPeople: knownPeople, knownAgents: knownAgents, matchers: matchers) }
         let aliases = statedAliases(zip(contents, found).map { (content: $0, entities: $1) }, knownPeople: knownPeople,
                                     knownAgents: knownAgents)
+        let mentions = aliasMatchers(aliases)
         return zip(contents, found).map {
-            resolvingAliases($1, in: $0, aliases: aliases, knownPeople: knownPeople, knownAgents: knownAgents)
+            resolvingAliases($1, in: $0, aliases: aliases, matchers: mentions, knownPeople: knownPeople, knownAgents: knownAgents)
         }
     }
 
     /// The names one text yields, each typed only by what the text says of it: a known person, one of the agent's contacts (an agent,
     /// whichever of its names is written), the tagger's reading of the sentence, or a file's own extension. A name with no stated kind stays
     /// a concept; no fixed table of names assigns a kind.
-    nonisolated static func namesIn(_ content: String, knownPeople: [String],
-                                    knownAgents: [String: String] = [:]) -> [KnowledgeGraphExtractedEntity] {
+    nonisolated static func namesIn(
+        _ content: String, knownPeople: [String], knownAgents: [String: String], matchers: (people: [TermMatcher], agents: [TermMatcher])
+    ) -> [KnowledgeGraphExtractedEntity] {
         let summary = "Mentioned in memory: \(clip(content, limit: 220))"
         var ordered: [KnowledgeGraphExtractedEntity] = []
         var seen: Set<String> = []
@@ -41,18 +43,17 @@ extension SwiftNativeKnowledgeGraphIndexer {
             ordered.append(KnowledgeGraphExtractedEntity(name: name, type: type, summary: summary))
         }
 
-        for person in knownPeople where !person.isEmpty && knownTermMentioned(person, in: content) {
-            add(person, forcedType: "person")
+        let whole = NSRange(content.startIndex..<content.endIndex, in: content)
+        for person in matchers.people where person.regex.firstMatch(in: content, range: whole) != nil {
+            add(person.name, forcedType: "person")
         }
         // Longest first, so "Grok Bot" is found as itself before its first word.
-        for term in knownAgents.keys.sorted(by: { $0.count != $1.count ? $0.count > $1.count : $0 < $1 })
-        where knownTermMentioned(term, in: content) {
-            add(term)
+        for term in matchers.agents where term.regex.firstMatch(in: content, range: whole) != nil {
+            add(term.name)
         }
         // Capitalization alone cannot establish an entity; known whole-name mentions override the tagger.
         let tagged = taggedNames(in: content, knownPeople: knownPeople)
         // A familiar name is found even where the tagger misses it, but its kind is still the sentence's.
-        let whole = NSRange(content.startIndex..<content.endIndex, in: content)
         for term in knownTerms where term.regex.firstMatch(in: content, range: whole) != nil {
             add(term.name, forcedType: tagged.first { $0.0.lowercased() == term.name.lowercased() }?.1)
         }
@@ -77,7 +78,7 @@ extension SwiftNativeKnowledgeGraphIndexer {
 
     /// Pairs of names a text explicitly says are one, as people say a name: "A, aka / also known as / known as / also called B", "A is B",
     /// "A is X's B", "A is X's name for B", "X's B is named / called / known as A", "B, named / called A", "B goes by A". Both must be names
-    /// the text yields, so a kind word ("Agent is User's agent") merges nothing, and a parenthesis or a list is never an alias.
+    /// the text yields, so a kind word ("A is my agent") merges nothing, and a parenthesis or a list is never an alias.
     nonisolated static func statedAliasPairs(in content: String, names: [String]) -> [(String, String)] {
         let byKey = Dictionary(names.map { ($0.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
         guard byKey.count > 1 else { return [] }
@@ -157,7 +158,7 @@ extension SwiftNativeKnowledgeGraphIndexer {
     /// Names stated as one become that one entity, under the name its group keeps and carrying every alias it is known by; an alias names
     /// its entity wherever it is written, whether or not the tagger read it as a name. A group holding a known person is that person.
     nonisolated static func resolvingAliases(
-        _ found: [KnowledgeGraphExtractedEntity], in content: String, aliases: StatedAliases, knownPeople: [String],
+        _ found: [KnowledgeGraphExtractedEntity], in content: String, aliases: StatedAliases, matchers: [TermMatcher], knownPeople: [String],
         knownAgents: [String: String] = [:]
     ) -> [KnowledgeGraphExtractedEntity] {
         guard !aliases.isEmpty else { return found }
@@ -165,8 +166,9 @@ extension SwiftNativeKnowledgeGraphIndexer {
         let contacts = Set(knownAgents.values.map { $0.lowercased() })
         let summary = "Mentioned in memory: \(clip(content, limit: 220))"
         var mentioned = found
-        for key in aliases.keys.sorted() where !found.contains(where: { $0.name.lowercased() == key }) {
-            guard let entry = aliases[key], knownTermMentioned(entry.alias, in: content) else { continue }
+        let whole = NSRange(content.startIndex..<content.endIndex, in: content)
+        for (key, regex) in matchers where !found.contains(where: { $0.name.lowercased() == key }) {
+            guard let entry = aliases[key], regex.firstMatch(in: content, range: whole) != nil else { continue }
             mentioned.append(KnowledgeGraphExtractedEntity(name: entry.alias, type: entry.type, summary: summary))
         }
         // The group's one type, by the name it keeps, so a mention of that name alone is the same entity too.
@@ -279,7 +281,6 @@ extension SwiftNativeKnowledgeGraphIndexer {
         "time", "timezone", "style", "manual", "standard",
     ]
 
-    /// Known people remain credible even when the tagger's short-row filters reject a proposed name.
     nonisolated static func taggedNameIsCredible(
         _ name: String,
         type: String,
@@ -323,7 +324,6 @@ extension SwiftNativeKnowledgeGraphIndexer {
         if tokens.count == 1, type != "person", let prevWord, ["the", "a", "an"].contains(prevWord) {
             return false
         }
-        // Place names used adjectivally do not establish a place entity.
         if type == "place", let nextWord, attributivePlaceFollowers.contains(nextWord) {
             return false
         }
@@ -376,14 +376,22 @@ extension SwiftNativeKnowledgeGraphIndexer {
         }
     }
 
-    /// Match dynamic people with the same whole-word, case-insensitive rules as fixed terms.
-    private static func knownTermMentioned(_ term: String, in content: String) -> Bool {
-        let pattern = "\\b" + NSRegularExpression.escapedPattern(for: term) + "\\b"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return false
+    static func nameMatchers(people: [String], agents: [String: String]) -> (people: [TermMatcher], agents: [TermMatcher]) {
+        let ordered = agents.keys.sorted { $0.count != $1.count ? $0.count > $1.count : $0 < $1 }
+        return (people.filter { !$0.isEmpty }.compactMap(termMatcher), ordered.compactMap(termMatcher))
+    }
+
+    static func aliasMatchers(_ aliases: StatedAliases) -> [TermMatcher] {
+        aliases.sorted { $0.key < $1.key }.compactMap { key, entry in
+            guard let matcher = termMatcher(entry.alias) else { return nil }
+            return (key, matcher.regex)
         }
-        let range = NSRange(content.startIndex..<content.endIndex, in: content)
-        return regex.firstMatch(in: content, range: range) != nil
+    }
+
+    private static func termMatcher(_ name: String) -> TermMatcher? {
+        let pattern = "\\b" + NSRegularExpression.escapedPattern(for: name) + "\\b"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        return (name, regex)
     }
 
     private static func regexCaptures(_ regex: NSRegularExpression?, in text: String, range: NSRange) -> [String] {
@@ -435,7 +443,6 @@ extension SwiftNativeKnowledgeGraphIndexer {
         return regex.firstMatch(in: token, range: range) != nil
     }
 
-    /// A kind the name itself states: the words "user" or "assistant", a file's extension, an event word. Any other name is a concept.
     private static func inferType(_ name: String) -> String {
         let lower = name.lowercased()
         if ["user", "the user", "assistant", "the assistant"].contains(lower) {
@@ -465,16 +472,11 @@ extension SwiftNativeKnowledgeGraphIndexer {
         "\\s+(?:goes|went)\\s+by\\s+",
     ].map { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
 
-    /// Familiar names found even where the tagger misses them; each is typed by its sentence, never by this list.
-    private static let knownTerms: [(name: String, regex: NSRegularExpression)] = [
+    private static let knownTerms: [TermMatcher] = [
         "NativeAgent", "Claude", "GPT", "Astra", "Gemini", "Kimi", "Grok", "Mistral", "Llama", "DeepSeek", "Swift", "CoreML", "Core ML",
         "Apple", "macOS", "Telegram", "OpenAI", "Anthropic", "TradingView", "APNS", "MCP", "Hermes", "OpenClaw", "ClawDeck",
         "SOUL.md", "VOICE.md", "USER.md", "GROWTH.md", "AGENTS.md",
-    ].compactMap { name in
-        let pattern = "\\b" + NSRegularExpression.escapedPattern(for: name) + "\\b"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
-        return (name, regex)
-    }
+    ].compactMap(termMatcher)
 
     private static let canonicalPersonaDocuments: [String: String] = [
         "SOUL.MD": "SOUL.md",
@@ -503,7 +505,6 @@ extension SwiftNativeKnowledgeGraphIndexer {
         "last", "first", "finally", "also", "just", "still", "again",
         "remember", "reminder", "update", "updated", "note", "noted",
         "todo", "fyi", "btw",
-        // Repetition cannot make common verbs, emphasis adjectives or spelled-out counts standalone named entities.
         "do", "done", "expected", "hard", "nightly", "rewrote",
         "one", "two", "three", "four", "five", "six",
         "seven", "eight", "nine", "ten", "eleven", "twelve",

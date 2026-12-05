@@ -79,7 +79,6 @@ extension ActivityWatcher {
         presenceObserver = nil
     }
 
-    // MARK: - Lock reconciliation
 
     /// Reconcile lock state before opens and on ticks; missed notifications must leave gaps, not false spans.
     private func reconcileLocked() -> Bool {
@@ -93,7 +92,6 @@ extension ActivityWatcher {
         return locked
     }
 
-    /// Missing frontmost identity cannot justify opening a span.
     public static func isLockSignal(bundleId: String?, localizedName: String?) -> Bool {
         if let bundleId, bundleId == loginWindowBundleID { return true }
         if let localizedName, localizedName.lowercased() == "loginwindow" { return true }
@@ -210,7 +208,6 @@ extension ActivityWatcher {
         feed(.focusEvent(at: safeNow()))
     }
 
-    /// Policy-gate and redact at the sole title-read boundary; no raw string escapes.
     private func captureTitleIfAllowed(pid: pid_t, bundleID: String, focusEvent: Bool = false) {
         guard engine.shouldReadTitle(bundleID: bundleID) else { return }
         // Recheck lock state before reading AX; locked AX titles can look valid.
@@ -222,7 +219,6 @@ extension ActivityWatcher {
         guard isCaptureEnabled else { return }
         switch Self.frontmostWindowTitle(pid: pid) {
         case .observed(let raw):
-            // Raw text goes only to the source redactor, never to diagnostics.
             feed(.titleChange(raw: raw, at: safeNow()))
         case .unavailable(let detail):
             if focusEvent { feed(.focusEvent(at: safeNow())) }
@@ -267,7 +263,6 @@ extension ActivityWatcher {
         return .observed(title)
     }
 
-    // MARK: - The one timer, three jobs
 
     private func startTickTimer() {
         guard tickTimer == nil else { return }
@@ -321,7 +316,6 @@ extension ActivityWatcher {
         feed(.heartbeat(at: now))
     }
 
-    /// Capture boundaries do not decide whether the person is here.
     private func standDownCapture() {
         detachObserver()
         // Keep reconciliation alive so missed unlocks or unavailable AX attachments can recover without another event.

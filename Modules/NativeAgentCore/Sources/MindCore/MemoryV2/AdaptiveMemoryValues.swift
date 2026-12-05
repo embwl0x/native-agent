@@ -17,10 +17,8 @@ public struct AdaptiveCandidate: Sendable, Equatable {
 }
 public enum MemorySemanticExtractionStatus: String, Sendable {
     case unavailable, emptyInput, succeeded, failed, timedOut, skipped
-    /// Not the person's turn: left owed, judged when she is idle.
     case deferred
 }
-/// Payload-free evidence, not a claim that an extracted candidate is true.
 public struct AdaptiveExtractionReport: Sendable {
     public let candidates: [AdaptiveCandidate]
     public let semanticStatus: MemorySemanticExtractionStatus
@@ -59,10 +57,8 @@ public struct AdaptiveMemoryObservation: Sendable {
         self.stagingFailed = stagingFailed
     }
 }
-// MARK: - Shared candidate vocabulary
 /// Names used only to keep correction subject identifiers neutral. Semantic eligibility and grounding belong to the shared interpretation, in any language.
 public enum AdaptiveCandidateHygiene {
-    /// Launch adds the persona's lowercased display name; `assistant` is always recognized.
     private static let names = Mutex<Set<String>>(["assistant"])
     /// A locked snapshot; iterate this, never the storage.
     public static var assistantNames: Set<String> {

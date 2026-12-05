@@ -4,7 +4,6 @@ import PersistenceCore
 import NativeAgentShared
 // Blueprint: | `BrowserActionRoutes.swift` | Canonical claims settle every exit; previews stay in memory; `retainRead` owns exact captures |
 
-/// The canonical reducer alone persists transitions and derives native-action receipts.
 public struct BrowserActionRoutes: Sendable {
     let effects: any BrowserRouteEffects
 
@@ -29,9 +28,9 @@ public struct BrowserActionRoutes: Sendable {
         captureSource: Bool,
         captureScreenshot: Bool,
         dataRoot: URL,
-        imageSink: LocalToolImage.Sink?
+        imageSink: LocalToolImage.Sink?,
+        retainRead: (@Sendable (BrowserVisibleCapture) -> Void)?
     ) async throws -> BrowserRun {
-        // Core owns persistence; the app only adapts visible WKWebView effects.
         if dryRun {
             let parsed = try ValidBrowserURL(url)
             return BrowserRun(id: UUID().uuidString.lowercased(), url: parsed.url.absoluteString,
@@ -46,7 +45,7 @@ public struct BrowserActionRoutes: Sendable {
             captureSource: captureSource,
             captureScreenshot: captureScreenshot,
             dataRoot: dataRoot,
-            imageSink: imageSink
+            imageSink: imageSink, retainRead: retainRead
         )
         return try BrowserRun(row: run)
     }
@@ -80,7 +79,8 @@ public struct BrowserActionRoutes: Sendable {
         captureSource: Bool,
         captureScreenshot: Bool,
         dataRoot: URL = PersistenceCore.defaultDataRoot(),
-        imageSink: LocalToolImage.Sink?
+        imageSink: LocalToolImage.Sink?,
+        retainRead: (@Sendable (BrowserVisibleCapture) -> Void)?
     ) async throws -> JSONValue {
         try Task.checkCancellation()
         var status = "succeeded"
@@ -102,7 +102,6 @@ public struct BrowserActionRoutes: Sendable {
         )
         let requestDigest = SwiftNativeBrowserClient.browserRequestDigest(for: start)
         let claim = try await browser.executeBrowserOperation(.start(start))
-        // Only the canonical claimant may execute or settle; duplicates report the original row.
         guard claim.didTransition else {
             guard let existing = claim.run else { throw BrowserOperationStoreError.runNotFound }
             return existing
@@ -186,7 +185,10 @@ public struct BrowserActionRoutes: Sendable {
             }
         }
         let committed = try outcome.get()
-        // The receipt owns the artifact; the caller retains its image sink through settlement.
+        if committed.objectValue?["status"] == .string("succeeded"), !Task.isCancelled,
+           let capture, capture.text != nil {
+            retainRead?(capture)
+        }
         if case .object(var fields) = committed,
            case .object(var screenshot)? = fields["screenshotReceipt"],
            case .string(let path)? = screenshot["pngPath"] {
@@ -331,7 +333,7 @@ public struct BrowserActionRoutes: Sendable {
             captureScreenshot: captureScreenshot,
             dataRoot: dataRoot,
             // Durable approval reconciliation has no active model continuation.
-            imageSink: nil
+            imageSink: nil, retainRead: nil
         )
     }
 
@@ -403,7 +405,12 @@ public struct BrowserActionRoutes: Sendable {
             }
             try Task.checkCancellation()
             if text == nil {
-                do { textChars = try await effects.readText().count }
+                do {
+                    let page = effects.currentURL()
+                    let visible = try await effects.readText()
+                    textChars = visible.count
+                    if page == nav.url, effects.currentURL() == nav.url { text = visible }
+                }
                 catch { readFailures["textChars"] = error.localizedDescription }
             }
             try Task.checkCancellation()

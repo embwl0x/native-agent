@@ -9,8 +9,6 @@ import SenseCore
 import AppKit
 // Blueprint: | `DelegationReadout.swift` | retain source availability and distinct delivery/execution times |
 
-// MARK: - Delegation status projection
-// The lifecycle owners write the delivery records this projection reads. Cross-life work is stopped; terminal delivery evidence remains retained.
 
 /// Keep raw timestamp strings so malformed values remain visible instead of silently becoming null.
 public struct DelegationReadout: Sendable, Equatable {
@@ -22,19 +20,14 @@ public struct DelegationReadout: Sendable, Equatable {
     package var completionDeliveryID: String? = nil
     /// Retain every accepted action in a batch for settlement.
     public internal(set) var acceptedMessageIDs: Set<String> = []
-    /// The inbox row owns the topic handle.
     var conversationID: String? = nil
     var requestTextHead: String? = nil
-    /// Executor text remains separate from the agent's delivery assessment.
     public var agentReplyTextHead: String? = nil
-    /// Bounded original executor words, separate from delivery diagnostics.
     var agentReplyText: String? = nil
     var agentReplyTruncated: Bool = false
     public var source: String
-    /// Keep runner identity distinct from storage source.
     public var agent: String
     public var contactName: String? = nil
-    /// An open conversation the agent started will receive this job's notice.
     public var reachesAgent = false
     public var topicSlug: String?
     /// Exact stable Desk item bound at dispatch, never inferred from prose.
@@ -58,13 +51,10 @@ public struct DelegationReadout: Sendable, Equatable {
     public var deliveryOutcome: String?
     /// Raw delivery-owner update time; never an execution completion timestamp.
     public var deliveryUpdatedAt: String? = nil
-    /// First 200 characters of recorded completion text; absence carries no delivery evidence.
     public var completionTextHead: String?
     /// Read-only recovery evidence. A later receipt is not an automatic replay authorization or proof that a different completion was consumed.
     public var recoveryNote: String? = nil
-    /// Bounded, redacted terminal execution evidence, independent of delivery.
     public var executionError: String? = nil
-    /// Identifies the evidence being projected, not another execution.
     public var recordKind: String? = nil
     public var deliveryReceiptVersion: String? = nil
 
@@ -106,7 +96,6 @@ public struct DelegationReadout: Sendable, Equatable {
         return .object(obj)
     }
 
-    /// Keep lifecycle truth in progress rows; reserve duplicate provenance and timestamps for `detail=full`.
     public func toCompactJSON() -> JSONValue {
         let fields: Set<String> = [
             "id", "agent", "topic_slug", "motor_owner_id", "desk_handle",

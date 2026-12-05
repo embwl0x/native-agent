@@ -19,7 +19,6 @@ public struct LLMCallLifecycleEvent: Sendable, Equatable, Identifiable {
     public let surface: String
     public let sessionId: String?
     public let turnId: String?
-    /// Exact request-scoped reasoning effort presented to the shared provider router. This is payload-free lifecycle evidence, not a quality claim.
     public let reasoningEffort: String?
     public let streaming: Bool
     public let occurredAt: Date
@@ -98,7 +97,6 @@ extension LLMMessage {
             }
         }
     }
-    /// What a request asks the provider to read, in bytes as sent: the system prompt, every block (an image as its base64) and the tool schemas.
     public static func inputBytes(_ messages: [LLMMessage], system: String?, tools: [LLMToolSchema] = [],
                                   toolResultContent: (String, Bool) -> String = { content, _ in content }) -> Int {
         (system?.utf8.count ?? 0) + tools.reduce(0) { $0 + $1.name.utf8.count + $1.description.utf8.count + $1.parametersJSON.count }

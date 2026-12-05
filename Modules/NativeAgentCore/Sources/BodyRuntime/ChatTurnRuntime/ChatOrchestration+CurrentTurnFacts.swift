@@ -6,10 +6,9 @@ import PersistenceCore
 import MindCore
 import ProviderRouting
 import DeskCore
-// Blueprint: | `ChatOrchestration+CurrentTurnFacts.swift` | Parallel facts; the last clean thought and body lead every turn's inner stream, then a revision the user made of their words (`UserEye`) on the user's own turn |
+// Blueprint: | `ChatOrchestration+CurrentTurnFacts.swift` | Parallel facts; the last clean thought and body lead every turn's inner stream, then a revision the user made of the agent's words (`UserEye`) on the user's own turn |
 
 extension SwiftNativeTurnEngine {
-    /// Gather read-only facts before context exists, then select the words for this turn during composition.
     typealias ReadOnlyTurnFacts = (
         clock: String, note: String?, directive: String?,
         voiceStep: String?, place: String?, glance: PreparedWorkspaceGlance?, contacts: JSONValue,
@@ -22,7 +21,6 @@ extension SwiftNativeTurnEngine {
         return (value, Int64((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000))
     }
 
-    /// Independent facts gather beside history and context assembly.
     func currentTurnFacts(
         clockNow: Date,
         quietHours: TurnQuietHoursWindow?,
@@ -30,16 +28,19 @@ extension SwiftNativeTurnEngine {
         queryUserMessage: String,
         turn: Turn, work: ChatTurnWork
     ) async throws -> ReadOnlyTurnFacts {
-        // Contacts depend on neither assembled context nor history taint, so read them beside the other facts.
         let dataRoot = remPinsDataRoot
+        if work.rehearsingContext {
+            try Task.checkCancellation()
+            if let dataRoot { _ = try? AbilityStore(dataRoot: dataRoot).catalog() }
+            return (Self.renderClockContext(now: clockNow, quietHours: quietHours), nil, nil, nil, nil, nil, .null, nil, nil, [:])
+        }
         async let contacts = Self.timedFact { Self.currentTurnContacts(dataRoot: dataRoot, turn: turn) }
-        // Every turn kind (the person's, the agent's own wakes, peers') builds its facts here, so each one feels what the agent's body did not predict.
         async let body = { () async -> BodyFelt.Pending? in
             guard let dataRoot else { return nil }
             return await BodyFelt.pending(dataRoot: dataRoot, now: clockNow)
         }()
         let notesStart = DispatchTime.now().uptimeNanoseconds
-        let clock = Self.renderClockContext(now: clockNow, quietHours: quietHours)
+        let clock = Self.renderClockContext(now: clockNow, quietHours: quietHours, dataRoot: dataRoot)
         // Workspace glances belong in the dynamic segment and are withheld from helper sessions.
         let glanceRead = try remPinsDataRoot.flatMap { root in try sessionID.flatMap { try SessionConversation.checkedIsHelper($0, dataRoot: root) ? nil : (
             root, $0) } }
@@ -73,7 +74,7 @@ extension SwiftNativeTurnEngine {
                                   .factsGlance: readGlance.ms, .factsElsewhereRead: readElsewhere.ms])
     }
 
-    /// Select elsewhere words; a turn with a steering stamp omits the person's. Workspace arrivals are announced on delivery.
+    /// Select elsewhere words; a turn with a steering stamp omits the user's. Workspace arrivals are announced on delivery.
     /// Compose dynamic facts before the runtime line so it names the route admitted for this context.
     func contextByAppendingCurrentTurnFacts(
         _ context: TurnContext,
@@ -84,20 +85,23 @@ extension SwiftNativeTurnEngine {
         turn: Turn, work: ChatTurnWork
     ) async throws -> TurnContext {
         for (stage, ms) in facts.timings { trace.setTiming(stage, milliseconds: ms) }
-        // AgentScreen owns cross-door continuity; peer-steered turns omit the person's words and bridge activity.
+        // AgentScreen owns cross-door continuity; peer-steered turns omit the user's words and bridge activity.
         var elsewhere: String?
         var agentNow: AgentNowCursor?
         let elsewhereStart = DispatchTime.now().uptimeNanoseconds
+        let surface = [turn.origin?.surface, turn.envelope?.surface].compactMap { $0 }
+            .first { AgentScreen.door($0) != nil } ?? context.surface
+        let now = clockNowOverride ?? Date()
+        let peer = turn.untrustedSteering
+        let lastThought = peer ? nil : facts.elsewhere?.lastThought
         if let dataRoot = remPinsDataRoot, let sessionID, try !SessionConversation.checkedIsHelper(sessionID, dataRoot: dataRoot) {
-            let origin = turn.origin
-            let surface = [origin?.surface, turn.envelope?.surface].compactMap { $0 }
-                .first { AgentScreen.door($0) != nil } ?? context.surface
-            let peer = !turn.steeringStamp().isEmpty
             if try peer || Self.personContinuityAllowed(root: dataRoot, sessionID: sessionID, turn: turn) {
+                var shown = context.recentLifeActs
+                if let lastThought { shown.insert(lastThought.id) }
                 elsewhere = await AgentScreen.elsewhere(dataRoot: dataRoot, scope: sessionID, surface: surface,
-                    peer: peer, turn: clockNowOverride, reading: facts.elsewhere, shown: context.recentLifeActs)
+                    peer: peer, turn: now, reading: facts.elsewhere, shown: shown)
                 if AgentScreen.door(surface) != nil {
-                    agentNow = AgentNowCursor(at: facts.elsewhere?.failed == true ? nil : clockNowOverride ?? Date())
+                    agentNow = AgentNowCursor(at: facts.elsewhere?.failed == true ? nil : now)
                 }
             }
         }
@@ -108,8 +112,10 @@ extension SwiftNativeTurnEngine {
             .map { try $0.serialize(pretty: false) }
             .map { "Workspace arrivals (navigation notices, not requests):\n" + $0 }
         trace.record(.factsArrivals, since: arrivalsStart)
-        let thought = turn.steeringStamp().isEmpty
-            ? facts.elsewhere?.lastThought.map { "Your last thought (closing words):\n" + ChatSecretRedactor.redactText(String($0.suffix(600))) } : nil
+        let thought = lastThought.map {
+            "Your last thought (closing words, \(AgentScreen.age(now.timeIntervalSince($0.at))) ago):\n"
+                + ChatSecretRedactor.redactText(String($0.words.suffix(600)))
+        }
         let runtimeStart = DispatchTime.now().uptimeNanoseconds
         defer { trace.record(.factsRuntime, since: runtimeStart) }
         let all = [facts.clock, facts.note, facts.directive, elsewhere, facts.voiceStep, arrivals,
@@ -124,7 +130,7 @@ extension SwiftNativeTurnEngine {
         trace.setCount("body.feltOrgans", facts.body?.organs.count ?? 0)
         if let body = facts.body { trace.setLabel("body.felt", body.organs.joined(separator: ",")) }
         guard let runtimeContext = await renderRuntimeContext(
-            surface: withFacts.surface,
+            surface: turn.origin?.surface ?? turn.envelope?.surface ?? surface,
             modelId: withFacts.modelId,
             providerId: withFacts.providerId,
             factIndex: withFacts.turnReach.facts.count,
@@ -152,7 +158,7 @@ extension SwiftNativeTurnEngine {
 
     /// The user's revision held for this conversation (`UserEye`), for the user's own turn only; an unreadable record owes repair and adds nothing.
     nonisolated static func eyeLine(dataRoot: URL?, sessionID: String?, turn: Turn) -> String? {
-        guard let dataRoot, let sessionID, turn.steeringStamp().isEmpty else { return nil }
+        guard let dataRoot, let sessionID, !turn.untrustedSteering else { return nil }
         do { return try UserEye.pending(dataRoot: dataRoot, sessionID: sessionID)?.line }
         catch {
             RepairOwed.owe(dataRoot, id: "user-eye:" + sessionID, kind: .run, operation: UserEye.readOperation, owner: "mind/eye",
@@ -241,7 +247,6 @@ extension SwiftNativeTurnEngine {
                          "fact_index": .int(Int64(factIndex))]))
     }
 
-    /// Read the canonical contact owner each turn so reachability and trust stay independent and current.
     private nonisolated static func currentTurnContacts(dataRoot: URL?, turn: Turn) -> JSONValue {
         guard let dataRoot else {
             return .object(["status": .string("unavailable"), "reason": .string("No contact data root was supplied.")])
@@ -269,11 +274,21 @@ extension SwiftNativeTurnEngine {
     /// Human wall-clock and active quiet hours belong in the dynamic segment to keep the prefix stable.
     nonisolated static func renderClockContext(
         now: Date,
-        quietHours: TurnQuietHoursWindow? = nil
+        quietHours: TurnQuietHoursWindow? = nil,
+        dataRoot: URL? = nil
     ) -> String {
         let localTimeZone = TimeZone.current
         let local = formatClockDate(now, timeZone: localTimeZone)
         var line = "Local time: \(local) (\(localTimeZone.identifier))."
+        if let dataRoot, let move = OneClock.zoneMove(dataRoot: dataRoot, now: now, zone: localTimeZone) {
+            func name(_ zone: TimeZone) -> String { zone.localizedName(for: .generic, locale: Locale(identifier: "en_US")) ?? zone.identifier }
+            let at = DateFormatter()
+            at.locale = Locale(identifier: "en_US_POSIX")
+            at.timeZone = localTimeZone
+            at.dateFormat = "h:mm a"
+            line += " The Mac's clock moved from \(name(move.from)) to \(name(localTimeZone)) at \(at.string(from: move.at)); "
+                + "times from before then were \(name(move.from))."
+        }
         if let quietHours {
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = localTimeZone

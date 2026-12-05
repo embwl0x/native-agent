@@ -91,11 +91,11 @@ extension CognitiveSubstrate {
                                  at now: Date, care: inout CognitiveCare) {
         guard care.stance != stance else { return }
         if let old = care.stance {
-            care.record(.init(at: now, moved: 0, by: .her, felt: "changed my mind",
+            care.record(.init(at: now, moved: 0, by: .agent, felt: "changed my mind",
                               note: "used to think: \(old.text)", source: source))
         }
         care.stance = stance
-        care.record(.init(at: now, moved: 0, by: .her, felt: "became", note: stance.text, source: source, stanceChange: stance))
+        care.record(.init(at: now, moved: 0, by: .agent, felt: "became", note: stance.text, source: source, stanceChange: stance))
     }
 
     static func applyCareAnswers(_ night: CognitiveCareNight, at now: Date, cares: inout [UUID: CognitiveCare],
@@ -107,7 +107,7 @@ extension CognitiveSubstrate {
             }
             let current = care == shown
             care.record(CognitiveCare.Moment(
-                at: now, moved: 0, by: .her, felt: current ? (answer.how == nil ? "let it go" : "settled") : "dreamed",
+                at: now, moved: 0, by: .agent, felt: current ? (answer.how == nil ? "let it go" : "settled") : "dreamed",
                 note: current ? (answer.how ?? "let go: \(open)")
                     : "dream about \(open): \(answer.how ?? "let go")", source: night.source,
                 closedGap: current ? true : nil, answered: current ? true : nil)) { care in
@@ -195,10 +195,10 @@ extension CognitiveSubstrate {
                 }?.open
             }
             // Record before union so its normal bounds cannot fold the history just collected from the other cares in this same night.
-            kept.record(.init(at: now, moved: 0, by: .her, felt: "came together", note: answer.why, source: night.source))
+            kept.record(.init(at: now, moved: 0, by: .agent, felt: "came together", note: answer.why, source: night.source))
             for var other in members where other.id != keep {
                 kept.absorbHistory(of: other)
-                other.record(.init(at: now, moved: 0, by: .her, felt: "came together",
+                other.record(.init(at: now, moved: 0, by: .agent, felt: "came together",
                                    note: "became part of \(kept.about)", source: night.source))
                 other.fadedAt = now
                 other.mergedInto = keep

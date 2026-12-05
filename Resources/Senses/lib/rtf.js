@@ -1,78 +1,136 @@
 var SenseRTF = (() => {
     const K = NativeKit;
     const cp1252 = "€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸ";
-    function character(code, page) {
-        if (code < 128) return String.fromCharCode(code);
-        if (page !== 1252) K.fail("Unsupported RTF code page: " + page);
-        return code < 160 ? cp1252[code - 128] : String.fromCharCode(code);
-    }
+    const macRoman = "ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü"
+        + "†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø"
+        + "¿¡¬√ƒ≈∆«»…\u00a0ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄€‹›ﬁﬂ"
+        + "‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔ\uf8ffÒÚÛÙıˆ˜¯˘˙˚¸˝˛ˇ";
     function extract(bytes, structured = false) {
+        const chunk = [];
         let raw = "";
-        for (const byte of bytes) raw += String.fromCharCode(byte);
+        for (const byte of bytes) {
+            chunk.push(byte);
+            if (chunk.length === 8192) {
+                raw += String.fromCharCode(...chunk);
+                chunk.length = 0;
+            }
+        }
+        if (chunk.length) raw += String.fromCharCode(...chunk);
         if (!/^\{\\rtf1\b/.test(raw)) K.fail("Not an RTF version 1 document");
-        let state = { skip: false, uc: 1, page: 1252, ignorable: false }, stack = [], output = "", fallback = 0;
-        const blocks = []; let paragraph = "", table = [], cells = [], cellText = "", inRow = false;
+        const stack = [], blocks = [], controlWord = /([a-z]+)(-?\d+)? ?/iy;
+        let state = { skip: false, uc: 1, page: 1252, ignorable: false, intbl: false, implicitRow: null };
+        let output = "", fallback = 0, paragraph = "", table = [], cells = null, cellText = "";
         function flushParagraph() { if (paragraph) blocks.push({ text: paragraph }); paragraph = ""; }
         function flushTable() { if (table.length) blocks.push({ table }); table = []; }
-        function append(text) {
+        function beginRow() { if (cells === null) { flushParagraph(); cells = []; } }
+        function tableParagraph() { return state.intbl || (cells !== null && state.implicitRow === cells); }
+        function emit(text) {
             output += text;
-            if (inRow) cellText += text;
+            if (tableParagraph()) { beginRow(); cellText += text; }
             else { flushTable(); paragraph += text; }
         }
-        const destinations = new Set(["fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "objdata", "filetbl", "listtable", "listoverridetable", "revtbl", "rsidtbl", "generator", "fldinst", "datastore", "themedata", "colorschememapping", "xmlnstbl"]);
-        function emit(text) { if (fallback) { fallback--; return; } if (!state.skip) append(text); }
+        function lineBreak() {
+            if (tableParagraph()) emit("\n");
+            else { output += "\n"; flushParagraph(); }
+        }
+        const destinations = new Set(["fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "objdata", "filetbl", "listtable",
+            "listoverridetable", "revtbl", "rsidtbl", "generator", "fldinst", "datastore", "themedata", "colorschememapping", "xmlnstbl"]);
+        function consumeFallback() {
+            if (!fallback) return false;
+            fallback--;
+            return true;
+        }
+        const utf8 = new Uint8Array(1 + 4096 + 3);
+        utf8[0] = 32;
+        let used = 1;
+        function flushBytes() {
+            if (used === 1) return;
+            emit(K.utf8(utf8.subarray(0, used)).slice(1));
+            used = 1;
+        }
+        function byte(code) {
+            if (consumeFallback() || state.skip) return;
+            if (state.page === 65001) {
+                if (used === utf8.length || (used >= utf8.length - 3 && (code & 0xc0) !== 0x80)) flushBytes();
+                utf8[used++] = code;
+            } else if (state.page === 10000 && code >= 128) emit(macRoman[code - 128]);
+            else if (code >= 128 && code < 160) emit(cp1252[code - 128]);
+            else emit(String.fromCharCode(code));
+        }
         for (let p = 0; p < raw.length;) {
             const ch = raw[p++];
-            if (ch === "{") { if (stack.length >= 128) K.fail("RTF group depth exceeds 128"); stack.push(state); state = { ...state }; continue; }
-            if (ch === "}") { if (!stack.length) K.fail("Unbalanced RTF group"); state = stack.pop(); continue; }
+            if (ch === "{" || ch === "}") {
+                flushBytes(); fallback = 0;
+                if (ch === "{") {
+                    if (stack.length >= 128) K.fail("RTF group depth exceeds 128");
+                    stack.push(state); state = { ...state };
+                } else {
+                    if (!stack.length) K.fail("Unbalanced RTF group");
+                    state = stack.pop();
+                }
+                continue;
+            }
             if (ch === "\n" || ch === "\r") continue;
-            if (ch !== "\\") { emit(character(ch.charCodeAt(0), state.page)); continue; }
+            if (ch !== "\\") { byte(ch.charCodeAt(0)); continue; }
             if (p >= raw.length) K.fail("Truncated RTF escape");
             const next = raw[p];
             if (next === "'") {
                 const hex = raw.slice(p + 1, p + 3);
                 if (!/^[a-f\d]{2}$/i.test(hex)) K.fail("Malformed RTF hex escape");
-                emit(character(parseInt(hex, 16), state.page)); p += 3; continue;
+                byte(parseInt(hex, 16)); p += 3; continue;
             }
+            flushBytes();
             if (!/[a-z]/i.test(next)) {
                 p++;
+                if (next === "\r" && raw[p] === "\n") p++;
+                if (consumeFallback() || state.skip) continue;
                 if (next === "*") state.ignorable = true;
-                else if (next === "\n" || next === "\r") {
-                    if (next === "\r" && raw[p] === "\n") p++;
-                    if (!state.skip) { if (inRow) emit("\n"); else { output += "\n"; flushParagraph(); } }
-                }
+                else if (next === "\n" || next === "\r") lineBreak();
                 else if (next === "~") emit("\u00a0");
                 else if (next === "_") emit("\u2011");
                 else if (next === "-") emit("\u00ad");
                 else if ("{}\\".includes(next)) emit(next);
                 continue;
             }
-            const token = /^([a-z]+)(-?\d+)? ?/i.exec(raw.slice(p));
+            controlWord.lastIndex = p;
+            const token = controlWord.exec(raw);
             if (!token) K.fail("Malformed RTF control word");
-            p += token[0].length; const word = token[1], arg = token[2] === undefined ? undefined : Number(token[2]);
+            p = controlWord.lastIndex;
+            const word = token[1], arg = token[2] === undefined ? undefined : Number(token[2]);
+            if (word === "bin") {
+                if (!Number.isSafeInteger(arg) || arg < 0 || arg > raw.length - p) K.fail("Invalid RTF binary length");
+                p += arg;
+            }
+            if (consumeFallback()) continue;
             if (state.ignorable || destinations.has(word)) { state.skip = true; state.ignorable = false; }
-            if (word === "bin") { if (!Number.isInteger(arg) || arg < 0 || p + arg > raw.length) K.fail("Invalid RTF binary length"); p += arg; }
-            else if (word === "ansicpg") { if (arg !== 1252) K.fail("Unsupported RTF code page: " + arg); state.page = arg; }
-            else if (["mac", "pc", "pca"].includes(word)) K.fail("Unsupported RTF character set: " + word);
+            if (word === "ansicpg") {
+                if (![1252, 10000, 65001].includes(arg)) K.fail("Unsupported RTF code page: " + arg);
+                state.page = arg;
+            } else if (word === "mac") state.page = 10000;
+            else if (word === "ansi") state.page = 1252;
+            else if (word === "pc" || word === "pca") K.fail("Unsupported RTF character set: " + word);
             else if (word === "uc") { if (!Number.isInteger(arg) || arg < 0 || arg > 16) K.fail("Invalid RTF Unicode fallback length"); state.uc = arg; }
             else if (word === "u") {
                 if (!Number.isInteger(arg) || arg < -32768 || arg > 65535) K.fail("Invalid RTF Unicode value");
-                if (!state.skip) append(String.fromCharCode(arg < 0 ? arg + 65536 : arg));
-                fallback = state.uc;
-            } else if (!state.skip && (word === "trowd" || word === "intbl" && arg !== 0)) {
-                if (!inRow) { flushParagraph(); inRow = true; }
-            } else if (!state.skip && word === "cell") {
-                if (!inRow) K.fail("RTF table cell has no row");
+                if (!state.skip) { emit(String.fromCharCode(arg)); fallback = state.uc; }
+            } else if (state.skip) continue;
+            else if (word === "trowd") {
+                beginRow();
+                state.implicitRow = cells;
+            } else if (word === "intbl" || word === "pard") {
+                state.intbl = word === "intbl" && arg !== 0;
+                state.implicitRow = null;
+            } else if (word === "cell") {
+                if (tableParagraph()) beginRow();
+                if (cells === null) K.fail("RTF table cell has no row");
                 output += "\t"; cells.push(cellText); cellText = "";
-            } else if (!state.skip && word === "row") {
-                if (!inRow) K.fail("RTF table row has no start");
+            } else if (word === "row") {
+                if (cells === null) K.fail("RTF table row has no start");
                 if (cellText || !cells.length) cells.push(cellText);
-                output += "\n"; table.push(cells); cells = []; cellText = ""; inRow = false;
-            } else if (!state.skip && (word === "nestcell" || word === "nestrow" || word === "itap" && arg > 1)) K.fail("Nested RTF tables are unsupported");
-            else if (word === "par" || word === "line") {
-                if (inRow) emit("\n");
-                else if (!state.skip) { output += "\n"; flushParagraph(); }
-            } else if (word === "tab") emit("\t");
+                output += "\n"; table.push(cells); cells = null; cellText = "";
+            } else if (word === "nestcell" || word === "nestrow" || word === "itap" && arg > 1) K.fail("Nested RTF tables are unsupported");
+            else if (word === "par" || word === "line") lineBreak();
+            else if (word === "tab") emit("\t");
             else if (word === "emdash") emit("—");
             else if (word === "endash") emit("–");
             else if (word === "bullet") emit("•");
@@ -81,8 +139,9 @@ var SenseRTF = (() => {
             else if (word === "ldblquote") emit("“");
             else if (word === "rdblquote") emit("”");
         }
+        flushBytes();
         if (stack.length) K.fail("Truncated RTF group");
-        if (inRow) K.fail("Truncated RTF table row");
+        if (cells !== null) K.fail("Truncated RTF table row");
         flushParagraph(); flushTable();
         return structured ? blocks : output;
     }
@@ -102,13 +161,8 @@ var SenseRTF = (() => {
                 continue;
             }
             const at = K.address(base, "table", ++table);
-            const lines = block.table.map(row => row.map(text => text.replace(/\s+/g, " ").trim()).join(" | "));
-            rows.push(K.thing("Table " + table, "table", at, lines.join("\n")));
-            block.table.forEach((row, r) => {
-                const rowAt = K.address(at, "row", r + 1);
-                rows.push(K.thing("Row " + (r + 1), "row", rowAt, lines[r]));
-                row.forEach((text, c) => rows.push(K.thing("Row " + (r + 1) + ", cell " + (c + 1), "cell", K.address(rowAt, "cell", c + 1), text)));
-            });
+            const cells = block.table.map(row => row.map(text => ({ text })));
+            SenseDocuments.addTable(rows, "Table " + table, at, cells, true);
         }
         K.publish("file:" + format, base, material.path.split("/").pop(), rows.concat(attachments), request);
     }

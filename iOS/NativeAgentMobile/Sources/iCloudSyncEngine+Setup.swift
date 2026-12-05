@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import NativeAgentShared
+// Blueprint: | `iCloudSyncEngine+Setup.swift` | Paired snapshot directories, observers and delivery setup |
 
 extension iCloudSyncEngine {
     private nonisolated static func writeWorkOverviewCache(_ data: Data, to url: URL) throws {

@@ -4,7 +4,6 @@ import PersistenceCore
 // Blueprint: | `MacFourVerbs+Foreground.swift` | `MacFourVerbs`, `FrontExpectation`, `actBroughtForward`, `settlementDispatch`, `missBeforeRaise` |
 
 extension MacFourVerbs {
-    /// After a `front:true` raise: the exact process and window that must be in front when the act looks, or it refuses.
     typealias FrontExpectation = (pid: Int32, frame: MacAXFrame?)
 
     /// Release an act's temporary foreground/AX state even after Stop. The original generation still yields to takeover and explicit handback.
@@ -47,7 +46,6 @@ extension MacFourVerbs {
             guard raise || inFront else { return await inBack(nil) }
             guard menuOrKey, Self.windowlessApp(reply.detail) else { return reply }
             if let miss = await missBefore(nil) { return miss }
-            // Already in front with no window: act there, refused at each event if the front moves. Only a permitted raise activates anything.
             if inFront, let pid = Self.int(front["pid"]).flatMap(Int32.init(exactly:)) { return await run((pid, nil), nil) }
             windowless = reply
         case .seen(let hit): anchored = hit
@@ -91,22 +89,22 @@ extension MacFourVerbs {
             let result = await context.holding(\.restoring, lease) {
                 context in await settlementDispatch(action: "focus_app", body: ["pid": .int(Int64(previous.pid))], turn: turn, context: context)
             }
-            let status = Self.string(Self.object(result?.output)["status"])
-            var extra: [String: JSONValue] = [
+            let output = Self.object(result?.output)
+            let readback = output["foreground_readback"] ?? .object([
+                "expected": .object(["pid": .int(Int64(previous.pid)), "app": .string(previous.name)]),
+                "reason": .string(result?.error ?? "The foreground settlement returned no read."),
+                "left_behind": .object(["documents": .string("unknown"), "autosaves": .string("unknown")]),
+            ])
+            let matches = readback.objectValue?["matches"]?.boolValue
+            let extra: [String: JSONValue] = [
                 "restore_target": .string(previous.name),
-                "foreground_restore": result?.toJSON(readContent: context.readContent) ?? .null,
+                "foreground_readback": readback,
+                "front_seconds": .int(Int64(elapsed.rounded())),
             ]
-            if status == "restore_requested" {
-                extra["front_seconds"] = .int(Int64(elapsed.rounded()))
-                return ("Restoration of \(previous.name) was requested and is not yet confirmed.", extra)
-            }
-            if status == "app_gone" {
-                extra["error_restore"] = .string("owner_front_gone")
-                return ("\(previous.name) has quit since, so there was nothing to put back.", extra)
-            }
-            return ("Restoration of \(previous.name) is unconfirmed. Inspect the current screen.", extra)
+            if matches == true { return ("Put \(previous.name) back in front and checked its focus.", extra) }
+            if matches == false { return ("The foreground read showed another app or window.", extra) }
+            return ("The foreground restore to \(previous.name) could not be confirmed.", extra)
         }
-        // Raise and verify the observed window, never another window of the same app.
         let focusBody: [String: JSONValue]
         if let anchored, let targetPid = anchored.pid {
             focusBody = ["pid": .int(Int64(targetPid)), "frame_id": .string(anchored.frameId)]
@@ -131,6 +129,7 @@ extension MacFourVerbs {
                 detail: extra.merging([
                     "error": .string(windowChanged ? "front_window_changed" : "front_raise_failed"),
                     "owner_front_changed": .bool(true),
+                    "raise_diagnostic": raisedOutput["diagnostic"] ?? .null,
                 ]) { _, new in new }
             )
         }
@@ -160,7 +159,6 @@ extension MacFourVerbs {
         ]) { _, new in new })
     }
 
-    /// Before raising, resolve the named target in the background; a miss moves nothing.
     func missBeforeRaise(verb rawVerb: String, target: String, in seen: Sighting, turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply? {
         var verbName = Self.parseVerb(rawVerb).0
         if verbName == "press" { verbName = Self.pressMeansKey(target) ? "key" : "click" }

@@ -3,6 +3,39 @@ import PersistenceCore
 // Blueprint: | `AgentWorkspaceMessages.swift` | Messages thread projections and existing app compose action |
 
 enum AgentWorkspaceMessages {
+    static func rowNote(_ row: [String: JSONValue]) -> String? {
+        if row["text_status"] == .string("retracted") { return "Message withdrawn" }
+        if row["text_status"] == .string("edited_empty") { return "Changed · Messages marks the current record empty" }
+        if row["text_status"] == .string("change_unavailable") { return "Messages change details unreadable" }
+        var notes = [text(row["reaction_label"])].compactMap { $0 }
+        if let reaction = row["reaction"]?.objectValue, let target = text(reaction["target_guid"]) {
+            let part = text(reaction["target_part"]).map { " (part " + $0 + ")" } ?? ""
+            notes.append("Target " + target + part)
+        }
+        if let origin = text(row["thread_originator_guid"]) { notes.append("Reply to " + origin) }
+        if row["change_status"] == .string("parts_retracted") { notes.append("Part of this message was withdrawn") }
+        else if text(row["date_edited"]) != nil { notes.append("Edited") }
+        let files = JSONValue.objectArray(row["attachments"])
+        notes += files.map { text($0["filename"]) ?? text($0["mime_type"]) ?? text($0["uti"]) ?? "Attachment" }
+        if row["attachments_truncated"] == .bool(true) { notes.append("More attachments") }
+        switch text(row["text_status"]) {
+        case "archived_text_not_decoded":
+            notes.append(row["text_unavailable_reason"] == .string("archive_exceeds_64kib_budget")
+                ? "The archived text exceeds the 64 KiB read limit. Open Messages to read the original."
+                : "This reader cannot decode the archived text. Open Messages to read the original.")
+        case "attachment_only" where !files.isEmpty, "no_plain_text" where !files.isEmpty:
+            break
+        case "attachment_only":
+            notes.append("Attachment")
+        case "no_plain_text":
+            if row["has_attachments"] == .bool(true) { notes.append("Attachment indicated. No plain text is available.") }
+            else if notes.isEmpty { notes.append("No plain text is available for this record.") }
+        default:
+            if row["text_truncated"] == .bool(true), text(row["text"]) == nil { notes.append("No text visible in this excerpt.") }
+        }
+        return notes.isEmpty ? nil : notes.joined(separator: " · ")
+    }
+
     static func replyAction(_ row: [String: JSONValue], requested: String?, title: String) -> AgentWorkspaceAction? {
         guard let id = text(row["thread_id"]), requested == id, case .array(let participants)? = row["participants"] else { return nil }
         let handles = participants.compactMap { $0.objectValue.flatMap { text($0["handle"]) } }
@@ -27,7 +60,8 @@ enum AgentWorkspaceMessages {
         content.removeValue(forKey: rowsKey)
         let requested = text(input["thread_id"])
         var items = rows.map { value -> AgentWorkspaceItem in
-            guard case .object(let row) = value else { return .init(title: "Conversation", content: value, actions: []) }
+            guard case .object(var row) = value else { return .init(title: "Conversation", content: value, actions: []) }
+            if rowsKey == "messages", let note = rowNote(row) { row["display_note"] = .string(note) }
             let participants = row["participants"]?.arrayValue?.compactMap(\.objectValue) ?? []
             let people = participants.compactMap { text($0["name"]) ?? text($0["handle"]) }
             let title = text(row["name"]) ?? (people.isEmpty ? "Conversation" : people.joined(separator: ", "))
@@ -41,21 +75,14 @@ enum AgentWorkspaceMessages {
                 }
             }
             actions.append(openApp)
-            return .init(title: String(title.prefix(160)), content: value, actions: actions)
+            return .init(title: String(title.prefix(160)), content: .object(row), actions: actions)
         }
         let conversationTitle = requested != nil && items.count == 1 ? items[0].title : "Messages"
         if requested != nil, case .array(let messages)? = content.removeValue(forKey: "messages") {
             for value in messages {
                 guard case .object(var message) = value else { continue }
                 let sender = message["from_me"] == .bool(true) ? "You" : (text(message["sender"]) ?? "Participant")
-                let status = text(message["text_status"])
-                if status == "archived_text_not_decoded" {
-                    message["display_note"] = .string(
-                        "Message text is stored in a format this reader cannot decode. Open Messages view to read it; this is not an empty message.")
-                } else if status == "no_plain_text" {
-                    message["display_note"] = .string(message["has_attachments"] == .bool(true) ? "Attachment content is available in Messages view."
-                        : "No plain text is available for this record; it may be a reaction or other special message.")
-                }
+                if let note = rowNote(message) { message["display_note"] = .string(note) }
                 let title = text(message["date"]).map { "\(sender) · \($0)" } ?? sender
                 items.append(.init(title: String(title.prefix(200)), content: .object(message), actions: []))
             }

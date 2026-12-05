@@ -3,12 +3,10 @@ import Foundation
 
 // Blueprint: | `ToolActivityPresentation.swift` | `ToolActivityPresentation`: bounded display copy; execution stays unchanged |
 
-/// Presentation must not rewrite tool identifiers or execution payloads.
 public enum ToolActivityPresentation {
     public static func title(_ name: String) -> String {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if let title = titles[name.lowercased()] { return title }
-        // Cards describe network reach in the person’s words.
         if name.lowercased().hasPrefix("fetch.") {
             let source = name.dropFirst("fetch.".count)
                 .split(whereSeparator: { $0 == "_" || $0 == "." || $0 == "-" }).joined(separator: " ")
@@ -55,16 +53,12 @@ public enum ToolActivityPresentation {
         }
     }
 
-    /// The app's own button words by `app` action id ("provider.test" → "Test the connection"), and by the folded tool a call is shown as (files.write →
-    /// write_file), installed once at launch from the door's registry.
     public static func installActionLabels(_ labels: [String: String]) {
         actionLabels.withLock { $0 = labels }
     }
 
     private static let actionLabels = Mutex([String: String]())
 
-    /// An `app` action as an act in the app's own words: its label without the model's notes ("personality.mind" → "Choose the Memory and
-    /// mind model"), else its id read as a title.
     public static func act(_ action: String) -> String {
         actionLabels.withLock { $0[action] }.map(acting).flatMap { $0.isEmpty ? nil : $0 } ?? title(action)
     }
@@ -74,8 +68,6 @@ public enum ToolActivityPresentation {
         label.prefix { !"(;:,".contains($0) }.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// A label as something under way when its first word is a known verb ("Test the connection" → "Testing the connection"), else as it is; words after a
-    /// "(", ";", ":" or "," are the model's notes and stay out.
     private static func underway(_ label: String) -> String? {
         let words = acting(label)
         guard let first = words.split(separator: " ").first else { return nil }
@@ -109,7 +101,6 @@ public enum ToolActivityPresentation {
         return plainName(raw).map { "Opening \($0)" } ?? "Opening it"
     }
 
-    /// Reject long names, paths, references and queries from display labels.
     private static func plainName(_ raw: String?) -> String? {
         guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty, text.count <= 32,
@@ -127,6 +118,7 @@ public enum ToolActivityPresentation {
             case "refused": label = "Refused"
             case "cancelled": label = "Stopped"
             case "timeout": label = "Timed out"
+            case "waiting": label = "Waiting on you"
             default: label = "Completion not confirmed"
             }
             return "\(label): \(title(name))" + (detail.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? "")

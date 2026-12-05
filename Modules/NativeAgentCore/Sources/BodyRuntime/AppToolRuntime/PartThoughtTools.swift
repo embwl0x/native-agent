@@ -50,7 +50,6 @@ actor PartThoughtTools: ToolDispatchClient {
         inFlight += 1
         let userText = execution.turn?.userText
         var execution = execution
-        // The thought's prompt is not the originating request's words.
         execution.turn = turn.with(\.userText, userText)
         execution.toolInvocation = invocation
         let receipt = await host.perform(input, execution: execution)

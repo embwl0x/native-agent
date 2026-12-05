@@ -114,7 +114,7 @@ struct StandingBotsDisk: Sendable {
 
     /// Spend the claimed civil minute so a repeated DST hour cannot run the same daily occurrence twice.
     static func nextOccurrence(_ bot: BotDefinition, after date: Date,
-                               lastRunAt: Date? = nil, beyond due: Date? = nil) throws -> Date {
+                               lastRunAt: Date? = nil, beyond due: Date? = nil, zone: TimeZone = .current) throws -> Date {
         let minimumInterval = try BotRunLimits.checkedMinimumInterval()
         switch bot.cadence {
         case .manual: return .distantFuture
@@ -127,7 +127,7 @@ struct StandingBotsDisk: Sendable {
                     lastRunAt.map { $0.addingTimeInterval(minimumInterval).timeIntervalSince1970.nextDown }
                         ?? date.timeIntervalSince1970, due?.timeIntervalSince1970 ?? date.timeIntervalSince1970)
                 return try SchedulerJobNormalizer.checkedNextOccurrence(["type": .string("cron"), "expression": .string(expression)],
-                                                                        after: Date(timeIntervalSince1970: after))
+                                                                        after: Date(timeIntervalSince1970: after), zone: zone)
             } catch { throw StandingBotsError.invalidValue("cron: \(error)") }
         }
     }

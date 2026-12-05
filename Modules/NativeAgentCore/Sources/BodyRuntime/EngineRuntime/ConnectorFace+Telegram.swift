@@ -5,9 +5,8 @@ import MacNerves
 import NativeAgentCore
 import NativeAgentShared
 import ProviderRouting
-// Blueprint: | `ConnectorFace+Telegram.swift` | Connectors' Telegram rows: transport health, the person's levers (on, token card, who may reach, mention, model), receipts, blocked and errors; each row is a door call, and the Telegram verbs no other verb runs run here |
+// Blueprint: | `ConnectorFace+Telegram.swift` | Connectors' Telegram rows: transport health, the user's levers (on, token card, who may reach, mention, model), receipts, blocked and errors; each row is a door call, and the Telegram verbs no other verb runs run here |
 
-/// One summary for a cleared diagnostics receipt, for the face and the Mac's own Telegram receipts.
 public enum TelegramClearLogsPresentation {
     public enum Outcome: Equatable {
         case completed(TelegramDiagnosticsClearReceipt)
@@ -36,7 +35,6 @@ public enum TelegramTestReplyPresentation {
 }
 
 extension NativeAgentEngine {
-    /// The Telegram owner's files whose change re-reads the Connectors page.
     var telegramFacePaths: [URL] {
         ["config.json", "state.json", "receipts.jsonl", "blocked.jsonl", "errors.jsonl"]
             .map { dataRoot.appendingPathComponent("telegram/" + $0) }
@@ -85,10 +83,9 @@ extension NativeAgentEngine {
         if status.tokenConfigured && status.enabled && allowed > 0 {
             actions.append(.init(id: "test", label: "Send a test reply", call: .init("telegram.test")))
         }
-        // Telegram's switches are its settings: the same setting.set the agent's door makes, with the new position as the value.
         func setting(_ id: String) -> PartFace.Call { .init("setting.set", ["setting": .string(id)]) }
-        var rows: [PartFace.Row] = [.init(id: "telegram.on", title: "Telegram is on", detail: health.joined(separator: "\n"),
-            value: status.enabled ? "On" : "Off", symbol: "paperplane",
+        var rows: [PartFace.Row] = [.init(id: "telegram.on", title: "Enable Telegram", detail: health.joined(separator: "\n"),
+            symbol: "paperplane",
             tone: status.isOperational ? .live : status.enabled ? .attention : .quiet, actions: actions,
             control: .toggle(status.enabled, confirm: status.enabled ? nil : """
                 Telegram can reply to allowed chats and users when on, and to everyone in an allowed group.
@@ -125,7 +122,6 @@ extension NativeAgentEngine {
                 actions: [.init(id: "check", label: "Check sender", call: .init("telegram.check_sender"))]))
         }
         rows.append(.init(id: "telegram.mention", title: "Only answer when mentioned in a group",
-            value: status.requireMention ? "On" : "Off",
             control: .toggle(status.requireMention, confirm: status.requireMention
                 ? "Without a required mention, Telegram can reply in allowed groups without being mentioned." : nil,
                 call: setting("telegram.require_mention"))))
@@ -201,7 +197,6 @@ extension NativeAgentEngine {
         return sections
     }
 
-    /// `telegram.refresh`: reads the Telegram owner again.
     @MainActor func telegramRefresh() async throws -> String? {
         try await telegramVerb {
             _ = try await telegram.refresh()
@@ -217,8 +212,6 @@ extension NativeAgentEngine {
         }
     }
 
-    /// `telegram.allowlist`: `list` is chats or users and `value` holds only numeric IDs (the lookups); the allowed chat (`list` chats) or
-    /// user (`list` users) IDs become exactly those IDs (the effect).
     @MainActor func telegramAllowlist(list: String, value: String) throws -> HostVerbEffect {
         guard ["chats", "users"].contains(list) else {
             throw ToolFailureError("list is chats or users. Nothing was saved.", argumentPath: "list", effects: .none, code: "bad_value")
@@ -240,8 +233,6 @@ extension NativeAgentEngine {
         }
     }
 
-    /// `telegram.allow_chat`: the chat is one Telegram turned away (it is under Blocked and ignored), in the saved reading read now (the
-    /// lookup); it may message the agent (the effect).
     @MainActor func telegramAllowChat(_ chat: String) async throws -> HostVerbEffect {
         try await telegramVerb {
             let read = try await telegram.load()
@@ -262,7 +253,6 @@ extension NativeAgentEngine {
         }
     }
 
-    /// `telegram.check_sender`: who messaged the bot appears under Blocked and ignored, to admit there.
     @MainActor func telegramCheckSender() async throws -> String? {
         try await telegramVerb {
             let found = try await telegram.discoverTelegramSenders(token: "")
@@ -271,8 +261,6 @@ extension NativeAgentEngine {
         }
     }
 
-    /// `telegram.choose`: `setting` is model or think, with a value (the lookups); the effect saves Telegram's model (`setting` model: any
-    /// provider's model ID, keeping a thinking level it supports) or its thinking level (`setting` think).
     @MainActor func telegramChoose(setting: String, value: String) throws -> HostVerbEffect {
         guard ["model", "think"].contains(setting) else {
             throw PartCallError(code: "bad_value", message: "setting is model or think. Nothing was saved.")
@@ -313,7 +301,6 @@ extension NativeAgentEngine {
         }
     }
 
-    /// A Telegram verb's failure is the owner's words; any other error is redacted.
     @MainActor private func telegramVerb<T>(_ body: @MainActor () async throws -> T) async throws -> T {
         do { return try await body() }
         catch let error as ToolFailureError { throw error }

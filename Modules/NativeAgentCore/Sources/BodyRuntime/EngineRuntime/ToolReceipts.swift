@@ -32,12 +32,13 @@ public enum ChatShellToolSummary {
 
     public typealias Status = ChatToolOutcome.FoldStatus
 
-    /// Share metadata precedence with expanded receipts.
     public static func status(
         kind: String?, ok: Bool?, resultSummary: String?, resultStatus: String? = nil,
         interactionState: String? = nil
     ) -> Status {
-        ChatToolOutcome.projection(kind: kind, ok: ok, result: resultSummary.flatMap { try? JSONValue.parse(Data($0.utf8)) }, hasResult: resultSummary != nil,
+        let result = resultSummary.flatMap { try? JSONValue.parse(Data($0.utf8)) }
+        if let result, ChatToolOutcome.permissionCardIsUp(result) { return .asked }
+        return ChatToolOutcome.projection(kind: kind, ok: ok, result: result, hasResult: resultSummary != nil,
             resultStatus: resultStatus, interactionState: interactionState).status
     }
 
@@ -62,7 +63,6 @@ public enum ChatShellToolSummary {
         return nil
     }
 
-    /// Freeze tool facts and recorded outcome before authored presentation.
     public static func detailInput(toolName: String?, inputJSON: String?, status: Status = .plain) -> JSONValue {
         let call=toolName.map { ToolNameAliases.shown($0,inputJSON:inputJSON) }
         let name=(call?.name ?? toolName ?? "").trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
@@ -103,9 +103,7 @@ public enum ChatShellToolSummary {
                 .trimmingCharacters(in: .whitespacesAndNewlines),
               !title.isEmpty, !content.isEmpty
         else { return nil }
-        // Match the conversation’s exact progression-title write.
         guard title == requiredTitle else { return nil }
-        // Quote written words verbatim.
         let line = content.split(separator: "\n", omittingEmptySubsequences: true)
             .first.map(String.init) ?? content
         return (line, "Written to \((path as NSString).lastPathComponent) · \(title)")

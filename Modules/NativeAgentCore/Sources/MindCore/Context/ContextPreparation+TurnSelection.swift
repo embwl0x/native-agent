@@ -59,7 +59,7 @@ extension ContextPreparation {
         request: ContextTurnRequest,
         mirror: RequiredDocumentMirror,
         kernel: StablePromptKernel
-    ) -> GenerationDerivedTurnState {
+    ) throws -> GenerationDerivedTurnState {
         let excludedSourceOwners = Set(compiledProjectionProviders.flatMap(\.excludedSourceOwners))
         let key = GenerationDerivedCacheKey(
             generation: generation,
@@ -81,6 +81,7 @@ extension ContextPreparation {
         selectedSources.reserveCapacity(generation.sources.count)
         var slotScopedMemorySourceCount = 0
         for source in generation.sources {
+            try Task.checkCancellation()
             if excludedSourceOwners.contains(source.descriptor.owner) { continue }
             if !request.memoryRecallEnabled,
                ["nativeagent.memory-v2", "nativeagent.knowledge-graph"].contains(source.descriptor.owner) { continue }
@@ -115,6 +116,7 @@ extension ContextPreparation {
             }.map(\.descriptor.id))
             for atom in generation.atoms where atom.validToGeneration == nil
                 && memorySourceIDs.contains(atom.draft.sourceID) {
+                try Task.checkCancellation()
                 let body = MemoryDisplayText.projectionJoinKey(MemoryDisplayText.attributed(
                     atom.draft.body, sources: ContextMemoryLead.untrustedSources(for: atom.draft)))
                 if factsByCore[body.core]?.contains(where: { $0.isCovered(by: body) }) == true {
@@ -127,7 +129,6 @@ extension ContextPreparation {
             atom.validToGeneration == nil
                 && atom.draft.kind == .correction
                 && atom.draft.authority == .explicitCorrection
-                // Only topic-scoped corrections receive mandatory protection.
                 && ContextCorrectionScope.hasTopics(atom.draft)
                 && allowedSourceIDs.contains(atom.draft.sourceID)
                 && request.allowedPrivacy.contains(atom.draft.privacy)
@@ -151,6 +152,24 @@ extension ContextPreparation {
 
     public func prepareTurn(_ request: ContextTurnRequest) async throws -> ContextPreparedTurn {
         try await prepareTurn(request, associationReader: nil)
+    }
+
+    package func rehearseTurn(_ request: ContextTurnRequest) throws {
+        guard started, mode == .active, let generation = activeStoredGeneration, let snapshot = arena.currentSnapshot() else { return }
+        try Task.checkCancellation()
+        _ = try generationInputs(request, generation: generation, snapshot: snapshot)
+    }
+
+    private func generationInputs(_ request: ContextTurnRequest, generation: ContextStoredGeneration, snapshot: ContextGenerationSnapshot)
+        throws -> (RequiredDocumentMirror, StablePromptKernel, GenerationDerivedTurnState) {
+        let surface = ContextSurfaceVariant(rawValue: request.surface.rawValue)
+        let candidates = snapshot.requiredDocumentMirrors.filter { $0.kernel(for: surface) != nil }
+        let mirror = request.personaIDHint.flatMap { hint in candidates.first { $0.personaID.rawValue == hint } }
+            ?? (candidates.count == 1 ? candidates[0] : nil)
+        guard let mirror, let kernel = mirror.kernel(for: surface) else {
+            throw ContextTurnPreparationError.kernelUnavailable(surface: request.surface, personaIDHint: request.personaIDHint)
+        }
+        return (mirror, kernel, try generationDerivedTurnState(generation: generation, request: request, mirror: mirror, kernel: kernel))
     }
 
     package typealias AssociationReader = @Sendable ([String: ContextAtomID], ContextStoredGeneration, NeedSignal) async throws -> (verified: Set<ContextAtomID>, studioAllowed: Bool)
@@ -199,27 +218,7 @@ extension ContextPreparation {
         }
         let lease = try arena.acquireSnapshot()
         do {
-            let surfaceVariant = ContextSurfaceVariant(rawValue: request.surface.rawValue)
-            let mirrorCandidates = lease.snapshot.requiredDocumentMirrors.filter {
-                $0.kernel(for: surfaceVariant) != nil
-            }
-            let mirror = request.personaIDHint.flatMap { hint in
-                mirrorCandidates.first { $0.personaID.rawValue == hint }
-            } ?? (mirrorCandidates.count == 1 ? mirrorCandidates[0] : nil)
-            guard let mirror, let kernel = mirror.kernel(for: surfaceVariant) else {
-                throw ContextTurnPreparationError.kernelUnavailable(
-                    surface: request.surface,
-                    personaIDHint: request.personaIDHint
-                )
-            }
-
-            // Slots change presentation; agent-named memory shares MemoryRecordDisclosurePolicy.
-            let generationDerived = generationDerivedTurnState(
-                generation: generation,
-                request: request,
-                mirror: mirror,
-                kernel: kernel
-            )
+            let (mirror, kernel, generationDerived) = try generationInputs(request, generation: generation, snapshot: lease.snapshot)
             // Diagnose slot-ID memory scopes, including slot/agent name collisions. Emit once per turn, never per atom.
             if generationDerived.slotScopedMemorySourceCount > 0 {
                 diagnostics(
@@ -319,7 +318,7 @@ extension ContextPreparation {
                 unresolvedQuestion: request.unresolvedQuestion, goal: request.goal, cognitiveActivation: activation,
                 feedbackUtilityOverrides: utility, feedbackDecayOverrides: decay, memoryReachability: reachability,
                 servedTurnsAgo: servedTurnsAgo, precoveredSourceIDs: derived.precoveredSourceIDs,
-                mandatoryAtomIDs: mandatory, deletedAtomIDs: request.suppressedAtomIDs,
+                mandatoryAtomIDs: mandatory, deletedAtomIDs: request.suppressedAtomIDs.subtracting(mandatory),
                 queryEmbedding: request.queryEmbedding?.values, alternateQueryEmbedding: request.queryEmbedding?.alternateValues,
                 ownWordsQueryEmbeddings: request.queryEmbedding?.ownWordsValues,
                 queryEmbeddingModelFingerprint: request.queryEmbedding?.modelFingerprint,
@@ -348,7 +347,6 @@ extension ContextPreparation {
         }
     }
 
-    /// Every projection checks exactly the atoms chosen against its owner.
     private static func verifier(
         _ providers: [any ContextCompiledProjectionProvider], generation: ContextStoredGeneration, surface: ContextSurface
     ) -> @Sendable ([ContextStoredAtom]) async -> ContextTurnExclusion {

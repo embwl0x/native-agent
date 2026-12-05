@@ -10,7 +10,6 @@ struct TelegramTurnProgressCardDriverSnapshot: Sendable, Equatable {
     let messageId: Int?
 }
 
-/// One event-driven card writer; the ledger owns terminal delivery repair.
 actor TelegramTurnProgressCardDriver {
     typealias FailureRecorder = @Sendable (_ redactedError: String) async -> Void
     typealias PersistCard = @Sendable (_ record: TelegramPersistedTurnCard) async throws -> Void
@@ -38,7 +37,6 @@ actor TelegramTurnProgressCardDriver {
     private var terminalLedgerRowRemoved = false
     private var detailsVisible = false
     private var terminalProjection: Task<String, Never>?
-    /// Nil while terminal identity is unsettled; false records persistence failure.
     private var terminalIdentityPersisted: Bool?
     private final class TerminalWait {
         let done = ScopedWaiter()
@@ -216,7 +214,6 @@ actor TelegramTurnProgressCardDriver {
         return response.phase
     }
 
-    /// The turn releases its card only after its remaining wire/projection work settles. Closing the derived face also drains version refreshes.
     func close() async {
         closed = true
         if terminalIdentityPersisted == nil { resolveTerminalWaiters(nil) }

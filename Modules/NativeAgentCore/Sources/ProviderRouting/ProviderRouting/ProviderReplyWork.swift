@@ -1,9 +1,8 @@
 import NativeAgentCore
 import Synchronization
 import Foundation
-// Blueprint: | `ProviderReplyWork.swift` | stop joins transport exit and drain |
+// Blueprint: | `ProviderReplyWork.swift` | ProviderReplyWork and its LLMCall slot own transport cancellation and draining |
 
-/// One reply owns its cancellable caller wait and its independent producer settlement.
 final class ProviderReplyWork: Sendable {
 
     private struct Producer: Sendable {
@@ -59,7 +58,6 @@ final class ProviderReplyWork: Sendable {
         if stopNow { producer.stop() }
     }
 
-    /// A collection failure stops producers while keeping its original error for the caller.
     func stop() {
         stop(releasingWaiter: false)
     }

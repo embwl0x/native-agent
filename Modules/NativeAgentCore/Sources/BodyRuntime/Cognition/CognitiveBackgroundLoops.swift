@@ -1,7 +1,7 @@
 import Foundation
 import SenseCore
 import NativeAgentCore
-// Blueprint: | `CognitiveBackgroundLoops.swift` | `CognitiveMaintenanceLoop` struct; `tick`, `tickOutcome` |
+// Blueprint: | `CognitiveBackgroundLoops.swift` | Run cognitive maintenance and replay work |
 
 /// Each tick reads the body's mind when it runs: there is none until setup finishes, and none after a reset closes it.
 public struct CognitiveMaintenanceLoop: LoopRunner {

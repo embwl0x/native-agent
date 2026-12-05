@@ -16,7 +16,6 @@ public enum CognitiveEventKind: String, Codable, Sendable, Equatable, CaseIterab
     case providerVitalsShift
     case appWake
     case appSleep
-    /// Runtime-owned, care-gated felt resolutions carry measured valence and arousal rather than inferring them from event kind.
     case organismResolutionFelt
 
     var nodeKind: CognitiveNodeKind {
@@ -66,7 +65,6 @@ public enum CognitiveTurnKind: String, Codable, Sendable, Equatable, CaseIterabl
     case system
     case debug
     case verification
-    /// Templated product copy belongs in the transcript but never counts as a lived experience or diagnostic traffic.
     case mechanical
 
     /// Diagnostic traffic may remain observable but must not change lived affect, mood, relational presence or body chemistry.
@@ -148,7 +146,6 @@ public struct CognitiveEvent: Codable, Sendable, Equatable {
         ].joined(separator: "|")
     }
 
-    /// Exact terminal direction established by the event's current kind.
     var terminalOutcomePolarity: Int {
         switch kind {
         case .toolSucceeded:

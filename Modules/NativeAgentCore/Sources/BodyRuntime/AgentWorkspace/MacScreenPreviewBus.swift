@@ -7,11 +7,8 @@ import PersistenceCore
 
 /// Preview is transient presentation, never evidence or provider input; per-verb receipts remain authoritative.
 public struct MacScreenPreviewUpdate: Sendable {
-    /// Masked before downscaling. `nil` keeps current content unless a read or explicit source replacement arrives.
     public let image: CGImage?
-    /// The read's returned text and structure, bounded before publication; mutually exclusive with an image.
     public let readText: String?
-    /// One line of plain words. `nil` keeps the caption already shown.
     public let caption: String?
     public let at: Date
     /// A new source must not keep another page's picture or read text.
@@ -26,7 +23,6 @@ public struct MacScreenPreviewUpdate: Sendable {
     }
 }
 
-/// One readable screenful, preserving the read's line breaks, headings and numbered rows.
 public enum MacScreenPreviewReadText {
     // A conventional 80-column, 24-row text viewport bounds transient retention.
     // WorkPane also caps drawn lines because its narrower width can wrap a source row.
@@ -41,9 +37,7 @@ public enum MacScreenPreviewReadText {
     }
 }
 
-/// Use subject-free verb phrases because the card title already names the agent.
 public enum MacScreenPreviewCaption {
-    /// Bound captions before mid-word truncation.
     static let maxTargetChars = 48
 
     /// A password field's label may be the password; use the shared secret check before displaying it.
@@ -70,7 +64,6 @@ public enum MacScreenPreviewCaption {
         }
     }
 
-    /// Settled captions describe the action's returned outcome; screen and wait do not act.
     public static func settled(tool: String, input: [String: JSONValue], reply: MacFourVerbsReply) -> String? {
         switch tool {
         case "act":
@@ -114,7 +107,6 @@ public enum MacScreenPreviewCaption {
         }
     }
 
-    /// Use the resolved app for capture captions instead of a possibly absent argument.
     public static func looking(at appName: String?) -> String {
         let name = safeTarget(appName)
         return name.isEmpty ? "Looking at the screen" : "Looking at \(name)"
@@ -153,7 +145,6 @@ public enum MacScreenPreviewCaption {
     }
 }
 
-/// Paint local copies at source resolution; resize only source-masked observations.
 public enum MacScreenPreviewFrame {
     /// Keep previews above the expanded card's drawn size but below retina-desktop resolution.
     public static let maxWidth = 960

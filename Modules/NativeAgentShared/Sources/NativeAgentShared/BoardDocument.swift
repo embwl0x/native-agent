@@ -15,9 +15,7 @@ import SwiftUI
 /// width). Colours are green, yellow, purple, blue, peach, white and ink. Every element keeps every field as written, the ones this
 /// reader does not know included, so a change by hand rewrites only the fields it changed.
 public struct BoardDocument: Sendable, Equatable {
-    /// The Desk's standing board in the Make store.
     public static let tableRef = "table"
-    /// The file type a board is kept as.
     public static let type = "board"
     public static func isBoard(type: String) -> Bool { type.lowercased() == Self.type }
 
@@ -37,7 +35,6 @@ public struct BoardDocument: Sendable, Equatable {
         public mutating func set(_ key: String, _ value: Double) { fields[key] = .int(Int64(value.rounded())) }
     }
 
-    /// The document's own fields besides its elements (`board` and any other), kept as written.
     public var fields: [String: PartFace.Value]
     public var elements: [Element]
 
@@ -73,7 +70,6 @@ public struct BoardDocument: Sendable, Equatable {
         fields = top
     }
 
-    /// The whole document as a board file holds it: pretty-printed, keys sorted, elements in their order.
     public var text: String {
         var top = fields
         top["elements"] = .array(elements.map { .object($0.fields) })
@@ -85,7 +81,6 @@ public struct BoardDocument: Sendable, Equatable {
 
     public func element(_ id: String) -> Element? { elements.first { $0.id == id } }
 
-    // Each change below says whether it changed anything: a change made on a version where its element is gone changes nothing.
 
     @discardableResult public mutating func move(_ ids: [String], dx: Double, dy: Double) -> Bool {
         guard dx.rounded() != 0 || dy.rounded() != 0 else { return false }
@@ -113,11 +108,10 @@ public struct BoardDocument: Sendable, Equatable {
         return true
     }
 
-    /// An id for an element the person adds by hand: unique, so no version laid meanwhile by anyone else can hold it, and what the person
+    /// An id for an element the user adds by hand: unique, so no version laid meanwhile by anyone else can hold it, and what the user
     /// chose or is writing on stays theirs however their change is laid.
     public static func mintID() -> String { "p" + UUID().uuidString.lowercased() }
 
-    /// The next free id: `e` and twelve lowercase hexadecimal digits from a fresh UUID.
     public var nextID: String {
         while true {
             let id = "e" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
@@ -125,7 +119,6 @@ public struct BoardDocument: Sendable, Equatable {
         }
     }
 
-    /// Lays a new element under the id it carries while that id is free, else under the next free one, and returns the id it got.
     @discardableResult public mutating func add(_ fields: [String: PartFace.Value]) -> String {
         var fields = fields
         let asked = fields["id"]?.stringValue ?? ""
@@ -135,7 +128,6 @@ public struct BoardDocument: Sendable, Equatable {
         return id
     }
 
-    /// Takes an element off the board, and every arrow that starts or ends at it.
     @discardableResult public mutating func remove(_ id: String) -> Bool {
         let before = elements.count
         elements.removeAll { $0.id == id || ($0.type == "arrow" && ($0.string("from") == id || $0.string("to") == id)) }

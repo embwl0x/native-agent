@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `iCloudSyncEngine+Commands.swift` | Signed subject and Table commands, drawn-call page outcomes and read-only reconciliation |
+// Blueprint: | `iCloudSyncEngine+Commands.swift` | Signed phone commands for Mac controls, contact threads, settings and provider selection |
 
 extension iCloudSyncEngine {
     func sendTableEdit(_ edit: TableElementEdit, openingText: String?, observeDispatch: @escaping @MainActor (String?) -> Void) async throws -> String {
@@ -51,9 +51,7 @@ extension iCloudSyncEngine {
         } catch { return .interrupted(error) }
     }
 
-    // MARK: - Higher-level mutation helpers
 
-    // A Desk task waits on its original identity; a refusal never submits another task.
 
     func inboxDecision(id: String, approve: Bool) async throws -> (row: PartFace.Row, submission: FaceActSubmission) {
         guard await refreshFacesSnapshot() else {
@@ -86,7 +84,6 @@ extension iCloudSyncEngine {
         return try requireSuccessfulActionResponse(await sendActionAndWait(action))
     }
 
-    // MARK: - Mac Control (iOS → Mac remote actions)
     // Mac authority checks own control admission; all actions retain signed retry identity.
     private func macControlResult(_ action: InboxAction) async throws -> String {
         let raw = try await sendActionAndWait(action)
@@ -129,8 +126,6 @@ extension iCloudSyncEngine {
         try await sendMacControl(.spotlight, arguments: ["query": query])
     }
 
-    // MARK: - Telegram control
-    // MARK: - Provider control
 
     /// Commit the full tuple atomically through ProviderRouting; Chat metadata is not routing authority.
     func configureSurfaceSelection(
@@ -186,9 +181,18 @@ extension iCloudSyncEngine {
             }
             payload["text"] = text; payload["session_id"] = session
         }
-        let result = try requireSuccessfulActionResponse(await sendActionAndWait(
-            .make(action: text == nil ? "get_agent_thread" : "send_agent_message", payload: payload)))
+        let response = try await sendActionAndWait(
+            .make(action: text == nil ? "get_agent_thread" : "send_agent_message", payload: payload))
         guard lifecycle == lifecycleGeneration else { throw CancellationError() }
+        let result: [String: String]
+        do { result = try requireSuccessfulActionResponse(response) }
+        catch {
+            guard let raw = response["message_facts"] else { throw error }
+            let facts = try JSONDecoder().decode(PartFace.Value.self, from: Data(raw.utf8))
+            throw WireFailure(code: response["status"] == "outcome_unknown" ? "contact_send_unconfirmed" : "contact_send_failed",
+                message: error.localizedDescription, cause: nil, effects: response["effects"].flatMap(FaceEffects.init(rawValue:)) ?? .unknown,
+                committed: [.init(id: "message_facts", value: facts)])
+        }
         guard let raw = result["thread"] else { throw SyncError.persistence("The Mac did not return the agent thread.") }
         let thread = try await Task.detached(priority: .userInitiated) {
             try JSONDecoder().decode(MobileAgentThread.self, from: Data(raw.utf8))

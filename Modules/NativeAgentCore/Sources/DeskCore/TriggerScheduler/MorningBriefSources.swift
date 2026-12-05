@@ -43,7 +43,6 @@ public struct MorningBriefSources: Sendable {
             let state = try await SwiftNativeDeskStore(dataRoot: root).liveState()
             return .object(["state": .string("ready"),
                 "statuses": .array(state.items.map { .string($0.status.rawValue) }),
-                // Read readiness and dependencies from Desk's owner.
                 "body": .string(NativeAppSecretRedactor.redactText(DeskPage.render(state, now: now)))])
         } catch { return unavailable(error) }
     }

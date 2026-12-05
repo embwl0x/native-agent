@@ -42,7 +42,6 @@ public enum MacTransientMenus {
         public let frame: MacAXFrame
         public var items: [MacAXAttributes] { itemIndices.map { observedNodes[$0].attributes } }
         public let truncated: Bool
-        /// Gap counts include root and structural nodes even when no item is displayed.
         let observedNodes: [MacAXNode]
         let itemIndices: [Int]
     }

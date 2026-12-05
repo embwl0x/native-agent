@@ -4,7 +4,6 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `DeskRef.swift` | Stable Desk references and their persisted tagged-union identity |
 
-// MARK: - Ref (tagged union by `kind`, each carries a stable refId)
 
 public enum DeskRefKind: Sendable, Equatable {
     case file(path: String, line: Int?, label: String?)
@@ -53,20 +52,17 @@ public enum DeskRefKind: Sendable, Equatable {
 public enum DeskPiece {
     public static let scheme = "make:"
 
-    /// The Make ref an address lays, or nil when the address is not a piece's.
     public static func makeRef(address: String) -> String? {
         guard address.hasPrefix(scheme) else { return nil }
         let ref = String(address.dropFirst(scheme.count))
         return ref.isEmpty || ref == BoardDocument.tableRef ? nil : ref
     }
 
-    /// The Make ref a reference lays, or nil when it is not a piece.
     public static func makeRef(_ ref: DeskRef) -> String? {
         guard case .url(let url, _) = ref.kind else { return nil }
         return makeRef(address: url)
     }
 
-    /// What is on the table: each piece laid on a board item that is not finished, with its item, as the Desk page draws **On the table**.
     public static func onTable(_ state: DeskState) -> [(item: DeskItem, ref: DeskRef)] {
         state.board.items.filter { !$0.status.isTerminal }.flatMap { item in item.refs.filter { makeRef($0) != nil }.map { (item: item, ref: $0) } }
     }

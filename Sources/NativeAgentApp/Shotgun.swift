@@ -44,7 +44,7 @@ final class ShotgunController {
         Task { await Self.observeMotor() }
     }
 
-    /// With no window process yet, the person's press opens the window.
+    /// With no window process yet, the user's press opens the window.
     func toggle() {
         guard let acts = appModel?.engine.faceActs else { return }
         Task {
@@ -77,7 +77,7 @@ final class ShotgunController {
         })
     }
 
-    /// With no window open there is nothing to step aside: her hands never raise a notice about it.
+    /// With no window open there is nothing to step aside: the agent's hands never raise a notice about it.
     private func handsMoved() {
         guard let acts = appModel?.engine.faceActs else { return }
         Task { if await acts.hasRenderer { forward(.agentHandsMoved(driver: nil)) } }

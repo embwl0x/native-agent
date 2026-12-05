@@ -5,7 +5,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `DeskState.swift` | Append-only archive records and materialized Desk state formats; `matching`: the one reading of an item's name |
 
-// MARK: - ArchiveRecord (append-only archived item record)
 
 public struct ArchiveRecord: Sendable, Equatable {
     public var handle: String
@@ -87,7 +86,6 @@ public struct ArchiveRecord: Sendable, Equatable {
     }
 }
 
-// MARK: - DeskState (derived — the materialized live view)
 
 public struct DeskState: Sendable, Equatable {
     public var items: [DeskItem]
@@ -115,7 +113,6 @@ public struct DeskState: Sendable, Equatable {
         return slots.values.reduce(0) { $0 + $1.count }
     }
 
-    /// Count pursuit charges for the requested day; unstarted attempts consume no budget.
     public func pursuitWorkSessions(on day: String, handle: String) -> Int? {
         guard let item = items.first(where: { $0.handle == handle }) else { return nil }
         return (item.pursuit?.retiredSessionsByDay[day] ?? 0)
@@ -144,18 +141,35 @@ public struct DeskState: Sendable, Equatable {
     }
 
     public var topLevel: [DeskItem] { items.filter { $0.parent == nil } }
+    package static func isBoardItem(_ item: DeskItem) -> Bool {
+        item.project != MyQueue.project || item.step == nil
+    }
     public var board: DeskState {
         var board = self
-        board.items.removeAll { $0.project == MyQueue.project && $0.step != nil }
+        board.items.removeAll { !Self.isBoardItem($0) }
         return board
     }
     public var boardCountSummary: String {
-        let board = self.board
-        let top = board.topLevel
+        var topTotal = 0
+        var topOpen = 0
+        var boardOpen = 0
+        var queueOpen = 0
+        for item in items {
+            if Self.isBoardItem(item) {
+                if item.parent == nil {
+                    topTotal += 1
+                    if !item.status.isTerminal { topOpen += 1 }
+                }
+                if !item.status.isTerminal { boardOpen += 1 }
+            }
+            if item.project == MyQueue.project, MyQueue.entry(item) != nil {
+                queueOpen += 1
+            }
+        }
         return """
-            \(top.filter { !$0.status.isTerminal }.count) of \(top.count) top-level items open; \
-            \(board.items.filter { !$0.status.isTerminal }.count) board items open including parts; \
-            \(MyQueue.entries(self).filter { $0.item.project == MyQueue.project }.count) open MY QUEUE intentions; archives excluded
+            \(topOpen) of \(topTotal) top-level items open; \
+            \(boardOpen) board items open including parts; \
+            \(queueOpen) open MY QUEUE intentions; archives excluded
             """
     }
     public func children(of handle: String) -> [DeskItem] { items.filter { $0.parent == handle } }
@@ -225,7 +239,6 @@ public struct DeskState: Sendable, Equatable {
 }
 
 extension DeskState {
-    /// Strip the optional prefix of a Desk address while preserving any title.
     public static func reference(_ raw: String) -> String {
         var r = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if r.lowercased().hasPrefix("desk.") { r = String(r.dropFirst(5)) }

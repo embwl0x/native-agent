@@ -12,13 +12,11 @@ import UserNotifications
 
 // Blueprint: | `MacScreenReadiness.swift` | Session readiness; event-judged automatic screen wake and caller-requested explicit settling |
 
-// MARK: - Login-session state
 
 /// Saver state alone cannot diagnose authentication; only focused secure-field evidence distinguishes a password prompt.
 public struct MacSessionState: Sendable, Equatable {
     /// CGSSessionScreenIsLocked covers both locks and plain savers; it gates capture but permits the inert nudge.
     public let screenIsLocked: Bool
-    /// Another user’s console ownership forbids capture and input.
     public let onConsole: Bool
     public let displayAsleep: Bool
     /// Missing session evidence is unreadable, never unlocked; refuse before considering any permissive state.
@@ -58,7 +56,6 @@ public protocol MacSessionStateSource: Sendable {
     func currentState() -> MacSessionState
 }
 
-/// Nudge only a readable console session; inert input cannot authenticate and capture still refuses while covered.
 public enum MacWakeGuard {
     public static let loginWindowBundleID = "com.apple.loginwindow"
 
@@ -77,12 +74,10 @@ public enum MacWakeGuard {
     }
 }
 
-/// All read, act, send and home paths share readiness; saver state alone never proves a password lock.
 public enum MacScreenLock {
     public static let reply = "The screen is still covered, so I can't see or use the apps underneath."
     public static let passiveReply = "raw view · passive observation · screen covered; observation waits"
 
-    /// Observe wake’s session/window evidence without posting input.
     public static func isCovered() throws -> Bool {
         let state = defaultMacSessionStateSource().currentState()
         guard state.sessionReadable else {
@@ -113,7 +108,6 @@ public enum MacScreenLock {
         return false
     }
 
-    /// Focused-password evidence survives covered wakes; LatestRead orders publication.
     package static var passwordPromptObservedAt: Date? { passwordPromptReading.withLock { $0 } }
     private static let passwordPromptReading = Mutex<Date?>(nil)
     private typealias WakeResult = (before: MacSessionState, after: MacSessionState, mouseEvents: Int, keyEvents: Int)
@@ -153,7 +147,6 @@ public enum MacScreenLock {
         }
     }
 
-    /// Readiness allows two nudges, each settled on observed evidence.
     @discardableResult
     @concurrent public static func wakeIfCovered(
         source: any MacSessionStateSource = defaultMacSessionStateSource(),

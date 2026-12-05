@@ -15,6 +15,10 @@ public struct ChatGPTDotIPCTransport: Sendable {
         peer.transport == .mcpHost && AgentPeerStore.hostRowID(peer.endpoint) == "chatgpt-dot"
     }
 
+    static func owns(_ peer: AgentPeerContact, recipes: AgentRecipeStore.Snapshot) -> Bool {
+        peer.transport == .mcpHost && AgentPeerStore.hostRowID(peer.endpoint, recipes: recipes) == "chatgpt-dot"
+    }
+
     struct Snapshot: Sendable {
         let readiness: JSONValue
 
@@ -68,7 +72,6 @@ public struct ChatGPTDotIPCTransport: Sendable {
         /// Keep stdin open for the helper’s lifetime; closing it ends the child.
         var lifeline: Pipe?
         var socket: UInt64?
-        /// Track the single restart and its output count to detect immediate failure.
         var restarted = false
         var lines = 0
         var state = ChatGPTDotIPCTransport.unchecked
@@ -100,7 +103,6 @@ public struct ChatGPTDotIPCTransport: Sendable {
         }
     }
 
-    /// Close ingress, cancel accepted work and join its actual settlement.
     func stop() async {
         guard hasBody else { return }
         let retired = Self.macListener.withLock { state in
@@ -128,7 +130,6 @@ public struct ChatGPTDotIPCTransport: Sendable {
         if retired.7 { NotificationCenter.default.post(DidChange()) }
     }
 
-    /// No saved contact means there is no conversation to follow.
     static func reconnectMac(dataRoot: URL) {
         guard macListener.withLock({ $0.dataRoot?.standardizedFileURL == dataRoot.standardizedFileURL }) else { return }
         NativeAgentEngine.live.agents.dotTransport.reconnect()
@@ -216,7 +217,6 @@ public struct ChatGPTDotIPCTransport: Sendable {
         return stat(socket.path, &info) == 0 ? UInt64(info.st_ino) : nil
     }
 
-    /// Publish transport changes immediately so contact rows and health agree.
     private func settle(_ state: JSONValue, messages: [JSONValue]? = nil, generation: UUID) {
         guard let (root, changed) = Self.macListener.withLock({ value -> (URL, Bool)? in
             guard value.generation == generation, let root = value.dataRoot else { return nil }

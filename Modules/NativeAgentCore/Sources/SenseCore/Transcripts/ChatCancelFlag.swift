@@ -17,7 +17,6 @@ public enum ChatCancelFlag {
             .appendingPathComponent("cancelled.flag")
     }
 
-    /// Carry accepted session and trace identity across every ingress door.
     public struct InFlightTurn: Sendable {
         public let runId: String
         public let sessionId: String
@@ -27,13 +26,17 @@ public enum ChatCancelFlag {
         fileprivate var readFailure: String? = nil
     }
 
+    private static func tagged(_ file: URL, runId: String) -> URL {
+        var parts = URLComponents(url: file, resolvingAgainstBaseURL: false)
+        parts?.fragment = runId
+        return parts?.url ?? file
+    }
+
     /// Register before any await so Stop can name the live run; repeated admission is idempotent and must pair with finish.
     public static func accept(dataRoot: URL, sessionId: String, runId: String, turnId: String) -> URL {
         let file = path(dataRoot: dataRoot, sessionId: sessionId)
         let key = file.standardizedFileURL.path
-        var parts = URLComponents(url: file, resolvingAgainstBaseURL: false)
-        parts?.fragment = runId
-        let stop = parts?.url ?? file
+        let stop = tagged(file, runId: runId)
         registry.withLock { runs in
             runs.completed.removeAll { $0 == key }
             if runs.inFlight[key]?.contains(where: { $0.runId == runId }) != true {
@@ -46,10 +49,30 @@ public enum ChatCancelFlag {
         return stop
     }
 
-    /// Surface-independent admission and finish events keep other doors' visible turns current.
     public struct InFlightDidChange: NotificationCenter.AsyncMessage {
         public typealias Subject = NSObject
         public init() {}
+    }
+
+    package struct RestartInterruption: NotificationCenter.AsyncMessage {
+        package typealias Subject = NSObject
+    }
+
+    private static let restarting = Atomic(false)
+    package static var isRestarting: Bool { restarting.load(ordering: .acquiring) }
+
+    public static func interruptForRestart() {
+        restarting.store(true, ordering: .releasing)
+        NotificationCenter.default.post(RestartInterruption())
+    }
+
+    package static func interruptedForRestart(_ flag: URL?) -> Bool {
+        guard let flag, isRestarting else { return false }
+        return !isRaised(flag)
+    }
+
+    package static func interruptedForRestart(dataRoot: URL, sessionId: String, runId: String) -> Bool {
+        interruptedForRestart(tagged(path(dataRoot: dataRoot, sessionId: sessionId), runId: runId))
     }
 
     public static func finish(_ flag: URL) {

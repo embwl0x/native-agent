@@ -58,7 +58,6 @@ extension MemoryStorage {
         }
     }
 
-    // MARK: - Proposals
 
     /// Bound review history without discarding quota evidence, retained references or unfinished supersession repairs; denial remains in tombstones.
     static func pruneTerminalProposals(in db: Database, at now: Date = Date()) throws {
@@ -255,7 +254,6 @@ extension MemoryStorage {
                 return .tombstoned
             }
             let now = NativeTimestampFormat.fractionalZulu(Date())
-            // Preserve the checked proposal confidence and its recorded kind.
             let proposalMeta: [String: JSONValue] = {
                 if case .object(let o)? = proposal.metadata { return o }
                 return [:]
@@ -283,7 +281,6 @@ extension MemoryStorage {
                     }
                 }
             }
-            // What lands keeps the roots staged with it (acceptance stamps no turn) and the roots of every row it replaces, as a save does.
             var replaced = subjectPredecessors
             if let superseding, !replaced.contains(where: { $0.id == superseding.targetId }),
                let target = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [superseding.targetId])
@@ -307,7 +304,6 @@ extension MemoryStorage {
                 validTo: proposalMeta["valid_to"]?.stringValue,
                 observedAt: proposalMeta["observed_at"]?.stringValue,
                 evidence: proposalMeta["evidence"],
-                // Preserve supplied kinds and writer-named dates; absent kind stays general without decay or supersession.
                 metadata: MemoryKindStamp.stampingDefaultKind(proposal.metadata)
             )
             try Self.validateTemporalEvidence(mem)
@@ -331,7 +327,7 @@ extension MemoryStorage {
             }
             for predecessor in subjectPredecessors where predecessor.id != superseding?.targetId {
                 demoted.append(try Self.demoteSuperseded(dataRoot: self.dataRoot, SupersedingAcceptance(
-                    targetId: predecessor.id, expectedContentHash: Self.contentFingerprint(predecessor.content),
+                    targetId: predecessor.id, expectedContentHash: SHA256Hex.of(utf8: predecessor.content),
                     reason: "superseded by explicit standing correction on the same subject"
                 ), by: &mem, in: db))
             }
@@ -354,13 +350,20 @@ extension MemoryStorage {
         }
     }
 
+    static func demoteSuperseded(dataRoot: URL, _ reviews: [SupersedingAcceptance],
+                                 by replacement: inout StoredMemory, in db: Database) throws -> [StoredMemory] {
+        let restatesOwnPast = reviews.contains(where: \.restatesOwnPast)
+        return try reviews.map { try demoteSuperseded(dataRoot: dataRoot, $0, by: &replacement, in: db, restatesOwnPast: restatesOwnPast) }
+    }
+
     /// Demote only the fingerprint reviewed at staging, retaining corrected lineage and history. Changed, missing or terminal targets refuse the whole
     /// acceptance.
     static func demoteSuperseded(
         dataRoot: URL,
         _ superseding: SupersedingAcceptance,
         by replacement: inout StoredMemory,
-        in db: Database
+        in db: Database,
+        restatesOwnPast: Bool = false
     ) throws -> StoredMemory {
         guard superseding.targetId != replacement.id else {
             throw ToolFailureError("Update target is the accepted memory itself; nothing to supersede.", effects: .none,
@@ -376,7 +379,7 @@ extension MemoryStorage {
                 "memory this update replaces (\(superseding.targetId)) is gone or already superseded"
             )
         }
-        if Self.contentFingerprint(row.content) != superseding.expectedContentHash {
+        if SHA256Hex.of(utf8: row.content) != superseding.expectedContentHash {
             throw MemoryV2Error.staleSupersession(
                 "memory this update replaces (\(superseding.targetId)) changed since the update was staged"
             )
@@ -436,7 +439,7 @@ extension MemoryStorage {
         let roots = MemoryRoot.union([heldRoots, try MemoryRoot.roots(in: row.metadata)])
         var metadata = MemoryRoot.setting(roots, in: replacement.metadata)
         let steer = MemoryDataProvenance.sources(in: metadata, dataRoot: dataRoot)
-        if superseding.restatesOwnPast, let teller = steer.first {
+        if restatesOwnPast || superseding.restatesOwnPast, let teller = steer.first {
             throw ToolFailureError("These words came through \(steer.joined(separator: ", ")); they cannot become your own past through supersession.",
                 argumentPath: "since / provenance", accepted: "provenance told by \(teller), without since", effects: .none,
                 code: "memory_restatement_steered", status: .refused,

@@ -6,12 +6,10 @@ import NativeAgentShared
 // Blueprint: | `TelegramPollLoop+Media.swift` | `TelegramPollLoop`: `chatAttachment`, `caption`, `unsupportedAttachmentKind` |
 
 extension TelegramPollLoop {
-    // MARK: - Inbound chat attachments
 
     /// Image downloads share the 10 MB chat-attachment ceiling and reject declared oversize before transfer.
     public static let defaultPhotoMaxBytes = 10 * 1024 * 1024
 
-    /// Choose the largest photo variant so the model sees the best resolution; preserve image documents through the shared type resolver.
     static func chatAttachment(from message: TelegramMessage) -> TelegramMediaAttachment? {
         guard case .object(let extras)? = message.extras else { return nil }
 
@@ -72,7 +70,6 @@ extension TelegramPollLoop {
     /// Only classify unsupported payloads; supported chat/voice owners and the original caption remain authoritative for their existing paths.
     static func unsupportedAttachmentKind(from message: TelegramMessage) -> String? {
         guard case .object(let extras)? = message.extras else { return nil }
-        // A round video note is a video too: it gets the same reply, never silence.
         if case .object(_)? = extras["video"] { return "video" }
         if case .object(_)? = extras["video_note"] { return "video" }
         if case .object(_)? = extras["document"], chatAttachment(from: message) == nil {

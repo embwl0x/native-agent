@@ -16,24 +16,26 @@ struct BubbleHoverBar: View {
     private var isAssistant: Bool { message.role == "assistant" }
 
     var body: some View {
-        HStack(spacing: NativeAgentSpacing.xs) {
-            BubbleAction(icon: "doc.on.doc", help: "Copy text", action: onCopy)
+        HouseGlassContainer(spacing: 0) {
+            HStack(spacing: NativeAgentSpacing.xs) {
+                BubbleAction(icon: "doc.on.doc", help: "Copy text", action: onCopy)
 
-            if isAssistant && canRetry {
-                BubbleAction(icon: "arrow.clockwise", help: "Regenerate", action: onRegenerate)
-            }
+                if isAssistant && canRetry {
+                    BubbleAction(icon: "arrow.clockwise", help: "Regenerate", action: onRegenerate)
+                }
 
-            if isAssistant {
-                if isReading {
-                    BubbleAction(icon: "speaker.slash", help: "Stop reading", action: onStopReading)
-                } else {
-                    BubbleAction(icon: "speaker.wave.2", help: "Read aloud", action: onReadAloud)
+                if isAssistant {
+                    if isReading {
+                        BubbleAction(icon: "speaker.slash", help: "Stop reading", action: onStopReading)
+                    } else {
+                        BubbleAction(icon: "speaker.wave.2", help: "Read aloud", action: onReadAloud)
+                    }
                 }
             }
+            .padding(.horizontal, NativeAgentSpacing.sm)
+            .padding(.vertical, 4)
+            .houseSurface(in: RoundedRectangle(cornerRadius: NativeAgentRadius.control))
         }
-        .padding(.horizontal, NativeAgentSpacing.sm)
-        .padding(.vertical, 4)
-        .houseSurface(in: RoundedRectangle(cornerRadius: NativeAgentRadius.control))
     }
 }
 

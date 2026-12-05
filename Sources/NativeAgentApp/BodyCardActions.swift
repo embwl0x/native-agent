@@ -20,7 +20,7 @@ final class BodyCardActions {
     let call: @MainActor @Sendable (FaceCall) async throws -> FaceReply
     let restart: @MainActor () async throws -> Void
     private var pending: [String: CardIdentity] = [:]
-    /// Controls that open something outside the card (a page, sheet, System Settings, Chrome) and leave it running until the person comes
+    /// Controls that open something outside the card (a page, sheet, System Settings, Chrome) and leave it running until the user comes
     /// back. A watched one keeps its watch after a return reopens it. A walking permission card stays answerable while running, and its walk
     /// goes on across returns, so it is not among them.
     private static let returnControls: Set<InlineInteractionDescriptor.Control> = [
@@ -51,7 +51,7 @@ final class BodyCardActions {
             return .card(.init(identity: identity, effects: .known, failure: nil))
         }
         // A walking permission card stays answerable: Continue starts the one walk over from the first grant still off. The grant watch
-        // already carries a running card (its census), and a wake of its own here would read as the person's return from the pane just opened.
+        // already carries a running card (its census), and a wake of its own here would read as the user's return from the pane just opened.
         if current.kind == .permission, case .running = current.state, descriptor.control == .macPermissionGrant {
             await engine.interactions.walk(id: identity.card, sessionID: identity.session, handed: true, asking: true)
             pending[identity.card] = identity
@@ -105,7 +105,6 @@ final class BodyCardActions {
         return try await result(identity, controlIdentity: controlIdentity)
     }
 
-    /// Watch a card until its owner verifies it: page changes, and for a permission card the grant watch that carries its walk.
     private func watch(_ identity: CardIdentity) {
         pending[identity.card] = identity
         observe()
@@ -115,8 +114,8 @@ final class BodyCardActions {
             }
     }
 
-    /// `returned` is the person back from the control (the chat showing again, or Check); a page or sheet left unfinished then puts the card
-    /// back to pending. A page's own changes verify without it, and leave the card running while the person is still there.
+    /// `returned` is the user back from the control (the chat showing again, or Check); a page or sheet left unfinished then puts the card
+    /// back to pending. A page's own changes verify without it, and leave the card running while the user is still there.
     func verify(_ identity: CardIdentity, returned: Bool = true) async throws -> FaceActReply {
         let current = try await read(identity)
         if current.state.isOpen {

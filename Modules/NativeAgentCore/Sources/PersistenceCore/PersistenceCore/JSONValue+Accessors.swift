@@ -21,7 +21,6 @@ extension JSONValue {
         value?.trimmedString ?? ""
     }
 
-    /// Reject whitespace-only strings and keep the original spelling and whitespace.
     package var nonblankString: String? {
         trimmedString == nil ? nil : stringValue
     }
@@ -104,7 +103,6 @@ extension JSONValue {
         default: return nil
         }
     }
-    /// Only integral, finite, representable JSON numbers; no string or Boolean coercion.
     public var exactIntegerValue: Int? {
         switch self {
         case .int(let number): return Int(exactly: number)

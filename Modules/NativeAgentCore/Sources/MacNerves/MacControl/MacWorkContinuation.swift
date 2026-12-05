@@ -12,7 +12,6 @@ import SenseCore
 import CoreText
 import ScreenCaptureKit
 // Blueprint: | `MacWorkContinuation.swift` | One request's bounded native takeover continuation |
-/// Keep live references out of metadata; the reader validates them until the first effect begins.
 public final class MacWorkContinuation: Sendable, Equatable {
 
     public typealias Capture = @Sendable (_ text: String, _ taskReference: String) async -> MacWorkContinuation?
@@ -63,7 +62,6 @@ public final class MacWorkContinuation: Sendable, Equatable {
             return "Takeover continuation could not be rendered. Request a new takeover; do not guess another app, window, or selection."
         }
     }
-    /// Grant-caused refusals retain the shared remedy so the same permission card can appear.
     public func refusalOutput(_ refusal: String) -> [String: JSONValue] {
         var output: [String: JSONValue] = ["message": .string(refusal)]
         if case .object(let fields) = evidence, let remedy = fields["remedy"], remedy != .null { output["remedy"] = remedy }

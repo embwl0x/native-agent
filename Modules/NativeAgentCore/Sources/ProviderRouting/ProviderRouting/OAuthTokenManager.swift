@@ -48,6 +48,7 @@ enum OAuthTokenManager {
     nonisolated(nonsending) static func exchange(_ renewal: Keyring.Renewal) async throws -> OAuthGrantOperations.TokenResponse {
         var form = refreshForm(client: renewal.clientID, refresh: renewal.refreshToken)
         form["client_secret"] = renewal.clientSecret
+        form["resource"] = renewal.resource
         let tokens = try await OAuthGrantOperations.postToken(renewal.token, form, basic: renewal.clientAuth == "basic")
         return try OAuthGrantOperations.validateTokenResponse(tokens, requiringRefreshToken: false)
     }

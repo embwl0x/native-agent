@@ -20,7 +20,6 @@ extension AppModel {
     }
 }
 
-/// AppKit owns image rendering; the face never decodes the engine's stores or reconstructs lifecycle state.
 struct TurnPreviewImage: View {
     let data: Data
     let caption: String

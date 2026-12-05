@@ -13,6 +13,7 @@ struct FaceSectionView: View {
     @Environment(\.faceStyle) private var style
     @Environment(\.faceListWidth) private var listWidth
     @Environment(\.faceListColumnWidth) private var listColumnWidth
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var unfolded: Bool { section.folded != true || session[open: .section(section.id)] }
     private var filledInList: Bool { section.filled == true }
@@ -96,7 +97,7 @@ struct FaceSectionView: View {
 
     private var foldHeader: some View {
         Button {
-            withAnimation(.snappy) {
+            withAnimation(Animation.respecting(.snappy, reduceMotion: reduceMotion)) {
                 session[open: .section(section.id)].toggle()
             }
         } label: {
@@ -143,13 +144,14 @@ struct FaceSectionView: View {
     @ViewBuilder private var rows: some View {
         let expanded = session[open: .more(section.id)]
         let entries = flatRows
+        let columns = groupColumns
         ForEach(entries, id: \.id) { entry in
             let id = entry.id
             let discloses = entry.row.holdsBeneath || entry.row.expands == true
             let open = discloses && session[open: .row(id)]
             let leading = CGFloat(entry.depth) * 16
             let connectsTimeline = section.style == .timeline && entries.last?.id != id
-            let line = rowView(entry.row, leading: leading, connectsTimeline: connectsTimeline).padding(.leading, leading)
+            let line = rowView(entry.row, leading: leading, connectsTimeline: connectsTimeline, columns: columns).padding(.leading, leading)
             let probed = Group {
                 if let listWidth { line.modifier(FaceListWidthProbe(list: listWidth)) }
                 else { line }
@@ -176,7 +178,7 @@ struct FaceSectionView: View {
 
     private func foldLine(_ words: String, symbol: String, act: @escaping () -> Void) -> some View {
         let scope = (section.foldContext ?? section.title).flatMap { $0.isEmpty ? nil : $0 }
-        return Button { withAnimation(.snappy) { act() } } label: {
+        return Button { withAnimation(Animation.respecting(.snappy, reduceMotion: reduceMotion)) { act() } } label: {
             HStack(spacing: 6) {
                 Image(systemName: symbol).font(.caption2.weight(.semibold))
                 Text(words)
@@ -243,11 +245,11 @@ struct FaceSectionView: View {
         }
     }
 
-    private func rowView(_ row: PartFace.Row, leading: CGFloat, connectsTimeline: Bool) -> some View {
+    private func rowView(_ row: PartFace.Row, leading: CGFloat, connectsTimeline: Bool, columns: [PartFace.Row]) -> some View {
         FaceRowView(row: row, item: FaceItemID(section: section.id, row: row.id), door: rowDoor(row),
                     session: session, focus: focus, move: move, sectionStyle: section.style ?? .list,
                     waiting: (section.style == .waiting && section.rows.first?.id == row.id) || row.running == true,
-                    connectsTimeline: connectsTimeline, columns: groupColumns, leading: leading)
+                    connectsTimeline: connectsTimeline, columns: columns, leading: leading)
     }
 
     /// The section's inline groups share columns, one per child word, in the order the rows give them (a word first met is placed after

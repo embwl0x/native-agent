@@ -1,4 +1,5 @@
 import MacNerves
+import DeskCore
 import Foundation
 import NativeAgentCore
 import PersistenceCore
@@ -6,17 +7,12 @@ import ProviderRouting
 import SenseCore
 // Blueprint: | `TextMarkerCodec.swift` | `TextMarkerCodec` struct; `calls`, `throughLastMarker` |
 
-/// Keep text-marker encoding and detection together so catalog prose, returned markers and per-round results share one protocol.
-/// The loop owns placement and budgets; the codec owns the exact wire grammar.
 struct TextMarkerCodec: Sendable {
     let turn: Turn?
-    /// Use the turn's declared parameters for typed repair and undeclared-field refusal.
     let schemas: [LLMToolSchema]
     let catalogNames: Set<String>
-    /// Bounces name this turn's offered tools first.
     let turnActiveTools: Set<String>
 
-    /// Keep the complete catalog distinct from this round's offered schemas.
     init(schemas: [LLMToolSchema], turnActiveTools: Set<String>, catalogNames: Set<String>? = nil, turn: Turn?) {
         self.turn = turn
         self.schemas = schemas
@@ -24,24 +20,77 @@ struct TextMarkerCodec: Sendable {
         self.turnActiveTools = turnActiveTools
     }
 
-    // MARK: - Calls
+
+    private func offered(_ name: String) throws -> Bool {
+        try catalogNames.contains(name) || turnActiveTools.contains(name) || schemas.contains { $0.name == name }
+            || ToolCallCodec.resolvesActionMarker(name, schemas: schemas, turn: turn)
+    }
 
     func calls(in text: String, recordShims: Bool = true) throws -> [ParsedToolCall] {
-        try ToolCallParser.parse(text, parseInvoke: true, recordShims: recordShims).map { call in
-            guard call.undeclaredKeys.isEmpty else { return call }
+        try (ToolCallParser.writtenCalls(text, resolves: offered) ?? []).map { call in
+            if let key = call.repeatedKeys.first {
+                var refused = call
+                refused.declarationFailure = ChatToolOutcome.failure(
+                    error: ToolFailureError("The call gives \(key) more than once. Give each parameter once. Nothing ran.", effects: .none),
+                    tool: call.name, effects: ToolFailureError.Effects.none)
+                return refused
+            }
             guard let descriptor = schemas.first(where: { $0.name == call.name }) else { return call }
             let schema = try descriptor.checkedParameters().objectValue!
+            func restoreString(_ key: String, in fields: inout [String: JSONValue], schema: JSONValue?) {
+                guard let raw = call.invokeRawText[key], let parsed = fields[key], let schema,
+                      parsed.schemaProblem(schema: schema) != nil, JSONValue.string(raw).schemaProblem(schema: schema) == nil else { return }
+                fields[key] = .string(raw)
+                if recordShims {
+                    TurnTraceBus.fireFromContext(kind: "shim.fired", payload: .object(["id": .string("L13"), "site":
+                        .string("TextMarkerCodec.swift:calls")]), turn: turn)
+                }
+            }
+            func flatCall(_ input: [String: JSONValue]) throws -> [String: JSONValue] {
+                guard call.name == "app", let id = input["action"]?.stringValue,
+                      input["args"] == nil || input["args"] == .null else { return input }
+                var flat = ToolNameAliases.doorCall(call.name, input)
+                guard var moved = flat["args"]?.objectValue else { return input }
+                guard let action = try AppActions.action(id, in: AppActions.seedActions)
+                    ?? turn.flatMap({ try AppActions.action(id, dataRoot: $0.dataRoot, turn: $0) }) else { return input }
+                let schema = try action.arguments.projection(action).schema
+                guard let properties = schema.objectValue?["properties"]?.objectValue else { return input }
+                typealias Field = (key: String?, parsed: JSONValue, raw: JSONValue?)
+                let supplied: [String: Field] = Dictionary(uniqueKeysWithValues: moved.map { key, value in
+                    let raw = value.doubleValue == nil ? nil : call.invokeRawText[key].map(JSONValue.string)
+                    return (key, (key, value, raw))
+                })
+                let binding = AppActions.boundArguments(action, supplied, schema: schema, known: { field in
+                    if let key = field.key, action.argumentReferences[key] != nil { return field.raw ?? field.parsed }
+                    return field.parsed
+                }, make: { (nil, $0, nil) }, accepts: { field, property in
+                    field.parsed.schemaProblem(schema: property) == nil
+                        || field.raw.map { $0.schemaProblem(schema: property) == nil } == true
+                })
+                guard binding.args.keys.allSatisfy({ properties[$0] != nil }) else { return input }
+                let retained = Set(binding.args.values.compactMap { $0.key })
+                let spelling = JSONValue.object(["type": .string("string")])
+                for key in supplied.keys where !retained.contains(key) {
+                    restoreString(key, in: &moved, schema: spelling)
+                }
+                for (name, field) in binding.args {
+                    if let key = field.key, properties[key] != nil || field.raw != nil {
+                        restoreString(key, in: &moved, schema: properties[name])
+                    }
+                }
+                flat["args"] = .object(moved)
+                return flat
+            }
             let properties = schema["properties"]?.objectValue
             var input = call.input
             if let properties {
-                for (key, raw) in call.invokeRawText {
-                    guard properties[key]?.objectValue?["type"] == .string("string") else { continue }
-                    input[key] = .string(raw)
-                    if recordShims {
-                        TurnTraceBus.fireFromContext(kind: "shim.fired", payload: .object(["id": .string("L13"), "site":
-                            .string("TextMarkerCodec.swift:calls")]), turn: turn)
-                    }
+                do { input = try flatCall(input) }
+                catch {
+                    var refused = call
+                    refused.declarationFailure = ChatToolOutcome.failure(error: error, tool: call.name, effects: ToolFailureError.Effects.none)
+                    return refused
                 }
+                for key in call.invokeRawText.keys { restoreString(key, in: &input, schema: properties[key]) }
             }
             var parsed = ParsedToolCall(id: call.id, name: call.name, input: input)
             // Closed, nonempty property schemas reject undeclared fields; unknown, open, empty and composed schemas permit them.
@@ -58,7 +107,6 @@ struct TextMarkerCodec: Sendable {
         ToolCallParser.throughLastToolMarker(text)
     }
 
-    // MARK: - Holdback
 
     /// Hold only a possible marker or pseudo-call suffix until round-end disambiguation; release preceding prose immediately.
     /// Preserve partial prefixes across chunks so call encoding cannot leak to the surface.
@@ -77,7 +125,6 @@ struct TextMarkerCodec: Sendable {
         return flush
     }
 
-    // MARK: - Result carrier
 
     func appendResult(
         index: Int,
@@ -103,14 +150,15 @@ struct TextMarkerCodec: Sendable {
         carrier += "\n\nIf work remains, send the next <function_calls> block and end at </function_calls>.\n"
     }
 
-    // MARK: - Bounces
 
-    func malformedCall(in text: String) -> ToolCallProtocolViolation? {
-        ToolCallParser.formattedToolCallViolation(
-            in: text, toolNames: catalogNames.union(turnActiveTools), parseInvoke: true)
+    func malformedCall(in text: String, resolvesTextCall: (String) throws -> Bool) throws -> ToolCallProtocolViolation? {
+        if let calls = try ToolCallParser.writtenCalls(text, resolves: offered) { return calls.isEmpty ? ToolCallProtocolViolation.unreadCall : nil }
+        return try ToolCallParser.formattedToolCallViolation(
+            in: text, toolNames: catalogNames.union(turnActiveTools), parseInvoke: true,
+            resolvesMarker: { try ToolCallCodec.resolvesActionMarker($0, schemas: schemas, turn: turn) },
+            resolvesTextCall: resolvesTextCall)
     }
 
-    // MARK: - Catalog carrier
 
     /// Place the always-on catalog before volatile recall and history so ordinary turns reuse an unchanged provider prefix.
     static func systemLayout(
@@ -195,8 +243,6 @@ struct TextMarkerCodec: Sendable {
         )
     }
 
-    /// Render through the canonical catalog; folded tools use action identity at the app door. The floor is the protocol itself, laid out
-    /// on every request, so it is no compensation and leaves no receipt.
     private static func renderFloor(
         rows renderedRows: String,
         appDoor: Bool
@@ -204,6 +250,9 @@ struct TextMarkerCodec: Sendable {
         let findLine = appDoor
             ? "open its page with app {\"page\": \"<page>\"} or find its action with app {\"find\": \"<what you want done>\"}."
             : "call a known name directly (calling loads it)."
+        let example = appDoor
+            ? #"<tool_use name="app">{"action":"<action id>","args":{"<arg>":"<value>"}}</tool_use>"#
+            : #"<tool_use name="tool_name">{"arg":"value"}</tool_use>"#
         let gitLine = appDoor
             ? ""
             : "Do not ask for raw shell/git commands unless a shell action is explicitly listed."
@@ -213,7 +262,7 @@ struct TextMarkerCodec: Sendable {
         - Everything under What you can call is ready to call directly. Something not listed: \(findLine)
         - To call one, output only one or more exact markers, with a JSON object body, all wrapped in ONE block per reply:
           <function_calls>
-          <tool_use name="tool_name">{"arg":"value"}</tool_use>
+          \(example)
           </function_calls>
         - Inside a JSON string, write </ as <\\/, which JSON reads as the same text.
         - End your reply at </function_calls>. NativeAgent runs the calls and returns their results in the next message; never write results yourself.
@@ -235,7 +284,6 @@ struct TextMarkerCodec: Sendable {
         let raw = try schema.checkedParameters().objectValue!
         guard let properties = raw["properties"]?.objectValue else { return "" }
         let required = Set(raw["required"]?.arrayValue?.compactMap(\.stringValue) ?? [])
-        // Required-first and alphabetical ordering keeps parameter presentation deterministic.
         let ordered = properties.keys.sorted { a, b in
             required.contains(a) != required.contains(b) ? required.contains(a) : a < b
         }

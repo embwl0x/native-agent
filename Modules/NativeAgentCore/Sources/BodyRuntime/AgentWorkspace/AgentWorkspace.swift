@@ -87,7 +87,6 @@ package enum AgentWorkspace {
         case location(AgentWorkspaceLocation, JSONValue?)
     }
 
-    /// Validate the named item and the supplied text before doing any work.
     private static func workspaceArguments(_ input: [String: JSONValue]) throws -> (String?, String?, String?, String?) {
         if let fields = input["fields"], fields != .null {
             throw AgentWorkspaceFailure(message: "Use app {action, args} for named fields. Nothing was run.")
@@ -110,14 +109,12 @@ package enum AgentWorkspace {
         return (action, suppliedText, suppliedConversation, rawText)
     }
 
-    /// Resolve the current screen target using this scope's navigation.
     private static func resolveScreenTarget(_ name: String, workspace: WorkspaceOperation, dataRoot: URL, scope: String,
                                             key: String, navigation: AgentWorkspaceNavigation) async -> AgentScreen.Target? {
         await AgentScreen.resolve(workspace: workspace, name, dataRoot: dataRoot, scope: scope, browserPages: await navigation.browserPages(key: key),
                                 currentPlace: await navigation.current(key: key))
     }
 
-    /// Resolve a named item, drawing its room on first use when needed.
     private static func screenName(_ raw: String, workspace: WorkspaceOperation, dataRoot: URL, scope: String,
                                    key: String, navigation: AgentWorkspaceNavigation, catalog: Catalog,
                                    perform: Perform) async throws -> AgentScreen.Target? {
@@ -154,7 +151,6 @@ package enum AgentWorkspace {
         return try await AgentScreen.familyRoom(workspace: workspace, raw, catalog: catalog).map(AgentScreen.Target.page)
     }
 
-    /// Open the selected item or dispatch its effect and retain its readback.
     private static func runWorkspaceAction(_ action: String, suppliedText: String?, suppliedConversation: String?, rawText: String?,
                                            workspace: WorkspaceOperation, input: [String: JSONValue], key: String, scope: String,
                                            dataRoot: URL, navigation: AgentWorkspaceNavigation, catalog: Catalog, perform: Perform,
@@ -244,7 +240,6 @@ package enum AgentWorkspace {
         return .location(location, result)
     }
 
-    /// Navigate to the selected location and read its projection or underlying record.
     private static func readWorkspaceLocation(_ location: AgentWorkspaceLocation, result: JSONValue?, workspace: WorkspaceOperation,
                                                key: String, scope: String, dataRoot: URL, navigation: AgentWorkspaceNavigation,
                                                catalog: Catalog, perform: Perform) async throws -> JSONValue {
@@ -300,7 +295,6 @@ package enum AgentWorkspace {
                                            dataRoot: dataRoot, navigation: navigation, roomObservation: roomObservation)
     }
 
-    /// Bind record identities and draw the resulting view.
     private static func renderWorkspaceRecord(_ value: JSONValue, location: AgentWorkspaceLocation, source: AgentWorkspaceLocation,
                                                workspace: WorkspaceOperation, key: String, scope: String, dataRoot: URL,
                                                navigation: AgentWorkspaceNavigation,
@@ -405,7 +399,6 @@ package enum AgentWorkspace {
             workspace: workspace, dataRoot: dataRoot, scope: scope, navigation: navigation)
     }
 
-    /// Draw a projection and attach any observed changes.
     private static func showWorkspaceProjection(_ projection: WorkspacePage, at place: AgentWorkspaceLocation, key: String,
                                                 outcome: JSONValue, value: JSONValue? = nil, workspace: WorkspaceOperation,
                                                 dataRoot: URL, scope: String, navigation: AgentWorkspaceNavigation) async -> JSONValue {
@@ -419,7 +412,8 @@ package enum AgentWorkspace {
         let text = AgentScreen.textRoom(workspace: workspace, room, place: place, projection: projection, status: outcome, dataRoot: dataRoot, scope: scope)
         if case .area = place { AgentWorkspaceScreenPreview.keep(room: room, text: text, dataRoot: dataRoot) }
         if AgentScreen.textRoomName(place) == nil {
-            var frame: [String: JSONValue] = ["status": outcome, "content": projection.content, "view": .string(text)]
+            var frame: [String: JSONValue] = ["status": outcome, "content": projection.content]
+            if !projection.items.isEmpty { frame["view"] = .string(text) }
             if let changes { frame["changes"] = changes }
             return .object(frame)
         }

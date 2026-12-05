@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `Modules/NativeAgentCore/Sources/NativeAgentCore/NativeAgentCore/AgentBridgeCompletionRoute.swift` | `isValidIOSDeviceRouteKey` |
+// Blueprint: | `AgentBridgeCompletionRoute.swift` | Persist completion routes, map surfaces to route kinds and distinguish redelivery from durable acceptance |
 
 public struct AgentBridgeCompletionRoute: Sendable, Equatable, Codable {
   /// Only iphone or iphone:<device name> names a device reply route; mobile_app is shared session identity. A generic route can accept an iCloud write that

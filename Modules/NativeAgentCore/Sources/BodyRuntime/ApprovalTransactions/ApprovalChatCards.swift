@@ -4,9 +4,8 @@ import NativeAgentCore
 import PersistenceCore
 import SenseCore
 import NativeAgentShared
-// Blueprint: | `ApprovalChatCards.swift` | The one mirror: an ask whose matter owes the person's conversation gets its card row there, then that door is accepted with the row |
+// Blueprint: | `ApprovalChatCards.swift` | One mirror writes the ask's card in the user's conversation when owed, then accepts the door with the row |
 
-/// The person's conversation named at birth draws the ask's card; every surface resolves the same decision.
 public enum ApprovalChatCards {
     public static func canResolve(_ approval: ApprovalRecord) -> Bool {
         !approval.payloadPreview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -20,12 +19,9 @@ public enum ApprovalChatCards {
     public enum Outcome: Sendable, Equatable {
         case posted(String)
         case skipped
-        /// Failed delivery retains its destination for retry.
         case failed
     }
 
-    /// An approval the person decides is mirrored into the person's conversation when its matter names that door; the router owns the
-    /// other doors.
     @discardableResult
     public static func post(
         _ record: ApprovalRecord,
@@ -37,7 +33,7 @@ public enum ApprovalChatCards {
         }
     }
 
-    /// The one mirror for every ask: a matter that owes the person's conversation door (`Door.personsConversation`) has its card row
+    /// The one mirror for every ask: a matter that owes the user's conversation door (`Door.usersConversation`) has its card row
     /// appended there once (the row's run id keeps it to one), and the door is accepted with that row. A failed write leaves the door owed.
     static func mirror(_ matterID: String, rowID: String, dataRoot: URL,
                        row: (_ sessionID: String) throws -> JSONValue) async -> Outcome {
@@ -60,18 +56,17 @@ public enum ApprovalChatCards {
             try written.get()
             return .posted(sessionID)
         } catch {
-            nativeLog("[approval-chat-card] mirror into the person's conversation failed: %@", error.localizedDescription)
+            nativeLog("[approval-chat-card] mirror into the user's conversation failed: %@", error.localizedDescription)
             return .failed
         }
     }
 
     /// Starting the bot recovers returned sends and edits; the router alone admits new prompts.
     public static func promptPending(dataRoot: URL, telegram: TelegramApprovalFiler) async {
-        // The router sends owed prompts; starting the bot only recovers already-returned interaction receipts and button edits.
         await promptPendingInteractions(dataRoot: dataRoot, telegram: telegram)
     }
 
-    /// A private chat id is the configured owner's user id.
+    /// A private chat id is the configured user's id.
     static func ownerDM(dataRoot: URL) throws -> Int? {
         guard let config = try TelegramConfig.loadSavedConfiguration(dataRoot: dataRoot, resolveCredential: false), config.tokenConfigured,
               let owner = config.ownerUserId.flatMap({ Int(exactly: $0) })
@@ -104,7 +99,6 @@ public enum ApprovalChatCards {
         }
     }
 
-    /// The same `approval_pending` row the tool loop writes, so every surface that draws an approval card from a transcript draws this one.
     private static func cardRow(_ record: ApprovalRecord, sessionID: String, dataRoot: URL) throws -> JSONValue {
         let face = record.matter(dataRoot: dataRoot)
         let content = [face.title, face.summary, face.words]

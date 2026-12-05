@@ -10,12 +10,11 @@ public enum OrganismPredictionKind: String, Codable, Sendable, Equatable, CaseIt
     /// Semantic expectations concern how work lands and affect strategy, never body capability beliefs.
     case semanticExpectation
 
-    /// The substrate chooses words for what the agent is waiting to find out, never exposing Swift case names.
     public var humanLabel: String {
         switch self {
         case .toolCompletion: return "a tool to finish"
         case .providerCompletion: return "a reply to come back"
-        case .phoneDelivery: return "a message to reach the person"
+        case .phoneDelivery: return "a message to reach the user"
         case .approvalResolution: return "your approval"
         case .workflowAdvance: return "the work to move on"
         case .semanticExpectation: return "how that landed"
@@ -99,11 +98,9 @@ public struct OrganismPrediction: Codable, Sendable, Equatable, Identifiable {
         self.uncertainty = OrganismBodyConfidence.clamp(uncertainty)
         self.evidenceCount = max(0, evidenceCount)
         self.lastUpdatedAt = lastUpdatedAt
-        // Only semantic rows may carry turn scope.
         self.semanticScope = kind == .semanticExpectation
             ? semanticScope.flatMap { $0.isUsable ? $0 : nil }
             : nil
-        // Only semantic horizon rows may carry horizon payload.
         self.horizon = kind == .semanticExpectation ? horizon : nil
     }
 }
@@ -199,7 +196,6 @@ public struct OrganismPredictionLedger: Codable, Sendable, Equatable {
     public var bodyConfidence: OrganismBodyConfidence
     public var lastUpdatedAt: Date?
     public var lastViolationAt: Date?
-    /// Feeling-bearing misses have their own clock; infrastructure misses still update the operational violation clock above.
     public var lastFeltViolationAt: Date?
     /// Nil means per-kind totals are unavailable; the bounded reservoir is no outcome sample.
     public var outcomeCountsByKind: [String: OrganismPredictionOutcomeCounts]

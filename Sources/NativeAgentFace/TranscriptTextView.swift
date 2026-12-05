@@ -12,7 +12,6 @@ final class TranscriptTextView: NSTextView {
     private var writesMarkdownAsString = false
     private var hoverArea: NSTrackingArea?
 
-    /// The container is the column (or the whole width when narrower); the inset centres it in whatever width the view has.
     override func setFrameSize(_ newSize: NSSize) {
         let size = NSSize(width: newSize.width, height: controller?.viewHeight(asked: newSize.height) ?? newSize.height)
         guard size != frame.size else { return }
@@ -40,7 +39,6 @@ final class TranscriptTextView: NSTextView {
         if let controller { controller.changeContainerWidth(column, resize) } else { resize() }
     }
 
-    // MARK: Pointer
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -69,7 +67,6 @@ final class TranscriptTextView: NSTextView {
         controller?.didPaint()
     }
 
-    // MARK: Accessibility
 
     /// The hosted attachment views placed over their paragraphs (cards, tables, images) on screen now. They are this view's subviews, which
     /// the text view's own accessibility element (AXTextArea) leaves out.
@@ -103,8 +100,7 @@ final class TranscriptTextView: NSTextView {
 
     override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        let onText = textIsOnTop(event)
-        // NSTextView sets its own I-beam on a move: only where the text is on top.
+        let onText = textIsUnder(event, at: point)
         if onText { super.mouseMoved(with: event) }
         setPointer(onText: onText, at: point)
         controller?.hover(atViewPoint: point)
@@ -120,10 +116,14 @@ final class TranscriptTextView: NSTextView {
     override func resetCursorRects() {}
 
     override func cursorUpdate(with event: NSEvent) {
-        setPointer(onText: textIsOnTop(event), at: convert(event.locationInWindow, from: nil))
+        let point = convert(event.locationInWindow, from: nil)
+        setPointer(onText: textIsUnder(event, at: point), at: point)
     }
 
-    /// Whether the pointer showing is the text's: the arrow goes back once, when the pointer leaves the text, and never over a pane's own.
+    private func textIsUnder(_ event: NSEvent, at point: NSPoint) -> Bool {
+        lineUnder(point) != nil && textIsOnTop(event)
+    }
+
     private var showsTextPointer = false
 
     private func setPointer(onText: Bool, at point: NSPoint) {
@@ -144,15 +144,19 @@ final class TranscriptTextView: NSTextView {
         return controller?.attachments.hosts(hit) != true
     }
 
-    /// A link is drawn under the point: the character under it, read from its line through TextKit 2.
-    private func linkIsUnder(_ point: NSPoint) -> Bool {
+    private func lineUnder(_ point: NSPoint) -> (line: NSTextLineFragment, inLine: CGPoint)? {
         let origin = textContainerOrigin
         let inContainer = CGPoint(x: point.x - origin.x, y: point.y - origin.y)
-        guard let fragment = textLayoutManager?.textLayoutFragment(for: inContainer) else { return false }
+        guard let fragment = textLayoutManager?.textLayoutFragment(for: inContainer) else { return nil }
         let frame = fragment.layoutFragmentFrame
         let inFragment = CGPoint(x: inContainer.x - frame.minX, y: inContainer.y - frame.minY)
-        guard let line = fragment.textLineFragments.first(where: { $0.typographicBounds.contains(inFragment) }) else { return false }
-        let inLine = CGPoint(x: inFragment.x - line.typographicBounds.minX, y: inFragment.y - line.typographicBounds.minY)
+        guard let line = fragment.textLineFragments.first(where: { $0.typographicBounds.contains(inFragment) }) else { return nil }
+        return (line, CGPoint(x: inFragment.x - line.typographicBounds.minX, y: inFragment.y - line.typographicBounds.minY))
+    }
+
+    private func linkIsUnder(_ point: NSPoint) -> Bool {
+        guard let hit = lineUnder(point) else { return false }
+        let line = hit.line, inLine = hit.inLine
         // The index is the caret nearest the point; the character under the point is the one before it when the caret sits right of the point.
         var index = line.characterIndex(for: inLine)
         if index > line.characterRange.location, line.locationForCharacter(at: index).x > inLine.x { index -= 1 }
@@ -160,7 +164,6 @@ final class TranscriptTextView: NSTextView {
         return line.attributedString.attribute(.link, at: index, effectiveRange: nil) != nil
     }
 
-    /// A click on a fold's headline opens or closes it; everything else selects as text does.
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 1, let controller, controller.toggleFold(atViewPoint: convert(event.locationInWindow, from: nil)) { return }
         super.mouseDown(with: event)
@@ -177,7 +180,6 @@ final class TranscriptTextView: NSTextView {
         controller.readerMove { super.scrollRangeToVisible(range) }
     }
 
-    // MARK: Keys
 
     override func performTextFinderAction(_ sender: Any?) {
         guard let item = sender as? NSMenuItem, let action = NSTextFinder.Action(rawValue: item.tag), let controller else {
@@ -240,7 +242,6 @@ final class TranscriptTextView: NSTextView {
         controller.readerMove(onlyIfScrolled: true) { super.keyDown(with: event) }
     }
 
-    /// ⌘+ and ⌘− size the transcript's text from anywhere in this window, as a document's text size does.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function, .shift])
         if modifiers == .command, event.window === window, controller?.isActive == true {
@@ -259,7 +260,6 @@ final class TranscriptTextView: NSTextView {
         return controller.readerMove(onlyIfScrolled: true) { super.performKeyEquivalent(with: event) }
     }
 
-    // MARK: One menu: ours on top, then the system's (Look Up, Translate, Services, Writing Tools, Share)
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = super.menu(for: event) ?? NSMenu()
@@ -310,7 +310,6 @@ final class TranscriptTextView: NSTextView {
         controller?.copyMessage(id)
     }
 
-    /// With a selection: the markdown source of the selected blocks, through `writeSelection(to:type:)`. Without one: the whole message.
     @objc func copyAsMarkdown(_ sender: Any?) {
         if let controller, controller.hasPendingDocumentCommand {
             controller.withCompleteDocument { [weak self] in self?.copyAsMarkdown(sender) }
@@ -353,7 +352,6 @@ final class TranscriptTextView: NSTextView {
         controller?.showData(id)
     }
 
-    // MARK: Pasteboard
 
     override var writablePasteboardTypes: [NSPasteboard.PasteboardType] {
         super.writablePasteboardTypes + [Self.markdownType]
@@ -368,7 +366,6 @@ final class TranscriptTextView: NSTextView {
     }
 }
 
-/// What a right-click landed on: the message it answers to, and the code block when it was one.
 final class TranscriptMenuTarget: NSObject {
     let message: TranscriptMessageReference?
     let codeBlockID: String?
@@ -379,7 +376,6 @@ final class TranscriptMenuTarget: NSObject {
     }
 }
 
-/// The transcript fades in over its top 24 pt below the find bar, and out above the composer glass, so no text shows under it.
 final class TranscriptDocumentScrollView: NSScrollView {
     weak var controller: TranscriptDocumentController?
     private let fade = CAGradientLayer()

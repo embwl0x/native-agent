@@ -1,6 +1,7 @@
+import Foundation
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `EmbeddingModelDownloadRow.swift` | `EmbeddingModelDownloadRow` struct |
+// Blueprint: | `EmbeddingModelDownloadRow.swift` | Embedding-model download progress and checked pause and resume |
 
 struct EmbeddingModelDownloadRow: View {
     @Environment(AppModel.self) private var appModel

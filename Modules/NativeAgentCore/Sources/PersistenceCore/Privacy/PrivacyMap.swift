@@ -47,7 +47,6 @@ public struct PrivacyMap: Codable, Hashable, Sendable {
             var relativePath: String
             var detail: String
         }
-        // Inventory scope follows each storage owner's backup, export and projection decisions.
         let specs: [Spec] = [
             Spec(id: "persona", title: "Persona", relativePath: "persona",
                 detail: "agent identity, voice, instructions, optional persona inputs, and document recovery copies"),
@@ -149,7 +148,6 @@ public struct PrivacyMap: Codable, Hashable, Sendable {
                 Dot admissions, the compaction counter, and completion lifecycle records with corrupt-state evidence; off-disk backup only; no local \
                 backup, production export, or raw phone snapshot
                 """),
-            // Ambient window history stays outside activity exports, backups and sync.
             Spec(id: "activity_watch", title: "Activity Capture", relativePath: "activity_watch",
                 detail: "locally-recorded app usage spans (app name, duration, redacted window title where enabled) — never exported, backed up, or synced"),
             Spec(id: "approvals", title: "Approvals", relativePath: "workflows/approvals", detail: "approval requests and resolved decisions"),
@@ -207,7 +205,7 @@ public struct PrivacyMap: Codable, Hashable, Sendable {
             Spec(id: "benchmark", title: "Retained Benchmarks", relativePath: "body/benchmark",
                 detail: """
                     orphaned benchmark receipts; no live reader or writer; excluded from backups, export and phone sync; \
-                    retained for the owner to decide
+                    retained for the user to decide
                     """),
             Spec(id: "self_improvement", title: "Weekly Improvement", relativePath: "self_improvement",
                 detail: "run requests, cadence and digests; off-disk backup only; no local backup, production export, or weekly-state phone snapshot"),
@@ -231,7 +229,7 @@ public struct PrivacyMap: Codable, Hashable, Sendable {
             Spec(id: "make_lock", title: "Make Lock", relativePath: "make.lock",
                 detail: "MakeStudio write and local-backup coordination; excluded from all backups, archive inputs and phone sync"),
             Spec(id: "experiences", title: "Experience Record", relativePath: "experiences/experiences.sqlite", detail: """
-                experiences, repair obligations and two-week body details, including turn events, audits, caring.appraisal, caring.dosing and \
+                experiences, repair obligations and one-week body details, including turn events, audits, caring.appraisal, caring.dosing and \
                 feedback.reaction; the whole record takes the details' strictest scope: no local or off-disk backup, export, or raw phone sync; \
                 phone work-activity projections contain no feedback details
                 """),

@@ -197,7 +197,6 @@ extension AppModel: MacChatSessionSelectionPort {
 }
 
 extension AppModel: QuietChatSessionCommandPort {
-    /// The live model must use its engine's data root.
     var dataRootOverride: URL? { engine.dataRoot }
     var chatSessionTransactions: MacChatSessionTransactions { engine.transcripts.sessionTransactions }
     var chatCommandTranscripts: TranscriptsFacade { engine.transcripts }

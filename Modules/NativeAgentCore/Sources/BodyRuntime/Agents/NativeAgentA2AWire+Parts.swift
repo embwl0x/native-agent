@@ -12,7 +12,6 @@ public struct AgentContactFailure: Error, Sendable {
     var isMissing: Bool { code == Self.missing.code }
 }
 
-/// Wire projections cannot change canonical admission, attribution, file policy or task ownership.
 public enum AgentContactPart: Codable, Sendable, Equatable {
     case text(String)
     case file(name: String, mediaType: String, bytes: Data, metadata: JSONValue)

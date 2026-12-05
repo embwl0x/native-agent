@@ -62,7 +62,6 @@ extension AppModel {
         statusCause = cause?.localizedDescription
     }
 
-    /// The command owns its result; UI status is only its projection.
     @MainActor
     @discardableResult
     func createBackup(reason: String) async -> BackupCreationOutcome {
@@ -134,7 +133,6 @@ extension AppModel {
         }
     }
 
-    // MARK: Approvals
     /// Concurrent ID-only callers share one task because a durable terminal decision may start a real executor.
     func resolveApproval(id: String, decision: String) async throws -> ApprovalRecord {
         try await engine.approvals.resolveApproval(
@@ -143,7 +141,6 @@ extension AppModel {
         )
     }
 
-    // MARK: Mac assistant / Mac control
 
     func saveMacControlPolicy(
         _ policy: MacControlPolicyWireSnapshot,

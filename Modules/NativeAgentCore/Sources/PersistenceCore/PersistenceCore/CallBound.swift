@@ -1,20 +1,10 @@
 import Foundation
 import NativeAgentCore
 import NativeAgentShared
-// Blueprint: | `CallBound.swift` | `CallBound`: a call ends when what it waits on is found dead, or at its own declared time; never by the app's clock |
+// Blueprint: | `CallBound.swift` | Call liveness, enclosing and default door deadlines, and interruption receipts |
 
-/// No agent is ever stuck, and no call is ended by a number while it is alive. A call is ended when the thing it waits on is seen to be dead
-/// or not answering, exactly as Stop ends it, and the agent reads what was found dead. The turn goes on.
-///
-/// Each call has a watch (`TurnDeadline`, one tree per outermost call). Life anywhere in the tree renews it: a call in it completing, a
-/// turn under it producing output, and each sign of life an owner reports (`CallLife`). A person's wait pauses it; a call running inside
-/// another holds the other's watch. When the innermost running call has been quiet for `quietSeconds`, the turn's status starts saying what
-/// it is waiting on, and what it waits on is asked whether it is alive: alive keeps it waiting however long; dead, gone or not answering
-/// ends it; when nothing can answer, the call is not ended but shown, so the person can press Stop.
-///
-/// A call that itself declares a time (`timeout_seconds`, `timeout`, `wait_seconds`) ends at that time plus `settlementSeconds`: the
-/// caller's own word, not the app's number.
 public enum CallBound {
+    private static let landingSeconds: TimeInterval = 5
     /// Added to a declared execution time or wait, so the work ends on its own terms and reports before the call's own word ends it.
     public static let settlementSeconds: TimeInterval = 30
     /// How long a call may be quiet before what it waits on is asked whether it is alive. Never an end: an answer ends a call, time does not.
@@ -33,13 +23,11 @@ public enum CallBound {
         return nil
     }
 
-    /// The call's own declared time passed; `seconds` is that time with its settlement.
     public struct RanOut: Error, LocalizedError, Sendable {
         public let seconds: TimeInterval
         public var errorDescription: String? { "The call used up the time it was given (\(CallBound.said(seconds)))." }
     }
 
-    /// What the call waits on was asked and found dead or not answering.
     public struct FoundDead: Error, LocalizedError, Sendable {
         public let what: String
         public var errorDescription: String? { what }
@@ -61,11 +49,7 @@ public enum CallBound {
         }
         func bounded() async throws -> T {
             guard let declared else { return try await watched(deadlines) }
-            do {
-                return try await TurnDeadline.withThrowingDeadline(seconds: declared, clock: .wallClock, deadlines: deadlines) {
-                    try await watched($0)
-                }
-            } catch is TurnDeadline.DeadlineExceeded { throw RanOut(seconds: declared) }
+            return try await withLimit(seconds: declared, deadlines: deadlines, watched)
         }
         do {
             let value: T
@@ -78,6 +62,17 @@ public enum CallBound {
             parent?.moved()
             throw error
         }
+    }
+
+    package static func withinDoorLimit<T: Sendable>(deadlines: OperationDeadlines,
+        _ work: @escaping @Sendable (OperationDeadlines) async throws -> T) async throws -> T {
+        try await withLimit(seconds: landingSeconds, deadlines: deadlines, work)
+    }
+
+    private static func withLimit<T: Sendable>(seconds: TimeInterval, deadlines: OperationDeadlines,
+        _ work: @escaping @Sendable (OperationDeadlines) async throws -> T) async throws -> T {
+        do { return try await TurnDeadline.withThrowingDeadline(seconds: seconds, clock: .wallClock, deadlines: deadlines, work) }
+        catch is TurnDeadline.DeadlineExceeded { throw RanOut(seconds: seconds) }
     }
 
     /// A quiet call asks what it waits on. Any answer of life keeps it waiting; a death with no life ends it; no answer at all shows it: an
@@ -102,7 +97,6 @@ public enum CallBound {
             await call.notice(person)
             return .keepWaiting
         }
-        // Quiet and alive: the turn's status says what it is waiting on; nothing ends it.
         if !alive.isEmpty {
             await call.notice("\(call.name ?? "A call") has been waiting \(waited) on \(alive.joined(separator: ", ")), still running.")
             return .keepWaiting

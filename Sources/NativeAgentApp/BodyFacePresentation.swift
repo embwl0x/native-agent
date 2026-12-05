@@ -82,10 +82,13 @@ struct BodyFacePresentation: QuietToolPresentationPort {
             let key = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let page: String
             let item: String?
-            if let home = QuietComposerCommands.tabs[key], let door = SidebarItem.doorPage(home.page) {
+            if key != "knowledge",
+               let home = QuietComposerCommands.tabs[key], let door = SidebarItem.doorPage(home.page) {
                 page = door; item = home.tab
             } else { page = value; item = choice.isEmpty ? nil : choice }
-            request = .navigate(.init(destination: .init(page: page, item: item, session: nil, message: nil), policy: .quiet))
+            let conversation = key == "chat" ? item : nil
+            request = .navigate(.init(destination: .init(page: page, item: conversation == nil ? item : nil, session: conversation, message: nil),
+                policy: .quiet, observeLanding: true))
         case "show_pane": request = .showWorkPane(tab: value, reference: choice.isEmpty ? nil : choice, turn: callerTurn)
         case "hide_pane": request = .hideWorkPane
         default: return nil
@@ -97,7 +100,10 @@ struct BodyFacePresentation: QuietToolPresentationPort {
             default: try BodyInboxCardActionEffects.requirePresentation(reply)
             }
             var done = QuietComposerOutcome.done(verb, "The window confirmed the presentation.")
-            if case .navigation(let receipt) = reply { done.shownPage = receipt.destination?.page }
+            if case .navigation(let receipt) = reply {
+                done.detail = "The window accepted navigation."
+                done.navigation = receipt
+            }
             return done
         } catch { return .refuse(verb, "presentation_failed", error.localizedDescription, effects: .unknown) }
     }
@@ -248,6 +254,8 @@ struct BodyFacePresentation: QuietToolPresentationPort {
                 throw PartCallError(code: "desk_item_changed", message: "The Desk's open item changed while \(asked) was being drawn; ask again.")
             }
             result = await Self.save(target, tab: tabKey, root: model.engine.dataRoot, image: image, png: png, sink: imageSink)
+        } catch let error as PartCallError where error.code == "desk_item_changed" {
+            result = AppToolExecutor.failure(error.code, error.message)
         } catch {
             result = AppToolExecutor.failure("render_failed", error.localizedDescription)
         }

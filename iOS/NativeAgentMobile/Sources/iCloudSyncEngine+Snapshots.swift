@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentShared
 import os
 import SwiftUI
-// Blueprint: | `iCloudSyncEngine+Snapshots.swift` | `iCloudSyncEngine`: `applyHelpersSnapshot`, `refreshHelpersSnapshot`, `applyProviderState` |
+// Blueprint: | `iCloudSyncEngine+Snapshots.swift` | Revision-checked bundle and per-file snapshot adoption |
 
 /// A malformed page owns its decode failure; the surrounding dictionary remains readable.
 private struct PhoneFacePages: Decodable, Sendable {
@@ -28,72 +28,6 @@ private struct PhoneFacePages: Decodable, Sendable {
             }
         }
         self.pages = pages
-    }
-}
-
-enum ProviderControlsRefreshOutcome: Equatable, Sendable {
-    case refreshed
-    case partial
-    case unavailable
-    case superseded
-
-    static let filenames: Set<String> = ["providers.json", "trust_policy.json", "model_preferences.json"]
-
-    func feedbackMessage(damage: String?) -> String? {
-        switch self {
-        case .refreshed:
-            damage
-        case .partial:
-            damage
-                ?? "Couldn't fully refresh models. Some model settings are still downloading from iCloud. Try again in a moment."
-        case .unavailable:
-            damage
-                ?? "Couldn't refresh models. Provider snapshots are still downloading from iCloud. Try again in a moment."
-        case .superseded:
-            "Couldn't refresh models because iCloud sync was reconfigured. Try again."
-        }
-    }
-}
-
-enum AdvancedSnapshotRefreshOutcome: Equatable, Sendable {
-    case refreshed
-    case partial
-    case unavailable
-    case superseded
-}
-
-struct SettingsSnapshotRefreshOutcome: Equatable, Sendable {
-    static let filenames: Set<String> = ["trust_policy.json", "personality.json", "connectors.json", "health.json", "faces.json"]
-
-    enum Field: CaseIterable, Hashable, Sendable {
-        case trustPolicy, personality, connectors, health, faces
-    }
-
-    enum State: Equatable, Sendable {
-        case refreshed, partial, unavailable, superseded
-    }
-
-    var availableFields: Set<Field>
-    var wasSuperseded = false
-    var damage: String? = nil
-
-    var state: State {
-        if wasSuperseded { return .superseded }
-        if availableFields.count == Field.allCases.count { return .refreshed }
-        return availableFields.isEmpty ? .unavailable : .partial
-    }
-
-    var feedbackMessage: String? {
-        switch state {
-        case .refreshed:
-            damage
-        case .partial:
-            damage ?? "Some Settings snapshots are still downloading from iCloud."
-        case .unavailable:
-            damage ?? "Settings snapshots are still downloading from iCloud. Try again in a moment."
-        case .superseded:
-            "Settings refresh was interrupted by an iCloud reconfiguration. Try again."
-        }
     }
 }
 
@@ -180,92 +114,6 @@ extension iCloudSyncEngine {
         PhoneRequests.shared.syncDidSucceed()
     }
 
-    /// Validate provider projection atomically; malformed/future payloads must preserve the admitted catalog rather than blank the picker.
-    @discardableResult
-    func applyProviderCatalogStatus(_ value: String, originatingPairing pairing: Data, isCurrent: @MainActor () -> Bool) async -> Bool {
-        let lifecycle = lifecycleGeneration
-        guard pairing.count == 32, pairing == pairingStore?.iCloudPairingSecret else { return false }
-        let result = await Task.detached(priority: .userInitiated) { () throws -> ([ProviderInfo], MacSnapshotRead<[String: NAProviderSurfaceSelection]>) in
-            let catalog = try NAProviderCatalogStatusCodec.decode(value)
-            let providers = catalog.providers.map { provider in
-                ProviderInfo(
-                    provider_id: provider.providerID,
-                    display_name: provider.displayName,
-                    auth_modes: provider.authModes,
-                    auth_status: ProviderAuthStatus(
-                        provider_id: provider.providerID,
-                        state: provider.authState,
-                        detail: "",
-                        user_info: nil,
-                        last_checked_at: nil,
-                        eligible: provider.eligible
-                    ),
-                    models: provider.models.map { model in
-                        ProviderModelInfo(
-                            id: model.id,
-                            name: model.name,
-                            context_length: model.contextLength,
-                            supports_streaming: model.supportsStreaming,
-                            supports_vision: model.supportsVision,
-                            supports_tools: model.supportsTools,
-                            supports_json_mode: model.supportsJSONMode,
-                            cost_per_1k_in: nil,
-                            cost_per_1k_out: nil,
-                            default_reasoning_effort: model.defaultReasoningEffort,
-                            supported_reasoning_efforts: model.supportedReasoningEfforts,
-                            supports_fast: model.supportsFast,
-                            controls_note: model.controlsNote,
-                            offered: model.offered,
-                            offer_note: model.offerNote
-                        )
-                    }
-                )
-            }
-            return (providers, MacSnapshotRead(revision: catalog.routingRevision, value: catalog.surfaces))
-        }.result
-        guard !Task.isCancelled, isCurrent(), lifecycle == lifecycleGeneration,
-              pairing == pairingStore?.iCloudPairingSecret else { return false }
-        switch result {
-        case .success(let (providers, surfaceModels)):
-            applyProviderState(providers: providers, surfaceModels: surfaceModels)
-            noteRefreshSucceeded()
-            return true
-        case .failure(let error):
-            syncError = "Provider catalog sync failed: \(error.localizedDescription)"
-            return false
-        }
-    }
-
-    // Order snapshots/readbacks by the routing owner's revision; do not reintroduce an already acknowledged pending fence.
-    private func applyProviderState(providers nextProviders: [ProviderInfo]?, surfaceModels incoming: MacSnapshotRead<[String: NAProviderSurfaceSelection]>?) {
-        if let nextProviders, providers != nextProviders { providers = nextProviders }
-        guard let incoming else { return }
-        var next = surfaceModels
-        for surface in Set(next.keys).union(incoming.value.keys)
-        where incoming.revision >= (surfaceModelRevisions[surface] ?? 0) {
-            surfaceModelRevisions[surface] = incoming.revision
-            next[surface] = incoming.value[surface]
-        }
-        for (surface, newPref) in next {
-            guard let prev = surfaceModels[surface], prev.model != newPref.model else { continue }
-            let changeMessage = switch ProviderSurfaceLabel.presentation(for: surface) {
-            case .named(let surfaceName): "Mac changed the model for \(surfaceName)"
-            default: "Mac changed a model"
-            }
-            let modelName = providers
-                .filter { newPref.providerID == nil || $0.provider_id == newPref.providerID }
-                .flatMap(\.models).first { $0.id == newPref.model }?
-                .name.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let modelName, !modelName.isEmpty, modelName != newPref.model {
-                SystemToastCenter.shared.push(info: "\(changeMessage) to \(modelName).")
-            } else {
-                SystemToastCenter.shared.push(info: "\(changeMessage).")
-            }
-        }
-        if surfaceModels != next { surfaceModels = next }
-    }
-
-    // MARK: - Snapshot refresh
 
     private func finishSnapshotRefresh(lifecycle: UInt64) {
         guard lifecycle == lifecycleGeneration else { return }
@@ -418,7 +266,6 @@ extension iCloudSyncEngine {
         return true
     }
 
-    /// Every page's face, as the Mac last published them.
     func refreshFacesSnapshot() async -> Bool {
         guard let snapshotDir else { return false }
         let lifecycle = lifecycleGeneration
@@ -517,49 +364,6 @@ extension iCloudSyncEngine {
     }
 
     @discardableResult
-    func refreshSettingsSnapshot() async -> SettingsSnapshotRefreshOutcome {
-        guard let snapshotDir else {
-            return SettingsSnapshotRefreshOutcome(availableFields: [])
-        }
-        let lifecycle = lifecycleGeneration
-        let personalityPairing = pairingStore?.iCloudPairingSecret
-        async let facesLoaded = refreshSnapshotGroup(.faces)
-        async let latestTrust = readTrustSnapshot(in: snapshotDir)
-        async let latestPersonality: SnapshotReading<PersonalityProfile> = Self.loadSnapshotObjectOnly(named: "personality.json", in: snapshotDir)
-        async let latestConnectors: SnapshotReading<[MobileConnectorSnapshot]> = Self.loadSnapshotArrayOnly(named: "connectors.json", in: snapshotDir)
-        async let latestHealth: SnapshotReading<RuntimeHealth> = Self.loadSnapshotObjectOnly(named: "health.json", in: snapshotDir)
-        let (trustRead, personalityRead, connectorRead, healthRead, hasFaces) =
-            await (latestTrust, latestPersonality, latestConnectors, latestHealth, facesLoaded)
-        guard lifecycle == lifecycleGeneration,
-              personalityPairing == pairingStore?.iCloudPairingSecret, !Task.isCancelled else {
-            return SettingsSnapshotRefreshOutcome(availableFields: [], wasSuperseded: true)
-        }
-        let trustRow = trustRead.value
-        let personalityRow = acceptSnapshot(personalityRead, named: "personality.json")
-        let connectorRows = acceptSnapshot(connectorRead, named: "connectors.json")
-        let healthRow = acceptSnapshot(healthRead, named: "health.json")
-        let settingsFaceDamage = faces["settings"]?.error.flatMap { $0.code == "bad_face" ? $0.message : nil }
-        var availableFields: Set<SettingsSnapshotRefreshOutcome.Field> = []
-        if trustRow != nil { availableFields.insert(.trustPolicy) }
-        if personalityRow != nil { availableFields.insert(.personality) }
-        if connectorRows != nil { availableFields.insert(.connectors) }
-        if healthRow != nil { availableFields.insert(.health) }
-        if hasFaces && settingsFaceDamage == nil { availableFields.insert(.faces) }
-        let damage = [snapshotHealth.damageSentence(for: SettingsSnapshotRefreshOutcome.filenames), settingsFaceDamage]
-            .compactMap { $0 }.joined(separator: " ")
-        let outcome = SettingsSnapshotRefreshOutcome(availableFields: availableFields, damage: damage.isEmpty ? nil : damage)
-        if let personalityRow { applyPersonality(personalityRow, pairing: personalityPairing) }
-        if let connectorRows { applyConnectorSnapshot(connectorRows) }
-        if let healthRow { health = healthRow }
-        if outcome.state == .refreshed {
-            noteRefreshSucceeded(files: SettingsSnapshotRefreshOutcome.filenames)
-        } else {
-            syncError = outcome.feedbackMessage
-        }
-        return outcome
-    }
-
-    @discardableResult
     func refreshRunsSnapshot() async -> (outcome: AdvancedSnapshotRefreshOutcome, feedbackMessage: String?) {
         guard let snapshotDir else { return (.unavailable, "Runs snapshot is still downloading from iCloud. Try again in a moment.") }
         let lifecycle = lifecycleGeneration
@@ -574,54 +378,6 @@ extension iCloudSyncEngine {
         }
         syncError = snapshotHealth.damageSentence() ?? "Runs snapshot is still downloading from iCloud. Try again in a moment."
         return (.unavailable, snapshotHealth.damageSentence(for: ["runs.json"]) ?? "Runs snapshot is still downloading from iCloud. Try again in a moment.")
-    }
-
-    @discardableResult
-    func refreshTrustSnapshot() async -> Bool {
-        guard let snapshotDir else { return false }
-        let read = await readTrustSnapshot(in: snapshotDir)
-        return read.value != nil
-    }
-
-    /// All Trust readers share this admission/publication boundary; committed receipts publish through its write.
-    private func readTrustSnapshot(in directory: URL) async -> SnapshotReading<TrustPolicy> {
-        let lifecycle = lifecycleGeneration
-        return await trustRead.read({ () async -> SnapshotReading<TrustPolicy> in
-            await Self.loadSnapshotObjectOnly(named: "trust_policy.json", in: directory)
-        }, publish: { read in
-            guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return }
-            if let policy = acceptSnapshot(read, named: "trust_policy.json") {
-                trustPolicy = policy
-                noteRefreshSucceeded(files: ["trust_policy.json"])
-            } else {
-                syncError = snapshotHealth.damageSentence(for: ["trust_policy.json"])
-                    ?? "Trust snapshot has not arrived. Keep the Mac app open and check Connection in Settings."
-            }
-        })
-    }
-
-    @discardableResult
-    func refreshProviderControlsSnapshot() async -> (outcome: ProviderControlsRefreshOutcome, feedbackMessage: String?) {
-        guard let snapshotDir else { return (.unavailable, ProviderControlsRefreshOutcome.unavailable.feedbackMessage(damage: nil)) }
-        let lifecycle = lifecycleGeneration
-        async let latestProviders: SnapshotReading<[ProviderInfo]> = Self.loadSnapshotArrayOnly(named: "providers.json", in: snapshotDir)
-        async let latestTrust = readTrustSnapshot(in: snapshotDir)
-        async let latestSurfaceModels: SnapshotReading<MacSnapshotRead<[String: NAProviderSurfaceSelection]>> = Self.loadSnapshotObjectOnly(
-            named: "model_preferences.json", in: snapshotDir)
-        let (providerRead, trustRead, surfaceModelRead) = await (latestProviders, latestTrust, latestSurfaceModels)
-        guard lifecycle == lifecycleGeneration, !Task.isCancelled else {
-            return (.superseded, ProviderControlsRefreshOutcome.superseded.feedbackMessage(damage: nil))
-        }
-        let providerRows = acceptSnapshot(providerRead, named: "providers.json")
-        let trustRow = trustRead.value
-        let surfaceModelRows = acceptSnapshot(surfaceModelRead, named: "model_preferences.json")
-        applyProviderState(providers: providerRows, surfaceModels: surfaceModelRows)
-        let outcome: ProviderControlsRefreshOutcome = providerRows != nil && trustRow != nil && surfaceModelRows != nil
-            ? .refreshed : (providerRows != nil || trustRow != nil || surfaceModelRows != nil ? .partial : .unavailable)
-        let feedback = outcome.feedbackMessage(damage: snapshotHealth.damageSentence(for: ProviderControlsRefreshOutcome.filenames))
-        if outcome == .refreshed { noteRefreshSucceeded(files: ProviderControlsRefreshOutcome.filenames) }
-        else { syncError = feedback }
-        return (outcome, feedback)
     }
 
     func refreshChatSessionListSnapshot() async {

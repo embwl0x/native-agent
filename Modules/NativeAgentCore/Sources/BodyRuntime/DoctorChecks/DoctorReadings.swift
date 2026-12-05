@@ -4,7 +4,6 @@ import PersistenceCore
 import SenseCore
 // Blueprint: | `DoctorReadings.swift` | Checked findings and recovery; explicit human_action; CheckResult report/experience projection |
 
-/// Distinguish unmeasured readings from adverse verdicts; harm explains why an adverse row matters.
 public struct CheckResult: Sendable, Codable, Equatable, Identifiable {
     public var id: String
     public var title: String
@@ -20,7 +19,6 @@ public struct CheckResult: Sendable, Codable, Equatable, Identifiable {
     public var repair_available: Bool?
     /// False where unattended repair would discard live continuity.
     public var automaticRepairEligible: Bool?
-    /// Sign-ins and permissions join the consent inbox ask; app-defect recovery steps stay separate from consent.
     public var ask: DoctorAskKind?
     /// Checks declare builder ownership only when a build is the remedy; Doctor derives all other owners.
     public var owner: DoctorOwner?
@@ -97,7 +95,7 @@ extension CheckResult {
         if repairExperience != nil, owner != .builder { return human_action }
         guard DoctorSafeRepairPolicy.isAdverse(status), ask != nil || repairCall == nil else { return nil }
         if owner == .builder {
-            return "Ask the person to resolve \(repairOwner ?? checkID). " + (recoveryAction()
+            return "Ask the user to resolve \(repairOwner ?? checkID). " + (recoveryAction()
                 ?? """
                     Report this app defect and failed check \(checkID) to NativeAgent's maintainer; preserve saved data and all Trust, sign-in \
                     and privacy decisions.
@@ -119,7 +117,6 @@ extension CheckResult {
     }
 
     public var repairFace: String {
-        // Evidence is prose; remedies and executable calls have their own fields.
         detail
     }
 
@@ -142,11 +139,9 @@ public enum DoctorAskKind: String, Sendable, Codable, Equatable {
     case permission
 }
 
-/// Route app-owned repair to the app, consent to the user, triage to the agent and build defects to the builder.
 public enum DoctorOwner: String, Sendable, Codable, Equatable {
     case app, owner, agent, builder
 
-    /// Live handlers belong to the app, sign-ins and grants to the user, build fixes to the builder, named harm to the agent.
     public static func of(_ row: CheckResult, repairAvailable: Bool) -> DoctorOwner? {
         guard DoctorSafeRepairPolicy.isAdverse(row.status) else { return nil }
         if repairAvailable { return .app }

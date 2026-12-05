@@ -133,7 +133,6 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var runId: String?
     var turnID: String?
     var failureDetail: String?
-    /// The matter whose card this row carries, by the id of its Inbox row (`ChatMessageRecord.cardMatter`).
     var matter: String?
     var completionState: String? = nil
 
@@ -170,7 +169,6 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
         // Project metadata.attachments into chat summaries so snapshot refresh preserves attachments.
         try records.compactMap { rec in
             let roleStr = rec.role
-            // A row carrying a card stands as its own message: the card is the matter's Inbox row, drawn where the row is.
             let card = rec.interactionJSON != nil
             guard roleStr == "user" || roleStr == "assistant" || card else { return nil }
             let role: ChatMessage.Role = roleStr == "user" ? .user : .assistant
@@ -208,7 +206,6 @@ extension ChatMessageRecord {
         try interactionJSON.map { "interaction:" + (try JSONDecoder().decode(CardIdentity.self, from: Data($0.utf8))).id }
     }
 
-    /// An approval names its own Inbox matter.
     nonisolated var askedMatter: String? { metadata?.approvalId }
 
     private struct CardIdentity: Decodable { let id: String }

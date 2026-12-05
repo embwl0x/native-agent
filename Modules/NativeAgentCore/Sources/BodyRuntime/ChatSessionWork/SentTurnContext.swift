@@ -3,7 +3,7 @@ import NativeAgentCore
 import PersistenceCore
 import SenseCore
 import NativeAgentShared
-// Blueprint: | `SentTurnContext.swift` | SentTurnContext owner. |
+// Blueprint: | `SentTurnContext.swift` | Persist the exact sent context on the matching transcript row |
 
 /// Public moment context as sent, kept on its user row as evidence; private held choices remain with scratch and history replays neither.
 package struct SentTurnContext: Sendable {
@@ -33,7 +33,6 @@ package struct SentTurnContext: Sendable {
                  "userText": userText.map(JSONValue.string) ?? .null])
     }
 
-    /// A failed save leaves the row without its evidence; the turn itself already carried the whole block.
     package func persist(sessionID: String, runID: String, userMessageID: String? = nil, dataRoot: URL?) async {
         do {
             try await persistMetadata(sessionID: sessionID, runID: runID, userMessageID: userMessageID, dataRoot: dataRoot)
@@ -69,7 +68,7 @@ package struct SentTurnContext: Sendable {
                 metadata[Self.metadataKey] = self.json
                 row["metadata"] = .object(metadata)
                 return [.object(row)]
-            }) else { return } // A turn without its own user row has no row to keep its block on.
+            }) else { return }
             try ContactThread.replace(updated, to: path)
         }
     }

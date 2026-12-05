@@ -1,4 +1,3 @@
-// Entitlement admission precedes CKContainer construction because a missing CloudKit grant traps synchronously.
 
 import Foundation
 #if os(macOS)

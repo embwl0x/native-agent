@@ -1,7 +1,6 @@
 import Foundation
 // Blueprint: | `Expectation.swift` | `Expectation`: confidence and measured-cost admission |
 
-/// Deliberation is the price of surprise: an expectation pays instead of the model while it stands.
 public enum Expectation {
     /// Bound the chance that any simultaneous prediction stands by luck.
     private static let alpha = 0.05

@@ -91,12 +91,17 @@ package enum AgentWorkspaceEnvironment {
         return .record(tool: "read_file", input: ["path": .string(path), "max_bytes": .int(12000)], title: "File: " + path)
     }
 
+    static func browserBookmarkReader(url: String, tab: Int64?) -> (tool: String, input: [String: JSONValue]) {
+        if let tab { return ("browser.chrome_snapshot", ["tab_id": .int(tab)]) }
+        return ("read_page", ["url": .string(url)])
+    }
+
     static func read(workspace: WorkspaceOperation, location: AgentWorkspaceLocation, dataRoot: URL,
         perform: AgentWorkspace.Perform) async throws -> JSONValue {
         switch location {
         case .browserBookmark(let url, _, let tab):
-            return try await perform(tab == nil ? "read_page" : "browser.chrome_snapshot",
-                tab.map { ["tab_id": .int($0)] } ?? ["url": .string(url)])
+            let reader = browserBookmarkReader(url: url, tab: tab)
+            return try await perform(reader.tool, reader.input)
         case .documents(let query): return try await perform("artifact_find", ["query": .string(query), "limit": .int(6)])
         case .people: return try await perform("agent_contacts", [:])
         case .record(let tool, let input, _):

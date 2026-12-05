@@ -101,7 +101,7 @@ struct ACPJobDoor: JobRunner {
         out.send(.ended(outcome))
     }
 
-    /// ACP's own tool kinds, as the broker reads them. An edit names its files in `locations` or its diff; one that names none is the person's to decide.
+    /// ACP's own tool kinds, as the broker reads them. An edit names its files in `locations` or its diff; one that names none is the user's to decide.
     static func ask(_ request: JSONValue) -> JobAsk {
         let call = request.objectValue?["toolCall"]?.objectValue ?? [:]
         let title = call["title"]?.stringValue ?? call["kind"]?.stringValue ?? "a tool call"
@@ -133,7 +133,6 @@ struct ACPJobDoor: JobRunner {
         }
     }
 
-    /// The session the client opened, told once.
     final class OpenedSession: Sendable {
         private let value = Mutex<String?>(nil)
         var session: String? { value.withLock { $0 } }

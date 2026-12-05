@@ -1,0 +1,280 @@
+import MacNerves
+import Foundation
+import NativeAgentShared
+import NativeAgentCore
+import PersistenceCore
+import ProviderRouting
+import SenseCore
+// Blueprint: | `SwiftToolDispatcher+BotContracts.swift` | Preview, candidate admission and cadence |
+
+extension SwiftToolDispatcher {
+    static func standingBotApprovalReason(input: BotDeleteArgs, dataRoot: URL) -> String {
+        let definitions = BotDefinitionStore(dataRoot: dataRoot)
+        guard let id = try? botReference(input.id, definitions: definitions, dataRoot: dataRoot),
+              let bot = try? definitions.get(id) else { return "Delete this bot? Its saved notes stay." }
+        return "Delete the bot \(bot.name)? Its saved notes stay."
+    }
+
+    /// Shared across chat surfaces, separate from every UI reader. Sparse IDs, never the page token, are persisted as the agent's acknowledgement.
+    static let standingBotReaderID = "agent"
+
+    func standingBotsArgumentRefusal(tool: String, input: StandingBotCall) async -> JSONValue? {
+        guard tool == "bot_create" || tool == "bot_update" else { return nil }
+        let definitions = BotDefinitionStore(dataRoot: dataRoot)
+        do {
+            switch input {
+            case .create(let args):
+                let candidate = try await botCreateCandidate(args)
+                try botCheck(candidate.bot, definitions: definitions, schedule: args.settings.schedule)
+            case .update(let args):
+                let candidate = try await botUpdateCandidate(args, definitions: definitions)
+                do { try botCheck(candidate.bot, definitions: definitions, schedule: args.settings.schedule) }
+                catch let error as ToolFailureError { throw botFieldsError(error) }
+            default: return nil
+            }
+            return nil
+        } catch let error as BotChatContract.FollowingSettingsRefusal {
+            return botFollowingRefusal(error, tool: tool, code: "invalid_arguments")
+        } catch {
+            var result = ChatToolOutcome.failure(error: error, tool: tool)
+            if case .object(var fields) = result {
+                let code = (error as? ToolFailureError)?.code ?? "invalid_arguments"
+                fields["reason"] = .string(code)
+                fields["failure_code"] = .string(code)
+                fields["detail"] = .string(ChatToolOutcome.errorMessage(error))
+                fields["effects"] = .string("none")
+                result = ChatToolOutcome.normalizedFailure(.object(fields), tool: tool)
+            }
+            return result
+        }
+    }
+
+    func botCreateCandidate(_ args: BotCreateArgs) async throws -> (bot: BotDefinition, notes: [String]) {
+        let settings = args.settings
+        var bot = BotDefinition(name: try botString(settings.name, field: "name"),
+                                brief: try botString(settings.brief, field: "brief"),
+                                cadence: try botRequestedCadence(settings) ?? .manual,
+                                budget: settings.budget?.value
+                                    ?? BotBudget(tokens: BotRunLimits.maximumTokens))
+        bot.personality = try settings.personality.map { try botString($0, field: "personality") }
+        bot.provider = try settings.provider.map { try botString($0, field: "provider") }
+        bot.model = try settings.model.map { try botString($0, field: "model") }
+        bot.reasoningEffort = try settings.reasoningEffort.map { try botString($0, field: "reasoning_effort") }
+        bot.fast = settings.fast
+        bot.modelPinned = settings.modelPinned ?? (bot.model != nil)
+        let notes = try await BotChatContract.followingSettings(for: bot, fields: settings.submittedModelSettings, dataRoot: dataRoot)
+        if bot.modelPinned != true { bot.followProviders() }
+        try await botRouteCheck(bot)
+        bot.paused = args.paused ?? false
+        bot.dailyTokenCeiling = settings.dailyTokenCeiling
+        bot.eventTrigger = try settings.eventTrigger.map(botEventTrigger)
+        if bot.eventTrigger != nil, bot.cadence != .manual { throw botTriggerTimingError }
+        bot.notificationCondition = try settings.notifyCondition.flatMap { $0.isEmpty ? nil : $0 }.map { try botString($0, field: "notify_condition") }
+        return (bot, notes)
+    }
+
+    func botUpdateCandidate(_ args: BotUpdateArgs, definitions: BotDefinitionStore) async throws -> (
+        bot: BotDefinition, notes: [String]) {
+        let edits = args.settings
+        guard edits.hasEdit else { throw botArgumentError("fields must contain at least one setting", field: "fields",
+            accepted: "An object containing at least one setting to change.") }
+        var bot = try definitions.get(botReference(args.id, definitions: definitions, dataRoot: dataRoot))
+        let saved = bot
+        let notes: [String]
+        do {
+            if let value = edits.name { bot.name = try botString(value, field: "name") }
+            if let value = edits.brief { bot.brief = try botString(value, field: "brief") }
+            if let value = edits.personality { bot.personality = try botString(value, field: "personality") }
+            let timing = try botRequestedCadence(edits)
+            if let timing { bot.cadence = timing; bot.eventTrigger = nil }
+            if let value = edits.eventTrigger {
+                guard timing == nil || timing == .manual else { throw botTriggerTimingError }
+                bot.eventTrigger = try botEventTrigger(value)
+                bot.cadence = .manual
+            }
+            if let value = edits.notifyCondition {
+                let text = value
+                bot.notificationCondition = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+            }
+            if let value = edits.provider { bot.provider = try botString(value, field: "provider") }
+            if let value = edits.model { bot.model = try botString(value, field: "model"); bot.modelPinned = true }
+            if let value = edits.modelPinned { bot.modelPinned = value }
+            if let value = edits.reasoningEffort { bot.reasoningEffort = try botString(value, field: "reasoning_effort") }
+            if let value = edits.fast { bot.fast = value }
+            if let value = edits.dailyTokenCeiling { bot.dailyTokenCeiling = value }
+            if let value = edits.budget { bot.budget = value.value }
+            notes = try await BotChatContract.followingSettings(for: bot, fields: edits.submittedModelSettings, dataRoot: dataRoot)
+            if bot.modelPinned != true { bot.followProviders() }
+            try await botRouteCheck(bot, held: saved.modelPinned == true && saved.provider == bot.provider ? saved.model : nil)
+        } catch let error as ToolFailureError {
+            throw botFieldsError(error)
+        }
+        return (bot, notes)
+    }
+
+    private func botRouteCheck(_ bot: BotDefinition, held: String? = nil) async throws {
+        let accepted = """
+            Follow Providers with model_pinned false, or pin a connected provider/model/reasoning_effort choice from bot_list \
+            include_models true.
+            """
+        if bot.modelPinned == true, let provider = bot.provider, let model = bot.model,
+           let refusal = try await SwiftNativeProviderRouting(dataRoot: dataRoot).botModelRefusal(provider: provider, model: model, held: held) {
+            throw ToolFailureError(refusal.message, argumentPath: refusal.field.map { "$." + $0 }, accepted: accepted, effects: .none,
+                                   code: refusal.code)
+        }
+        do { _ = try await BotChatContract.choice(for: bot, dataRoot: dataRoot) }
+        catch { throw ToolFailureError(String(describing: error), argumentPath: "$", accepted: accepted, effects: .none) }
+    }
+}
+
+func botArgumentError(_ message: String, field: String, accepted: String) -> ToolFailureError {
+    ToolFailureError(message, argumentPath: "$." + field, accepted: accepted, effects: .none)
+}
+
+func botFollowingRefusal(_ error: BotChatContract.FollowingSettingsRefusal, tool: String, code: String) -> JSONValue {
+    let prefix = tool == "bot_update" ? "$.fields." : "$."
+    let problems: [JSONValue] = error.problems.map {
+        .object(["argument_path": .string(prefix + $0.field), "detail": .string($0.message)])
+    }
+    return ChatToolOutcome.normalizedFailure(.object([
+        "status": .string("refused"), "reason": .string(code), "failure_code": .string(code),
+        "effects": .string("none"), "detail": .string(error.localizedDescription),
+        "argument_path": error.problems.first.map { .string(prefix + $0.field) } ?? .null,
+        "argument_errors": .array(problems),
+        "accepted": .string("""
+            Omit per-helper settings to follow Providers, submit the inherited value as a no-op, or pin a model (model_pinned:true, model, \
+            provider) to set them.
+            """)
+    ]), tool: tool)
+}
+
+func botFieldsError(_ error: ToolFailureError) -> ToolFailureError {
+    ToolFailureError(error.message, argumentPath: error.argumentPath.map { "$.fields" + $0.dropFirst() },
+        accepted: error.accepted, effects: error.effects, owner: error.owner, nextCall: error.nextCall, tap: error.tap,
+        personDecides: error.personDecides, code: error.code, status: error.status, instruction: error.instruction, recovery: error.recovery)
+}
+
+func recordBotCadenceShim(_ settings: BotSettingsFields) {
+    if settings.cadence?.omittedNullBranches.isEmpty == false {
+        TurnTraceBus.fireFromContext(kind: "shim.fired", payload: .object(["id": .string("T21"),
+            "site": .string("SwiftToolDispatcher+BotContracts.swift:recordBotCadenceShim")]), turn: nil)
+    }
+}
+
+func botTimingError(_ error: ToolFailureError, schedule: String?) -> ToolFailureError {
+    if schedule != nil, error.argumentPath?.hasPrefix("$.cadence") == true {
+        return botArgumentError(error.message, field: "schedule",
+            accepted: "A schedule string: every N minutes or every N hours, with positive integer N and an interval meeting the reported minimum.")
+    }
+    return error
+}
+
+func botCheck(_ candidate: BotDefinition, definitions: BotDefinitionStore, schedule: String?) throws {
+    do { try definitions.check(candidate) }
+    catch let error as ToolFailureError {
+        throw botTimingError(error, schedule: schedule)
+    }
+}
+
+func botString(_ value: String?, field: String) throws -> String {
+    guard let text = value else { throw botArgumentError("missing " + field, field: field, accepted: "A string.") }
+    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw botArgumentError("empty " + field, field: field,
+        accepted: "A nonblank string.") }
+    return text
+}
+
+func botID(_ value: String?) throws -> UUID {
+    guard let id = UUID(uuidString: try botString(value, field: "id")) else { throw StandingBotsError.invalidValue("id must be a UUID") }
+    return id
+}
+
+/// The one helper resolver: bot.* and the Helpers page item. A helper is shown as its UUID (any case), its contact bot:<UUID>,
+/// its session bot-<uuid> or its name; each names it here. Only bot_ask passes its validated question so a contact remedy preserves it;
+/// other callers inspect the contact, including bot_run_once with a question.
+func botReference(_ reference: String?, definitions: BotDefinitionStore, dataRoot: URL, question: String? = nil) throws -> UUID {
+    let text = try botString(reference, field: "id").trimmingCharacters(in: .whitespacesAndNewlines)
+    let id = UUID(uuidString: text.hasPrefix("bot:") ? String(text.dropFirst(4)) : text) ?? BotDefinition.id(forSession: text)
+    if let id {
+        do { _ = try definitions.get(id); return id }
+        catch StandingBotsError.notFound { }
+    }
+    let matches: [BotDefinition] = if id == nil {
+        try definitions.list().filter { $0.name.caseInsensitiveCompare(text) == .orderedSame }
+    } else { [] }
+    if matches.count == 1, let helper = matches.first { return helper.id }
+    if matches.isEmpty {
+        let contacts = try AgentPeerStore(dataRoot: dataRoot).references(named: text)
+        if contacts.count == 1, let contact = contacts.first {
+            let action: String
+            let guidance: String
+            let recovery: ToolFailureError.Recovery
+            var contactArgs: [String: JSONValue] = ["agent": .string(contact)]
+            if let question {
+                action = "agent.message"
+                contactArgs["text"] = .string(question)
+                guidance = "Use agent.message to ask it."
+                recovery = .correctArguments
+            } else {
+                action = "agent.read"
+                guidance = "Read its conversation with agent.read."
+                recovery = .inspect
+            }
+            throw ToolFailureError("\(text) is an agent contact, not a helper. \(guidance) Nothing ran.",
+                argumentPath: "$.id", accepted: "A helper UUID or exact name from bot.list.", effects: .none,
+                nextCall: ToolFailureError.call("app", ["action": .string(action), "args": .object(contactArgs)]),
+                recovery: recovery)
+        }
+        if contacts.count > 1 {
+            throw ToolFailureError("More than one agent contact matches \(text). Choose its exact address from agent.contacts. Nothing ran.",
+                argumentPath: "$.id", effects: .none,
+                nextCall: ToolFailureError.call("app", ["action": .string("agent.contacts")]), recovery: .inspect)
+        }
+    }
+    throw botArgumentError(matches.isEmpty ? "No helper matches \(text). Use an id from bot.list."
+        : "More than one helper has that name; use its UUID from bot.list.",
+        field: "id", accepted: "A helper UUID or exact name from bot.list.")
+}
+
+private func botEventTrigger(_ trigger: BotEventFields) throws -> BotEventTrigger {
+    let raw = try botString(trigger.source, field: "event_trigger.source")
+    guard let source = BotEventSource(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
+        throw botArgumentError("event_trigger.source must be slack", field: "event_trigger.source", accepted: "slack.")
+    }
+    let filter = try botString(trigger.filter, field: "event_trigger.filter").trimmingCharacters(in: .whitespacesAndNewlines)
+    // Slack delivers a channel ID, never a name, so a name would never match.
+    if !BotEventTrigger.isChannelID(filter) {
+        throw botArgumentError("""
+            A Slack trigger needs the channel ID, such as C0123ABCD, not its name. In Slack, open the channel, choose View channel details, and \
+            copy the ID at the bottom.
+            """, field: "event_trigger.filter", accepted: "A Slack channel ID such as C0123ABCD.")
+    }
+    let keyword = trigger.keyword
+    return BotEventTrigger(source: source, filter: filter.uppercased(), keyword: keyword)
+}
+
+private var botTriggerTimingError: ToolFailureError { botArgumentError(
+    "An event-woken helper keeps no schedule: the event is what runs it. Drop schedule and cadence, or use schedule manual.",
+    field: "event_trigger", accepted: "event_trigger with no schedule, or with schedule manual.") }
+
+private func botRequestedCadence(_ args: BotSettingsFields) throws -> BotCadence? {
+    guard args.schedule != nil else {
+        return args.cadence?.value
+    }
+    guard args.cadence == nil else {
+        throw botArgumentError("Use schedule or cadence, not both", field: "schedule", accepted: "Supply schedule or cadence, not both.")
+    }
+    do {
+        return try StandingBotSchedule.parse(botString(args.schedule, field: "schedule"))
+    } catch StandingBotsError.invalidValue(let message) {
+        throw ToolFailureError(message, argumentPath: "$", accepted: """
+            schedule: manual; every N minutes or hours; daily at HH:mm; weekdays at HH:mm; weekly on DAY at HH:mm. Clock: 00:00-23:59 on this \
+            Mac's local clock.
+            """, effects: .none)
+    }
+}
+
+func botJSON<T: Encodable>(_ value: T) throws -> JSONValue {
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    return try JSONDecoder().decode(JSONValue.self, from: encoder.encode(value))
+}

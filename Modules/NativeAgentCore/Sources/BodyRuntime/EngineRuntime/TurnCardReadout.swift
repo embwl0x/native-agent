@@ -80,7 +80,7 @@ public enum TurnCardReadout {
         )
     }
 
-    /// The turn's ending as it stands now. A turn that ended waiting on the person waits only while the approval it raised is undecided: once the
+    /// The turn's ending as it stands now. A turn that ended waiting on the user waits only while the approval it raised is undecided: once the
     /// approval is decided (or ends undecided) the turn has done its part, and it reads as done; an approval that keeps its card owns the words.
     /// Its follow-up runs as its own work and never rewrites this turn's lifecycle, so the decision is read here, where the card reads it.
     public static func phase(of state: MacChatTurnLifecycleState, approval: MacChatTurnCardApproval?) -> TurnPresentationPhase {
@@ -112,7 +112,6 @@ public enum TurnCardReadout {
         let presentation = state.presentation
         let isTerminal = presentation.isTerminal
         let phase = Self.phase(of: state, approval: approval)
-        // After completion, only unproven approval outcomes retain the card, and the approval owns its words.
         let approvalOwnsCard = approval?.outcome == .pending
             || (phase == .completed && approval?.keepsCardVisible == true)
         guard phase != .completed || approvalOwnsCard else { return nil }
@@ -121,10 +120,9 @@ public enum TurnCardReadout {
 
         // Keep approval reachable while acknowledging Stop until actual settlement.
         let ownedApproval = approvalOwnsCard && !cancellationPending ? approval : nil
-        // A running step is what she is doing: it is movement, never a stall, and the card stays on it. Only Stop and a wait on the
-        // person (an approval, a block) speak over it.
+        // A running step is what the agent is doing: it is movement, never a stall, and the card stays on it. Only Stop and a wait on the
+        // user (an approval, a block) speak over it.
         let running = ownedApproval == nil && !cancellationPending && phase != .blocked ? presentation.runningStep : nil
-        // A call being written is work with a name, not thinking.
         let writing = phase == .stalled ? nil : presentation.writing
         let plain = !isTerminal && ownedApproval == nil && !cancellationPending && running == nil
             && presentation.currentAction == nil && writing == nil
@@ -145,7 +143,7 @@ public enum TurnCardReadout {
             tone: ownedApproval.map(tone(forApproval:)) ?? (running == nil ? tone(for: phase) : .working),
             symbolName: ownedApproval.map(symbolName(forApproval:)) ?? symbolName(for: running == nil ? phase : .tool),
             isTerminal: isTerminal,
-            // Waiting on the person is not movement regardless of the last lifecycle event.
+            // Waiting on the user is not movement regardless of the last lifecycle event.
             showsLiveIndicator: ownedApproval == nil && !isTerminal && !cancellationPending && (running != nil || isMoving(phase)),
             cancellationPending: cancellationPending,
             approval: approval,
@@ -163,7 +161,6 @@ public enum TurnCardReadout {
         )
     }
 
-    /// Use the approval’s own words when it owns the card.
     public static func approvalTitle(for approval: MacChatTurnCardApproval) -> String {
         switch approval.outcome {
         case .pending:
@@ -202,7 +199,6 @@ public enum TurnCardReadout {
         case .pending: return .attention
         case .approved: return .working
         case .denied: return .canceled
-        // An unproven outcome is neither success nor error.
         case .expired, .unresolved: return .unresolved
         }
     }
@@ -258,7 +254,6 @@ public enum TurnCardReadout {
         case .stalled:
             return "No movement from \(who)"
         case .completed:
-            // Completed turns render no card.
             return "Done"
         case .failed:
             return "This turn failed"
@@ -293,7 +288,7 @@ public enum TurnCardReadout {
 
     public static func tone(for phase: TurnPresentationPhase) -> MacChatTurnCardModel.Tone {
         switch phase {
-        // Waiting on the person is a known ending, never an error or an unknown: it keeps the quiet register.
+        // Waiting on the user is a known ending, never an error or an unknown: it keeps the quiet register.
         case .acknowledged, .working, .tool, .delegation, .retrying, .waiting, .completed, .waitingOnPerson:
             return .working
         case .blocked, .stalled:

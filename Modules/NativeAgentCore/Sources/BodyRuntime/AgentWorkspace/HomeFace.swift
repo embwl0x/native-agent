@@ -159,7 +159,7 @@ package enum HomeFace {
         let repairs = world.repairs.filter(RepairOwed.isOwed)
         let repairIDs = Set(repairs.map(\.id))
         repairRows = repairRows.filter { repairIDs.contains($0.key) }
-        let person = world.profile?.userName.trimmedNonEmpty.map { AgentScreen.clip($0, 40) } ?? "the person"
+        let person = world.profile?.userName.trimmedNonEmpty.map { AgentScreen.clip($0, 40) } ?? "the user"
         let order = layout.contentNames("home", profile: SurfaceLayoutStore.profile)
         var mail: JSONValue = .null
         if world.mailPreviewAllowed == true,
@@ -179,7 +179,7 @@ package enum HomeFace {
             gaps[name] = .array((sources[name] ?? []).compactMap { key -> JSONValue? in
                 if let failure = world.failures[key] { return fact(["source": .string(key), "failure": .string(failure)]) }
                 if world.unread.contains(key) { return fact(["source": .string(key)]) }
-                // A reading under a minute old that is already being read again is current enough: her own acts in a turn invalidate it constantly.
+                // A reading under a minute old that is already being read again is current enough: the agent's own acts in a turn invalidate it constantly.
                 guard world.pending.contains(key), let reading = world.readings[key], Date().timeIntervalSince(reading.at) > 60 else { return nil }
                 return fact(["source": .string(key), "at": .string(clock(reading.at))])
             })
@@ -209,9 +209,14 @@ package enum HomeFace {
         facts["senses"] = component("senses", from: ["senses"], world: world, components: &components, keys: &keys) { keys in
             .array(senses(world, keys: &keys))
         }
-        facts["elsewhere"] = component("elsewhere", from: ["elsewhere", "contacts", "profile"], world: world,
-            components: &components, keys: &keys) { keys in
-            .array(elsewhere(world, person: person, keys: &keys))
+        if let conversations = world.today?.conversations, !conversations.isEmpty {
+            facts["day"] = .string("\(conversations.count) conversations today: " + world.dayDoors.joined(separator: ", "))
+            facts["elsewhere"] = component("elsewhere", from: ["elsewhere", "contacts", "profile"], world: world,
+                components: &components, keys: &keys) { keys in
+                .array(elsewhere(world, person: person, keys: &keys))
+            }
+        } else {
+            facts["elsewhere"] = .array([])
         }
         facts["places"] = .array(places(world, dataRoot: dataRoot, layout: layout, keys: &keys))
         facts["mac"] = .array(mac(world, now: now, keys: &keys))

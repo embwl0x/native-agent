@@ -63,7 +63,6 @@ public enum DeskFuzzy {
         return true
     }
 
-    /// Break ties deterministically because Swift sorting is unstable and unchanged queries must not reorder rows.
     public static func filter(_ rows: [DeskPaletteRow], query: String, limit: Int = 12) -> [DeskPaletteRow] {
         let scored: [(row: DeskPaletteRow, rank: Int)] = rows.compactMap { row in
             guard let r = rank(query: query, candidate: row.haystack) else { return nil }
@@ -139,7 +138,6 @@ public enum DeskPaletteCommandApplication {
             // Opening date choices has not changed the store, so it cannot report success.
             return .beginDefer(handle: handle)
         case .note:
-            // A note takes effect only after nonempty submission through DeskQuickAction.note.
             return .beginNote(handle: handle)
         }
     }

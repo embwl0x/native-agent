@@ -7,7 +7,6 @@ import SenseCore
 import MacNerves
 // Blueprint: | `TurnSettle.swift` | `TurnSettle` enum; `recordDispatch`, `requestedResultIntent`, `takeStreamSuffix`, `transcriptRow` |
 
-/// Every turn settles waiting state, terminal truth, transport prose and transcript through one owner so delivery and memory agree.
 enum TurnSettle {
     static let dispatchWriteFailedNotice = "turn_settlement_failed"
 
@@ -88,7 +87,6 @@ enum TurnSettle {
         if meaningfulTools.contains(where: { dispatch in
             let ran = dispatch.ranCall.tool
             let input = dispatch.ranCall.input
-            // A job the agent gave another agent settles by waking the context that commissioned it.
             if ran == "app", input["action"] == .string("agent.job"), case .object(let fields) = dispatch.result {
                 return ["working", "needs_you"].contains(fields["state"]?.stringValue ?? "")
             }
@@ -119,7 +117,6 @@ enum TurnSettle {
         ])
     }
 
-    /// Consume synthesized card prose once inside the progress execution scope.
     static func takeStreamSuffix(turn: Turn) -> String? {
         guard let suffix = turn.execution?.takeStreamSuffix(), !suffix.isEmpty else { return nil }
         return suffix

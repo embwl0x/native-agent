@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ClockRestoreFence.swift` | `ClockRestoreFence`: a restored clock keeps each time's current next occurrence, so a restore never repeats one |
+// Blueprint: | `ClockRestoreFence.swift` | Restore preserves timed consumption and keeps source bindings out of occurrence comparisons |
 
 public enum ClockRestoreFence {
     /// Called before the live owners exist. Keep later shared next occurrences and all consumption evidence, including ended one-shots that are
@@ -27,14 +27,16 @@ public enum ClockRestoreFence {
                kept.delivered.map({ $0 < delivered }) ?? true {
                 kept.delivered = delivered
             }
-            if kept.isPending {
-                kept.next = max(kept.next, time.next)
-                if let delivered = kept.delivered, kept.next <= delivered {
+            if !kept.isSourceDriven {
+                if kept.isPending {
+                    if !time.isSourceDriven { kept.next = max(kept.next, time.next) }
+                    if let delivered = kept.delivered, kept.next <= delivered {
+                        kept.next = delivered
+                        kept.ended = true
+                    }
+                } else if let delivered = kept.delivered {
                     kept.next = delivered
-                    kept.ended = true
                 }
-            } else if let delivered = kept.delivered {
-                kept.next = delivered
             }
             merged[time.id] = kept
         }

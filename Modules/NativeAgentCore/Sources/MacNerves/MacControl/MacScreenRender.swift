@@ -4,9 +4,7 @@ import PersistenceCore
 
 // Blueprint: | `MacScreenRender.swift` | `MacScreenText`, `MacScreenRender`: Shared semantic/pixel formatting retains compiler redaction |
 
-// Both presentations must preserve the compiler’s text redaction verdict.
 
-// MARK: - The one text channel
 
 /// Only full-context redacted JSON decides what prints; absent compiler context still requires the standalone shape check.
 public struct MacScreenText: Sendable, Equatable {
@@ -32,19 +30,15 @@ public struct MacScreenText: Sendable, Equatable {
         return trimmed
     }
 
-    /// Withheld text differs from absent text and must render that distinction.
     public var withheld: Bool {
         !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && display == nil
     }
 }
 
-// MARK: - The renderer
 
 public enum MacScreenRender {
 
-    // MARK: Provenance
 
-    /// Confidence belongs on each row: AX speaks authoritatively, while vision must disclose uncertainty.
     public enum Provenance: Sendable, Equatable {
         case ax
         case vision(Double)
@@ -66,17 +60,13 @@ public enum MacScreenRender {
         }
     }
 
-    // MARK: Rows
 
-    /// Rendered one-based ordinals are addresses, letting callers select ambiguous or unnamed rows.
     public struct Row: Sendable, Equatable {
         /// Private fusion metadata; never printed as a model-facing address.
         public let sourceAXPath: [Int]?
         public let label: MacScreenText?
-        /// Preserve caller column order so values remain associated with their headings.
         public let detail: [MacScreenText]
         public let provenance: Provenance
-        /// Render abstention in place rather than dropping the row.
         public let abstain: String?
 
         /// Located pixels do not imply semantic understanding; the act still rechecks visibility and authority.
@@ -99,9 +89,7 @@ public enum MacScreenRender {
         }
     }
 
-    /// Render state inline so readers need not correlate a parallel state object.
     public struct Control: Sendable, Equatable {
-        /// Private fusion metadata; never printed as a model-facing address.
         public let sourceAXPath: [Int]?
         public let label: MacScreenText
         public let kind: String
@@ -136,9 +124,7 @@ public enum MacScreenRender {
         }
     }
 
-    // MARK: Content
 
-    /// Section keywords identify content kind; canvas distinguishes unparsed extent from partial evidence without claiming understanding.
     public enum ContentKind: String, Sendable, Equatable, CaseIterable {
         case list
         case grid
@@ -193,20 +179,15 @@ public enum MacScreenRender {
         }
     }
 
-    // MARK: Layout constants
 
-    /// Aligned keywords let readers scan sections without parsing their content.
     static let keywordWidth = 8
-    /// Reserve room for right-aligned two-digit ordinals.
     static let rowIndent = 6
     static let labelColumn = 24
     static let detailColumn = 22
     /// Withheld text must look absent, never like a digest that could be mistaken for content.
     public static let redactedMarker = "⟨redacted⟩"
-    /// Unlabeled rows stay visible and addressable by ordinal.
     public static let unlabeledMarker = "⟨unlabeled⟩"
 
-    /// Add independent pixel evidence without duplicating AX titles, censuses or raw text.
     static func pixelEvidence(contents: [Content] = [], controls: [Control] = [], values: [Value] = []) -> String {
         var lines: [String] = []
         for content in contents {
@@ -224,13 +205,11 @@ public enum MacScreenRender {
             + lines.joined(separator: "\n")
     }
 
-    // MARK: - Sections
 
     private static func contentBlock(_ content: Content) -> [String] {
         var lines: [String] = []
 
         guard content.kind != .canvas else {
-            // Canvas descriptions need an extent to make physical action meaningful.
             var line: String
             if let canvas = content.canvas {
                 let size = "\(integer(canvas.width))x\(integer(canvas.height))"
@@ -306,7 +285,6 @@ public enum MacScreenRender {
         return lines
     }
 
-    // MARK: - Lines
 
     private static func rowLine(
         ordinal: Int?,
@@ -330,7 +308,6 @@ public enum MacScreenRender {
         line = pad(line + detail, to: rowIndent + labelColumn + detailColumn)
 
         line += "  " + row.provenance.text
-        // Keep abstentions on their rows so uncertainty cannot be hidden as a missing observation.
         if let abstain = row.abstain, !abstain.isEmpty {
             line += "  ABSTAINED: " + abstain
         } else if row.physicalOnly {
@@ -343,7 +320,6 @@ public enum MacScreenRender {
         trimTrailing(pad(keyword, to: keywordWidth) + payload)
     }
 
-    // MARK: - Formatting primitives
 
     static func pad(_ text: String, to width: Int) -> String {
         let count = text.count
@@ -362,7 +338,6 @@ public enum MacScreenRender {
         return String(Int(value.rounded()))
     }
 
-    // MARK: - The fixed KIND vocabulary
     // AX and vision share one role vocabulary; guessed roles retain their confidence rather than impersonating certain AX evidence.
 
     static let kindNames: [String: String] = [
@@ -398,7 +373,6 @@ public enum MacScreenRender {
         "AXUnknown": "unknown",
     ]
 
-    /// Unmapped roles retain their names instead of becoming guessed controls.
     public static func kindName(role: String) -> String {
         if let known = kindNames[role] { return known }
         let stripped = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
@@ -407,14 +381,11 @@ public enum MacScreenRender {
         ).lowercased()
     }
 
-    // MARK: - AX target classification
 
-    /// Content-row classification follows role structure rather than app identity.
     static let contentRowRoles: Set<String> = [
         "AXRow", "AXCell", "AXOutlineRow", "AXListItem",
     ]
 
-    /// Landmark control-container kinds must agree with the compiler’s controlContainerRoles.
     static let controlContainerKinds: Set<String> = ["toolbar", "sheet", "dialog"]
 
     /// Rendering and resolution share ordinal assignment so duplicate labels remain addressable without guessing.

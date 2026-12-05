@@ -79,7 +79,6 @@ extension MemoryStorage {
         if changed { actionIndexRead.write { actionIndex = nil } }
     }
 
-    // MARK: - Embedding epoch activation
 
     /// Snapshot every canonical text-bearing row. Callers embed this immutable candidate off the turn path, then pass it back to `activateEmbeddingEpoch`;
     /// activation rejects any intervening drift.

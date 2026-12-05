@@ -190,7 +190,6 @@ public actor EmbeddingModelDownload {
         }
     }
 
-    /// Size and digest are both gates; callers may activate only after this returns.
     public static func assemble(parts: [URL], ranges: [ByteRange], destination: URL, sha256: String) throws {
         guard parts.count == ranges.count, !parts.isEmpty else { throw Failure.incompletePart }
         FileManager.default.createFile(atPath: destination.path, contents: nil)

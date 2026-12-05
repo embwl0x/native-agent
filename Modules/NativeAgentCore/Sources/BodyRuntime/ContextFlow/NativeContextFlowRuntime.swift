@@ -12,15 +12,18 @@ enum AssociationAudience: Equatable, Sendable {
     case peer(String)
 
     init?(turn: Turn, session: String?, surface: ContextSurface, origin: ContextOriginClass) {
-        if let id = PeerDataTaint.attestedPeerID(turn: turn) {
+        if PeerDataTaint.attestedPeerID(turn: turn) != nil, PeerDataTaint.trustedTurn(turn), !turn.untrustedSteering {
+            self = .person
+        } else if let id = PeerDataTaint.attestedPeerID(turn: turn) {
             let peer = "peer:" + id
             let steering = PeerDataTaint.carried(turn: turn, surface: surface.rawValue).sources
             let trust = PeerDataTaint.readTrust(turn.dataRoot, steering)
             guard steering.allSatisfy({ trust.principal($0) == peer }) else { return nil }
             self = .peer(peer)
         } else {
-            guard origin != .untrusted, surface != .bridge, turn.steeringStamp().isEmpty,
-                  SessionConversation.kind(session, dataRoot: turn.dataRoot)?.isPersonConversation == true else { return nil }
+            guard origin != .untrusted, surface != .bridge, !turn.untrustedSteering,
+                  !turn.steeringStamp().isEmpty || SessionConversation.kind(session, dataRoot: turn.dataRoot)?.isPersonConversation == true
+            else { return nil }
             self = .person
         }
     }
@@ -38,7 +41,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
     var coordinator: ContextPreparation? { didSet { healthEvents.signal() } }
     var memoryRuntime: SwiftNativeMemoryV2?
     private let memoryPressureObserver: DispatchContextMemoryPressureObserver?
-    /// Payload-free Desk invalidations make the coordinator reread canonical stores.
     private var residentWorkObservationTask: Task<Void, Never>?
     enum LifecycleOperation { case start, stop, reload }
     /// Reserve before suspension: identical transitions join, others follow; reload owns teardown/replacement, and awaiting lends the caller's priority.
@@ -57,9 +59,7 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
     var semanticQueryTasks: [UUID: Task<Void, Never>] = [:]
     var semanticQueryEpoch: UInt64 = 0
     private var startupFailedClosed = false
-    /// The next turn retries startup and reports this cause if it still cannot start.
     private var startupFailure: String?
-    /// Published-generation provenance resolves selected memory atoms to record IDs.
     private let memoryProvenanceIndex: MemoryAtomRecordIndex
 
     public init(dataRoot: URL = PersistenceCore.defaultDataRoot()) {
@@ -93,7 +93,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
             if operation != .stop, coordinator == nil {
                 await performStartup(configuration: configuration ?? resolvedConfiguration())
             }
-            // A queued successor owns the slot as soon as it is reserved.
             if lifecycle?.id == id { lifecycle = nil }
         }
         lifecycle = (id, operation, configuration, task)
@@ -203,7 +202,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
         await transition(.reload)
     }
 
-    /// Persist and hot-apply the mode; start still forces off before public onboarding.
     @discardableResult
     public func setMode(_ mode: ContextFlowMode) async -> NativeContextFlowModeStatus {
         UserDefaults.standard.set(
@@ -234,7 +232,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
         await coordinator?.reconcileAfterWake()
     }
 
-    /// Rebuild on picker changes; turn preparation requests without waiting and rejects stale kernels.
     public func personaPickerDidChange() async {
         await requestPersonaPickerReconcile()?.value
     }
@@ -283,14 +280,12 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
         // Failure keeps the old receipt; the next turn or picker edge retries.
     }
 
-    /// Health reads never wait for startup; an in-flight transition answers not-started.
     public func health() async -> ContextFlowCoordinatorHealth? {
         guard case .success = resolvedConfiguration() else { return nil }
         guard lifecycle == nil else { return nil }
         return await coordinator?.health()
     }
 
-    /// An intentionally disabled runtime is healthy; an unavailable health read is not.
     public func observatoryHealthState() async -> ContextFlowObservatoryHealthState {
         await lifecycle?.task.value
         guard case .success(let configuration) = resolvedConfiguration() else { return .unavailable }
@@ -317,10 +312,15 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
         catch { return .failure(NativeContextFlowStartupError(detail: error.localizedDescription)) }
     }
 
+    public func rehearseContextTurn(_ request: ContextTurnRequest) async throws {
+        guard lifecycle == nil else { return }
+        try await coordinator?.rehearseTurn(request)
+    }
+
     public func prepareContextTurn(_ request: ContextTurnRequest, turn: Turn) async throws -> ContextPreparedTurn {
         _ = try resolvedConfiguration().get()
         await start()
-        // The person's selection is applied by the build; the turn never waits on it, and an unpublished selection is the persona receipt below.
+        // The user's selection is applied by the build; the turn never waits on it, and an unpublished selection is the persona receipt below.
         requestPersonaPickerReconcile()
         guard let coordinator else {
             if let startupFailure { throw NativeContextFlowStartupError(detail: startupFailure) }
@@ -349,7 +349,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
         surface: String,
         turn: Turn
     ) {
-        // Resolve provenance from this exact instance's leased generation.
         let resolution = NativeContextMemoryProvenance.attach(to: prepared)
         if resolution.unresolvedMemoryAtomCount > 0 {
             // Missing locator identity leaves use unattributed; log counts without payloads.
@@ -359,7 +358,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
                 resolution.requestedMemoryAtomCount,
                 memoryProvenanceIndex.count
             )
-            // Bind the payload-free miss receipt to the exact turn for memory activation diagnostics.
             TurnTraceBus.fireFromContext(
                 kind: "context.memory_provenance_miss",
                 surface: surface,
@@ -441,7 +439,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
         }
     }
 
-    /// The Desk's op log is resident work's one source.
     private func makeResidentWorkObservation() -> FileChangeEvents {
         FileChangeEvents(paths: [dataRoot.appendingPathComponent("desk", isDirectory: true).appendingPathComponent("desk_ops.jsonl")],
             emitInitial: false)
@@ -449,7 +446,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
 }
 
 extension NativeContextFlowRuntime {
-    /// Resolve the projection's actual atom, including correction records.
     public nonisolated func memoryRecordAtomID(forRecordID recordID: String) -> ContextAtomID? {
         memoryProvenanceIndex.atomID(forRecordID: recordID)
     }

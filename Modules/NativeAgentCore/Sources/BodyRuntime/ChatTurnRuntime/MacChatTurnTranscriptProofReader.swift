@@ -2,27 +2,14 @@ import Foundation
 import Darwin
 import NativeAgentCore
 import PersistenceCore
-import MacNerves
-import NativeAgentShared
-import MindCore
-import ProviderRouting
-import DeskCore
 import SenseCore
+import NativeAgentShared
 @_exported import MindCore
-import os
-import UniformTypeIdentifiers
-import Synchronization
-import Observation
-import Speech
-import AVFoundation
-import AppKit
-import CoreGraphics
-// Blueprint: | `MacChatTurnTranscriptProofReader.swift` | `MacChatTurnLifecycleRestartRepair`; Bounded exact terminal proof |
+// Blueprint: | `MacChatTurnTranscriptProofReader.swift` | Read bounded exact terminal proof from a transcript |
 
 public enum MacChatTurnTranscriptTerminalProof: Sendable, Equatable {
     case completed
     case incomplete
-    /// The saved reply ended `waiting`: a known ending whose next move is the person's.
     case waitingOnPerson
     case failed
     case canceled
@@ -34,7 +21,6 @@ public enum MacChatTurnTranscriptProofReaderError: Error, Sendable, Equatable {
     case invalidEvidence
 }
 
-/// Strict, bounded transcript proof; only payload-free terminal classification escapes.
 public actor MacChatTurnTranscriptProofReader {
     public static let maximumBytes = 2 * 1_024 * 1_024
     public static let maximumLines = 512
@@ -174,7 +160,6 @@ public actor MacChatTurnTranscriptProofReader {
                 default: return .absent
                 }
             case "failed" where !partial && !canceled,
-                 // A failed turn's saved words are its partial row.
                  "partial" where partial && !canceled:
                 return .failed
             case "cancelled" where partial && canceled:
@@ -195,40 +180,5 @@ public actor MacChatTurnTranscriptProofReader {
         default:
             throw MacChatTurnTranscriptProofReaderError.invalidEvidence
         }
-    }
-}
-
-public enum MacChatTurnLifecycleRestartRepair {
-    public static func repair(
-        record: MacChatPersistedTurnLifecycle,
-        transcriptProof: MacChatTurnTranscriptTerminalProof,
-        hasCheckpoint: Bool,
-        at instant: Date
-    ) -> MacChatTurnLifecycleState? {
-        guard let restored = record.restoredState() else { return nil }
-        guard !restored.presentation.isTerminal else {
-            // The file keeps a waiting ending as outcome unknown, the pair builds that exist read; the saved reply's own terminal state tells them apart.
-            return record.phase == .outcomeUnknown && transcriptProof == .waitingOnPerson ? record.restoredState(waitingOnPerson: true) : restored
-        }
-        let kind: MacChatTurnLifecycleInput.Kind
-        switch transcriptProof {
-        case .completed: kind = .completed
-        case .incomplete:
-            kind = .outcomeUnknown(reason: "This reply was saved, but the turn did not finish.")
-        case .waitingOnPerson: kind = .waitingOnPerson(action: nil)
-        case .failed: kind = .failed(reason: nil)
-        case .canceled: kind = .cancellationConfirmed(reason: nil)
-        case .absent, .unavailable:
-            if hasCheckpoint { return restored }
-            kind = .outcomeUnknown(reason: "This reply did not finish before the app restarted.")
-        }
-        return MacChatTurnLifecycleReducer.reduce(
-            restored,
-            input: MacChatTurnLifecycleInput(
-                identity: restored.identity,
-                kind: kind,
-                occurredAt: max(instant, restored.presentation.lastMovementAt)
-            )
-        )
     }
 }

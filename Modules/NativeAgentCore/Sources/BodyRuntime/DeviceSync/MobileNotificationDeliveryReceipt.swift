@@ -21,7 +21,6 @@ public struct MobileNotificationDeliveryReceipt: Sendable {
         self.signedResult = signedResult
     }
 
-    /// Publication is proven; neither transport nor process receipt proves display.
     public var status: String { "queued" }
 
     public var notificationOutcome: NotificationDeliveryOutcome {

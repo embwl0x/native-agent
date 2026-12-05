@@ -1,6 +1,10 @@
+import CoreGraphics
+import Foundation
+import QuartzCore
 import SwiftUI
 import NativeAgentShared
 import UIKit
+// Blueprint: | `PhoneThinkingLight.swift` | Mac-published turn activity indicator and animation |
 
 /// Core Animation owns every frame; working state comes only from the Mac projection.
 struct PhoneThinkingLight: View {

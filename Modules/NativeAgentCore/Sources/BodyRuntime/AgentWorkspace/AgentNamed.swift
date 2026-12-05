@@ -7,7 +7,7 @@ import DeskCore
 import SenseCore
 import Darwin
 import AppKit
-// Blueprint: | `AgentNamed.swift` | The agent's named room bindings and first-draw state |
+// Blueprint: | `AgentNamed.swift` | Bind room-scoped actions and look up current workspace names |
 
 final class AgentNamed: Sendable {
     static let shared = AgentNamed()

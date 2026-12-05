@@ -76,7 +76,7 @@ var NativeKit = (() => {
             identities.add(item.address);
         }
         const requested = request.address;
-        const asked = !requested || requested.startsWith("/") || requested.startsWith("~") ? base : requested;
+        const asked = !requested || !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(requested) ? base : requested;
         const match = /[?&]part=(\d+),(\d+)(?:&version=[^&]+)?$/.exec(asked);
         const selected = match ? asked.slice(0, match.index) : asked;
         if (selected !== base && !selected.startsWith(base + "/")) fail("Address belongs to another document");

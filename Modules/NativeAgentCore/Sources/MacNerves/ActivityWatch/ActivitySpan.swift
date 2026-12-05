@@ -23,7 +23,6 @@ public struct ActivitySpan: Sendable, Equatable, Identifiable {
     public let lastSeenAt: Double
     public let bundleId: String
     public let appName: String
-    /// The field name makes source redaction explicit so callers cannot assign a raw title by mistake.
     public let titleRedacted: String?
     public let eventCount: Int
     public let closeReason: ActivityCloseReason?

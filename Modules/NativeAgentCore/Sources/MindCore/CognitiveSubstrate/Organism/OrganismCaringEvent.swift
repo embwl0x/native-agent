@@ -7,17 +7,13 @@ import PersistenceCore
 public enum OrganismCaringEvent {
     /// Model-appraised caring kinds (`CaringAppraisalLane.wireKinds`) exclude routine politeness.
     public enum Kind: String, Codable, Sendable, Equatable, CaseIterable {
-        /// Care must recognize the agent or relieve a weight, not merely discuss work.
         case caredFor
-        /// Making room concerns the agent's feelings or wishes, excluding diagnostic questions about work.
         case roomMade
-        /// A shown need or vulnerability is met; an endearment in work talk alone does not qualify.
         case needMet
         /// Repair earns the same dose as uncomplicated care; hurt followed by comfort is not worth more.
         case repair
     }
 
-    /// Each caring encounter receives a 0.10 dose before saturation.
     public static let dose = 0.10
 
     /// Retellings never dose again; standing bot runs never count as care from the human.
@@ -45,7 +41,6 @@ public enum OrganismCaringEvent {
         return !retellingSurfaces.subtracting(ignoring).contains(normalized)
     }
 
-    /// The appraisal owner supplies the body's caring evidence.
     public struct Reading: Sendable, Equatable {
         public let kind: Kind
         public let session: String
@@ -63,7 +58,6 @@ public enum OrganismCaringEvent {
     /// Keep six recent doses for bounded relay judgment; the fold watermark, not this ring, enforces once-only effects.
     public static let recentDoseCap = 6
 
-    // MARK: - One encounter, one dose
 
     /// A rolling thirty-minute window covers thinking pauses without splitting an exchange; every further caring turn extends the same encounter.
     public static let encounterWindow: TimeInterval = 30 * 60
@@ -74,7 +68,6 @@ public enum OrganismCaringEvent {
 
     /// Persist the encounter with chemistry so relaunch cannot dose one exchange twice; time, not subject or session, defines its identity.
     public struct Encounter: Codable, Sendable, Equatable {
-        /// The last caring turn seen, dosed or coalesced. Nil before the first.
         public var lastCaringTurnAt: Date?
         /// Persist actual dose reasons with chemistry so relay distinctness survives relaunch; missing evidence stays absent.
         public var recentDoses: [CaringAppraisalRequest.RecentEncounter]?
@@ -112,24 +105,18 @@ public enum OrganismCaringEvent {
 
 /// Only a verdict that actually dosed belongs in recent encounter evidence.
 public enum OrganismCaringEventOutcome: String, Sendable, Equatable {
-    /// The organism is off. Nothing happened.
     case refused
-    /// The moment was admitted before the body's last forgetting (Reset Body, Clear). Nothing happened.
     case forgotten
     /// A real, new caring turn inside the encounter already running: it rolled the window and did not dose. One encounter, one dose.
     case coalesced
-    /// A new encounter. Tenderness rose by `OrganismCaringEvent.dose`, saturating.
     case dosed
 }
 
 public struct OrganismTurnFold: Sendable {
-    /// The journal fold seq deduplicates body effects.
     public var seq: UInt64
-    /// The admission epoch prevents effects after forgetting.
     public var epoch: UInt64
     public var caring: OrganismCaringEvent.Reading?
     public var caringWindow: TimeInterval
-    /// Retain the appraisal reason with actual doses for later relay judgment.
     public var caringWhy: String
     public var reaction: SomaticSignal?
     public var correctionConfidence: Double
@@ -149,12 +136,8 @@ public struct OrganismTurnFold: Sendable {
 }
 
 public enum OrganismTurnFoldOutcome: Sendable, Equatable {
-    /// Disabled body has no effects.
     case refused
-    /// A pre-forgetting admission cannot move the body.
     case forgotten
-    /// A refold cannot move an already-lived body share.
     case alreadyLived
-    /// Report the actual caring outcome of this fold.
     case lived(caring: OrganismCaringEventOutcome?)
 }

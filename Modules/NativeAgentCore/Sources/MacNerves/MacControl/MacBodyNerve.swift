@@ -1,21 +1,20 @@
-import Dispatch
 import AppKit
 import ApplicationServices
 import CoreFoundation
 import CoreGraphics
+import Darwin
+import Dispatch
 import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import Synchronization
+// Blueprint: | `MacBodyNerve.swift` | Shared Mac workspace edges, foreground focus and intervention attribution |
 
-// Blueprint: | `MacBodyNerve.swift` | Act-held motor attribution and intervention receipts; shared workspace, console and foreground AX edges |
-
-package final class MacBodyNerve: Sendable {
+public final class MacBodyNerve: Sendable {
     package static let shared = MacBodyNerve()
-    /// The somatic joint's microphone: CoreAudio says whether the default input is running anywhere.
+    public static var lastWorkApp: NSRunningApplication? { shared.state.withLock { $0.lastWorkApp } }
     package let microphone = BodyFieldMicrophone()
-    /// The one foreground read every Activity and body reader takes.
     package var frontmostApplication: NSRunningApplication? { NSWorkspace.shared.frontmostApplication }
 
     package enum Edge: NotificationCenter.AsyncMessage {
@@ -64,6 +63,7 @@ package final class MacBodyNerve: Sendable {
         }
     }
     private struct State {
+        var lastWorkApp: NSRunningApplication?
         var bodyPID: pid_t?
         var activityPID: pid_t?
         var worker: JointObserver?
@@ -100,23 +100,32 @@ package final class MacBodyNerve: Sendable {
             let token = workspace.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
                 let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
                 let pid = app?.processIdentifier
-                let activation = name == NSWorkspace.didActivateApplicationNotification
-                let agentDriven = self?.workspaceAct(pid: pid, bundleURL: app?.bundleURL, activation: activation) == true
+                let agentDriven = self?.workspaceAct(pid: pid, bundleURL: app?.bundleURL, notification: name) == true
                 switch name {
                 case NSWorkspace.didActivateApplicationNotification:
+                    if let app, !PersonOnlyWindows.isOwnProcess(pid) {
+                        self?.state.withLock { if !$0.stopped { $0.lastWorkApp = app } }
+                    }
                     if let pid { self?.osEdge(pid) }
                     self?.send(.activated(pid, bundle: app?.bundleIdentifier, name: app?.localizedName, agentDriven: agentDriven))
                 case NSWorkspace.didTerminateApplicationNotification:
-                    if let pid { self?.osEdge(pid) }
+                    if let pid {
+                        self?.state.withLock { if $0.lastWorkApp?.processIdentifier == pid { $0.lastWorkApp = nil } }
+                        self?.osEdge(pid)
+                    }
                     self?.send(.terminated(pid, bundle: app?.bundleIdentifier, agentDriven: agentDriven))
                 case NSWorkspace.didLaunchApplicationNotification:
                     if let pid { self?.send(.launched(pid, name: app?.localizedName, regular: app?.activationPolicy == .regular, agentDriven: agentDriven)) }
-                case NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification: self?.send(.sleep)
+                case NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification:
+                    self?.state.withLock { $0.lastWorkApp = nil }
+                    self?.send(.sleep)
                 case NSWorkspace.screensDidWakeNotification: self?.send(.wake)
                 case NSWorkspace.didWakeNotification:
                     // A system wake clears the sleep edge only when the display is awake too; a dark wake waits for the display's own wake.
                     if CGDisplayIsAsleep(CGMainDisplayID()) == 0 { self?.send(.wake) }
-                case NSWorkspace.sessionDidResignActiveNotification: self?.send(.sessionInactive)
+                case NSWorkspace.sessionDidResignActiveNotification:
+                    self?.state.withLock { $0.lastWorkApp = nil }
+                    self?.send(.sessionInactive)
                 case NSWorkspace.sessionDidBecomeActiveNotification: self?.send(.sessionActive)
                 default: self?.send(.workspace(agentDriven: agentDriven))
                 }
@@ -127,11 +136,15 @@ package final class MacBodyNerve: Sendable {
         let distributed = DistributedNotificationCenter.default()
         for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
             let token = distributed.addObserver(forName: .init(name), object: nil, queue: nil) { [weak self] _ in
+                if name == "com.apple.screenIsLocked" { self?.state.withLock { $0.lastWorkApp = nil } }
                 self?.observe(nil)
                 self?.send(name == "com.apple.screenIsLocked" ? .locked : .unlocked)
             }
             let held = HeldHandle((distributed as NotificationCenter, token))
             tokens.withLock { $0.append(held) }
+        }
+        state.withLock { state in
+            if let app = frontmostApplication, !PersonOnlyWindows.isOwnProcess(app.processIdentifier) { state.lastWorkApp = app }
         }
     }
 
@@ -219,17 +232,17 @@ package final class MacBodyNerve: Sendable {
         }
     }
 
-    fileprivate func wantsBody(_ source: JointObserver) -> Bool {
+    func wantsBody(_ source: JointObserver) -> Bool {
         state.withLock { state in state.worker === source && state.bodyPID == source.pid && state.failures[source.pid] == nil }
     }
 
-    fileprivate func focus(_ kind: String, source: JointObserver, agentDriven: Bool) {
+    func focus(_ kind: String, source: JointObserver, agentDriven: Bool) {
         if state.withLock({ $0.worker === source && $0.activityPID == source.pid }) {
             send(.focus(source.pid, kind: kind, agentDriven: agentDriven))
         }
     }
 
-    fileprivate func published(_ value: [String: JSONValue], by source: JointObserver, agentDriven: Bool,
+    func published(_ value: [String: JSONValue], by source: JointObserver, agentDriven: Bool,
                                creationFailed: Bool = false, titleObservedAt: Date? = nil) {
         state.withLock { state in
             guard source === state.worker else { return }
@@ -246,6 +259,7 @@ package final class MacBodyNerve: Sendable {
         microphone.stop()
         state.withLock { state in
             state.stopped = true
+            state.lastWorkApp = nil
             state.retire()
         }
         tokens.withLock { tokens in
@@ -273,7 +287,8 @@ package final class MacBodyNerve: Sendable {
         var intervened: String?
         var sheetAppeared = false
 
-        var holdsForeground: Bool { !background && intervened == nil }
+        var holdsForeground: Bool { !background && intervened == nil && restoration != .requested }
+        var awaitsSheet: Bool { !sheetAppeared && restoration != .requested }
         var suppresses: Bool { intervened == nil && (restoration != nil || !sheetAppeared || expect == .sheet) }
 
         var receipt: [String: JSONValue] {
@@ -301,8 +316,8 @@ package final class MacBodyNerve: Sendable {
     func notePersonInput() {
         let interrupted = acts.withLock { acts in
             var interrupted = false
-            for (id, act) in acts where act.holdsForeground {
-                // A requested put-back is hers only until the person moves.
+            for (id, act) in acts where act.holdsForeground || act.restoration == .requested {
+                // A requested put-back is the agent's only until the user moves.
                 if act.restoration == .requested { acts[id] = nil }
                 else { acts[id]?.intervened = "human_input" }
                 interrupted = true
@@ -312,14 +327,16 @@ package final class MacBodyNerve: Sendable {
         if interrupted { send(.personInterrupted) }
     }
 
-    private func workspaceAct(pid: pid_t?, bundleURL: URL?, activation: Bool) -> Bool {
+    private func workspaceAct(pid: pid_t?, bundleURL: URL?, notification: Notification.Name) -> Bool {
         guard let pid else { return false }
+        let activation = notification == NSWorkspace.didActivateApplicationNotification
+        let termination = notification == NSWorkspace.didTerminateApplicationNotification
         return acts.withLock { acts in
-            var restored = false
+            var restoreAttributed = false
             var foreignActivation = false
             for (id, act) in acts {
-                if activation, act.pid == pid, let restoration = act.restoration, act.intervened == nil {
-                    restored = true
+                if termination || (activation && act.intervened == nil), act.pid == pid, let restoration = act.restoration {
+                    if act.suppresses { restoreAttributed = true }
                     if restoration == .requested { acts[id] = nil }
                     else { acts[id]?.restoration = nil }
                 } else if act.pid == nil, let target = act.bundleURL, target == bundleURL?.standardizedFileURL {
@@ -330,7 +347,7 @@ package final class MacBodyNerve: Sendable {
                     if act.intervened == nil { acts[id]?.intervened = "focus_stolen" }
                 }
             }
-            return restored || !foreignActivation && acts.values.contains { $0.pid == pid && $0.suppresses && (!activation || !$0.background) }
+            return restoreAttributed || !foreignActivation && acts.values.contains { $0.pid == pid && $0.suppresses && (!activation || !$0.background) }
         }
     }
 
@@ -371,7 +388,7 @@ package final class MacBodyNerve: Sendable {
             release: { (lease: consuming EfferenceActLease, requested: Bool) in lease.release(restoring: requested) }, observed: observed)
     }
 
-    fileprivate func sheet(on window: AXUIElement, number: Int?, source: JointObserver) {
+    func sheet(on window: AXUIElement, number: Int?, source: JointObserver) {
         guard state.withLock({ $0.worker === source }) else { return }
         recordSheet(on: window, number: number, pid: source.pid)
     }
@@ -381,7 +398,7 @@ package final class MacBodyNerve: Sendable {
         guard AXUIElementGetPid(element, &process) == .success else { return }
         let pid = process
         recordSheet(on: element, number: nil, pid: pid)
-        guard acts.withLock({ $0.values.contains { $0.pid == pid && !$0.sheetAppeared && $0.window != nil } }) else { return }
+        guard acts.withLock({ $0.values.contains { $0.pid == pid && $0.awaitsSheet && $0.window != nil } }) else { return }
         var parent: CFTypeRef?
         guard AXUIElementSetMessagingTimeout(element, 0.25) == .success else { return }
         defer { _ = AXUIElementSetMessagingTimeout(element, 0) }
@@ -394,7 +411,7 @@ package final class MacBodyNerve: Sendable {
         let parent = MacAXNativeElementIdentity(element: window)
         let matched = acts.withLock { acts in
             var ids: [String] = []
-            for (id, act) in acts where act.pid == pid && !act.sheetAppeared {
+            for (id, act) in acts where act.pid == pid && act.awaitsSheet {
                 if let native = act.window {
                     guard native == parent else { continue }
                 } else if let required = act.number {
@@ -406,309 +423,5 @@ package final class MacBodyNerve: Sendable {
             return ids
         }
         for id in matched { send(.sheet(pid, id)) }
-    }
-}
-
-// Its observation thread owns the AX observer, elements and CF run-loop sources.
-private final class JointObserver: @unchecked Sendable {
-    let pid: pid_t
-    private weak var owner: MacBodyNerve?
-    private struct State {
-        var focus: MacBodyNerve.Focus?
-        var loop: HeldHandle<CFRunLoop>?
-        var stopping: Bool {
-            if case .ended? = focus { return true }
-            return false
-        }
-    }
-    private let state = Mutex(State())
-    private let focusReady = ScopedWaiter()
-    private var focusInstalled: Set<String> = []
-    private var bodyEnabled = false
-    private static let focusKinds = [kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification, kAXTitleChangedNotification]
-    private var observer: AXObserver?
-    private var bindings: [(AXUIElement, String)] = []
-    private var registered: [(AXUIElement, String)] = []
-    private var scheduled = false
-    private var agentDriven = false
-    private var focusedWindow: AXUIElement?
-    private var windowNumber: Int?
-    private var sheet: AXUIElement?
-    private var sheetWindow: AXUIElement?
-    private let app: AXUIElement
-
-    init(pid: pid_t, owner: MacBodyNerve, agentDriven: Bool) {
-        self.pid = pid
-        self.owner = owner
-        self.agentDriven = agentDriven
-        app = AXUIElementCreateApplication(pid)
-    }
-
-    var focusUnavailable: Bool {
-        state.withLock {
-            if case .unavailable? = $0.focus { return true }
-            return false
-        }
-    }
-
-    func awaitFocus() async -> MacBodyNerve.Focus {
-        await focusReady.park()
-        return state.withLock { $0.focus ?? .ended }
-    }
-
-    private func finishFocus(_ status: MacBodyNerve.Focus) {
-        state.withLock { state in
-            if !state.stopping { state.focus = status }
-        }
-        focusReady.resume()
-    }
-
-    func bodyChanged() {
-        state.withLock { state in
-            guard !state.stopping, let loop = state.loop?.value else { return }
-            CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) { [self] in updateBody() }
-            CFRunLoopWakeUp(loop)
-        }
-    }
-
-    func stop() {
-        state.withLock { state in
-            state.focus = .ended
-            if let loop = state.loop?.value {
-                CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) { CFRunLoopStop(CFRunLoopGetCurrent()) }
-                CFRunLoopWakeUp(loop)
-            }
-        }
-        focusReady.resume()
-    }
-
-    private struct Failure: LocalizedError {
-        let operation: String
-        let code: AXError
-        var errorDescription: String? { "\(operation) returned AX error \(code.rawValue)." }
-    }
-
-    private func bounded<Value>(_ el: AXUIElement, _ operation: String, _ call: () throws -> Value) throws -> Value {
-        if state.withLock({ $0.stopping }) { throw CancellationError() }
-        let bound = AXUIElementSetMessagingTimeout(el, 0.25)
-        guard bound == .success else { throw Failure(operation: operation, code: bound) }
-        defer { _ = AXUIElementSetMessagingTimeout(el, 0) }
-        return try call()
-    }
-
-    private func value(_ el: AXUIElement?, _ key: String) throws -> CFTypeRef? {
-        guard let el else { return nil }
-        var result: CFTypeRef?
-        switch try bounded(el, key, { unsafe AXUIElementCopyAttributeValue(el, key as CFString, &result) }) {
-        case .success: return result
-        case .attributeUnsupported, .noValue: return nil
-        case let code: throw Failure(operation: key, code: code)
-        }
-    }
-
-    private func element(_ raw: CFTypeRef?) -> AXUIElement? {
-        guard let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
-        return (raw as! AXUIElement)
-    }
-
-    func run() {
-        let current = HeldHandle(CFRunLoopGetCurrent()!)
-        guard state.withLock({ state in
-            guard !state.stopping else { return false }
-            state.loop = current
-            return true
-        }) else { return }
-        defer { state.withLock { $0.loop = nil } }
-        do {
-            var created: AXObserver?
-            let status = unsafe AXObserverCreate(pid, { _, element, name, ref in
-                if let ref { unsafe Unmanaged<JointObserver>.fromOpaque(ref).takeUnretainedValue().edge(element, name as String) }
-            }, &created)
-            guard status == .success, let created else { throw Failure(operation: "AXObserverCreate", code: status) }
-            observer = created
-            let source = AXObserverGetRunLoopSource(created)
-            CFRunLoopAddSource(current.value, source, .defaultMode)
-            defer {
-                CFRunLoopRemoveSource(current.value, source, .defaultMode)
-                registered.removeAll()
-                bindings.removeAll()
-                observer = nil
-            }
-            var unsupported: [String] = []
-            do {
-                for name in Self.focusKinds {
-                    let code = try bounded(app, name) {
-                        unsafe AXObserverAddNotification(created, app, name as CFString, Unmanaged.passUnretained(self).toOpaque())
-                    }
-                    switch code {
-                    case .success, .notificationAlreadyRegistered: focusInstalled.insert(name)
-                    case .notificationUnsupported, .notImplemented: unsupported.append(name)
-                    default: throw Failure(operation: name, code: code)
-                    }
-                }
-                finishFocus(focusInstalled.isEmpty ? .unavailable("No focus notification is supported.") : .ready(unsupported: unsupported))
-            } catch { finishFocus(.unavailable(error.localizedDescription)) }
-            updateBody()
-            if !state.withLock({ $0.stopping }) { CFRunLoopRun() }
-        } catch {
-            owner?.published(["status": .string("unavailable"), "cause": .string(error.localizedDescription)],
-                             by: self, agentDriven: agentDriven, creationFailed: true)
-            finishFocus(.unavailable(error.localizedDescription))
-        }
-    }
-
-    private func releaseBody() {
-        bodyEnabled = false
-        if let observer {
-            for (el, name) in registered { AXObserverRemoveNotification(observer, el, name as CFString) }
-        }
-        registered.removeAll()
-        bindings.removeAll()
-        focusedWindow = nil
-        sheet = nil
-        sheetWindow = nil
-    }
-
-    private func updateBody() {
-        guard owner?.wantsBody(self) == true else { releaseBody(); return }
-        do {
-            if !bodyEnabled { try enableBody() }
-            try autoreleasepool { try refresh() }
-        } catch { failed(error) }
-    }
-
-    private func enableBody() throws {
-        let flag = MacChromiumAccessibility.Flag.manualAccessibility.rawValue
-        var writable = DarwinBoolean(false)
-        let probe = try bounded(app, flag) { AXUIElementIsAttributeSettable(app, flag as CFString, &writable) }
-        guard [.success, .attributeUnsupported, .noValue, .notImplemented].contains(probe) else {
-            throw Failure(operation: flag, code: probe)
-        }
-        if probe == .success, writable.boolValue {
-            let code = try bounded(app, flag) { AXUIElementSetAttributeValue(app, flag as CFString, kCFBooleanTrue) }
-            guard [.success, .attributeUnsupported].contains(code) else { throw Failure(operation: flag, code: code) }
-        }
-        bodyEnabled = true
-    }
-
-    private func failed(_ error: Error) {
-        guard !(error is CancellationError) else { return }
-        releaseBody()
-        owner?.published(["status": .string("unavailable"), "cause": .string(error.localizedDescription)], by: self, agentDriven: agentDriven)
-    }
-
-    private func edge(_ target: AXUIElement, _ kind: String) {
-        guard !state.withLock({ $0.stopping }) else { return }
-        var own = owner?.isActing(pid: pid) == true
-        if Self.focusKinds.contains(kind) { owner?.focus(kind, source: self, agentDriven: own) }
-        guard owner?.wantsBody(self) == true else { return }
-        do {
-            if kind == kAXUIElementDestroyedNotification {
-                registered.removeAll { CFEqual($0.0, target) }
-                bindings.removeAll { CFEqual($0.0, target) }
-            }
-            if kind == kAXSheetCreatedNotification, try value(target, kAXRoleAttribute) as? String == kAXSheetRole,
-               let parent = element(try value(target, kAXParentAttribute)) {
-                sheet = target
-                sheetWindow = parent
-                let number = focusedWindow.flatMap { CFEqual($0, parent) ? windowNumber : nil }
-                owner?.sheet(on: parent, number: number, source: self)
-                own = own && owner?.isActing(pid: pid) == true
-            }
-            if kind == kAXUIElementDestroyedNotification, let observed = sheet, CFEqual(observed, target) {
-                sheet = nil
-                sheetWindow = nil
-            }
-        } catch { failed(error); return }
-        agentDriven = scheduled ? agentDriven && own : own
-        guard !scheduled else { return }
-        scheduled = true
-        CFRunLoopPerformBlock(CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue) { [self] in
-            scheduled = false
-            guard owner?.wantsBody(self) == true else { return }
-            do { try autoreleasepool { try refresh() } } catch { failed(error) }
-        }
-    }
-
-    private func subscribe(window: AXUIElement?, focus: AXUIElement?) throws {
-        guard let observer else { return }
-        let appKinds = [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification, kAXWindowCreatedNotification,
-                        kAXFocusedUIElementChangedNotification, kAXSheetCreatedNotification, kAXDrawerCreatedNotification]
-        var wanted = appKinds.filter { !focusInstalled.contains($0) }.map { (app, $0) }
-        if let window { wanted += [kAXTitleChangedNotification, kAXUIElementDestroyedNotification,
-                                    kAXSheetCreatedNotification, kAXDrawerCreatedNotification].map { (window, $0) } }
-        if let focus { wanted.append((focus, kAXSelectedTextChangedNotification)) }
-        if let sheet { wanted.append((sheet, kAXUIElementDestroyedNotification)) }
-        func contains(_ rows: [(AXUIElement, String)], _ row: (AXUIElement, String)) -> Bool {
-            rows.contains { CFEqual($0.0, row.0) && $0.1 == row.1 }
-        }
-        for (el, name) in registered where !contains(wanted, (el, name)) {
-            let code = try bounded(el, name) { AXObserverRemoveNotification(observer, el, name as CFString) }
-            guard [.success, .invalidUIElement, .notificationNotRegistered, .notificationUnsupported].contains(code)
-            else { throw Failure(operation: name, code: code) }
-        }
-        registered.removeAll { !contains(wanted, $0) }
-        for (el, name) in wanted where !contains(bindings, (el, name)) {
-            let code = try bounded(el, name) {
-                unsafe AXObserverAddNotification(observer, el, name as CFString, Unmanaged.passUnretained(self).toOpaque())
-            }
-            switch code {
-            case .success, .notificationAlreadyRegistered: registered.append((el, name))
-            case .notificationUnsupported, .notImplemented: break
-            default: throw Failure(operation: name, code: code)
-            }
-        }
-        guard !focusInstalled.isEmpty || !registered.isEmpty else { throw Failure(operation: "Window observation", code: .notificationUnsupported) }
-        bindings = wanted
-    }
-
-    private func refresh() throws {
-        func values(_ element: AXUIElement?, _ keys: [String]) throws -> MacAXAttributeRead.Values {
-            guard let element else { return MacAXAttributeRead.Values() }
-            return try bounded(element, keys.joined(separator: ", ")) { try MacAXAttributeRead.batch(element, keys) }
-        }
-        let application = try values(app, [kAXFocusedWindowAttribute, kAXFocusedUIElementAttribute])
-        let window = try element(application[kAXFocusedWindowAttribute])
-        let focus = try element(application[kAXFocusedUIElementAttribute])
-        focusedWindow = window
-        windowNumber = nil
-        try subscribe(window: window, focus: focus)
-        let windowValues = try values(window, [kAXTitleAttribute, kAXDocumentAttribute, "AXSheets", kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute])
-        let title = try windowValues[kAXTitleAttribute] as? String
-        let titleObservedAt = title.map { _ in Date() }
-        let focusValues = try values(focus, [kAXRoleAttribute, kAXSelectedTextRangeAttribute])
-        var fields: [String: JSONValue] = ["status": .string("available")]
-        fields["title"] = title.map(JSONValue.string)
-        fields["document"] = (try windowValues[kAXDocumentAttribute] as? String).map(JSONValue.string)
-        fields["focused_role"] = (try focusValues[kAXRoleAttribute] as? String).map(JSONValue.string)
-        if let sheets = try windowValues["AXSheets"] as? [AXUIElement] { fields["has_sheet"] = .bool(!sheets.isEmpty) }
-        if try windowValues[kAXRoleAttribute] as? String == kAXSheetRole { fields["has_sheet"] = .bool(true) }
-        if let window, let sheetWindow, CFEqual(window, sheetWindow) { fields["has_sheet"] = .bool(true) }
-        if let selected = try focusValues[kAXSelectedTextRangeAttribute], CFGetTypeID(selected) == AXValueGetTypeID() {
-            var range = CFRange()
-            if unsafe AXValueGetValue(selected as! AXValue, .cfRange, &range), range.location >= 0, range.length >= 0 {
-                fields["selection_length"] = .int(Int64(range.length))
-                fields["has_selection"] = .bool(range.length > 0)
-            }
-        }
-        if let position = try windowValues[kAXPositionAttribute], CFGetTypeID(position) == AXValueGetTypeID() {
-            let size: CFTypeRef?
-            do { size = try windowValues[kAXSizeAttribute] }
-            catch {
-                fields["attribute_gaps"] = .array([.string(error.localizedDescription)])
-                size = nil
-            }
-            var point = CGPoint.zero, extent = CGSize.zero
-            if let size, CFGetTypeID(size) == AXValueGetTypeID(),
-               unsafe AXValueGetValue(position as! AXValue, .cgPoint, &point), unsafe AXValueGetValue(size as! AXValue, .cgSize, &extent) {
-                let frame = MacAXFrame(x: point.x, y: point.y, w: extent.width, h: extent.height)
-                let matches = SystemMacVisualObstructionProbe.windows().filter { $0.ownerPID == pid && MacAXWindowIdentity.rectsMatch($0.frame, frame) }
-                if matches.count == 1 {
-                    windowNumber = matches[0].number
-                    fields["window_id"] = .int(Int64(matches[0].number))
-                }
-            }
-        }
-        owner?.published(fields, by: self, agentDriven: agentDriven, titleObservedAt: titleObservedAt)
     }
 }

@@ -1,6 +1,9 @@
+import CoreFoundation
+import Foundation
 import UIKit
 import ImageIO
 import NativeAgentShared
+// Blueprint: | `MobileChatAttachmentPreparation.swift` | Phone attachment decoding and bounded chat preparation |
 
 enum MobileChatAttachmentPreparation {
     static func fileAttachment(from url: URL) throws -> MultimodalAttachment {

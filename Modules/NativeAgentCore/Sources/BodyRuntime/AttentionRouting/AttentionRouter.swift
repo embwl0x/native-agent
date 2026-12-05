@@ -6,7 +6,7 @@ import NativeAgentShared
 import PersistenceCore
 import SenseCore
 import MacNerves
-// Blueprint: | `AttentionRouter.swift` | Person delivery routing carries the telling turn's steering to the matter birth |
+// Blueprint: | `AttentionRouter.swift` | Reserve retained attention deliveries, route them and settle their outcomes |
 
 public actor AttentionRouter {
     public typealias PhoneSender = @Sendable (NativeAgentNotificationDefaults.Note, [String: String]) async throws -> MobileNotificationDeliveryReceipt
@@ -14,8 +14,13 @@ public actor AttentionRouter {
     let delivery: AttentionDeliveryPorts
     private var inFlight: [String: Task<AttentionOutcome, Error>] = [:]
     var stopped = false
+    struct ScannedResultFile: Sendable {
+        let stamp: SnapshotTailOpLog.FileStamp
+        let pending: [(row: JSONValue, intent: [String: JSONValue])]
+    }
     var resultScanInFlight = false
-    var settledResultFiles: [URL: SnapshotTailOpLog.FileStamp] = [:]
+    var scannedResultFiles: [URL: ScannedResultFile] = [:]
+    var cachedMessagesDir: (url: URL, stamp: SnapshotTailOpLog.FileStamp, paths: [URL])?
     var resultRetryOffset = 0
 
     public init(dataRoot: URL = PersistenceCore.defaultDataRoot(), delivery: AttentionDeliveryPorts) {
@@ -44,15 +49,12 @@ public actor AttentionRouter {
         return await once.wait(cancellingWith: cancelled(), onCancel: { task.cancel() })
     }
 
-    /// Who a matter reaches: no door (it waits in the person's inbox), the person's doors, or the one door its caller names.
     public enum Reach: Sendable, Equatable {
         case inbox
         case person(from: AttentionOrigin?)
         case pinned(AttentionDelivery, from: AttentionOrigin?)
     }
 
-    /// Tells the person once, with its doors declared at birth, then sends what is still owed. Quiet hours hold it unless something went wrong, or the
-    /// person named the door through their own Mac act or current conversation request.
     @discardableResult
     public func tell(_ matter: Matter, reach: Reach, at date: Date = Date(), turn: Turn?) async throws -> AttentionOutcome {
         try Task.checkCancellation()
@@ -62,7 +64,7 @@ public actor AttentionRouter {
         var namedByPerson = false
         if case .pinned = reach, let turn, turn.rows.hiddenInput == nil, turn.origin == nil,
            let envelope = turn.envelope, envelope.agent == nil {
-            // The person's local act is its own request; it need not create a conversation or words.
+            // The user's local act is its own request; it need not create a conversation or words.
             if envelope.declaredRemote == false {
                 namedByPerson = true
             } else if let session = turn.verifiedSessionID, let request = turn.userText,
@@ -102,7 +104,6 @@ public actor AttentionRouter {
         return try await task.value
     }
 
-    /// Each unsettled door: the person's preference may close it; otherwise it is reserved and started durably before its transport runs.
     private func send(_ id: String) async throws -> AttentionOutcome {
         let forPerson = ForPerson.at(dataRoot)
         guard let matter = try await forPerson.matter(id) else { throw CocoaError(.fileReadNoSuchFile) }
@@ -120,13 +121,12 @@ public actor AttentionRouter {
             }
             // A conversation's card is written by its own owner (the chat mirror), which accepts the door with the row it wrote.
             if case .conversation = door { continue }
-            // Among the person's doors the Mac counts only while the person is at it (a caller that pinned the Mac named it); walking up later never alerts
+            // Among the user's doors the Mac counts only while the user is at it (a caller that pinned the Mac named it); walking up later never alerts
             // again.
             if door == .mac, matter.owes[Door.phone.key] != nil, !noPhone, !Self.atMac() {
                 try await forPerson.letGo(id, door, .cancelled)
                 continue
             }
-            // No phone is paired here: there is no door to fail at, so the matter stays with the Mac and Inbox.
             if door == .phone, noPhone {
                 try await forPerson.letGo(id, door, .cancelled)
                 continue
@@ -193,7 +193,6 @@ public actor AttentionRouter {
         }
     }
 
-    /// This call's transport verdicts, and each other door as its obligation stands.
     func outcome(_ id: String, deferredUntil: Date? = nil, now verdicts: [String: NotificationDeliveryOutcome] = [:],
                  receipt: MobileNotificationDeliveryReceipt? = nil,
                  macPost: NativeAgentNotificationPostResult? = nil) async throws -> AttentionOutcome {
@@ -225,7 +224,6 @@ public actor AttentionRouter {
         return AttentionOutcome(matterID: id, receipt: receipt, destinationOutcomes: outcomes, macPost: macPost)
     }
 
-    /// A door that turned out closed by the person's preference is let go, not settled by a transport phase.
     static func phase(_ verdict: NotificationDeliveryOutcome) throws -> ObligationPhase? {
         switch verdict {
         case .delivered: .accepted
@@ -264,7 +262,7 @@ public actor AttentionRouter {
             guard let face = matter.face, let row = face.row, let summary = row.detail, let from = face.from,
                   !row.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !from.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw ToolFailureError("Matter \(matter.id) has no complete person-facing payload.", effects: .none,
+                throw ToolFailureError("Matter \(matter.id) has no complete user-facing payload.", effects: .none,
                     owner: "experiences:" + matter.id, code: "person_payload_unavailable",
                     instruction: "Its owner must commit its title, summary, words and source before delivery.", recovery: .reconcile)
             }
@@ -275,11 +273,9 @@ public actor AttentionRouter {
             self.from = from
             open = row.open
         }
-        /// What an alert door shows: title, subtitle and summary as one notification.
         var note: NativeAgentNotificationDefaults.Note { .init(title: title, subtitle: subtitle, message: summary) }
     }
 
-    /// What the phone and a banner click route on, read from the matter itself: the card, its approval, its conversation, its Desk item.
     private static func phoneInfo(_ matter: Experience, payload: PersonPayload) -> [String: String] {
         var info = ["eventId": ForPerson.phoneEvent(matter.id), "itemId": matter.id, "source": payload.from, "screen": "inbox"]
         if let approval = approval(matter) { (info["screen"], info["approvalId"]) = ("approvals", approval) }

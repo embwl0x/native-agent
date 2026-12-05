@@ -166,6 +166,23 @@ var SiteKit = (() => {
             : pageDelta();
         if (delta) sense.notify({address: base(page, true), summary: NativeKit.prefix(sense.redactText(delta), 900)});
     }
+    function stateSummary(node) {
+        const flags = node.states || {}, words = [];
+        for (const key of ["editable", "disabled", "checked", "selected"]) {
+            if (flags[key] === true) words.push(key);
+        }
+        const checkable = ["checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"].includes(node.role)
+            || (Array.isArray(node.actions) && node.actions.includes("set_checked"));
+        if (flags.checked === false && checkable) words.push("unchecked");
+        if (flags.expanded === true) words.push("expanded");
+        if (flags.expanded === false) words.push("collapsed");
+        if (flags.blockedByModal === true) {
+            const names = Array.isArray(flags.blockingDialogs)
+                ? flags.blockingDialogs.filter(name => typeof name === "string" && name).map(name => sense.redactText(name)) : [];
+            words.push("blocked by modal dialog" + (names.length ? " " + names.join(", ") : ""));
+        }
+        return words.join(", ");
+    }
     function publish(material, request = {}) {
         const page = snapshot(material), root = base(page), rows = [];
         if (document(page)) {
@@ -173,7 +190,8 @@ var SiteKit = (() => {
             if (fetched(page)) rows.push(siteThing("Fetch coverage", "text", root + "#@coverage", JSON.stringify(page.coverage)));
             else rows.push(siteThing("Browser read receipt", "text", root + "#@receipt", JSON.stringify(page.source_receipt)));
             const asked = typeof request.address === "string" && request.address.startsWith("site:") ? request : {};
-            publishRows("site", root, page.url, rows, asked, true, "#");
+            const title = fetched(page) && page.title ? page.title : page.url;
+            publishRows("site", root, title, rows, asked, true, "#");
             return page;
         }
         // Source text is first so the independent view stays whole and ordered.
@@ -185,9 +203,7 @@ var SiteKit = (() => {
                 : typeof node.role === "string" ? node.role : "";
             if (!name) continue;
             const label = NativeKit.prefix(name, 400);
-            // Keep source states and option labels visible; values stay redacted
-            // exactly as the Chrome snapshot supplied them.
-            const detail = [node.text, node.value,
+            const detail = [stateSummary(node), node.text, node.value,
                 node.select ? JSON.stringify(node.select) : "",
                 node.more ? "More: " + JSON.stringify({tab_id: page.tabId, scope: page.reading?.scope,
                     more: JSON.stringify(node.more)}) : ""].filter(v => typeof v === "string" && v).join("\n");

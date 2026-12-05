@@ -7,7 +7,6 @@ import PersistenceCore
 
 // Blueprint: | `MacPhoneRequestChannel.swift` | Authenticated phone-request results; sends retain exclusion until completion. |
 
-/// Authenticated results settle requests; shutdown releases observation with the outcome unknown.
 @MainActor
 public final class MacPhoneRequestChannel {
     private weak var bridge: iCloudBridge?
@@ -25,7 +24,11 @@ public final class MacPhoneRequestChannel {
     func isWaiting(for requestID: String) -> Bool { pending[requestID] != nil }
 
     public func request(_ request: PhoneRequest, deadline: ContinuousClock.Instant?) async throws -> BridgeMessage {
-        guard let bridge, bridge.usesCloudKitDeviceTransport else { throw DeviceSyncError.notConfigured }
+        guard let bridge else { throw DeviceSyncError.notConfigured }
+        if let blocker = bridge.phoneRequestBlocker {
+            throw ToolFailureError(blocker, effects: .none, code: "phone_reachability_unconfirmed", status: .refused)
+        }
+        guard bridge.usesCloudKitDeviceTransport else { throw DeviceSyncError.notConfigured }
         guard pending.isEmpty else {
             throw DeviceSyncError.underlying(message: "Another phone request is waiting. Let it finish first.")
         }
@@ -79,7 +82,7 @@ public final class MacPhoneRequestChannel {
         guard result.requestID == message.correlationID else {
             throw DeviceSyncError.underlying(message: "The phone request result does not match its signed correlation ID.")
         }
-        // The person answers at their own pace: an answer after the wait ended still reaches the agent.
+        // The user answers at their own pace: an answer after the wait ended still reaches the agent.
         if pending[result.requestID] == nil {
             let values = result.values.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ", ")
             Attention.post(Happening(.world, subject: "phone:request:" + result.requestID, door: "phone",

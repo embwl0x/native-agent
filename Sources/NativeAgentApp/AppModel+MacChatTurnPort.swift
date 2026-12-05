@@ -22,7 +22,7 @@ extension AppModel: MacChatTurnPresentationPort {
     func captureMacWorkContinuation(_ text: String, taskReference: String) async -> MacWorkContinuation? {
         guard UserMessageIntentSignals.isTakeOver(text) else { return nil }
         let front = NSWorkspace.shared.frontmostApplication
-        let app = PersonOnlyWindows.isOwnProcess(front?.processIdentifier) ? (NSApp.delegate as? AppDelegate)?.previousWorkApp : front
+        let app = PersonOnlyWindows.isOwnProcess(front?.processIdentifier) ? MacBodyNerve.lastWorkApp : front
         if let refusal = await MacControlGate.continuationCaptureRefusal(dataRoot: engine.dataRoot) {
             return .unsupported(refusal, taskReference: taskReference)
         }

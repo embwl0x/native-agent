@@ -20,7 +20,6 @@ extension NativeAgentEngine {
         _ = try? await ConversationAnchor.publish(
             sessionId: sessionID, source: "siri", conversationKind: .direct
         )
-        // Capture the user’s prior session before entering the shared queue.
         let takeover = await MacWorkContinuation.admit(message)
         var turn = Turn(dataRoot: dataRoot, session: sessionID)
         turn.envelope = .native("intent:chat")
@@ -45,7 +44,6 @@ extension NativeAgentEngine {
         }
         switch admitted {
         case .ran(let reply): return reply.output
-        // The agent's turn in progress read it; its reply in the conversation answers it.
         case .steered: return "\(AgentVoice.live.Subject) \(AgentVoice.live.verb("be")) taking that into the work in progress now."
         }
     }

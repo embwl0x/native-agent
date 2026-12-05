@@ -6,23 +6,11 @@ import MindCore
 import PersistenceCore
 import MacNerves
 import DeskCore
-import ProviderRouting
-// Blueprint: | `OffDiskBackupRunner.swift` | `MaintenanceBackgroundWork.makeOffDiskBackupLoop`; Native metadata, root protection and copying |
-
-extension MaintenanceBackgroundWork {
-    public func makeOffDiskBackupLoop(
-        dataRoot: URL = PersistenceCore.defaultDataRoot()
-    ) -> some LoopRunner {
-        OffDiskBackupRunner(port: port, period: 24 * 60 * 60, dataRoot: dataRoot)
-    }
-}
+// Blueprint: | `OffDiskBackupRunner.swift` | Read backup deadlines and copy to protected off-disk storage |
 
 let backupCadenceRepairStep = "Repair or restore the backup-cadence part."
 
-/// The part selects timing; native code owns metadata, root protection and copying.
-/// Identity-file events supplement the daily backup rhythm.
-/// Unavailable iCloud is a warning skip, cancellation is not a defect, and actual failures remain failed outcomes.
-private struct OffDiskBackupRunner: EventDeadlineLoopRunner {
+struct OffDiskBackupRunner: EventDeadlineLoopRunner {
     let port: any MaintenanceBackgroundWorkPort
     let period: TimeInterval
     var wake: OrganWake { .every(period) }
@@ -61,7 +49,7 @@ private struct OffDiskBackupRunner: EventDeadlineLoopRunner {
         )
     }
 
-    /// iCloud Drive is first read after setup completes, so its access prompt never comes before the person has a screen.
+    /// iCloud Drive is first read after setup completes, so its access prompt never comes before the user has a screen.
     private var onboarded: Bool { NativeAgentPublicSafety.hasCompletedOnboarding(dataRoot: dataRoot) }
 
     func nextMeaningfulDeadline(after now: Date) async -> Date? {
@@ -101,7 +89,7 @@ private struct OffDiskBackupRunner: EventDeadlineLoopRunner {
     }
 
     func tickOutcome() async -> LoopTickOutcome {
-        // Only the live root may write or prune the person’s iCloud backup folder.
+        // Only the live root may write or prune the user’s iCloud backup folder.
         guard dataRoot.standardizedFileURL == PersistenceCore.defaultDataRoot().standardizedFileURL else {
             return .skipped(reason: "alternate data root")
         }
@@ -152,7 +140,6 @@ private struct OffDiskBackupRunner: EventDeadlineLoopRunner {
         }
     }
 
-    /// Identity lives in persona-root files and the personality profile; observe both for backup freshness.
     private func identityChangedAt() throws -> Date? {
         let fm = FileManager.default
         let personaRoot = PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot)

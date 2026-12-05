@@ -6,7 +6,6 @@ import NativeAgentShared
 
 public typealias TelegramTurnPresentationPhase = TurnPresentationPhase
 
-/// Keep lifecycle semantics, terminal immutability and stall classification owned by TurnPresentationReducer.
 public enum TelegramTurnPresentationReducer {
     public static func reduce(
         _ state: TurnPresentationState,
@@ -29,7 +28,6 @@ public enum TelegramTurnPresentationReducer {
 
         case .toolResult(let name, let output):
             let reply = ToolResult(output)
-            // The result ends the step its use started.
             return TurnPresentationReducer.recordActivity(
                 state,
                 phase: .working,

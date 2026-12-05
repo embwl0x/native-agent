@@ -54,7 +54,6 @@ extension SwiftNativeTrustCenter {
         return try decodeRawPolicyChecked(data, defaults: defaults)
     }
 
-    /// One decode/shape owner for every checked policy read.
     nonisolated static func decodeRawPolicyChecked(_ data: Data, defaults: [String: JSONValue]) throws -> [String: JSONValue] {
         let decoded: JSONValue
         do {
@@ -77,7 +76,7 @@ extension SwiftNativeTrustCenter {
                 throw ToolFailureError("Saved Trust policy cannot be inspected: \(unsafe String(cString: strerror(errno))).",
                     effects: .none, owner: path.path,
                         tap: "Finder > Go > Go to Folder > \(path.deletingLastPathComponent().path) > policy.json > Get Info > Sharing & Permissions",
-                    code: "trust_policy_uninspectable", instruction: "Ask the owner to repair file access; preserve the policy bytes and authority.")
+                    code: "trust_policy_uninspectable", instruction: "Ask the user to repair file access; preserve the policy bytes and authority.")
             }
             return nil
         }
@@ -100,7 +99,7 @@ extension SwiftNativeTrustCenter {
         } catch {
             throw ToolFailureError("Saved Trust policy could not be read: \(error.localizedDescription). It must be a regular file of at most 1 MiB.",
                 effects: .none, owner: path.path, tap: "Finder > Go > Go to Folder > \(path.deletingLastPathComponent().path) > policy.json > Get Info",
-                code: "trust_policy_unreadable", instruction: "Ask the owner to repair the named file; preserve its bytes and authority.")
+                code: "trust_policy_unreadable", instruction: "Ask the user to repair the named file; preserve its bytes and authority.")
         }
         return data
     }
@@ -199,7 +198,6 @@ extension SwiftNativeTrustCenter {
         "autonomyDefault": .string("workspace_autonomous"),
     ]
 
-    /// Fresh additions require proven absence or a validated empty policy object.
     nonisolated func normalizedTrustPolicy(
         saved savedDict: [String: JSONValue],
         defaults: [String: JSONValue],
@@ -217,7 +215,6 @@ extension SwiftNativeTrustCenter {
             }
         }
         if freshInstall {
-            // Merge additions over defaults only; a saved value must never be replaced.
             for (k, v) in Self.freshInstallTrustPolicyAdditions where savedDict[k] == nil {
                 merged[k] = v
             }

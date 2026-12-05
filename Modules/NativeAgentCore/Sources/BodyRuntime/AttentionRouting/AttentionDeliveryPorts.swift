@@ -2,7 +2,6 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `AttentionDeliveryPorts.swift` | Host ports classify delivery; phone receipts never imply acceptance |
 
-/// Each client classifies its transport outcome; the router owns routing and bookkeeping.
 public struct AttentionDeliveryPorts: Sendable {
     struct PhoneResult: Sendable {
         let outcome: NotificationDeliveryOutcome

@@ -3,9 +3,7 @@ import NativeAgentShared
 import NativeAgentCore
 // Blueprint: | `PersonaTemplates.swift` | One genesis template owner shared by onboarding and compilation's named missing-only document creation |
 
-// MARK: - Persona template generator
 
-/// Share creation seeds while leaving writes with onboarding and PersonaEngine.
 package enum PersonaTemplates {
     package static let validTypes: Set<String> = ["female", "male", "ai"]
 
@@ -43,8 +41,7 @@ package enum PersonaTemplates {
         )
     }
 
-    // MARK: SOUL / VOICE seeds.
-    // Seed only the name header so the person's first conversation shapes identity without imposed stance or instructions.
+    // Seed only the name header so the user's first conversation shapes identity without imposed stance or instructions.
 
     package static let soulTemplate: String = """
 # {{NAME}} Soul

@@ -1,6 +1,8 @@
+import Foundation
 import UserNotifications
 import Synchronization
 import NativeAgentShared
+// Blueprint: | `NotificationService.swift` | Notification service extension's received alert preparation |
 
 // Expiry races donation; one lock makes delivery exactly once and protects both retained fields.
 // The notification extension retains the framework content handler and UNNotificationContent until delivery.

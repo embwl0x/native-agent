@@ -2,7 +2,6 @@ import Foundation
 import GRDB
 // Blueprint: | `ActivitySpanStore.swift` | `ActivitySpanStore`: per-root acquisition; retention owes compaction until VACUUM and checkpoints succeed |
 
-/// One writer owns private activity spans and durable compaction debt in an owner-only database.
 public actor ActivitySpanStore {
     private actor Stores {
         var stores: [URL: (store: ActivitySpanStore, identity: NSObject)] = [:]
@@ -59,7 +58,7 @@ public actor ActivitySpanStore {
         configuration.prepareDatabase { db in
             // WAL storage requires checkpointing for physical privacy deletion.
             try db.execute(sql: "PRAGMA journal_mode = WAL")
-            try db.execute(sql: "PRAGMA journal_size_limit = 4194304")
+            try db.execute(sql: "PRAGMA journal_size_limit = 4194304; PRAGMA temp_store = MEMORY")
         }
         self.dbQueue = try DatabaseQueue(path: databaseURL.path, configuration: configuration)
         try dbQueue.write { db in
@@ -92,13 +91,11 @@ public actor ActivitySpanStore {
         )
     }
 
-    // MARK: - Write path
 
     public func apply(_ command: ActivityStoreCommand) throws {
         try dbQueue.write { db in
             switch command {
             case .open(let span):
-                // Persist open rows and last observation for crash settlement.
                 try db.execute(
                     sql: """
                     INSERT OR REPLACE INTO activity_span (
@@ -114,7 +111,6 @@ public actor ActivitySpanStore {
                     ]
                 )
             case .touch(let id, let timestamp):
-                // Never rewind the crash-recovery bound when counting events.
                 try db.execute(
                     sql: """
                     UPDATE activity_span
@@ -124,7 +120,6 @@ public actor ActivitySpanStore {
                     arguments: [timestamp, id]
                 )
             case .heartbeat(let id, let timestamp):
-                // Liveness must not fabricate a human event.
                 try db.execute(
                     sql: """
                     UPDATE activity_span
@@ -134,7 +129,6 @@ public actor ActivitySpanStore {
                     arguments: [timestamp, id]
                 )
             case .retitle(let id, let titleRedacted, let timestamp):
-                // Only an open span may learn its initial title.
                 try db.execute(
                     sql: """
                     UPDATE activity_span
@@ -168,7 +162,6 @@ public actor ActivitySpanStore {
         }
     }
 
-    // MARK: - Retention
 
     /// Commit deletion with compaction debt so physical privacy cleanup remains owed across failure or restart.
     @discardableResult
@@ -182,14 +175,7 @@ public actor ActivitySpanStore {
                 sql: "DELETE FROM activity_span WHERE COALESCE(ended_at, last_seen_at) < ?",
                 arguments: [cutoff]
             )
-            let deleted = db.changesCount
-            if deleted > 0 {
-                // Retain the first unpaid deletion time until physical cleanup succeeds.
-                try db.execute(
-                    sql: "INSERT INTO activity_compaction_owed (id, since) VALUES (1, ?) ON CONFLICT(id) DO NOTHING",
-                    arguments: [now]
-                )
-            }
+            let deleted = try Self.recordDeletion(db, now: now)
             let since = try Double.fetchOne(db, sql: "SELECT since FROM activity_compaction_owed WHERE id = 1")
             if let since, !since.isFinite {
                 throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: databaseURL.path])
@@ -207,22 +193,9 @@ public actor ActivitySpanStore {
 
     @discardableResult
     public func wipeAll() throws -> Int {
-        let deleted = try dbQueue.write { db -> Int in
-            try db.execute(sql: "DELETE FROM activity_span")
-            let deleted = db.changesCount
-            if deleted > 0 {
-                try db.execute(
-                    sql: "INSERT INTO activity_compaction_owed (id, since) VALUES (1, ?) ON CONFLICT(id) DO NOTHING",
-                    arguments: [Date().timeIntervalSince1970]
-                )
-            }
-            return deleted
-        }
-        try checkpointAndVacuum()
-        return deleted
+        try deleteAndCompact(sql: "DELETE FROM activity_span", arguments: [])
     }
 
-    // MARK: - Read path
 
     /// Query overlap, not starts: a span begun yesterday still contributes its time inside today.
     public func spansOverlapping(
@@ -279,26 +252,30 @@ public actor ActivitySpanStore {
             .map(Self.span(from:))
     }
 
-    // MARK: - Retroactive deletion
 
     /// Remove recoverable database and WAL bytes as well as the logical rows.
     @discardableResult
     public func purge(bundleID: String) throws -> Int {
-        let deleted = try dbQueue.write { db -> Int in
-            try db.execute(
-                sql: "DELETE FROM activity_span WHERE bundle_id = ?",
-                arguments: [bundleID]
-            )
-            let deleted = db.changesCount
-            if deleted > 0 {
-                try db.execute(
-                    sql: "INSERT INTO activity_compaction_owed (id, since) VALUES (1, ?) ON CONFLICT(id) DO NOTHING",
-                    arguments: [Date().timeIntervalSince1970]
-                )
-            }
-            return deleted
+        try deleteAndCompact(sql: "DELETE FROM activity_span WHERE bundle_id = ?", arguments: [bundleID])
+    }
+
+    private func deleteAndCompact(sql: String, arguments: StatementArguments) throws -> Int {
+        let deleted = try dbQueue.write { db in
+            try db.execute(sql: sql, arguments: arguments)
+            return try Self.recordDeletion(db)
         }
         try checkpointAndVacuum()
+        return deleted
+    }
+
+    private static func recordDeletion(_ db: Database, now: Double? = nil) throws -> Int {
+        let deleted = db.changesCount
+        if deleted > 0 {
+            try db.execute(
+                sql: "INSERT INTO activity_compaction_owed (id, since) VALUES (1, ?) ON CONFLICT(id) DO NOTHING",
+                arguments: [now ?? Date().timeIntervalSince1970]
+            )
+        }
         return deleted
     }
 
@@ -319,7 +296,6 @@ public actor ActivitySpanStore {
         }
     }
 
-    /// When nothing expires, checkpoint ordinary writes through the same retention cadence.
     public func checkpointWAL() throws {
         try dbQueue.writeWithoutTransaction { db in
             try db.execute(sql: "PRAGMA wal_checkpoint(TRUNCATE)")
@@ -346,7 +322,6 @@ public actor ActivitySpanStore {
         )
     }
 
-    // MARK: - Current schema
 
     static func createSchema(_ db: Database) throws {
         try db.execute(sql: """

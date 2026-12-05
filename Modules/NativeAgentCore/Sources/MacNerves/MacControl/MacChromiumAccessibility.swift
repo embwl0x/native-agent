@@ -14,7 +14,6 @@ import SenseCore
 import CoreText
 import ScreenCaptureKit
 // Blueprint: | `MacChromiumAccessibility.swift` | Renderer identity and activation; descendant events wake async content judging; synchronous reads never sleep |
-/// Classification serves page presentation, never activation admission.
 public enum MacChromiumAccessibility {
     /// An INACTIVITY window. Observed renderer nodes/text growth renews it without any total duration ceiling; AX notifications only trigger another read.
     static let rendererStallSeconds: TimeInterval = 6
@@ -22,7 +21,6 @@ public enum MacChromiumAccessibility {
         case enhancedUserInterface = "AXEnhancedUserInterface"
         case manualAccessibility = "AXManualAccessibility"
     }
-    /// Classify from the running bundle; a thin native tree alone cannot establish a renderer.
     public static func looksChromium(bundleId: String?, pid: Int32? = nil) throws -> Bool {
         // Browser identity is available before Chromium builds any AXWebArea. Do not make renderer activation depend on the tree it activates or on browser
         // helper layout (which changes between distributions).
@@ -32,7 +30,7 @@ public enum MacChromiumAccessibility {
     }
     /// A Chromium browser's window is its toolbar around one page, so page scope reads that page; an Electron or CEF app's window is its own web areas.
     public static func isChromiumBrowser(bundleId: String?) -> Bool { bundleId.map { chromiumBrowserBundles.contains($0) } ?? false }
-    private static let chromiumBrowserBundles: Set<String> = [
+    static let chromiumBrowserBundles: Set<String> = [
         "com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.dev", "com.google.Chrome.canary",
         "org.chromium.Chromium", "com.brave.Browser", "com.brave.Browser.beta", "com.brave.Browser.nightly",
         "com.microsoft.edgemac", "com.microsoft.edgemac.Beta", "com.microsoft.edgemac.Dev", "com.microsoft.edgemac.Canary",
@@ -135,7 +133,6 @@ func macProcessStart(_ pid: Int32) throws -> Date {
     return Date(timeIntervalSince1970: TimeInterval(start.tv_sec) + TimeInterval(start.tv_usec) / 1_000_000)
 }
 
-/// Every descendant notification wakes the content judge; notifications themselves never establish readiness.
 private final class MacRendererEvents: MacAXEffectObserverSource, MacAXEffectObservation, Sendable {
     private struct State: Sendable {
         var first: MacAXEffectNotification?
@@ -173,7 +170,6 @@ private final class MacRendererEvents: MacAXEffectObserverSource, MacAXEffectObs
             }
         } catch is CancellationError { throw CancellationError() }
         catch {
-            // Activation may be what makes notifications available. Keep this settle's missing observation explicit.
             subscriptionFailure = (error as? SenseFailure)?.message ?? error.localizedDescription
             self.source = nil
             channel = nil
@@ -340,7 +336,6 @@ extension SystemMacAXElementSource {
                     )
                 }
                 guard !bundleURL.standardizedFileURL.path.hasPrefix("/System/") else { return false }
-                // System apps left above; a renderer app keys its state by its process start.
                 let launch = try macProcessStart(pid)
                 let owner = MacChromiumAccessibilityState.shared
                 var state = owner.state(pid: pid, launch: launch)
@@ -481,7 +476,6 @@ extension SystemMacAXElementSource {
         var json: JSONValue { .object([
             "elements": .int(Int64(nodes)), "roles": .array(roles.sorted().map(JSONValue.string)),
             "empty": empty.map(JSONValue.bool) ?? .null,
-            // The readiness probe's own walk (160 elements at most), never the look's completeness: that is the look's partial.
             "probe_complete": .bool(complete),
         ]) }
     }

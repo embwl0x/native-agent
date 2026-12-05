@@ -1,70 +1,8 @@
 import Foundation
-import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
-import MacNerves
-import ImageIO
-import DeskCore
-import SenseCore
-// Blueprint: | `SwiftCodexImageGenerationClient.swift` | Isolate execution; retain produced images through failure and Stop. |
-
-/// The declared final-message file is the only reply source; process output is separate evidence.
-enum CodexFinalReply {
-    static func read(_ url: URL) -> (text: String?, failure: String?) {
-        do {
-            let text = try String(contentsOf: url, encoding: .utf8)
-            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return (nil, "Final-message file is empty: \(url.path)")
-            }
-            return (text, nil)
-        } catch { return (nil, "\(url.path): \(error.localizedDescription)") }
-    }
-}
-
-struct CodexImageGenerationRequest: Sendable, Equatable {
-    var prompt: String
-    var size: String?
-    var quality: String?
-    var outputFormat: String
-    var count: Int
-    var timeoutSeconds: Int
-    var action: String = "auto"
-    var references: [CodexImageReference] = []
-    var background: String = "auto"
-}
-
-struct CodexImageGenerationInvocation: Sendable, Equatable {
-    var executable: String
-    var arguments: [String]
-    var cwd: URL
-    var timeoutSeconds: Int
-    var lastMessagePath: URL
-    var environment: [String: String]
-}
-
-struct CodexImageGenerationProcessResult: Sendable, Equatable {
-    var exitCode: Int32
-    var stdout: String
-    var stderr: String
-    var lastMessage: String
-    var durationMs: Int
-    var stopped: Bool = false
-    var lastMessageFailure: String? = nil
-}
-
-struct CodexImageGenerationResult: Sendable, Equatable {
-    var runId: String
-    var model: String
-    var sourceImages: [URL]
-    var reply: String
-    var stderr: String
-    var exitCode: Int32
-    var durationMs: Int
-    var evidence: [JSONValue] = []
-    var stopped: Bool = false
-    var failures: [JSONValue] = []
-}
+// Blueprint: | `SwiftCodexImageGenerationClient.swift` | Isolate Codex image execution and retain produced images through Stop |
 
 final class SwiftCodexImageGenerationClient: Sendable {
     static let maxImageCount = 4
@@ -140,7 +78,6 @@ final class SwiftCodexImageGenerationClient: Sendable {
 
         return try await settle {
             let collected = Result {
-                // Preserve captured output through Stop, even without an image or final reply.
                 try JSONEncoder().encode(["stdout": processResult.stdout, "stderr": processResult.stderr,
                     "reply": processResult.lastMessage,
                     "finalReplyError": processResult.lastMessageFailure]).write(to: auditDir.appendingPathComponent("output.json"), options: .atomic)
@@ -274,7 +211,6 @@ final class SwiftCodexImageGenerationClient: Sendable {
             "--color", "never",
             "-o", lastMessagePath,
         ]
-            // Only the route supplies a controller model; an empty value omits -m.
             + (model.isEmpty ? [] : ["-m", model])
             + ["--", prompt]
     }
@@ -329,7 +265,6 @@ final class SwiftCodexImageGenerationClient: Sendable {
         return lines.joined(separator: "\n")
     }
 
-    /// `life` is the watch of the call waiting on the image: the running process is what it waits on.
     static func defaultRunner(_ invocation: CodexImageGenerationInvocation, life: TurnDeadline?) async throws -> CodexImageGenerationProcessResult {
         let process = ManagedProcess()
         process.life = life

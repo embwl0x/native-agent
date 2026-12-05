@@ -10,12 +10,15 @@ public struct ContextAtomPointer: Codable, Equatable, Sendable {
     public let kind: ContextAtomKind
     public let headingPath: [String]
     public let sourceRange: ContextSourceRange
+    public let scent: String?
 
     package var lazyLine: String {
-        "- \(atomID.rawValue): " + (headingPath.isEmpty ? kind.rawValue : headingPath.joined(separator: " > "))
+        let base = "- \(atomID.rawValue): " + (headingPath.isEmpty ? kind.rawValue : headingPath.joined(separator: " > "))
+        guard let scent, !scent.isEmpty else { return base }
+        return "\(base) — \(scent)"
     }
 
-    public init(atom: ContextStoredAtom, generationID: Int64) {
+    public init(atom: ContextStoredAtom, generationID: Int64, scent: String? = nil) {
         atomID = atom.draft.id
         sourceID = atom.draft.sourceID
         sourceHash = atom.draft.sourceHash
@@ -23,6 +26,7 @@ public struct ContextAtomPointer: Codable, Equatable, Sendable {
         kind = atom.draft.kind
         headingPath = atom.draft.headingPath
         sourceRange = atom.draft.sourceRange
+        self.scent = scent
     }
 }
 public enum ContextPacketRepresentation: String, Codable, Sendable {
@@ -39,7 +43,6 @@ public struct ContextPacketItem: Codable, Equatable, Sendable {
     public let summary: String?
     /// Only a memory's recorded timestamp supports an age tag; missing source time claims no age.
     public let recordedAt: Date?
-    /// A memory's roots, from the same atom as its text; other atoms carry none.
     public let roots: [MemoryRoot]?
     /// Untrusted sources of the selected text, retained from its exact atom.
     public let untrustedSources: [String]?
@@ -65,7 +68,6 @@ public struct ContextPacketItem: Codable, Equatable, Sendable {
         self.roots = roots
         self.untrustedSources = untrustedSources
     }
-    /// Carry recorded time and roots from the same atom as the text.
     public init(
         atom: ContextStoredAtom,
         generationID: Int64,
@@ -86,7 +88,6 @@ public struct ContextPacketItem: Codable, Equatable, Sendable {
     }
 }
 extension ContextPacketItem {
-    /// Omitted content is expandable; a whole body never needs its own pointer.
     public func isExpandable(thresholdChars: Int) -> Bool {
         representation == .deterministicSummary || expansionLead(thresholdChars: thresholdChars) != nil
     }
@@ -149,7 +150,6 @@ public struct ContextPacket: Codable, Equatable, Sendable {
     public let selectedItems: [ContextPacketItem]
     public let expandablePointers: [ContextAtomPointer]
     public let degradedSources: [ContextDegradedSourceNotice]
-    /// Selection-time accounting, retained when verification excludes items.
     public let budget: ContextBudgetUsage
     /// Original selection evidence; outcome feedback retains these IDs while serve feedback credits only the verified delivered items.
     public let receipt: ContextSelectionReceipt

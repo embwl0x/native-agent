@@ -30,7 +30,6 @@ public struct PartCallError: Error, Codable, Sendable, Equatable, LocalizedError
     public var errorDescription: String? { message }
 }
 
-/// A page's shared presentation. `PartFace.bound` binds row references and calls to the page owner's declared keys.
 public struct PartFace: Codable, Sendable, Equatable {
     public static func turnSteps(_ steps: [TurnFace.Step]) -> Self {
         let rows: [Row] = steps.map { step in
@@ -54,7 +53,6 @@ public struct PartFace: Codable, Sendable, Equatable {
         return Self(sections: [.init(id: "steps", style: .note, rows: rows)])
     }
 
-    /// How a section reads: a card of rows, a timeline of moments, a flow of pills, label/value rows, a quiet note, or a waiting card.
     public enum Style: String, Codable, Sendable {
         case list, timeline, flow, values, note, waiting
     }
@@ -63,7 +61,6 @@ public struct PartFace: Codable, Sendable, Equatable {
         case plain, quiet, attention, failed, done, live
     }
 
-    /// A call's argument, as JSON: the one value shape a door call carries on every device.
     public indirect enum Value: Codable, Sendable, Equatable {
         case string(String), int(Int64), double(Double), bool(Bool), null
         case array([Value]), object([String: Value])
@@ -104,7 +101,6 @@ public struct PartFace: Codable, Sendable, Equatable {
             }
         }
 
-        /// Compact JSON with sorted keys, as a door reads it.
         public var text: String {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -113,8 +109,6 @@ public struct PartFace: Codable, Sendable, Equatable {
         }
     }
 
-    /// What an action does: one door call, `app {action, args}`. The person's tap and the agent's call are the same call through the same
-    /// door, judged by the same Trust law; the agent's door reads it on the row.
     public struct Call: Codable, Sendable, Equatable {
         public let action: String
         public let args: [String: Value]
@@ -123,27 +117,22 @@ public struct PartFace: Codable, Sendable, Equatable {
         public func setting(_ value: Value) -> Self {
             Self(action, args.merging(["value": value]) { _, new in new })
         }
-        /// The call as a door reads it: `desk.close {"handle":"d-12"}`.
         public var text: String { args.isEmpty ? action : action + " " + Value.object(args).text }
     }
 
-    /// Something the person can do to a row: a door call (`call`), or a place it opens (`open`, a link like a row's). Exactly one.
     public struct Action: Codable, Sendable, Equatable, Identifiable {
-        /// `primary` is the row's one answer: it leads. `destructive` asks once before it runs; neither colours the drawing.
         public enum Role: String, Codable, Sendable {
             case plain, primary, destructive
         }
         public let id: String
         public let label: String
         public let role: Role?
-        /// The person's doors it runs from (`mac`, `phone`); absent, every door. Another door neither draws it nor accepts it, and the agent's
+        /// The user's doors it runs from (`mac`, `phone`); absent, every door. Another door neither draws it nor accepts it, and the agent's
         /// door reads it with the doors it runs from.
         public let doors: [String]?
         public let call: Call?
         public let open: String?
         public let unavailable: String?
-        /// Housekeeping beside the row's answers (mark read, archive, dismiss, open it elsewhere): drawn behind the row's "…" menu, never
-        /// as a peer of an answer. A row whose actions are all housekeeping draws them as its answers. Every door still runs it.
         public let aside: Bool?
         public init(id: String, label: String, role: Role? = nil, doors: [String]? = nil, call: Call? = nil, open: String? = nil,
                     unavailable: String? = nil, aside: Bool? = nil) {
@@ -154,14 +143,13 @@ public struct PartFace: Codable, Sendable, Equatable {
             guard let doors else { return true }
             return doors.contains(door)
         }
-        /// The doors it runs from, as a reader names them ("Mac"), or nil when it runs from every door.
         public var doorWords: String? {
             guard let doors else { return nil }
             return doors.map { door -> String in door.prefix(1).uppercased() + String(door.dropFirst()) }.joined(separator: " or ")
         }
     }
 
-    /// A setting the row is: a switch, one choice among options, or words the person types (a search, a field). Changing it makes `call`
+    /// A setting the row is: a switch, one choice among options, or words the user types (a search, a field). Changing it makes `call`
     /// with the new value as its `value` argument: a switch's Boolean, a choice's option id, a field's words (a field sends on return).
     public struct Control: Codable, Sendable, Equatable {
         public struct Number: Codable, Sendable, Equatable {
@@ -176,16 +164,13 @@ public struct PartFace: Codable, Sendable, Equatable {
         public struct Option: Codable, Sendable, Equatable, Identifiable {
             public let id: String
             public let label: String
-            /// Where the option sits in a long menu (groups, then its own short name); the picker nests by it. `label` stays the whole name.
             public let path: [String]?
             public init(id: String, label: String, path: [String]? = nil) { self.id = id; self.label = label; self.path = path }
         }
         public let on: Bool?
         public let options: [Option]?
         public let selected: String?
-        /// Asked before the change is sent (a raise of what the agent may do); the owner still decides.
         public let confirm: String?
-        /// A field's current words and the hint it shows when empty.
         public let text: String?
         public let placeholder: String?
         public var call: Call?
@@ -206,8 +191,6 @@ public struct PartFace: Codable, Sendable, Equatable {
             self.text = text; self.placeholder = placeholder; self.call = call
             self.number = number; self.date = date
         }
-        /// The call a change makes: `call` with the person's new value (as the view sends it: "on"/"off", an option id, the field's words)
-        /// as its `value`. Nil when the control makes no call or the value is not one it offers.
         public func settingCall(_ value: String) -> Call? {
             guard let call else { return nil }
             let typed: Value
@@ -237,12 +220,10 @@ public struct PartFace: Codable, Sendable, Equatable {
         public let title: String
         public var detail: String?
         public let value: String?
-        /// When it happened (ISO 8601).
         public let at: String?
         /// An SF Symbols name; a platform without it draws none.
         public let symbol: String?
         public let tone: Tone?
-        /// Where the row leads: `chat:<session>`, `page:<page>[/<row>]`, `approval:<id>`, `card:<id>`, `dream:<id>` or `url:<https url>`.
         public let open: String?
         public var actions: [Action]?
         public var control: Control?
@@ -258,7 +239,6 @@ public struct PartFace: Codable, Sendable, Equatable {
         public var inline: Bool?
         public var expands: Bool?
         public var read: Call?
-        /// In progress now: drawn with a small spinner until it ends.
         public var running: Bool?
         /// A length drawn as a bar beside the value: `value` out of `max`, beginning `start` along it (a call's place in its turn).
         /// The words stay in `value`; a reader that draws no bar loses nothing.
@@ -278,13 +258,10 @@ public struct PartFace: Codable, Sendable, Equatable {
             self.rows = rows; self.inline = inline; self.expands = expands; self.read = read; self.running = running; self.meter = meter
             self.pageRevision = pageRevision
         }
-        /// The children drawn on this row's own line, when it holds them so.
         public var group: [Row] { inline == true ? rows ?? [] : [] }
-        /// The rows beneath this row's line: its children, or, when they are its group, the rows its group's children hold.
         public var beneath: [Row] { inline == true ? (rows ?? []).flatMap { $0.rows ?? [] } : rows ?? [] }
         /// Whether anything lies beneath the line (an empty `rows` that is not a group still says the row holds more).
         public var holdsBeneath: Bool { inline == true ? !beneath.isEmpty : rows != nil }
-        /// This row and every row drawn or read as a line of its own beneath it, in order; a group's children ride their parent's line.
         public var lineRows: [Row] { [self] + beneath.flatMap(\.lineRows) }
         public var descendants: [Row] { [self] + (rows ?? []).flatMap(\.descendants) }
 
@@ -350,13 +327,11 @@ public struct PartFace: Codable, Sendable, Equatable {
         public let language: String?
         public let copy: Bool?
         public var read: Call?
-        /// The native owner's document revision; authored reads carry their identity in the bound call.
         public var revision: String?
         public let leaf: String?
         public let ref: String?
         public let alt: String?
         public let ids: [String]?
-        /// Live board card facts keyed by element id, joined by the page owner.
         public let cards: [String: Value]?
         public let choices: [[String: Value]]?
         public let fields: [FormField]?
@@ -432,8 +407,6 @@ public struct PartFace: Codable, Sendable, Equatable {
         public var filter: String?
         public var revision: String?
         public let filled: Bool?
-        /// Drawn as one header row (its title) with a disclosure; its rows show when the reader opens it. Open or closed is each view's own
-        /// and is never written back to the face.
         public var folded: Bool?
         /// Consecutive sections naming the same `beside` are drawn side by side as columns of equal width, stacking where the width holds
         /// fewer than two readable columns. A reader that draws no columns (an installed phone, a list) stacks them; nothing is lost.
@@ -491,14 +464,13 @@ public struct PartFace: Codable, Sendable, Equatable {
             try fields.encode(wireRows, forKey: .rows)
         }
 
-        /// The section as one of the person's doors draws it: an answer that runs from another door stays, greyed with where it runs
+        /// The section as one of the user's doors draws it: an answer that runs from another door stays, greyed with where it runs
         /// ("Runs on your Mac"), so the ask never vanishes there; housekeeping for another door is not drawn, and a row left with nothing
         /// (no action, link or control) is not drawn there.
         public func drawn(on door: String) -> Section {
             func draw(_ row: Row) -> Row? {
                 var drawn = row
                 drawn.rows = row.rows.map { $0.compactMap(draw) }
-                // A row that only groups others is not drawn on a door where none of them is.
                 if row.rows?.isEmpty == false, drawn.rows?.isEmpty == true, row.actions == nil, row.open == nil, row.control == nil,
                    row.expands != true { return nil }
                 if let actions = row.actions, actions.contains(where: { !$0.runs(from: door) }) {
@@ -536,15 +508,12 @@ public struct PartFace: Codable, Sendable, Equatable {
         }
     }
 
-    /// What the face is opened on right now: its link in the form a page read uses (`page:desk/<handle>`) and its title in the person's
-    /// words. The ask bar and the agent's page read name it; a reader that does not know the key (an installed phone) skips it.
     public struct Opened: Codable, Sendable, Equatable {
         public let link: String
         public let title: String
         public init(link: String, title: String) { self.link = link; self.title = title }
     }
 
-    /// The page's name and its one sentence.
     public let title: String?
     public let line: String?
     public var sections: [Section]
@@ -564,13 +533,11 @@ public struct PartFace: Codable, Sendable, Equatable {
     }
 }
 
-/// A page label reads only its owner's title, without holding the page's rows or levers.
 public struct PageTitleFace: FaceValue {
     public let title: String?
     public init(title: String?) { self.title = title }
 }
 
-/// Native owners supply status, owed state and the person's levers beside the authored face.
 public struct PartFaceSnapshot: FaceValue {
     public enum Status: String, Codable, Sendable { case ready, unavailable, failed }
     public let part: String
@@ -615,7 +582,6 @@ public struct PartFaceSnapshot: FaceValue {
         return (keyLevers ?? []).map { $0.stampingPageRevision(pageRevision) }
     }
 
-    /// Authored copy carries its preparation failure wherever its words are drawn.
     public func copyWords(readyOnly: Bool = false) -> String? {
         if status == .ready { return face?.sections.first?.rows.first?.title }
         if readyOnly { return nil }
@@ -677,7 +643,6 @@ public enum PageFaceKey {
     public static func makeTitle(file: URL, revision: Int) -> FaceKey { .page("make-title/\(revision)/" + file.path) }
 }
 
-/// A completed inventory retains known claims beside an inventory failure; no value means discovery is still pending.
 public struct PartFaceCatalog: FaceValue {
     public enum Claim: Sendable, Equatable, Codable {
         case success(String)

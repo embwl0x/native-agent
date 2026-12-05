@@ -3,17 +3,10 @@ import NativeAgentShared
 import Synchronization
 // Blueprint: | `Turn.swift` | `Turn`: one identity handed to everything serving it; `TurnPart` keys each owner's state |
 
-/// One turn: which act it is, which run and session are its own, and each
-/// owner's state for it. Born once at acceptance and passed by value to
-/// whatever serves the turn, so work that runs later (settle, a callback, a
-/// detached task) holds the same turn. Nothing reads turn identity from the
-/// air; task-locals carry trace correlation only.
 public struct Turn: Sendable {
-    /// The act: causal identity, and the id trace correlation carries.
     public let id: String
     /// The user row's run: transcript identity, distinct from the act.
     public var run: String
-    /// The resolved session; nil until one exists.
     public var session: String?
     public let dataRoot: URL
     package let startedAt: Date
@@ -31,13 +24,11 @@ public struct Turn: Sendable {
     /// Lowercased UUID, the row-id convention every trace writer shares.
     public static func mintID() -> String { UUID().uuidString.lowercased() }
 
-    /// An owner's state on this turn, keyed by the owner's part type.
     public subscript<Part: TurnPart>(_ part: Part.Type) -> Part.Value {
         get { parts[ObjectIdentifier(part)] as? Part.Value ?? Part.unset }
         set { parts[ObjectIdentifier(part)] = newValue }
     }
 
-    /// The same turn with one value changed: the explicit form of a nested scope.
     public func with<Value>(_ path: WritableKeyPath<Turn, Value>, _ value: Value) -> Turn {
         var turn = self
         turn[keyPath: path] = value
@@ -52,9 +43,6 @@ public struct Turn: Sendable {
     }
 }
 
-/// One owner's state carried on a turn. The owner declares the key beside its
-/// value type and exposes it as a `Turn` property; `unset` is what a turn that
-/// never set it holds.
 public protocol TurnPart {
     associatedtype Value: Sendable
     static var unset: Value { get }
@@ -148,7 +136,6 @@ extension Turn {
         get { self[ToolActPart.self] }
         set { self[ToolActPart.self] = newValue }
     }
-    /// The admitted client, for thoughts the turn's own code makes.
     public var client: (any LLMClient)? {
         get { self[ClientPart.self] }
         set { self[ClientPart.self] = newValue }
@@ -158,17 +145,14 @@ extension Turn {
         get { self[TokenBudgetPart.self] }
         set { self[TokenBudgetPart.self] = newValue }
     }
-    /// The tools this turn offers by name.
     public var offeredTools: Set<String>? {
         get { self[OfferedToolsPart.self] }
         set { self[OfferedToolsPart.self] = newValue }
     }
-    /// Where a tool's capability note for this turn goes.
     public var capabilityNote: (@Sendable (String) -> Void)? {
         get { self[CapabilityNotePart.self] }
         set { self[CapabilityNotePart.self] = newValue }
     }
-    /// The model route admitted at the turn's boundary.
     public var admission: ModelAdmission? {
         get { self[AdmissionPart.self] }
         set { self[AdmissionPart.self] = newValue }

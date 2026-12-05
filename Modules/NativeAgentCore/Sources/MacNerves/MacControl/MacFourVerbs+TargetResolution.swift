@@ -3,8 +3,6 @@ import NativeAgentShared
 // Blueprint: | `MacFourVerbs+TargetResolution.swift` | `MacFourVerbs`: Exact names, ordinals and visible main-content scroll targets |
 
 extension MacFourVerbs {
-    // MARK: - Resolution
-    // Literal addresses precede containment; each resolution requires uniqueness, and role hints only narrow matches.
 
     enum Resolution {
         case hit(ActTarget)
@@ -12,7 +10,6 @@ extension MacFourVerbs {
         case none(nearest: [String])
     }
 
-    /// Actionable controls outrank same-named containers for every verb except scroll.
     static func resolve(_ target: String, among targets: [ActTarget], actionable: Bool = true, pressing: Bool = false) -> Resolution {
         // Use a symbol's word alias only when no AX control carries the literal symbol.
         if let words = symbolAliasWords(target) {
@@ -45,7 +42,6 @@ extension MacFourVerbs {
             return tiebreak(candidates).map { .hit($0) } ?? .ambiguous(candidates)
         }
 
-        // Prefer the strictly longest name match, then a lone control over plain text or containers sharing its name.
         func tiebreak(_ candidates: [ActTarget]) -> ActTarget? {
             let spans = candidates.map { candidate -> Int in
                 let label = normalize(candidate.label ?? "")
@@ -65,7 +61,6 @@ extension MacFourVerbs {
                     || ($0.kind == presses[0].kind && $0.actions.isEmpty && $0.frame == nil)
             }) { return presses[0] }
             let picked = candidates.filter { controls.contains($0.kind) }
-            // A lone window wins when only its descendants repeat its title.
             let windows = candidates.filter { $0.kind == "window" }
             if picked.isEmpty, windows.count == 1 {
                 let window = windows[0]
@@ -78,7 +73,6 @@ extension MacFourVerbs {
                 }
                 if !title.isEmpty, repeats { return window }
             }
-            // Two actionable controls tying is still a question, never a pick.
             guard picked.count == 1,
                   candidates.allSatisfy({
                       controls.contains($0.kind) || plain.contains($0.kind) || (actionable && $0.regionOnly)
@@ -116,13 +110,11 @@ extension MacFourVerbs {
             return hit
         }
 
-        // A rendered region kind is an address even when the region has no label.
         if let hint, normalize(target) == hint,
            let hit = narrow(targets.filter { $0.kind == hint }) {
             return hit
         }
 
-        // Focus aliases stay on the existing target so they cannot mint another handle or fuzzy-match another control.
         let normalizedTarget = normalize(identityTarget)
         if let hit = narrow(targets.filter {
             let label = exactName($0.label ?? "")
@@ -156,7 +148,6 @@ extension MacFourVerbs {
         if let hit = narrow(targets.filter { normalize($0.label ?? "") == needle && !needle.isEmpty && answers(target, $0) }) {
             return hit
         }
-        // A field's placeholder answers only after every exact label on the screen.
         if let hit = narrow(targets.filter { !needle.isEmpty && $0.placeholder.map(normalize) == needle && answers(target, $0) }) {
             return hit
         }
@@ -216,7 +207,6 @@ extension MacFourVerbs {
         TextNormalization.lowercasedWithCollapsedWhitespace(text)
     }
 
-    /// Disclose numeric control/row collisions so the caller can address the other target.
     static func bareNumberNote(_ target: String, chose candidate: ActTarget, among targets: [ActTarget]) -> String? {
         let asked = normalize(target)
         guard let number = Int(asked), candidate.ordinal != number,
@@ -227,7 +217,6 @@ extension MacFourVerbs {
             """
     }
 
-    /// Committing on a name requires an exact match.
     static let committingVerbs: Set<MacActVerb> = [.click, .select, .toggle]
 
     static let symbolAliases: [String: Set<String>] = [
@@ -273,7 +262,6 @@ extension MacFourVerbs {
         return exactRegion || compactObjectPhrase
     }
 
-    /// The identity probe earns another observation, never an action target; the motion-qualified name must still resolve.
     static func canConfirmTemporalTurn(_ target: String, previous: [ActTarget], current: [ActTarget]) -> Bool {
         guard hasTemporalQualifier(target) else { return false }
         let appearance = normalize(target).split(separator: " ")
@@ -295,7 +283,6 @@ extension MacFourVerbs {
 
     static let editableKinds: Set<String> = ["text", "text area", "secure text"]
 
-    /// A bare field role uses focus or uniqueness; multiple unfocused candidates must remain ambiguous.
     static let bareFieldPhrases: Set<String> = [
         "field", "text field", "textfield", "search field", "search box", "search bar", "search",
         "path field", "text box", "input", "input field", "entry field", "box",
@@ -330,10 +317,8 @@ extension MacFourVerbs {
         return Array(Set(aliases)).sorted()
     }
 
-    /// Region kind disambiguates scroll destinations when a window, radio and web area share a title.
     static func resolveScrollTarget(_ target: String, among targets: [ActTarget], viewport: MacAXFrame? = nil) -> Resolution {
         if target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            // Main-content scrolling excludes sidebar, toolbar and scrollbar furniture.
             let contents = targets.filter {
                 $0.enabled == true && $0.kind != "scroll bar" && physicalScrollKinds.contains($0.kind)
                     && visiblePortion(of: $0.frame, within: viewport) != nil
@@ -358,7 +343,6 @@ extension MacFourVerbs {
             let matches = targets.filter { $0.kind == kind }
             if matches.count == 1, let match = matches.first { return .hit(match) }
             if matches.count > 1 {
-                // The words beside the kind are its name: "Comments scroll area" settles which area when one carries that name.
                 let name = phrase.replacingOccurrences(of: normalize(kind), with: " ")
                     .split(separator: " ").joined(separator: " ")
                 let named = name.isEmpty ? [] : matches.filter { normalize($0.label ?? "").contains(name) }
@@ -371,7 +355,6 @@ extension MacFourVerbs {
 
     public static func isScrollVerb(_ raw: String) -> Bool { parseVerb(raw).0 == "scroll" }
 
-    /// Misses offer observed labels only; unnamed controls cannot supply a useful name.
     static func nearest(to needle: String, among targets: [ActTarget], limit: Int = 8) -> [String] {
         let wantsScrollBar = needle.contains("scroll")
         let named = targets.compactMap { candidate -> (String, Int)? in
@@ -393,7 +376,6 @@ extension MacFourVerbs {
         return ranked.filter { seen.insert($0).inserted }.prefix(limit).map { $0 }
     }
 
-    /// Scrollbar position values are not useful target names.
     static func isScrollBarPart(_ candidate: ActTarget) -> Bool {
         if ["scroll bar", "valueindicator"].contains(candidate.kind) { return true }
         guard let label = candidate.label?.trimmingCharacters(in: .whitespaces),
@@ -426,7 +408,6 @@ extension MacFourVerbs {
     static let roleWords: [String: String] = {
         var out: [String: String] = [:]
         for name in Set(MacScreenRender.kindNames.values) { out[name] = name }
-        // Regions share target ambiguity rules; a bare landmark kind must identify exactly one visible region.
         for name in Set(MacPerceptionCompiler.landmarkKinds.values) { out[name] = name }
         out["field"] = "text"
         out["textfield"] = "text"
@@ -463,7 +444,6 @@ extension MacFourVerbs {
         return nil
     }
 
-    /// Strip trailing role words so "the send button" can name "send".
     static func stripRoleWords(_ phrase: String) -> String {
         var words = normalize(phrase).split(separator: " ").map(String.init)
         while let last = words.last, roleWords[last] != nil, words.count > 1 {
@@ -567,7 +547,6 @@ extension MacFourVerbs {
     /// Quarter-points keep side aims away from resize edges.
     static func safeAimPoint(for target: ActTarget, in frame: MacAXFrame,
                             describedBy phrase: String) -> MacPointerPosition? {
-        // A whole exact alias names the object, including any directional words.
         let identity = normalize(phrase)
         let phrase = target.aliases.contains { normalize($0) == identity } ? "" : phrase
         let aim = aimPoint(in: frame, describedBy: phrase)

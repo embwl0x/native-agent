@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `SessionContextStatus.swift` | `SessionContextStatus` struct |
+// Blueprint: | `SessionContextStatus.swift` | Conversation input-budget use, turn deltas, selected model and context receipt |
 
 public struct SessionContextStatus: Codable, Hashable, Sendable {
     public var session_id: String

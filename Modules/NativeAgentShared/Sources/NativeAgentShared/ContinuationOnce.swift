@@ -2,7 +2,6 @@ import Foundation
 import Synchronization
 // Blueprint: | `ContinuationOnce.swift` | `ContinuationOnce`: first outcome wins; typed Stop/deadline waits preserve writes |
 
-/// First outcome wins, including resolution before continuation installation.
 public final class ContinuationOnce<T: Sendable>: Sendable {
     private enum State {
         case waiting(CheckedContinuation<T, Never>?)
@@ -12,7 +11,6 @@ public final class ContinuationOnce<T: Sendable>: Sendable {
     private let state = Mutex<State>(.waiting(nil))
     public init() {}
 
-    /// Whether no outcome has been admitted yet; callers can retire unissued work.
     public var isPending: Bool {
         state.withLock {
             if case .waiting = $0 { return true }

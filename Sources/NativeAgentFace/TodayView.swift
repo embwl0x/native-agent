@@ -4,9 +4,7 @@ import NativeAgentShared
 import SwiftUI
 // Blueprint: | `TodayView.swift` | Today's posted face and Activity destinations; opening the page starts no source reads |
 
-// MARK: - Palette
 
-/// Use primary-relative fills so the same palette remains legible in both appearances.
 enum TodayPalette {
     /// Opaque cards keep haze beneath their text in either appearance.
     static let cardFill = Color(nsColor: NSColor(name: nil) { appearance in
@@ -28,7 +26,6 @@ enum TodayMetrics {
     static let topPadding = NativeAgentSpacing.pageTop
 }
 
-// MARK: - The full queues
 
 /// Route full queues through Today, except memory proposals which belong to Memories.
 enum ActivitySection: String, Sendable, Identifiable {
@@ -48,7 +45,6 @@ enum ActivitySection: String, Sendable, Identifiable {
     }
 }
 
-// MARK: - Today face and Activity destinations
 
 struct TodayView: View {
     @Environment(AppModel.self) private var appModel

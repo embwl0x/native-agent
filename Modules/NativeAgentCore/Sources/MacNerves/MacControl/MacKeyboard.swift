@@ -11,7 +11,6 @@ import Carbon
 
 // Blueprint: | `MacKeyboard.swift` | `MacKeyModifiers`, `MacKeyChord`, `MacKeySyntax`, `MacKeyEvent`, `MacSecureEventInput`: Layout and secure-input rules |
 
-// MARK: - Key modifiers
 
 public struct MacKeyModifiers: OptionSet, Sendable, Hashable {
     public let rawValue: Int
@@ -23,7 +22,6 @@ public struct MacKeyModifiers: OptionSet, Sendable, Hashable {
     public static let control  = MacKeyModifiers(rawValue: 1 << 3)
     public static let function = MacKeyModifiers(rawValue: 1 << 4)
 
-    /// Stable sorted slugs keep payload ordering deterministic.
     public var slugs: [String] {
         var out: [String] = []
         if contains(.command) { out.append("cmd") }
@@ -35,12 +33,10 @@ public struct MacKeyModifiers: OptionSet, Sendable, Hashable {
     }
 }
 
-// MARK: - Key syntax
 
 public struct MacKeyChord: Sendable, Equatable {
     public let modifiers: MacKeyModifiers
     public let keyCode: UInt16
-    /// Keep the written token so results echo the actual request.
     public let source: String
 
     public init(modifiers: MacKeyModifiers, keyCode: UInt16, source: String) {
@@ -79,7 +75,6 @@ public enum MacKeySyntaxError: Error, Equatable, LocalizedError {
         case .unknownModifier(let mod, let chord):
             return "invalid_keystroke_syntax: unknown modifier \"\(mod)\" in \"\(chord)\" (use cmd/shift/opt/ctrl/fn)"
         case .unknownKey(let key, let chord):
-            // Explain modifier-only input with the accepted chord/holding syntax.
             if MacKeySyntax.modifier(key.lowercased()) != nil {
                 return """
                     invalid_keystroke_syntax: \"\(key)\" is a modifier, not a key; put it in `holding` with the key it modifies, or write a chord such as \
@@ -100,9 +95,7 @@ public enum MacKeySyntaxError: Error, Equatable, LocalizedError {
 /// Characters use the active layout; `key:` and `code:` explicitly address physical keys. Chords run sequentially; uppercase letters and shifted glyphs imply
 /// Shift.
 public enum MacKeySyntax {
-    /// Hard cap: a single keystroke call cannot emit an unbounded chord storm.
     public static let maxChords = 64
-    /// Hard cap on literal typing per call. Long text should be several calls.
     public static let maxTextCharacters = 4000
 
     static let namedKeys: [String: UInt16] = [
@@ -267,13 +260,11 @@ public enum MacKeySyntax {
     }
 }
 
-// MARK: - Physical event seam
 
 public struct MacKeyEvent: Sendable, Equatable {
     public let keyCode: UInt16
     public let down: Bool
     public let modifiers: MacKeyModifiers
-    /// Unicode text travels verbatim without depending on keyboard layout.
     public let unicodeText: String?
 
     public init(keyCode: UInt16, down: Bool, modifiers: MacKeyModifiers = [], unicodeText: String? = nil) {

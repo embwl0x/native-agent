@@ -30,7 +30,6 @@ public actor AgentA2APushReceiver {
         } else {
             guard case .string(let id)? = payload["taskId"], !id.isEmpty,
                   case .string(let context)? = payload["contextId"], !context.isEmpty else { throw AgentA2AWire.WireError.invalid("push task identity") }
-            // Validate push identity even when no initial task snapshot preceded it.
             let seed: JSONValue = .object(["task": .object(["id": .string(id), "contextId": .string(context),
                 "status": .object(["state": .string("TASK_STATE_WORKING")])])])
             _ = try AgentA2AStream.normalize([seed, value], interface: interface, requestID: nil, expectedTaskID: id)

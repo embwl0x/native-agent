@@ -38,7 +38,7 @@ package enum AgentPeerPolicy {
             throw ToolFailureError("The agent card's securityRequirements or securitySchemes has the wrong shape.", effects: .none,
                 owner: cardURL.absoluteString, tap: "\(cardURL.absoluteString) → securityRequirements / securitySchemes",
                 code: "agent_security_requirements_invalid", status: .refused,
-                instruction: "Have the agent's owner correct the card's security requirements and scheme definitions.")
+                instruction: "Have the operator of the remote agent correct the card's security requirements and scheme definitions.")
         }
         if alternatives.isEmpty { return }
         var bearerSupported = false
@@ -73,14 +73,14 @@ package enum AgentPeerPolicy {
                 nextCall: ToolFailureError.call("app", ["action": .string("agent.contacts")]),
                 code: "agent_credential_required", status: .refused,
                 instruction: """
-                    Read contacts and obtain the owner's real token. Configure the authenticated connection with name, endpoint, transport:a2a and \
+                    Read contacts and obtain the real token from the operator of the remote agent. Configure the authenticated connection with name, endpoint, transport:a2a and \
                     bearer_token in agent.connect.
                     """, recovery: .inspect)
         }
         throw ToolFailureError("No advertised authentication alternative is supported; this connection supports HTTP bearer authentication without scopes.",
             effects: .none, owner: cardURL.absoluteString, tap: "\(cardURL.absoluteString) → securityRequirements / securitySchemes",
             code: "agent_authentication_unsupported", status: .refused,
-            instruction: "Have the agent's owner advertise a supported authentication alternative; a token alone cannot fix an unsupported scheme.")
+            instruction: "Have the operator of the remote agent advertise a supported authentication alternative; a token alone cannot fix an unsupported scheme.")
     }
 }
 

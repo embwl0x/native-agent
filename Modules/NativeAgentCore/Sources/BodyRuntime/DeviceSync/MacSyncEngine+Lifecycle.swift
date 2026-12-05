@@ -56,9 +56,7 @@ extension MacSyncEngine {
         }
     }
 
-    // MARK: - Start
 
-    /// CloudKit uses local projections; nil means start succeeded or was superseded, never readiness.
     @discardableResult
     func start() async -> String? {
         guard !Task.isCancelled else { return nil }
@@ -115,7 +113,6 @@ extension MacSyncEngine {
         return nil
     }
 
-    /// A folder that cannot be made is a start that did not happen.
     private func createDirectories(_ directories: [URL], generation: UInt64) async -> String? {
         let failure = await sync.storage.perform { () -> String? in
             do {
@@ -167,7 +164,7 @@ extension MacSyncEngine {
             NotificationCenter.default.removeObserver(turnSessionsFacePublishedObserver)
             self.turnSessionsFacePublishedObserver = nil
         }
-        // The retiring pass owns admission until its physical write returns.
+        snapshotFacesDirty = false
         snapshotWriteQueuedScope = nil
         snapshotWriteQueuedNeedsHeavy = false
         snapshotWriteQueuedNeedsRepublish = false
@@ -226,7 +223,6 @@ extension MacSyncEngine {
         configurePresenceBeat(enabled: true)
     }
 
-    /// Activity attests liveness without republishing unchanged state.
     func requestPresencePublication() {
         guard isActive else { return }
         presenceBeatDue = Date()
@@ -421,7 +417,6 @@ extension MacSyncEngine {
                 self?.requestChatSnapshotPublication(includeTranscripts: true)
             }
         }
-        // Transcript rewrites outside turns publish through the same completion coalescer.
         if let chatTranscriptDidChangeObserver {
             NotificationCenter.default.removeObserver(chatTranscriptDidChangeObserver)
         }
@@ -432,12 +427,11 @@ extension MacSyncEngine {
                 self?.requestChatSnapshotPublication(includeTranscripts: true)
             }
         }
-        // A changed face rides the light work-activity pass. Changes after a writer captures faces queue a trailing pass through its coalescer.
         if let pageFacePublishedObserver {
             NotificationCenter.default.removeObserver(pageFacePublishedObserver)
         }
         pageFacePublishedObserver = NotificationCenter.default.addObserver(for: PageFacePublished.self) { [weak self] _ in
-            await self?.requestWorkActivityPublication()
+            await self?.noteSnapshotFacesChanged()
         }
         if let turnSessionsFacePublishedObserver {
             NotificationCenter.default.removeObserver(turnSessionsFacePublishedObserver)
@@ -447,7 +441,6 @@ extension MacSyncEngine {
         }
     }
 
-    /// Completion bursts rebuild only sessions and transcripts, avoiding unrelated heavyweight projections.
     public func requestChatTranscriptSnapshotPublication() {
         requestChatSnapshotPublication(includeTranscripts: true)
     }
@@ -478,7 +471,6 @@ extension MacSyncEngine {
 
 }
 
-/// Activity edges and the renewal deadline share one publication owner; incoming reads have a separate lifetime.
 private struct MacSyncPresenceBeat: EventDeadlineLoopRunner {
     weak var engine: MacSyncEngine?
     let generation: UInt64

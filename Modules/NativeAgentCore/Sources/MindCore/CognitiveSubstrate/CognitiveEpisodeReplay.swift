@@ -42,7 +42,6 @@ public struct CognitiveSchemaProposal: Sendable, Equatable, Identifiable {
     public var title: String
     public var body: String
     public var target: String
-    /// A read projection, never persisted as cognitive status.
     public var decision: Experience? = nil
     /// Read through the canonical REM proposal owner, never persisted here.
     public var replacementDescription: String = REMReplacement.describe(nil)

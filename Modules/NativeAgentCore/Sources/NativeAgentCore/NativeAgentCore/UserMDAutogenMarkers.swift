@@ -10,9 +10,8 @@ public enum UserMDAutogenMarkers {
     public static let bodyStart = "<!-- USER_MD_AUTOGEN_START -->"
     public static let bodyEnd = "<!-- USER_MD_AUTOGEN_END -->"
 
-    /// The person picture rides every turn, so cap UTF-8 bytes at recall's floor allowance: five rows of 1,200 characters. Keep this bound aligned with
+    /// The user picture rides every turn, so cap UTF-8 bytes at recall's floor allowance: five rows of 1,200 characters. Keep this bound aligned with
     /// ContextBudgetPolicy.floorRecallRowLimit and floorMemoryRowChars, which this target cannot import. Excess facts remain in memory; only carried facts are
-    /// precovered. The core contains only pinned facts; an empty core carries only prose.
     public static let promptByteCap = 5 * 1_200
 
     public static func promptText(_ document: String, userMemoryCore: [String]) -> String {

@@ -11,7 +11,6 @@ public enum ContextCorrectionScope {
     /// STUDIO pointers are scoped by work title, creator and medium, never judgment text.
     public static let studioEntityKind = "studio_work"
 
-    /// Which entity kind scopes which atom kind. Absent ⇒ the atom is global.
     static func scopingEntityKind(for kind: ContextAtomKind) -> String? {
         switch kind {
         case .correction: entityKind
@@ -27,7 +26,6 @@ public enum ContextCorrectionScope {
         return atom.entities.contains { $0.kind == studioEntityKind } ? studioEntityKind : nil
     }
 
-    /// Engineering entities mark backlog regardless of atom kind.
     public static let engineeringEntityKinds: Set<String> = [
         "desk_handle", "project",
     ]
@@ -37,34 +35,60 @@ public enum ContextCorrectionScope {
         "desk_handle",
     ]
 
+    public struct TurnScope: Sendable {
+        let haystacks: [[String]]
+        let subjectWords: [String]
+        let isPersonal: Bool
+        let isTaste: Bool
+
+        public init(message: String, recentTurns: [String], subjectEntities: Set<ContextEntity> = []) {
+            let messageWords = ContextCorrectionScope.words(message)
+            var haystacks = [messageWords]
+            // Carry scope through a short referential follow-up, not through a greeting or an unrelated topic simply because it follows work.
+            if ContextCorrectionScope.isReferentialFollowup(tokens: messageWords) {
+                for turn in recentTurns.suffix(2) {
+                    haystacks.append(ContextCorrectionScope.words(turn))
+                }
+            }
+            self.haystacks = haystacks
+            // Extracted turn subjects work across languages; ambient attention grants no scope.
+            let subjectText = subjectEntities.flatMap { [$0.label, $0.id] }.joined(separator: "\n")
+            self.subjectWords = ContextCorrectionScope.words(subjectText)
+            self.isPersonal = ContextCorrectionScope.isPersonalTask(tokens: messageWords)
+            self.isTaste = ContextCorrectionScope.isTasteJudgmentTask(tokens: messageWords)
+        }
+    }
+
     public static func applies(
         _ atom: ContextAtomDraft, message: String, recentTurns: [String],
         subjectEntities: Set<ContextEntity> = []
     ) -> Bool {
-        // Extracted turn subjects work across languages; ambient attention grants no scope.
-        let subjectWords = subjectEntities.flatMap { [$0.label, $0.id] }.joined(separator: "\n")
+        applies(atom, in: TurnScope(message: message, recentTurns: recentTurns, subjectEntities: subjectEntities))
+    }
+
+    public static func applies(_ atom: ContextAtomDraft, in scope: TurnScope) -> Bool {
         // Backlog always needs current-turn evidence; ambient attention and a shared project name do not identify a work item.
         let isEngineering = atom.entities.contains { engineeringEntityKinds.contains($0.kind) }
         if isEngineering {
             let titles = atom.entities
                 .filter { engineeringTitleEntityKinds.contains($0.kind) }
                 .flatMap { [$0.label, $0.id] }
-            return mentions(titles, message: message, recentTurns: recentTurns)
-                || mentions(titles, message: subjectWords, recentTurns: [])
+            return mentions(titles, haystacks: scope.haystacks)
+                || mentions(titles, haystacks: [scope.subjectWords])
         }
         guard let scopingKind = scopingEntityKind(for: atom) else { return true }
         let topics = scopingTopics(atom, kind: scopingKind)
         guard !topics.isEmpty else { return true }
         // Inner-life questions admit personal corrections without a literal topic match.
         if scopingKind == entityKind,
-           isPersonalTask(message),
+           scope.isPersonal,
            topics.contains(where: isPersonalTopic) {
             return true
         }
         // A taste judgment can admit a studio pointer without naming the work; message length grants no admission.
-        if scopingKind == studioEntityKind, isTasteJudgmentTask(message) { return true }
-        return mentions(topics, message: message, recentTurns: recentTurns)
-            || mentions(topics, message: subjectWords, recentTurns: [])
+        if scopingKind == studioEntityKind, scope.isTaste { return true }
+        return mentions(topics, haystacks: scope.haystacks)
+            || mentions(topics, haystacks: [scope.subjectWords])
     }
 
     static func scopingTopics(_ atom: ContextAtomDraft, kind: String) -> [String] {
@@ -73,37 +97,27 @@ public enum ContextCorrectionScope {
             .map(\.label)
     }
 
-    /// Only topic-scoped corrections are mandatory; topic-less corrections rank under the per-turn cap.
     public static func hasTopics(_ atom: ContextAtomDraft) -> Bool {
         guard let kind = scopingEntityKind(for: atom) else { return false }
         return !scopingTopics(atom, kind: kind).isEmpty
     }
 
-    /// Share contiguous-word matching between engineering and topic admission.
-    private static func mentions(
-        _ labels: [String], message: String, recentTurns: [String]
-    ) -> Bool {
-        // Carry scope through a short referential follow-up, not through a greeting or an unrelated topic simply because it follows work.
-        let followup = isReferentialFollowup(message)
-        let texts = [message] + (followup ? Array(recentTurns.suffix(2)) : [])
-        return labels.contains { label in
+    private static func mentions(_ labels: [String], haystacks: [[String]]) -> Bool {
+        labels.contains { label in
             let needle = words(label)
             guard !needle.isEmpty else { return false }
-            return texts.contains { text in
-                let haystack = words(text)
+            return haystacks.contains { haystack in
                 guard haystack.count >= needle.count else { return false }
-                return (0...(haystack.count - needle.count)).contains {
-                    Array(haystack[$0..<($0 + needle.count)]) == needle
+                return (0...(haystack.count - needle.count)).contains { start in
+                    haystack[start..<(start + needle.count)].elementsEqual(needle)
                 }
             }
         }
     }
 
-    // MARK: - Personal turns
 
     // English-only intent shortcuts supplement cross-script literal topics and structured subjects.
 
-    /// Whole-word runs admit related personal-topic labels without requiring exact label equality.
     static func isPersonalTopic(_ topic: String) -> Bool {
         let tokens = Set(words(topic))
         return !tokens.isDisjoint(with: [
@@ -112,9 +126,11 @@ public enum ContextCorrectionScope {
         ])
     }
 
-    /// Personal admission requires addressing the agent's inner life, independent of build vocabulary or question phrasing.
     public static func isPersonalTask(_ message: String) -> Bool {
-        let tokens = words(message)
+        isPersonalTask(tokens: words(message))
+    }
+
+    private static func isPersonalTask(tokens: [String]) -> Bool {
         guard !tokens.isEmpty else { return false }
         var present = Set(tokens)
         for token in tokens where token.count > 3 && token.hasSuffix("s") {
@@ -132,11 +148,12 @@ public enum ContextCorrectionScope {
         ])
     }
 
-    // MARK: - Taste-judgment turns
 
-    /// Whole-word matching requires a judgment request with an aesthetic object, or an explicit taste phrase.
     public static func isTasteJudgmentTask(_ message: String) -> Bool {
-        let tokens = words(message)
+        isTasteJudgmentTask(tokens: words(message))
+    }
+
+    private static func isTasteJudgmentTask(tokens: [String]) -> Bool {
         guard !tokens.isEmpty else { return false }
         let joined = " " + tokens.joined(separator: " ") + " "
         for phrase in ["design review", "art direction", "aesthetic call"]
@@ -167,7 +184,10 @@ public enum ContextCorrectionScope {
 
     /// Incidental pronouns in greetings or weather questions must not carry work forward.
     public static func isReferentialFollowup(_ message: String) -> Bool {
-        let tokens = words(message)
+        isReferentialFollowup(tokens: words(message))
+    }
+
+    private static func isReferentialFollowup(tokens: [String]) -> Bool {
         guard !tokens.isEmpty, tokens.count <= 16 else { return false }
         if !Set(tokens).isDisjoint(with: ["that", "those", "them", "continue", "resume", "same"]) { return true }
         let normalized = " " + tokens.joined(separator: " ") + " "

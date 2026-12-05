@@ -2,11 +2,8 @@ import AppKit
 import Foundation
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `MakeSheetView.swift` | A Make table version drawn as a native table; a changed cell is laid as the next version by the person's tap |
+// Blueprint: | `MakeSheetView.swift` | A Make table version drawn as a native table; a changed cell is laid as the next version by the user's tap |
 
-/// A CSV or TSV version of a Make ref drawn as a table: a header row and rows, columns as wide as their words, numbers to the right. A
-/// click on a cell edits it in place; Return saves the whole table as the next version of the ref, the person's own act, and Escape leaves
-/// the cell as it was. Adding a row or a column is one save too. Find marks the rows that hold the words; Copy takes the file's text.
 struct MakeSheetView: View {
     let file: URL
     let delimiter: Unicode.Scalar
@@ -46,10 +43,10 @@ struct MakeSheetView: View {
     }
 
     private func drawn(_ table: SheetTable) -> some View {
-        let rows = table.rows.map { $0.fields.map(\.value) }
+        let rowCount = table.rows.count
         let width = table.width
-        let whole = rows.count <= Self.shownRows && width <= Self.shownColumns
-        let shown = Array(rows.prefix(Self.shownRows))
+        let whole = rowCount <= Self.shownRows && width <= Self.shownColumns
+        let shown = table.rows.prefix(Self.shownRows).map { $0.fields.map(\.value) }
         let columns = min(width, Self.shownColumns)
         let changeable = whole && !saving && !saved && read == nil
         let words = query.trimmingCharacters(in: .whitespaces)
@@ -89,13 +86,13 @@ struct MakeSheetView: View {
                     }
                 }
             }
-            if rows.isEmpty { Text("This table is empty.").foregroundStyle(.secondary) }
+            if rowCount == 0 { Text("This table is empty.").foregroundStyle(.secondary) }
             if whole {
                 // At the shown limit an added row would hide itself and make the whole sheet read-only.
-                Button("Add a row") { change { $0.addRow() } }.buttonStyle(.borderless).disabled(!changeable || rows.count >= Self.shownRows)
-                    .help(rows.count >= Self.shownRows ? "This window shows \(Self.shownRows) rows at most" : "Add a row")
+                Button("Add a row") { change { $0.addRow() } }.buttonStyle(.borderless).disabled(!changeable || rowCount >= Self.shownRows)
+                    .help(rowCount >= Self.shownRows ? "This window shows \(Self.shownRows) rows at most" : "Add a row")
             } else {
-                Text(Self.leftOut(rows: rows.count - shown.count, columns: width - columns)).font(ShellType.label).foregroundStyle(.secondary)
+                Text(Self.leftOut(rows: rowCount - shown.count, columns: width - columns)).font(ShellType.label).foregroundStyle(.secondary)
             }
             if saving { Text("Saving…").font(ShellType.label).foregroundStyle(.secondary) }
         }
@@ -146,7 +143,7 @@ struct MakeSheetView: View {
             }
             saving = false
             // What the save said belongs to the piece: it stays above whichever version is drawn next, the one just laid or the newer one
-            // the save was refused for, until the person changes something or leaves the table.
+            // the save was refused for, until the user changes something or leaves the table.
             MakePieceWords.shared.said[reference] = words
             WorkPaneState.shared.selectedMakeVersions[reference] = nil
         }
@@ -162,7 +159,6 @@ struct MakeSheetView: View {
         return parts.joined(separator: " and ") + " aren't shown, so I don't change this table here. The whole file is in Make."
     }
 
-    /// A number reads right-aligned: digits with an optional sign, decimal point, grouping commas, a leading currency sign or a trailing %.
     private static func isNumber(_ text: String) -> Bool {
         var plain = text.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: "")
         if let first = plain.first, "$€£¥".contains(first) { plain.removeFirst() }
@@ -172,15 +168,13 @@ struct MakeSheetView: View {
 }
 
 /// What a piece's last save said (a table's or a board's), held for its Make ref rather than one version's view, so a refusal stays
-/// readable above the newer version drawn in place of the refused one. The drawing that holds a piece lets it go when the person leaves
+/// readable above the newer version drawn in place of the refused one. The drawing that holds a piece lets it go when the user leaves
 /// (`PageMakePreview`, `PageMakeBoard`, `WorkPaneMakeView`).
 @MainActor @Observable final class MakePieceWords {
     static let shared = MakePieceWords()
     var said: [String: String] = [:]
 }
 
-/// A piece the person changed in the window, saved whole as the next version of the one it was changed from: the body's `save_piece`
-/// runs `make.add` as the person's tap, and Make refuses it in plain words when that version is not the newest any more.
 enum MakePieceSave {
     @MainActor static func save(_ appModel: AppModel, reference: String, version: String, name: String, content: String) async throws
         -> (words: String?, version: String) {
@@ -199,7 +193,6 @@ struct MakeSheetCell: Hashable {
     let column: Int
 }
 
-/// One cell's words being changed: Return gives the new words, Escape or leaving the cell gives nil. It settles once.
 private struct MakeSheetCellEditor: View {
     let text: String
     let end: (String?) -> Void

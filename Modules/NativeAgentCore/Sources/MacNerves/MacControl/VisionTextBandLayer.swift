@@ -16,7 +16,6 @@ public struct VisionTextBand: Sendable, Equatable {
 public enum VisionTextBandLayer {
     /// Measure vertical overlap against the shorter box so differently sized text can share a band.
     private static let verticalOverlapFraction: Double = 0.5
-    /// Require multiple texts so a lone heading cannot become a row.
     private static let minTextsPerBand: Int = 2
     /// Three bands are the minimum evidence of repeated pitch rather than one gap.
     private static let minRepeatedBands: Int = 3
@@ -25,7 +24,6 @@ public enum VisionTextBandLayer {
     /// Widen rows to the run’s common extent because a row’s hit area exceeds its text.
     private static let bandPaddingFraction: Double = 0.35
 
-    /// Cluster independently of columns so aligned labels and values can form rows.
     public static func bands(
         from boxes: [VisionTextBox]
     ) -> [VisionTextBand] {
@@ -65,7 +63,6 @@ public enum VisionTextBandLayer {
         let multi = all.filter { $0.texts.count >= minTextsPerBand }
         guard multi.count >= minRepeatedBands else { return [] }
 
-        // Use the longest regular-pitch run to distinguish lists from unrelated text stacks.
         var bestRun: [VisionTextBand] = []
         var index = 0
         while index < multi.count - 1 {

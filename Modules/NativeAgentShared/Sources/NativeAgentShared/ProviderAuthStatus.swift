@@ -49,7 +49,6 @@ public struct ProviderAuthStatus: Codable, Hashable, Sendable {
     }
 }
 
-/// Arrays join projected values; objects expose sorted keys, never serialized JSON.
 private struct AnyJSONValue: Decodable {
     let asString: String?
     init(from decoder: Decoder) throws {

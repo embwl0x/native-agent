@@ -10,8 +10,6 @@ import NativeAgentShared
 // Blueprint: | `MacScreenWatch+Hands.swift` | `MacScreenWatch.hand`: Watch-owned input, per-event authority, exact-window and secret drag checks |
 
 extension MacScreenWatch {
-    /// Watch hands share the physical tail’s per-event authority, exact-window, obstruction and secret-field checks. The stream supplies observation;
-    /// person input ends authority rather than being overridden.
     public func hand(_ verb: String, _ args: [String: JSONValue], context: MacOperationContext) async throws -> JSONValue {
         if let refusal = handRefusal { throw SenseFailure(code: refusal.code, message: refusal.message, remedy: refusal.fields["remedy"]) }
         guard admitOperation() else { throw over ?? CancellationError() }
@@ -77,7 +75,6 @@ extension MacScreenWatch {
         return .object(["screen": landed])
     }
 
-    /// The watch binding permits each event only while it still lands on the watched window.
     private func bound(context: MacOperationContext, _ work: (MacOperationContext) async -> MacFourVerbsReply) async -> MacFourVerbsReply {
         await context.holding(\.driver, binding) { context in
             await context.holding(\.holdsAcrossCalls, true) { context in

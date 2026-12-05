@@ -30,7 +30,6 @@ public final class ContactListFacade {
         try await refreshDoors().doors.filter(\.primary)
     }
 
-    /// Return this read even when a newer read owns publication.
     func refreshDoors() async throws -> (doors: [AgentContactRow], records: Result<[AgentConversationRecord], Error>) {
         let root = dataRoot
         return try await latest.read({
@@ -39,8 +38,9 @@ public final class ContactListFacade {
                 return Result {
                     let records = Result { try AgentConversationStore(dataRoot: root).records() }
                     let peers = try AgentPeerStore(dataRoot: root).list()
+                    // The address book shows each contact's last exchange: a refresh reads their recent end, not every saved line.
                     let lasts = AgentConversationStore.lastExchanges(peers: peers,
-                        records: try records.get(), dataRoot: root).mapValues(\.summary)
+                        records: try records.get(), dataRoot: root, tailBytes: 256 * 1024).mapValues(\.summary)
                     let doors = try AgentContactRow.rows(peers: peers, candidates: discovery, dataRoot: root).map { row in
                         var row = row
                         row.lastExchange = row.contact.flatMap { lasts[$0.id] }

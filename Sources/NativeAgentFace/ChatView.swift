@@ -9,13 +9,10 @@ struct ChatView: View {
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     /// Suspend hidden-page input, commands and visual work.
     @Environment(\.chatPageIsVisible) var chatPageIsVisible
-    /// Simple's seeded profile omits the conversation list, Work pane and new-chat button.
     @Environment(\.layoutProfile) var layoutProfile
     var inSimple: Bool { layoutProfile == SimpleViewMode.simple }
     @FacePreference(WorkPaneState.sidebarsHiddenKey) var sidebarsHidden = false
-    /// The Work pane belongs only to main chat, never Simple.
     @AppStorage(WorkPaneState.openKey) var workPaneOpen = false
-    /// The app's one presenter of a card's own control: the sheet or panel it opens shows over this chat too.
     var inlineCards: CardControls { CardControls.shared }
     var draft: ChatComposerDraft { appModel.composerDraft(for: appModel.activeChatSessionId) }
 
@@ -37,8 +34,6 @@ struct ChatView: View {
 
     @State var sessionSearch = ""
     @State var sessionSearchID = UUID()
-    // Share one rename target between the editor and context menu so they cannot race.
-    @State var renamingSessionId: String? = nil
     @State var turnCardClearanceStore = ChatTurnCardClearance()
     /// Share one open-card owner across drawing and insets.
     @State var composerCardState = ComposerShellState()
@@ -48,7 +43,6 @@ struct ChatView: View {
     @State var voiceInput = FaceVoiceInput()
     @State var voiceDraftBeforeListening = ""
     @State var voiceDraftRevision: UInt64 = 0
-    /// Fence dictation writes to the conversation where recognition started.
     @State var voiceSessionId = ""
     /// Ending dictation must invalidate permission-prompt starts even across page changes.
     @State var voiceGeneration = 0
@@ -61,8 +55,6 @@ struct ChatView: View {
     @State var isSubmittingSend = false
     // Separate the state gate from the binding so dismissal and the destructive action cannot race into duplicate clears.
     @State var clearConfirmation = ChatClearConfirmationState()
-    /// Fence navigation tasks so an older suspended click cannot overtake the latest selection.
-    @State var runningSessionNavigationGeneration: UInt = 0
 
     var clearConfirmationBinding: Binding<Bool> {
         Binding(
@@ -75,10 +67,6 @@ struct ChatView: View {
                 }
             }
         )
-    }
-
-    var chatSessionIDs: Set<String> {
-        appModel.face.slot(.sessions).select("membership", as: SessionListFace.self) { Set($0?.allIDs ?? []) }
     }
 
     private var layoutAvailability: SurfaceLayoutAvailability? {
@@ -99,7 +87,14 @@ struct ChatView: View {
                 + NativeAgentShellLayout.roomLeadingInset + NativeAgentShellLayout.roomTrailingInset
             HStack(spacing: 0) {
                 if let layoutAvailability, !layoutAvailability.contentNames("chat", profile: layoutProfile).isEmpty && !sidebarsHidden {
-                    shellConversationsColumn(layoutAvailability)
+                    ChatConversationsColumn(
+                        layout: layoutAvailability,
+                        sessionSearch: $sessionSearch,
+                        sessionSearchID: $sessionSearchID,
+                        onPin: { pinSession($0, selectAfterPin: false) },
+                        onUnpin: { unpinSession($0) },
+                        onRename: { renameSession($0, $1) }
+                    )
                 }
                 chatColumn
                     // Keep the detached window's minimum width as the chat floor; below it, the Work pane yields space.
@@ -121,7 +116,7 @@ struct ChatView: View {
                         }
                     ))
                 if !inSimple && workPaneOpen {
-                    // Give the reading room its width before expanding the person's saved Work width.
+                    // Give the reading room its width before expanding the user's saved Work width.
                     WorkPane(maximumWidth: Double(max(CGFloat(WorkPane.floorWidth), geometry.size.width - conversationsWidth - roomWidth)))
                         .layoutPriority(1)
                         .transition(NativeAgentMotion.fade)
@@ -162,13 +157,6 @@ struct ChatView: View {
             guard let messageID else { return }
             appModel.pendingChatMessageID = nil
             transcriptHandle.reveal(messageID: messageID)
-        }
-        .onChange(of: chatSessionIDs) {
-            // Clear rename targets that leave the list so no editor points at a dead identity.
-            if let id = renamingSessionId,
-               !chatSessionIDs.contains(id) {
-                renamingSessionId = nil
-            }
         }
     }
 

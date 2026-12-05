@@ -5,8 +5,8 @@ import DeskCore
 import SenseCore
 import PersistenceCore
 import ProviderRouting
+// Blueprint: | `NativeCognitionRuntime+ProviderEvidence.swift` | Read checked provider-path evidence for the body |
 
-// Blueprint: | `NativeCognitionRuntime+ProviderEvidence.swift` | `NativeCognitionRuntime`. |
 
 extension NativeCognitionRuntime {
     func recordProviderLifecycleEvidence(_ event: LLMCallLifecycleEvent) {
@@ -41,12 +41,11 @@ extension NativeCognitionRuntime {
     }
 
     func restoreProviderLifecycleEvidence() async {
-        // Bound restored provider evidence from the record.
         let rows: [JSONValue]
         do {
             let read = try await TurnTraceRecentReader(
                 dataRootOverride: dataRoot, rowLimit: Self.maximumProviderLifecycleEvidence * 64
-            ).traceEvidence(kinds: ["llm.call"])
+            ).traceEvidence(kinds: ["llm.call"], includeFirstRetainedAt: false)
             guard read.turns.unreadable == 0 else {
                 throw PersistenceCoreError.ioFailure("Provider lifecycle history contains unreadable trace rows.")
             }

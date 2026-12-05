@@ -1,7 +1,7 @@
 import NativeAgentShared
 import Foundation
 import NativeAgentCore
-// Blueprint: | `VisionHandles.swift` | `VisionHandles` |
+// Blueprint: | `VisionHandles.swift` | Quantized OCR text-region identity for vision handles |
 
 // Use shared stable hashing over safe labels, role and quantized centre; size changes alone must preserve tokens.
 
@@ -27,7 +27,6 @@ public enum VisionHandles {
         return "\(letters)#\(digits)"
     }
 
-    /// Secret text must never enter the fingerprint.
     public static func fingerprint(
         roleGuess: String,
         label: String?,

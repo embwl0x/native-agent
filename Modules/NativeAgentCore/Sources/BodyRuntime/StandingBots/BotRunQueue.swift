@@ -12,12 +12,10 @@ public struct BotRunReceipt: Sendable, Equatable {
     public let reason: String
 }
 
-/// Manual requests carry the person's authority; unattended requests recheck gates after queue waits and restarts.
 public enum BotRunOrigin: String, Codable, Sendable {
     case manual, event
 }
 
-/// Keep sender identity with durable event input; nil means the sender was not recorded.
 public struct BotEventProvenance: Codable, Equatable, Sendable {
     public let source: BotEventSource?
     public let verifiedChatID: String?
@@ -105,7 +103,6 @@ public struct BotRunQueue: Sendable {
 
     // Serialize disk transactions with process-wide claims to prevent double admission.
     private struct Admission {
-        /// `watch` is the running job's own call watch, set once its turn starts: what a waiter for the same helper asks.
         var active: [String: [UUID: (descriptor: Int32, done: ScopedWaiter, watch: TurnDeadline?)]] = [:]
     }
 
@@ -182,7 +179,6 @@ public struct BotRunQueue: Sendable {
 
     public func activeAndQueuedIDs(locked: Bool = true) throws -> (active: Set<UUID>, queued: Set<UUID>) {
         try Self.admission.withLock { admission in
-            // Unlocked: a read-only look at the queue file for a glance that must not wait.
             let queued = locked ? try pending() : try readRequests()
             return (Set(admission.active[rootKey]?.keys.map { $0 } ?? []), Set(queued.keys))
         }
@@ -300,7 +296,6 @@ public struct BotRunQueue: Sendable {
         }
     }
 
-    /// The running job's turn starts: its watch is what a waiter for this helper asks.
     func running(bot id: UUID, on watch: TurnDeadline?) {
         Self.admission.withLock { $0.active[rootKey]?[id]?.watch = watch }
     }
@@ -392,7 +387,6 @@ public struct BotRunQueue: Sendable {
         }
     }
 
-    /// Keep the writer lock through exact pre-execution refusal settlement; no unknown effects need reconciliation.
     func retireUnstartedClaim(bot id: UUID, requestID: UUID, detail: String) throws {
         try disk.locked {
             guard let claim = try disk.read(Claim.self, at: claimRecord(id)), claim.requestID == requestID else {

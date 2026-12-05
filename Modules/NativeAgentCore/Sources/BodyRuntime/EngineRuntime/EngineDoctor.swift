@@ -9,12 +9,9 @@ import DeskCore
 import ProviderRouting
 // Blueprint: | `EngineDoctor.swift` | Shared report availability, route health, liveness and checked publication |
 
-/// Share one root’s health state across surfaces; native ports observe while `EngineDoctorRuntime` interprets and
-/// admits repairs.
 @MainActor
 @Observable
 public final class DoctorFacade {
-    /// A completed Doctor run produces a report, not proof that repairs succeeded.
     public enum RunOutcome: Equatable {
         /// No report may mean held admission or a thrown run; it does not prove health.
         case unavailable(String)
@@ -30,7 +27,7 @@ public final class DoctorFacade {
     public private(set) var activityEvents: [ActivityEvent] = []
     public private(set) var activityRefresh: PanelRefreshStatus?
     public private(set) var productionExports: [ProductionExport] = []
-    public private(set) var hardeningRefresh: PanelRefreshStatus?
+    public private(set) var productionExportRefresh: PanelRefreshStatus?
     public internal(set) var productionExportWork: (support: Bool, startedAt: Date)?
     public internal(set) var productionExportFailure: (support: Bool, detail: String)?
     @ObservationIgnored var capabilitiesDidChange: (@MainActor @Sendable () async -> Void)?
@@ -39,7 +36,6 @@ public final class DoctorFacade {
 
     public var report: DoctorReport? { didSet { diagnosticsDidChange?() } }
     @ObservationIgnored public let reportRead = LatestRead()
-    /// Surfaces must wait while a run is in flight.
     public var isRunning = false
     public var runStartedAt: Date?
     /// Retain the displayed report’s completion stamp during a new run; clear it on failure so stale evidence cannot appear current.
@@ -71,7 +67,6 @@ public final class DoctorFacade {
     public func refreshWatchdog(manager: BackgroundLoopLifetimes = .shared) async -> WatchdogStatus {
         await watchdogRead.read({ await readWatchdog(manager: manager) }, publish: { watchdog = $0; diagnosticsDidChange?() })
     }
-    /// Derive verdicts from the report’s same background-loop evidence.
     public var loopVerdicts: [LoopHealthVerdict] = [] { didSet { diagnosticsDidChange?() } }
 
     public func refreshActivity() async throws {
@@ -95,7 +90,7 @@ public final class DoctorFacade {
         productionExportsRead.write {
             productionExports = verified
             let now = Date()
-            hardeningRefresh = PanelRefreshStatus(lastAttemptAt: now, lastSuccessAt: now, failedEndpoints: [])
+            productionExportRefresh = PanelRefreshStatus(lastAttemptAt: now, lastSuccessAt: now, failedEndpoints: [])
         }
         await capabilitiesDidChange?()
     }
@@ -109,10 +104,10 @@ public final class DoctorFacade {
             switch result {
             case .success(let exports):
                 productionExports = exports
-                hardeningRefresh = PanelRefreshStatus(lastAttemptAt: Date(), lastSuccessAt: Date(), failedEndpoints: [])
+                productionExportRefresh = PanelRefreshStatus(lastAttemptAt: Date(), lastSuccessAt: Date(), failedEndpoints: [])
             case .failure:
-                hardeningRefresh = PanelRefreshStatus(lastAttemptAt: Date(),
-                    lastSuccessAt: hardeningRefresh?.lastSuccessAt, failedEndpoints: [endpoint])
+                productionExportRefresh = PanelRefreshStatus(lastAttemptAt: Date(),
+                    lastSuccessAt: productionExportRefresh?.lastSuccessAt, failedEndpoints: [endpoint])
             }
         })
         await capabilitiesDidChange?()
@@ -266,7 +261,6 @@ public final class DoctorFacade {
         return .object(envelope)
     }
 
-    /// Prefer word boundaries and mark truncation within the detail budget.
     private func boundedDoctorDetail(_ detail: String, limit: Int = 600) -> String {
         guard detail.count > limit else { return detail }
         let ellipsis = "…"

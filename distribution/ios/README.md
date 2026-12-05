@@ -33,7 +33,4 @@ App Store Connect privacy answers, selecting the production CloudKit
 container, deploying its production schema, and submitting the TestFlight/App
 Store build remain explicit account-owner actions.
 
-Metadata drafts live in `metadata/en-US`. Before submission, replace every
-`REQUIRED:` value with the public website/support/privacy URLs and review
-contact information. Do not put credentials or private test-account passwords
-in this repository.
+Metadata drafts live in `metadata/en-US`. Preflight checks the draft files and the public HTTPS support and privacy-policy URLs from the build settings. Keep private review contact information and credentials out of the repository.

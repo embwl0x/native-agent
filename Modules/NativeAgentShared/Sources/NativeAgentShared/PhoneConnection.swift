@@ -13,13 +13,10 @@ public enum NAPairingConfirmation {
     public static let acknowledgement = "pairingConfirmed"
 }
 
-/// Pairing, transport and accepted exchange are independent facts. All surfaces use this assessment to name the first unmet fact and its repair owner.
 public struct NAPhoneConnection: Equatable, Sendable, Codable {
     public enum State: String, Sendable, Codable {
         case holds
-        /// Not a fault: something is pending on someone, or not known yet.
         case waiting
-        /// The fact is false and nothing works until its owner acts.
         case broken
     }
 
@@ -29,7 +26,6 @@ public struct NAPhoneConnection: Equatable, Sendable, Codable {
         case personOnPhone
         case iCloudAccount
         case network
-        /// This build cannot do it; a different build can.
         case builder
     }
 
@@ -61,8 +57,8 @@ public struct NAPhoneConnection: Equatable, Sendable, Codable {
         [("Pairing", pairing), ("iCloud", transport), ("Last exchange", exchange)]
     }
 
-    /// What the person hears first. A broken fact outranks a pending one; among broken, iCloud first (nothing crosses without it), among pending, pairing
-    /// first (it is the next step a person takes). All holding: the exchange, the freshest proof.
+    /// What the user hears first. A broken fact outranks a pending one; among broken, iCloud first (nothing crosses without it), among pending, pairing
+    /// first (it is the next step the user takes). All holding: the exchange, the freshest proof.
     public var headline: Fact {
         [transport, pairing, exchange].first { $0.state == .broken }
             ?? [pairing, transport, exchange].first { $0.state == .waiting }
@@ -77,7 +73,6 @@ public struct NAPhoneConnection: Equatable, Sendable, Codable {
 public struct NAPhoneStanding: Equatable, Sendable, Codable {
     /// Nil when verified contact evidence is unavailable: unknown, never "not connected".
     public var connected: Bool?
-    /// Phones that asked to pair and wait for the Pair button.
     public var waiting: Int
     /// Phones whose device key is paired and that confirmed hearing it: the ones that can approve.
     public var approvers: Int
@@ -103,12 +98,10 @@ public struct NAPhoneStanding: Equatable, Sendable, Codable {
 
     public var canApprove: Bool { approvers > 0 }
 
-    /// What waits on the person's Pair button; nil when nothing does.
     public var waitingLine: String? {
         waiting == 0 ? nil : waiting == 1 ? "An iPhone is waiting for you to choose Pair." : "\(waiting) iPhones are waiting for you to choose Pair."
     }
 
-    /// What waits on a paired phone confirming it heard this Mac; nil when nothing does.
     public var confirmingLine: String? {
         confirming == 0 ? nil : confirming == 1 ? "An iPhone is paired on this Mac; waiting for the iPhone to confirm."
             : "\(confirming) iPhones are paired on this Mac; waiting for them to confirm."

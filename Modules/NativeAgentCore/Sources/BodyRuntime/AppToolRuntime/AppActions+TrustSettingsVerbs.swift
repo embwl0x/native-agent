@@ -1,24 +1,24 @@
 import Foundation
 import NativeAgentCore
-// Blueprint: | `AppActions+TrustSettingsVerbs.swift` | The verbs Trust's and Settings' rows call beyond `setting.set` and the existing backup, history and grant verbs: the Mac's own buttons, each the person's lever where it needs the person at the Mac |
+// Blueprint: | `AppActions+TrustSettingsVerbs.swift` | The verbs Trust's and Settings' rows call beyond `setting.set` and the existing backup, history and grant verbs: the Mac's own buttons, each the user's lever where it needs the user at the Mac |
 
 extension AppActions {
     static var trustSettingsInboxVerbs: [AppAction] {
         get throws {
-            let foreground = "it runs in the foreground on this Mac for the person at it"
+            let foreground = "it runs in the foreground on this Mac for the user at it"
             return [
                 AppAction("trust.refresh_privacy", "trust", "Read macOS grants and the privacy inventory again", tool: "upkeep",
                           input: verb("trust_refresh_privacy"), read: true),
                 AppAction("trust.authorize_safe", "trust", "Preserve the damaged Trust policy and authorize Safe", owner: .person(
-                              "it rewrites the saved authority every judgment reads; the person does it on Trust", asks: false,
+                              "it rewrites the saved authority every judgment reads; the user does it on Trust", asks: false,
                                   name: "Authorizing Safe after a damaged Trust policy"),
                           tool: "upkeep", input: verb("trust_authorize_safe")),
                 AppAction("trust.check_mail", "trust", "Check Mail access on this Mac", owner: .person(
                               "it enters Mail, which can raise macOS's Automation prompt; " + foreground, name: "Checking Mail access"),
                           tool: "upkeep", input: verb("trust_check_mail")),
                 AppAction("trust.ask_grant", "trust", "Ask macOS for these grants", [.required("targets", .list)], owner: .person(
-                              "it puts macOS's permission prompts in front of the person, and only the person answers them; " + foreground,
-                              instead: "permissions.request raises the person's permission card", name: "Raising macOS's permission prompts"),
+                              "it puts macOS's permission prompts in front of the user, and only the user answers them; " + foreground,
+                              instead: "permissions.request raises the user's permission card", name: "Raising macOS's permission prompts"),
                           tool: "upkeep", input: verb("trust_ask_grant")),
                 AppAction("trust.grant_settings", "trust", "Open System Settings at a grant's pane", [.required("target")], subject: ["target"], owner: .person(
                               "it opens System Settings; " + foreground, name: "Opening System Settings at a permission"),
@@ -31,7 +31,7 @@ extension AppActions {
                               "it opens a window of freeform Mac commands; " + foreground, name: "Opening the Mac control workbench"),
                           tool: "upkeep", input: verb("trust_workbench")),
                 AppAction("trust.exclude_app", "trust", "Choose an app to exclude from activity capture and delete its history", owner: .person(
-                              "the person chooses the app and confirms the deletion; " + foreground, asks: false,
+                              "the user chooses the app and confirms the deletion; " + foreground, asks: false,
                                   name: "Excluding an app from activity capture"),
                           irreversible: true, capabilities: [.appDataWrite, .safeRead, .toolCall],
                           tool: "upkeep", input: verb("trust_exclude_app")),
@@ -40,7 +40,9 @@ extension AppActions {
                               instead: "app.check_updates reads whether one is out", name: "Opening the updater"),
                           tool: "upkeep", input: verb("settings_update")),
                 AppAction("settings.data_limits", "settings", "Open the data-limits reference", owner: .person(
-                              "it opens a document window; " + foreground, name: "Opening the data-limits reference"),
+                              "it opens a document window; " + foreground,
+                              instead: "files.read {\"path\":\"" + (Bundle.main.resourceURL?.appendingPathComponent("docs/data-bounds.md").path ?? "docs/data-bounds.md")
+                                  + "\"} reads what the app keeps and for how long", name: "Opening the data-limits reference"),
                           tool: "upkeep", input: verb("settings_data_limits")),
                 AppAction("settings.copy_build_identity", "settings", "Copy the running build identity", owner: .person(
                               "it replaces the clipboard; " + foreground, name: "Copying the build identity"),

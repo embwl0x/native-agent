@@ -57,7 +57,6 @@ public struct BotDefinitionStore: Sendable {
             }
             return try disk.definition(id).definition
         }.filter { includeDeleted || $0.deleted != true }.sorted { $0.id.uuidString < $1.id.uuidString }
-        // A valid owner read settles storage repair independently of event replay.
         RepairOwed.settle(dataRoot, operation: "bot.event.definitions",
             evidence: .init(source: "bots/definitions", id: UUID().uuidString.lowercased()))
         return definitions

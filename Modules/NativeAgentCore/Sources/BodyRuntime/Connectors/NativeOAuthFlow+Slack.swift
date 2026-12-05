@@ -73,7 +73,6 @@ extension NativeOAuthFlow {
                             throw PersistenceCoreError.ioFailure("Slack credentials changed while saving. The token was not saved.")
                         }
                         let policy = try TransportAllowlist.slackPolicy(dataRoot: root)
-                        // Publish exactly the current schema; unrelated document keys cannot enter auth metadata.
                         var connector: [String: JSONValue] = [:]
                         let savedAppToken = appToken.isEmpty
                             ? try SlackCredentials.read(.app, dataRoot: root, allowMissingGrant: !providedToken.isEmpty)
@@ -109,7 +108,6 @@ extension NativeOAuthFlow {
                 entry["enabled"] = .bool(true)
                 entry["registered"] = .bool(true)
                 entry["client_id_present"] = .bool(true)
-                // Saved setup state; runtime health requires credential-backed action proof.
                 entry["authState"] = .string("connected")
                 entry["healthStatus"] = .string("ok")
                 entry["connected"] = .bool(true)

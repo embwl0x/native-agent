@@ -4,7 +4,6 @@ import Foundation
 public struct SettingsFace: FaceValue {
     public struct Window: FaceValue {
         public var leaves: [String]
-        /// For each page left in place, the chance a turn follows from it anyway, so the record keeps learning if the person changes.
         public var sampling: [String: Double]
         public init(leaves: [String] = [], sampling: [String: Double] = [:]) { self.leaves = leaves; self.sampling = sampling }
         private enum CodingKeys: String, CodingKey { case leaves, sampling }

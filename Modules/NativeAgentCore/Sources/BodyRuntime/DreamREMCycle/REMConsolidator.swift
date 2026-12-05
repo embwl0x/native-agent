@@ -8,25 +8,18 @@ import ProviderRouting
 import MindCore
 // Blueprint: | `REMConsolidator.swift` | `REMConsolidator`, `runWeeklyREM`: weekly claim, verified proposals and settlement |
 
-// MemoryV2 owns USER; REM reads persona context but proposes only compact GROWTH reflexes.
 
-// MARK: - REM consolidation constants
-// Require distinct supporting experiences or dream dates within the week; two experiences on one date can qualify.
-// Cap weekly proposals after tombstone filtering; evict only contiguous exact approved growth paragraphs.
 public enum REMConstants {
     public static let minimumEvidenceCount: Int = 2
     public static let _REM_MAX_PROPOSALS: Int = 5
     public static let _REM_APPROVED_GROWTH_CHAR_CAP: Int = 20_000
     public static let _REM_GROWTH_EVICT_CHARS: Int = 5_000
     public static let _REM_ARCHIVE_DAYS: Int = 14
-    // Keep proposals in the agent's voice and end at a lesson-bearing sentence.
     public static let _REM_PROPOSAL_TEXT_CAP: Int = 180
     public static let whatChangedCap: Int = 200
 }
 
-// MARK: - REMConsolidator (weekly cycle)
 
-/// Keep persona context read-only; GROWTH proposals require approval and USER remains MemoryV2-owned.
 public actor REMConsolidator {
     let dataRoot: URL
     let personaRoot: URL
@@ -52,7 +45,6 @@ public actor REMConsolidator {
         self.stageApproval = stageApproval
     }
 
-    // MARK: Public API
 
     public func runWeeklyREM(force: Bool = false) async throws -> REMReport {
         // Use wall time for report duration and the injected clock for weekly semantics.
@@ -67,7 +59,6 @@ public actor REMConsolidator {
         // Only undo a reservation acquired by this invocation; earlier failures still need durable run records.
         var rollback: (@Sendable () async -> Void)?
         do {
-            // Check cancellation before any proposal write.
             try Task.checkCancellation()
 
             // Validate tombstone authority before weekly claims or effects so corrupt rejection state cannot be treated as empty.
@@ -83,8 +74,7 @@ public actor REMConsolidator {
             }
 
             let evidence = try await readREMDreamEvidence()
-            let (kept, tombSkips) = try await selectREMProposals(entries: evidence.entries,
-                identities: evidence.identities, tombStore: tombStore)
+            let (kept, tombSkips) = try await selectREMProposals(evidence: evidence, tombStore: tombStore)
             let appendReceipt: REMProposalStore.AppendReceipt
             (appendReceipt, rollback) = try await appendREMProposals(kept, store: store, rollback: rollback)
             let (evicted, moved) = try await settleREMEffects(store: store, resolver: evidence.resolver,
@@ -124,7 +114,8 @@ public actor REMConsolidator {
         case reserved(@Sendable () async -> Void)
     }
 
-    private typealias REMDreamEvidence = (entries: [DreamEntry], unavailableSections: [String],
+    typealias ReadableDream = (entry: DreamEntry, readableSections: [DreamClaimSection<DreamClaim>])
+    private typealias REMDreamEvidence = (entries: [ReadableDream], unavailableSections: [String],
         resolver: ConversationHistory.ExperienceResolver, identities: [String: String],
         reflectionMaterial: [String: CognitiveReflectionCause], sourcePeers: [String]?)
 
@@ -238,7 +229,7 @@ public actor REMConsolidator {
     private func readREMDreamEvidence() async throws -> REMDreamEvidence {
         // Unreadable sections stay active for repair; age cannot remove them from the next pass.
         let pendingEntries = try FileBackedDreamDiary(dataRoot: dataRoot).entriesSince(nil)
-        var entries: [DreamEntry] = []
+        var entries: [ReadableDream] = []
         var unavailableSections: [String] = []
         var entrySources: [String: [String]] = [:]
         for var entry in pendingEntries {
@@ -246,25 +237,23 @@ public actor REMConsolidator {
                 unavailableSections.append("dream_diary/\(entry.filename ?? entry.date): content unavailable")
                 continue
             }
-            let sections = DreamEntryProvenance.readClaims(in: content, as: DreamEntryProvenance.self)
+            let sections = DreamEntryProvenance.readClaims(in: content)
             unavailableSections += sections.compactMap { section in
                 section.unavailable.map { "dream_diary/\(entry.filename ?? entry.date): \($0)" }
             }
             let readable = sections.filter { $0.unavailable == nil }
             guard !readable.isEmpty else { continue }
             entry.content = readable.map(\.content).joined(separator: "\n")
-            entrySources[entry.filename ?? entry.date] = Array(Set(readable.flatMap { $0.claims.flatMap(\.sourceRefs) })).sorted()
-            entries.append(entry)
+            entrySources[entry.filename ?? entry.date] = Array(Set(readable.flatMap { $0.claims.flatMap(\.provenance.sourceRefs) })).sorted()
+            entries.append((entry, readable))
         }
         let sourceRefs = Set(entrySources.values.flatMap { $0 })
         let resolver = ConversationHistory.ExperienceResolver(dataRoot: dataRoot)
         let resolved = try await resolver.resolve(for: Array(sourceRefs), includingSourceRows: true)
         let identities = resolved.identities
-        // A diary's source is what its own marker says; the rows it cites are conversations she was in and name no outside source
-        // (User, 2026-11-26). An older diary keeps the mark it was written with.
         var reflectionMaterial = try await DreamEntryProvenance.resolveSources(sourceRefs, dataRoot: dataRoot,
             messages: resolved.messages)
-        for entry in entries {
+        for (entry, _) in entries {
             if let content = entry.content {
                 let sources = entrySources[entry.filename ?? entry.date] ?? []
                 var cause = CognitiveReflectionCause(text: content,
@@ -273,25 +262,24 @@ public actor REMConsolidator {
                 reflectionMaterial["dream_diary/\(entry.filename ?? "\(entry.date).md")"] = cause
             }
         }
-        // Every read diary section contributes trust, whether cited or not.
-        let sourcePeers = CognitiveReflectionCause.unionPeerIds(entries.map {
-            reflectionMaterial["dream_diary/\($0.filename ?? "\($0.date).md")"]?.sourcePeerIds
+        let sourcePeers = CognitiveReflectionCause.unionPeerIds(entries.map { entry, _ in
+            reflectionMaterial["dream_diary/\(entry.filename ?? "\(entry.date).md")"]?.sourcePeerIds
         })
 
         return (entries, unavailableSections, resolver, identities, reflectionMaterial, sourcePeers)
     }
 
-    private func selectREMProposals(entries: [DreamEntry], identities: [String: String], tombStore: REMTombstoneStore) async throws
+    private func selectREMProposals(evidence: REMDreamEvidence, tombStore: REMTombstoneStore) async throws
         -> (kept: [REMProposalRow], tombSkips: Int) {
-        // Bind distillation to the selected persona and REM routing surface.
         let growthBody = try readGrowthBody()
         let contextDocs = try await readDreamPersonaDocs(
             dataRoot: dataRoot, personaRoot: personaRoot, surface: "rem", preview: false
         )
         let bypassSystem = try Self.remBypassSystemPrompt(contextDocs: contextDocs)
+        let entries = evidence.entries
         guard !entries.isEmpty else { return ([], 0) }
         let distilled = try await consolidate(
-            entries: entries, growthBody: growthBody, identities: identities, tombStore: tombStore,
+            entries: entries, growthBody: growthBody, identities: evidence.identities, reflectionMaterial: evidence.reflectionMaterial, tombStore: tombStore,
             system: bypassSystem, surface: "rem", systemGrowthBody: contextDocs["GROWTH.md"])
         let parseErrors = distilled.parseErrors
         let evidenceDrops = distilled.evidenceDateDrops
@@ -336,11 +324,9 @@ public actor REMConsolidator {
         catch { stagingFailure = error }
 
         do {
-            // Evict only exact contiguous approved paragraphs within character bounds.
             try Task.checkCancellation()
             let evicted = try await runGrowthEviction(proposalRows: growthProposalRows)
 
-            // Publish pins only for approved passages still live after eviction.
             try Self.emitREMPinsIndex(dataRoot: dataRoot)
 
             try Task.checkCancellation()
@@ -368,7 +354,6 @@ public actor REMConsolidator {
                 ? nil : appendReceipt.droppedByTarget,
             passageBoundDrops: appendReceipt.droppedOverBound.isEmpty
                 ? nil : appendReceipt.droppedOverBound,
-            // Report dwelling separately so repeated dreams of one occasion cannot masquerade as independent recurrence.
             dweltOnKept: dweltOnKept == 0 ? nil : dweltOnKept,
             provenanceUnavailableKept: unavailableKept == 0 ? nil : unavailableKept
         )
@@ -380,8 +365,8 @@ public actor REMConsolidator {
         report.reflectionMaterial = committed.isEmpty ? [:] : reflectionMaterial
         for row in committed {
             let sources = (row.supportingPassages ?? []).flatMap { passage in
-                passage.sourceRefs + entries.filter { $0.date == passage.dreamDate }
-                    .map { "dream_diary/\($0.filename ?? "\($0.date).md")" }
+                passage.sourceRefs + entries.filter { $0.entry.date == passage.dreamDate }
+                    .map { "dream_diary/\($0.entry.filename ?? "\($0.entry.date).md")" }
             }
             var cause = CognitiveReflectionCause(
                 text: String(decoding: try encoder.encode(row), as: UTF8.self),
@@ -434,9 +419,7 @@ public actor REMConsolidator {
         return "execution_failed"
     }
 
-    // MARK: Persona doc read
 
-    /// Other persona documents remain read-only; GROWTH is the mutation target.
     private func readGrowthBody() throws -> String {
         let url = personaRoot.appendingPathComponent("GROWTH.md")
         do { return try SwiftNativePersonaEngine.readPersonaDocument(at: url) }
@@ -447,14 +430,12 @@ public actor REMConsolidator {
         }
     }
 
-    /// Keep REM reflection private while retaining selected persona and USER context.
     fileprivate static func remBypassSystemPrompt(
         contextDocs: [String: String]
     ) throws -> String {
         return try completionPolicy("rem-proposal", section: "system", arguments: [renderDreamPersonaDocs(contextDocs)])
     }
 
-    // MARK: rem_proposals.jsonl
 
     /// Repair committed work without generating another proposal set.
     public func repairPendingWork() async throws -> Int {
@@ -500,7 +481,6 @@ public actor REMConsolidator {
         }, resolver: resolver)
     }
 
-    // MARK: rem_pins.json (latest-3-approved index)
 
     /// Share pin derivation across REM, decisions and persona invalidation.
     public static func emitREMPinsIndex(dataRoot: URL) throws {
@@ -514,7 +494,6 @@ public actor REMConsolidator {
         let pinsURL = dataRoot.appendingPathComponent("rem_pins.json")
         // Read through the store so approvals compacted into its base remain pinned.
         let rows = try REMProposalStore(dataRoot: dataRoot).loadAllStrictly()
-        // Only approved rows may enter chat context; pending and denied rows cannot.
         let approved = rows.filter {
             $0.status == "approved" && REMProposalStore.supportsProposalTarget($0.targetDoc)
         }
@@ -542,7 +521,6 @@ public actor REMConsolidator {
         try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: pinsURL)
     }
 
-    /// Only a successfully read document can prove a live standalone entry.
     static func pinIsLive(_ text: String, inDocument document: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }

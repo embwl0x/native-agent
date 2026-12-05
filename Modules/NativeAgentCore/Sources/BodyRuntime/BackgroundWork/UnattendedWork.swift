@@ -30,7 +30,7 @@ public enum UnattendedWork {
                 "checker": .string("unattended_work"), "effects": .string("none"),
                 "detail": .string("Unattended work did not run: Autonomy is off."),
                 "remedy": Repair.why(owner: "Autonomy", tap: "Trust > Autonomy",
-                    instruction: "Only the person can turn Autonomy on.")])
+                    instruction: "Only the user can turn Autonomy on.")])
         } catch {
             RepairOwed.owe(dataRoot, id: operation, kind: .run, operation: operation,
                 owner: "trust/policy.json", words: "Unattended work cannot read Trust authority: \(error.localizedDescription)",

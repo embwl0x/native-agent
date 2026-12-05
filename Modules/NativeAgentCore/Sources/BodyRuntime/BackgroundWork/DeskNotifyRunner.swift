@@ -4,12 +4,13 @@ import PersistenceCore
 import DeskCore
 import NativeAgentCore
 import NativeAgentShared
+import Synchronization
 // Blueprint: | `DeskNotifyRunner.swift` | Desk matters and nags; ForPerson changes arm the quiet-window end deadline, which releases owed doors |
 
-// The part proposes; this native owner commits bookkeeping and delivers.
-public struct DeskNotifyRunner: EventDeadlineLoopRunner {
+public final class DeskNotifyRunner: EventDeadlineLoopRunner {
     private let propose: @Sendable (JSONValue) async throws -> DeskNotificationProposal
     private let attention: AttentionRouter
+    private let deskDeadline = Mutex<Date?>(nil)
     public init(dataRoot: URL,
                 attention: AttentionRouter,
                 propose: @escaping @Sendable (JSONValue) async throws -> DeskNotificationProposal) {
@@ -29,9 +30,7 @@ public struct DeskNotifyRunner: EventDeadlineLoopRunner {
             paths: [store.opsPath, store.basePath, DeskNagConfigStore(dataRoot: dataRoot).configPath,
                     dataRoot.appendingPathComponent("abilities/desk-notify.js"),
                     dataRoot.appendingPathComponent("user_prefs.json")],
-            stores: [.desk],
-            notifications: [.NSSystemTimeZoneDidChange, .NSSystemClockDidChange],
-            loopId: loopId
+            notifications: [.NSSystemTimeZoneDidChange, .NSSystemClockDidChange]
         )
         let pair = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let files = Task {
@@ -59,32 +58,19 @@ public struct DeskNotifyRunner: EventDeadlineLoopRunner {
             await recordDeadlineFailure(error, source: "quiet-hours preferences")
             return nil
         }
-        do {
-            let read = try await DeskNotificationRead.read(dataRoot: dataRoot, now: now)
-            let proposal = try await propose(read.input)
-            try read.validate(proposal)
-            return [proposal.deadline.map { Date(timeIntervalSince1970: $0) }, held ? quietEnd : nil].compactMap { $0 }.min()
-        } catch {
-            if error is CancellationError || (error as? PartCallError)?.code == "cancelled" { return nil }
-            nativeLog("desk_notify: deadline proposal failed: \(error)")
-            await settle {
-                await BackgroundLoopLifetimes.shared.recordOutOfBandOutcome(loopId: loopId,
-                    outcome: .failed(error: """
-                        Desk notification deadline unavailable: \(error.localizedDescription). Repair the Desk or inbox source before retrying.
-                        """))
-            }
-            return held ? quietEnd : nil
-        }
+        let next = deskDeadline.withLock { $0 }
+        return [next, held ? quietEnd : nil].compactMap { $0 }.min()
     }
 
     private func recordDeadlineFailure(_ error: any Error, source: String) async {
         await settle {
-            await BackgroundLoopLifetimes.shared.recordOutOfBandOutcome(loopId: loopId,
+            await BackgroundLoopLifetimes.shared.recordOutOfBandOutcome(loopId: self.loopId,
                 outcome: .failed(error: "Desk notification \(source) unavailable: \(error.localizedDescription). Repair the source to rearm delivery."))
         }
     }
 
     public func tickOutcome() async -> LoopTickOutcome {
+        deskDeadline.withLock { $0 = nil }
         let outcome = await notify()
         if Task.isCancelled || outcome == .skipped(reason: "cancelled", healthNeutral: true) {
             OrganJudge.beat(loopId, .stopped, note: "cancelled", cadence: wake.period)
@@ -115,6 +101,7 @@ public struct DeskNotifyRunner: EventDeadlineLoopRunner {
             let proposal = try await propose(read.input)
             _ = try await read.commit(proposal, dataRoot: dataRoot)
             try Task.checkCancellation()
+            deskDeadline.withLock { $0 = proposal.deadline.map { Date(timeIntervalSince1970: $0) } }
             prepared = .success((read, proposal))
         } catch {
             prepared = .failure(error)
@@ -127,7 +114,6 @@ public struct DeskNotifyRunner: EventDeadlineLoopRunner {
             if error is CancellationError || (error as? PartCallError)?.code == "cancelled" {
                 return cancelledOutcome(failures: failures)
             }
-            // The Desk moved under this pass; the change that moved it wakes the next one, so this is no failure.
             if error is DeskNotificationRead.ChangedRead, released == 0, failures.isEmpty { return .skipped(reason: "the Desk changed during this pass") }
             return .failed(error: "Desk notification proposal/commit: \(error)"
                 + (released > 0 ? "; released \(released) held notification(s)" : "")
@@ -144,10 +130,8 @@ public struct DeskNotifyRunner: EventDeadlineLoopRunner {
         if decisions.isEmpty && nagCount == 0 && released == 0 && failures.isEmpty {
             return .notNeeded("no Desk notification due")
         }
-        // Retain every due decision now; the router owns quiet-hours holding and its release.
         for decision in decisions {
             guard !Task.isCancelled else { break }
-            // Preserve failed occurrences and derive identity from the evaluated immutable state, never a post-delivery reread.
             guard let item = state.items.first(where: { $0.handle == decision.handle }) else {
                 failures.append("\(decision.handle) notification has no observed Desk item")
                 continue
@@ -155,7 +139,6 @@ public struct DeskNotifyRunner: EventDeadlineLoopRunner {
             let revision = item.status.isTerminal
                 ? (item.closedAt ?? decision.observedUpdatedAt)
                 : decision.observedUpdatedAt
-            // A normal router return retains intent; destination verdicts alone prove acceptance.
             var outcome: AttentionOutcome?
             if !Task.isCancelled {
                 do { outcome = try await attention.tell(Matter(id: "desk_notify:\(decision.handle):\(revision)",
@@ -175,11 +158,7 @@ public struct DeskNotifyRunner: EventDeadlineLoopRunner {
             }
             if let message = outcome?.deferredFields?["message"]?.stringValue { deferred.insert(message) }
             if outcome?.destinationOutcomes.values.contains(.delivered) == true { notified += 1 }
-            // The matter keeps its owed doors, even while held or awaiting a receipt.
             guard outcome != nil else { continue }
-            // CAS stamps only the notified version so concurrent edits keep their ping owed.
-            // markNotified leaves updatedAt unchanged to prevent self-triggering.
-            // One-time announcements stamp unconditionally to prevent repeat delivery.
             let stampError: String? = await settle {
                 do {
                     if decision.oneTimeAnnouncement {
@@ -201,12 +180,10 @@ public struct DeskNotifyRunner: EventDeadlineLoopRunner {
                 + failures.prefix(5).joined(separator: "; ") + held)
         }
         if Task.isCancelled { return cancelledOutcome(failures: failures) }
-        // Count channel acceptance, not proposed decisions.
         return .completed(result: "notified \(notified) of \(decisions.count) Desk decision(s)"
             + (nagCount > 0 ? " + \(nagCount) recorded nag(s)" : "") + held)
     }
 
-    /// A digest never travels alone, except for the mute-expiry drift report.
     private func publishNags(_ proposal: DeskNotificationProposal, read: DeskNotificationRead,
                              failures: inout [String], deferred: inout Set<String>) async throws -> Int {
         try Task.checkCancellation()
@@ -216,7 +193,7 @@ public struct DeskNotifyRunner: EventDeadlineLoopRunner {
                     label: "unmute digest:\(read.config.windowId)", failures: &failures, deferred: &deferred) {
                     let error: String? = await settle {
                         do {
-                            _ = try await read.commit(proposal, dataRoot: dataRoot, digestAccepted: true)
+                            _ = try await read.commit(proposal, dataRoot: self.dataRoot, digestAccepted: true)
                             return nil
                         } catch { return "unmute digest stamp: \(error)" }
                     }
@@ -233,7 +210,7 @@ public struct DeskNotifyRunner: EventDeadlineLoopRunner {
                 deskHandle: nag.handle, failures: &failures, deferred: &deferred) {
                 delivered += 1
                 let error: String? = await settle {
-                    do { try await read.recordNagDelivery(nag, dataRoot: dataRoot); return nil }
+                    do { try await read.recordNagDelivery(nag, dataRoot: self.dataRoot); return nil }
                     catch { return "\(nag.handle) nag stamp: \(error)" }
                 }
                 if let error { failures.append(error) }
@@ -242,7 +219,6 @@ public struct DeskNotifyRunner: EventDeadlineLoopRunner {
         return delivered
     }
 
-    /// Keep each selected destination's refusal visible without inventing an absent door.
     private func deliverNag(
         title: String,
         body: String,
@@ -252,7 +228,6 @@ public struct DeskNotifyRunner: EventDeadlineLoopRunner {
         deferred: inout Set<String>
     ) async throws -> Bool {
         try Task.checkCancellation()
-        // Item handles route banner clicks to their item; the unmute digest has no single target.
         let outcome: AttentionOutcome?
         do { outcome = try await attention.tell(Matter(id: "desk_nag:\(label)", form: .words, from: "desk",
             title: title, summary: body, open: deskHandle.map { "page:desk/" + $0 } ?? "page:desk",
@@ -268,6 +243,6 @@ public struct DeskNotifyRunner: EventDeadlineLoopRunner {
             }
         }
         if let message = outcome?.deferredFields?["message"]?.stringValue { deferred.insert(message) }
-        return outcome != nil // The matter owns every destination from here.
+        return outcome != nil
     }
 }

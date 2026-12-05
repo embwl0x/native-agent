@@ -49,7 +49,6 @@ public final class SystemToastCenter {
     }
 
     public func push(_ toast: SystemToast) {
-        // Replacement retires the previous notice and its timer together.
         dismissTasks.removeValue(forKey: toast.id)?.cancel()
         queue.removeAll { $0.id == toast.id }
         queue.append(toast)

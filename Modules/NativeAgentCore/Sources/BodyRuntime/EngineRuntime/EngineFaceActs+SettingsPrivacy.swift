@@ -47,7 +47,6 @@ extension EngineFaceActs {
         case .runMacControl(let request): secrets = request.arguments.values.flatMap(secretText)
         case .deskCommand(let request): secrets = request.arguments.values.flatMap(secretText)
         case .senseViewEvent(_, _, let value): secrets = secretText(value)
-        // Protocol, observation, navigation and transcript receipts carry identities, queries and geometry.
         case .attach, .observe, .unobserve, .refresh, .frameApplied, .cancelRequest,
              .restoreConversation, .createConversation, .selectConversation,
              .archiveConversation, .clearConversation, .pinConversation, .unpinConversation,
@@ -60,17 +59,14 @@ extension EngineFaceActs {
         case .readProviderAccount, .saveChatChoice, .disconnectProvider, .beginOAuth, .signOutProvider, .decideCodexCLIConsent,
              .repairCodexCLIConsent, .verifyCardOnReturn, .openCard:
             secrets = []
-        // Named app preferences, policy and maintenance carry decisions, identifiers, counts and declared modes.
         case .setPreference, .applyTrustPreset, .setEmbeddingDownload, .reindexSpotlight,
              .requestUpdate, .updateInteraction, .forgetMemory, .cognition:
             secrets = []
-        // Authored conversation, memory, persona and work content has no credential field.
         case .renameConversation, .send, .revise, .remember, .commitNote, .writeScratch, .searchMemories,
              .readPersona, .savePersonaName, .savePersonaDocument, .onboarding,
              .createDeskTask, .addDeskNote, .research, .exportMake, .sendContactMessage, .stopContactMessage,
              .resendContactMessage, .ingestAttachment, .captureScreen, .openBrowser, .voice:
             secrets = []
-        // Renderer reports and notification responses carry presentation facts and ordinary message text.
         case .handBackMacControl, .reportScene, .followSettled, .reportProtectedWindows, .reportOverlayWindow, .reportInspector,
              .notificationResponse, .quitBody:
             secrets = []

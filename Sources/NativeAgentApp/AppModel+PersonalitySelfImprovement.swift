@@ -56,7 +56,6 @@ extension AppModel {
         }
         supportDiagnosticsLoading = true
         defer { supportDiagnosticsLoading = false }
-        // Reuse a completed Doctor report while fresh to avoid duplicate work.
         let reuse = EngineDoctorRuntime<AppDoctorPort>.reusableSupportReport(
             report: engine.doctor.report, completedAt: engine.doctor.reportCompletedAt
         )

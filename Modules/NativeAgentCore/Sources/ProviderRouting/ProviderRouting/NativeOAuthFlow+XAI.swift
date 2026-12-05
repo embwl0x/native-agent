@@ -14,7 +14,7 @@ extension NativeOAuthFlow {
     public static func startXAIOAuthFlow(
         platform: any NativeOAuthPlatformPort.Type,
         dataRoot: URL = PersistenceCore.defaultDataRoot()
-    ) async -> OAuthFlowResult {
+    ) async throws -> OAuthFlowResult {
         let attempt = signInAttempts.begin(providerId: "xai_oauth_direct", dataRoot: dataRoot)
         defer { signInAttempts.finish(attempt) }
         let server: NativeOAuthLoopbackCallbackServer
@@ -33,6 +33,8 @@ extension NativeOAuthFlow {
         let discovery: XAIOIDCDiscovery
         do {
             discovery = try await fetchXAIDiscovery()
+        } catch where error is CancellationError || ((error as? URLError)?.code == .cancelled && Task.isCancelled) {
+            throw CancellationError()
         } catch {
             return OAuthFlowResult(ok: false,
                 error: "Could not read xAI OAuth discovery: \(OAuthGrantOperations.redact(error.localizedDescription))")
@@ -61,6 +63,7 @@ extension NativeOAuthFlow {
             return OAuthFlowResult(ok: false, error: "Could not build xAI authorization URL.")
         }
 
+        try Task.checkCancellation()
         guard await platform.openBrowser(authURL) else {
             return OAuthFlowResult(ok: false, error: "Could not open browser for xAI sign-in.")
         }
@@ -68,6 +71,8 @@ extension NativeOAuthFlow {
         let callbackURL: URL
         do {
             callbackURL = try await server.wait(expectedState: state)
+        } catch OAuthLoopbackCallbackError.canceled {
+            throw CancellationError()
         } catch {
             return OAuthFlowResult(ok: false,
                 error: "xAI sign-in failed: \(OAuthGrantOperations.redact(error.localizedDescription))")
@@ -81,6 +86,7 @@ extension NativeOAuthFlow {
         case .failure(let message): return OAuthFlowResult(ok: false, error: message)
         }
 
+        try Task.checkCancellation()
         let tokens: [String: Any]
         do {
             tokens = try await exchangeXAIToken(

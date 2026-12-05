@@ -33,7 +33,6 @@ public final class PairedPhoneStore: ObservableObject {
     }
     deinit { observationTask?.cancel() }
 
-    /// Doctor reads the owner store without constructing or reloading UI state.
     nonisolated public static func pairedCountChecked(at url: URL) throws -> Int {
         try PairedPhoneAuthority.pairedCountChecked(at: url)
     }
@@ -42,7 +41,6 @@ public final class PairedPhoneStore: ObservableObject {
         try PairedPhoneAuthority.read(at: url)
     }
 
-    /// The owner file read fresh; nil when it can't be read, with `message` saying why.
     public func checkedPhones() async -> [Phone]? {
         let url = url
         let result = await storage.perform { Result { try Self.read(at: url) } }

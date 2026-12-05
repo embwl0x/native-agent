@@ -3,7 +3,6 @@ import Foundation
 // Blueprint: | `TranscriptMarkdown.swift` | A message's markdown as document pieces (paragraphs, lists, headings, quotes, code, tables), stamped as blocks |
 
 extension TranscriptDocument {
-    /// Ids "<messageID>#<n>" in order; the first block takes `lead`, a list item after a list item leads as one, the rest as paragraphs.
     public static func stamp(_ pieces: [TranscriptPiece], messageID: String, role: String, lead: TranscriptBlock.Lead) -> [TranscriptBlock] {
         var out: [TranscriptBlock] = []
         out.reserveCapacity(pieces.count)
@@ -16,9 +15,7 @@ extension TranscriptDocument {
         return out
     }
 
-    // MARK: Markdown
 
-    /// Lines of one paragraph: "#"-"######" and a space make a heading, consecutive ">" lines one quote, the rest a reply paragraph.
     public static func linePieces(_ text: String, ink: TranscriptBlock.Ink) -> [TranscriptPiece] {
         var out: [TranscriptPiece] = []
         var plain: [Substring] = []
@@ -65,7 +62,7 @@ extension TranscriptDocument {
         return rest.trimmingCharacters(in: .whitespaces)
     }
 
-    /// The person's bubble is one paragraph: the reply reading of their words, joined by blank lines (list rows by line breaks), with
+    /// The user's bubble is one paragraph: the reply reading of their words, joined by blank lines (list rows by line breaks), with
     /// markers, quote marks and code kept as text so nothing leaves the bubble.
     public static func flattened(_ pieces: [TranscriptPiece]) -> [TranscriptRun] {
         var out: [TranscriptRun] = []
@@ -88,7 +85,6 @@ extension TranscriptDocument {
         return out
     }
 
-    /// Inline Markdown preserves whitespace and only http, https and mailto links; parse failures remain visible.
     public static func inline(_ text: String) -> [TranscriptRun] {
         guard !text.isEmpty else { return [] }
         if isPlain(text) { return [TranscriptRun(text: text)] }
@@ -151,7 +147,6 @@ extension TranscriptDocument {
 }
 
 extension TranscriptDocument {
-    /// Parse readable reply blocks; only the live edge closes unfinished Markdown.
     public static func replyPieces(_ text: String, ink: TranscriptBlock.Ink, edge: Bool) -> [TranscriptPiece] {
         let content = ChatRichContentParser.blocks(text)
         var out: [TranscriptPiece] = []
@@ -176,7 +171,6 @@ extension TranscriptDocument {
         return out
     }
 
-    /// Blank lines separate paragraphs; list markers preserve item order and indentation.
     public static func prosePieces(_ text: String, ink: TranscriptBlock.Ink, edge: Bool) -> [TranscriptPiece] {
         let paragraphs = StreamingParagraphText.paragraphs(Substring(text))
         var out: [TranscriptPiece] = []
@@ -202,7 +196,6 @@ extension TranscriptDocument {
     }
 }
 
-/// One paragraph of a message before it has its id and lead.
 public struct TranscriptPiece: Equatable, Sendable {
     public var kind: TranscriptBlock.Kind
     public var source: String

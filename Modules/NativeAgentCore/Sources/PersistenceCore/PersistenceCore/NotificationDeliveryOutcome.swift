@@ -4,7 +4,7 @@ import Foundation
 /// Delivery proves acceptance by the named destination, never that a person read it.
 public enum NotificationDeliveryOutcome: Codable, Sendable, Equatable {
     case delivered
-    /// The recorded obligation has not entered a transport; the person's quiet-hours end releases it.
+    /// The recorded obligation has not entered a transport; the user's quiet-hours end releases it.
     case deferred(until: Date)
     case notDelivered(reason: String)
     case suppressed(preference: String)
@@ -25,7 +25,7 @@ public enum NotificationDeliveryOutcome: Codable, Sendable, Equatable {
             "status": .string("held"), "delivery": .string("deferred"), "ok": .bool(true),
             "effects": .string("occurred"), "recorded": .bool(true), "delivered": .bool(false), "posted": .bool(false),
             "deferredUntil": .string(time),
-            "message": .string("Recorded and owed. It goes when the person's quiet hours end at " + time
+            "message": .string("Recorded and owed. It goes when the user's quiet hours end at " + time
                 + ". Sending it again would notify twice."),
         ]
     }

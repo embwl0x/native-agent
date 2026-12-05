@@ -86,17 +86,14 @@ extension TranscriptLook {
         return TranscriptLook(
             gutter: 0, userSeatRoom: 48, userTextMax: 560, bubblePadH: TranscriptMetrics.bubblePadH, replyLineSpacing: 6,
             userLineSpacing: 3, quietLineSpacing: { _ in 2 }, listMarkerColumn: listMarkerColumn, listMarkerGap: listMarkerGap,
-            // Nesting past eight levels stays at eight, each level half a marker column and gap.
             listIndent: { depth in CGFloat(min(max(0, depth), 8)) * (listMarkerColumn + listMarkerGap) / 2 },
             // A fold's text sits past its chevron.
             quoteIndent: NativeAgentSpacing.md, foldIndent: 18, codePad: TranscriptMetrics.codePad,
-            // The space between one message (or card, or other-room row) and the next.
             messageGap: 26,
             body: font(.body), quiet: quiet, heading: font(.headline),
             code: .monospacedSystemFont(ofSize: quiet.pointSize, weight: .regular), caption: font(.caption1),
             foldHeadline: quiet, codeLabel: font(.caption2, .medium),
             label: .label, secondary: .secondaryLabel, listMarker: .secondaryLabel, trouble: { TranscriptInk.trouble },
-            // An action link reads as a control; a markdown link as underlined words.
             styleLink: { link, base, attributes in
                 if TranscriptLink(link) != nil {
                     attributes[.font] = try TranscriptRenderer.styled(base, bold: true, italic: false, code: false)

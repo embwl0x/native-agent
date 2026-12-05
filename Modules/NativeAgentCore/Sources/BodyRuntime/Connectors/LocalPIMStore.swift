@@ -122,7 +122,6 @@ final class LocalPIMStore {
         read: @Sendable ([EKEvent], [String]) -> Result
     ) -> Result {
         let store = EKEventStore()
-        // Preserve enumeration even when no calendar filter was supplied.
         let available = store.calendars(for: .event)
         let calendars = available.filter { calendar in
             (calendarIDs == nil || calendarIDs!.contains(calendar.calendarIdentifier))

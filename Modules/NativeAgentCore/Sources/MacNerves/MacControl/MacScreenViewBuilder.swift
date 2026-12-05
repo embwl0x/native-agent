@@ -13,10 +13,8 @@ import UserNotifications
 import os
 // Blueprint: | `MacScreenViewBuilder.swift` | View and mark construction from captured geometry and accessibility |
 public enum MacScreenViewBuilder {
-    /// Hard ceilings prevent dense controls or 4K pixels from consuming a turn; callers may lower them only.
     public static let hardMaxMarks = 60
     public static let hardMaxImageBytes = 600_000
-    /// Bound prose so thousands of document text nodes cannot drown the legend.
     public static let hardMaxTextItems = 80
     public static let visualSurfaceRoles: Set<String> = ["AXImage", "AXCanvas"]
     private static let minimumVisualSurfaceAreaFraction = 0.03
@@ -53,7 +51,6 @@ public enum MacScreenViewBuilder {
             return frame
         }.max { lhs, rhs in lhs.w * lhs.h < rhs.w * rhs.h }
     }
-    /// Deliver pixels only when sparse AX or a real visual surface makes one small image useful.
     public static func thinAccessibilityReason(
         accessibilityTrusted: Bool,
         marks: [JSONValue],
@@ -121,7 +118,6 @@ public enum MacScreenViewBuilder {
               let label = label?.lowercased(), !label.isEmpty else { return false }
         return MacScreenViewTextRedaction.secretFieldLabelTokens.contains { label.contains($0) }
     }
-    /// Mark actionable or structurally interactive elements only so decoration cannot overwhelm the picture.
     public static func isMarkable(_ attributes: MacAXAttributes) -> Bool {
         if !attributes.actions.isEmpty { return true }
         if clickableRoles.contains(attributes.role) { return true }
@@ -131,11 +127,9 @@ public enum MacScreenViewBuilder {
     public struct Selection: Sendable, Equatable {
         public let marks: [MacScreenViewMark]
         public let omitted: Int
-        /// Count missing-frame and off-capture omissions rather than silently dropping them.
         public let offscreen: Int
         public var truncated: Bool { omitted > 0 }
     }
-    /// Eight-point row bands then horizontal and document order match reading order and keep unchanged-screen numbering deterministic.
     public static func select(
         nodes: [MacAXNode],
         geometry: MacScreenViewGeometry,
@@ -279,7 +273,6 @@ public enum MacScreenViewBuilder {
     public struct VisibleText: Sendable, Equatable {
         public let text: String
         public let frame: MacAXFrame
-        /// Only the redaction owner may set a prose secret verdict; withheld characters must never serialize.
         public let redactionReason: String?
         public init(text: String, frame: MacAXFrame, redactionReason: String? = nil) {
             self.text = text
@@ -299,7 +292,6 @@ public enum MacScreenViewBuilder {
         public let items: [VisibleText]
         public let omitted: Int
     }
-    /// Read prose alongside controls so the legend can describe the window without requiring an image.
     public static func visibleText(
         nodes: [MacAXNode],
         geometry: MacScreenViewGeometry,
@@ -315,7 +307,6 @@ public enum MacScreenViewBuilder {
             guard !text.isEmpty else { continue }
             guard let frame = node.attributes.frame, frame.w > 0, frame.h > 0,
                   geometry.intersects(frame) else { continue }
-            // Repeated boilerplate spends the cap without adding information.
             let key = "\(text)|\(frame.x.rounded(.towardZero))|\(frame.y.rounded(.towardZero))"
             guard seen.insert(key).inserted else { continue }
             candidates.append((frame, text, node.path))
@@ -327,7 +318,6 @@ public enum MacScreenViewBuilder {
             if lhs.frame.x != rhs.frame.x { return lhs.frame.x < rhs.frame.x }
             return MacPerceptionCompiler.pathIsBefore(lhs.path, rhs.path)
         }
-        // Redact displayed secrets at the prose source before trace, persistence or sync.
         let redacted = MacScreenViewTextRedaction.applied(
             to: candidates.map { VisibleText(text: $0.text, frame: $0.frame) },
             paths: candidates.map(\.path),
@@ -338,7 +328,6 @@ public enum MacScreenViewBuilder {
             omitted: max(0, candidates.count - cap)
         )
     }
-    /// Use a fixed resolution ladder for deterministic byte fitting; if no rung fits, report image_exceeds_byte_cap.
     public static func fitImage(
         maxBytes: Int,
         ladder: [Double] = [1.0, 0.75, 0.5, 0.35, 0.25],

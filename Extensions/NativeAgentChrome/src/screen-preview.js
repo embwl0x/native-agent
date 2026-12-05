@@ -1,6 +1,7 @@
-// Local Screen pane frames. No storage, page mutation, debugger attachment or focus change.
+// Blueprint: | `screen-preview.js` | Screen pane capture, geometry and secure-field masking |
+
 // Embedded surfaces are painted out: their secrets cannot be judged from the parent document.
-export async function captureScreenPreview(payload, workspace, admit) {
+export async function captureScreenPreview(payload, workspace, admit, withDebuggerSession) {
   const owned = await workspace.requireForPageAction(payload);
   const receipt = { tabId: owned.tabId, url: owned.url, title: owned.title, userSequence: owned.userSequence };
   let background;
@@ -9,28 +10,31 @@ export async function captureScreenPreview(payload, workspace, admit) {
     await admit();
     const tab = await chrome.tabs.get(owned.tabId);
     background = !tab.active;
+    let before, blob;
+    const inspectBeforeCapture = async () => {
+      stage = "secure-field inspection";
+      before = await inspect(tab.id);
+      await admit();
+      stage = "tab capture";
+    };
     if (background) {
       if (payload.hasReadText) {
         return { ...receipt, state: "background", reason: "background tab; showing the returned read" };
       }
-      const targets = await chrome.debugger.getTargets();
-      if (!targets.some(target => target.tabId === tab.id && target.attached)) {
-        return { ...receipt, state: "background", reason: "tab is in the background; a picture would show a new debugging banner" };
-      }
-    }
-    // Exact document + viewport before and after capture. Missing masks never authorize an image.
-    stage = "secure-field inspection";
-    const before = await inspect(tab.id);
-    await admit();
-    let blob;
-    stage = "tab capture";
-    if (background) {
-      const capture = await chrome.debugger.sendCommand({ tabId: tab.id }, "Page.captureScreenshot", {
-        format: "png", fromSurface: true, captureBeyondViewport: false,
-      });
+      stage = "debugger session admission";
+      const result = await withDebuggerSession(tab.id, admit, async target => {
+        await inspectBeforeCapture();
+        return chrome.debugger.sendCommand(target(), "Page.captureScreenshot", {
+          format: "png", fromSurface: true, captureBeyondViewport: false,
+        });
+      }, { existingOnly: true });
+      if (!result) return { ...receipt, state: "background", reason: "tab is in the background without a NativeAgent debugger session" };
+      if (result.cleanupError) receipt.cleanupError = result.cleanupError;
+      const capture = result.value;
       if (typeof capture?.data !== "string" || !capture.data.length) throw new Error("Chrome returned no tab picture");
       blob = new Blob([Uint8Array.from(atob(capture.data), byte => byte.charCodeAt(0))], { type: "image/png" });
     } else {
+      await inspectBeforeCapture();
       // This window's selected tab must remain the exact target; never select a tab to capture it.
       const selected = await chrome.tabs.query({ windowId: tab.windowId, active: true });
       if (selected.length !== 1 || selected[0].id !== tab.id) throw new Error("The visible tab changed before capture");
@@ -51,9 +55,8 @@ export async function captureScreenPreview(payload, workspace, admit) {
     const picture = await maskCapturedPicture(blob, before.result, payload.maxWidth);
     await admit();
     return { ...receipt, state: "frame", ...picture };
-  } catch {
-    // This is the preview's own unavailable result, never a replacement action or an effect verdict.
-    // Browser API errors can contain page addresses. Keep their stage, never page/query/field data, in the caption.
+  } catch (error) {
+    if (error.details?.cleanupError) receipt.cleanupError = error.details.cleanupError;
     return { ...receipt, state: "unavailable", reason: `${background ? "tab is in the background; " : ""}${stage} could not supply a safe picture` };
   }
 }
@@ -99,7 +102,6 @@ function secureFieldGeometry() {
     scrollX, scrollY, url: location.href, rects };
 }
 
-// Standalone preview captures are painted here; returned looks are painted only on the Mac.
 async function maskCapturedPicture(blob, masks, maxWidth) {
   const bitmap = await createImageBitmap(blob);
   try {

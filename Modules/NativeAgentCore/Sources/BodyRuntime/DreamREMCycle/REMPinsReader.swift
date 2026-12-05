@@ -2,9 +2,7 @@ import Synchronization
 import Foundation
 // Blueprint: | `REMPinsReader.swift` | `REMPinsReader`: checked mtime-cached pin reads; only absence is empty, unavailable bytes throw to the caller; `latest` |
 
-// MARK: - REMPin (chat-turn injection shape)
 
-/// Share the public pin shape so chat can decode approved drift without owning consolidation.
 public struct REMPin: Sendable, Codable, Equatable {
     public var id: String
     public var text: String
@@ -17,9 +15,7 @@ public struct REMPin: Sendable, Codable, Equatable {
     }
 }
 
-// MARK: - REMPinsReader
 
-/// Keep pin reading in DreamREMCycle so turn runtime need not import the consolidation pipeline.
 public enum REMPinsReader {
     public enum ReadError: Error, LocalizedError {
         case unavailable(URL, Error)

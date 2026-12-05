@@ -7,7 +7,6 @@ package enum HelperContact {
     package struct Door: Sendable {
         package let name: String
         package let conversationID: String
-        /// Sends the text; the second argument is the watch of the helper's call, which the agent's answering turn keeps alive while it works.
         package let send: @Sendable (String, TurnDeadline?) async throws -> JSONValue
         package init(name: String, conversationID: String, send: @escaping @Sendable (String, TurnDeadline?) async throws -> JSONValue) {
             self.name = name; self.conversationID = conversationID; self.send = send

@@ -30,18 +30,31 @@ struct InboxItemDetailSheet: View {
     @Environment(AppModel.self) private var appModel
     @State private var session = FacePageSession()
 
-    private var snapshot: PartFaceSnapshot? {
-        appModel.face.slot(.page("inbox")).value(as: PartFaceSnapshot.self)
+    private struct SelectedInboxRow: Equatable {
+        let row: PartFace.Row?
+        let errorMessage: String?
+        let loaded: Bool
+    }
+
+    private var selected: SelectedInboxRow {
+        let id = item.id
+        return appModel.face.slot(.page("inbox")).select("inbox.detail." + id, as: PartFaceSnapshot.self) { snapshot in
+            SelectedInboxRow(
+                row: snapshot?.drawnFace?.allRows.first { $0.id == id },
+                errorMessage: snapshot?.error?.message,
+                loaded: snapshot != nil
+            )
+        }
     }
 
     var body: some View {
-        let snapshot = self.snapshot
-        let row = snapshot?.drawnFace?.allRows.first { $0.id == item.id }
+        let selected = self.selected
+        let row = selected.row
         let detail = row?.detail.map(TurnSecretRedactor.redactText)
         let door = self.door(detail: detail)
         VStack(alignment: .leading, spacing: 0) {
             List {
-                FaceView(face: page(row: row, detail: detail, snapshot: snapshot), door: door, session: session)
+                FaceView(face: page(row: row, detail: detail, selected: selected), door: door, session: session)
             }
             .faceList()
             .listStyle(.plain)
@@ -68,7 +81,7 @@ struct InboxItemDetailSheet: View {
 
     private var detailKey: String { "inbox-detail:" + item.id }
 
-    private func page(row: PartFace.Row?, detail: String?, snapshot: PartFaceSnapshot?) -> PartFace {
+    private func page(row: PartFace.Row?, detail: String?, selected: SelectedInboxRow) -> PartFace {
         let heading: PartFace.Row
         if let row {
             let actions = row.actions?.filter { !["read", "view", "reply"].contains($0.id) }.map { action in
@@ -79,7 +92,7 @@ struct InboxItemDetailSheet: View {
                             tone: row.tone, actions: actions, pageRevision: row.pageRevision)
         } else {
             heading = .init(id: item.id, title: item.title,
-                            detail: snapshot?.error?.message ?? (snapshot == nil ? "Reading this note…" : "This note is absent from the current Inbox."))
+                            detail: selected.errorMessage ?? (!selected.loaded ? "Reading this note…" : "This note is absent from the current Inbox."))
         }
         var sections: [PartFace.Section] = [
             .init(id: "note", title: item.detailEyebrow, rows: [heading]),

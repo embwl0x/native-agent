@@ -1,8 +1,28 @@
 import Foundation
+import Observation
 import SwiftUI
 import AppKit
 import NativeAgentShared
 // Blueprint: | `CommandPalette.swift` | Finished global and Desk search results; mounted keyboard navigation |
+
+@MainActor
+@Observable
+private final class CommandPaletteSelection {
+    var id: String?
+    var scrollTarget: String?
+    var scrollToken = 0
+
+    func reset() {
+        id = nil
+        scrollTarget = nil
+    }
+
+    func scrollTo(_ rowID: String) {
+        id = rowID
+        scrollTarget = rowID
+        scrollToken &+= 1
+    }
+}
 
 struct CommandPaletteView: View {
     @Environment(AppModel.self) private var appModel
@@ -11,7 +31,7 @@ struct CommandPaletteView: View {
     var desk: DeskPaletteScope? = nil
     @State private var viewID = UUID()
     @State private var query = ""
-    @State private var selection: String?
+    @State private var selection = CommandPaletteSelection()
     @State private var issue: String?
     @State private var pendingCommitQuery: String?
     @State private var committing = false
@@ -72,8 +92,15 @@ struct CommandPaletteView: View {
             }.padding(14)
             Divider()
             if desk != nil, let command = shown.commands.first {
-                Text(commandBanner(command.command, from: shown)).font(ShellType.label).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 8)
+                CommandPaletteBanner(
+                    command: command.command,
+                    verbOnly: verbOnly(shown),
+                    selectedHandle: shown.selectedHandle,
+                    rows: shown.rows,
+                    selection: selection
+                )
+                .font(ShellType.label).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 8)
                 Divider()
             }
             FaceReadStatus(state: shown.state).padding(.horizontal, 14)
@@ -86,44 +113,17 @@ struct CommandPaletteView: View {
             if shown.rows.isEmpty, shown.state == .ready {
                 Text("No matches in available sources").foregroundStyle(.secondary).padding(36)
             }
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(shown.rows, id: \.id) { row in
-                            HStack(spacing: 10) {
-                                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(row.title).font(ShellType.labelMedium).lineLimit(1)
-                                    if let detail = row.detail { Text(detail).font(ShellType.caption).foregroundStyle(.secondary).lineLimit(2) }
-                                }
-                                Spacer()
-                                if let state = row.value { Text(state).font(ShellType.caption).foregroundStyle(.secondary) }
-                            }
-                            .padding(.horizontal, 14).padding(.vertical, 8)
-                            .background(selection == row.id ? NativeAgentShell.softFill : Color.clear)
-                            .contentShape(Rectangle()).id(row.id)
-                            .onTapGesture { commit(row, from: shown) }
-                            .accessibilityAddTraits(selection == row.id ? [.isButton, .isSelected] : .isButton)
-                            .accessibilityAction { commit(row, from: shown) }
-                            .onContinuousHover { phase in
-                                if !committing, commandPaletteShouldAdoptHover(phase.isActive, eventType: NSApp.currentEvent?.type) { selection = row.id }
-                            }
-                        }
-                    }
-                }.frame(maxHeight: 360)
-                .onChange(of: selection) { _, id in
-                    if let id {
-                        withAnimation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion)) {
-                            proxy.scrollTo(id, anchor: .center)
-                        }
-                    }
-                }
+            CommandPaletteRows(rows: shown.rows, selection: selection, committing: committing) { row in
+                commit(row, from: shown)
             }
             Divider()
             HStack {
                 Text(committing ? "Opening…" : "↑↓ Navigate   ↩ Open   Esc Close")
                 Spacer()
                 Text("\(shown.rows.count) results")
+                    .monospacedDigit()
+                    .contentTransition(reduceMotion ? .identity : .numericText(value: Double(shown.rows.count)))
+                    .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: shown.rows.count)
             }.font(ShellType.caption).foregroundStyle(.secondary).padding(14)
         }
         .disabled(committing)
@@ -137,7 +137,7 @@ struct CommandPaletteView: View {
         ))
         .onAppear { mounted = true; fieldFocused = true }
         .onDisappear { mounted = false }
-        .onChange(of: query) { selection = nil; issue = nil; pendingCommitQuery = nil }
+        .onChange(of: query) { selection.reset(); issue = nil; pendingCommitQuery = nil }
         .onChange(of: shown) { _, value in
             if pendingCommitQuery == value.query, value.state == .ready {
                 pendingCommitQuery = nil
@@ -150,9 +150,9 @@ struct CommandPaletteView: View {
 
     private func move(_ delta: Int, in rows: [PartFace.Row]) {
         guard !committing, !rows.isEmpty else { return }
-        let current = rows.firstIndex { $0.id == selection }
+        let current = rows.firstIndex { $0.id == selection.id }
         let next = min(max((current ?? (delta > 0 ? -1 : 1)) + delta, 0), rows.count - 1)
-        selection = rows[next].id
+        selection.scrollTo(rows[next].id)
     }
 
     private func verbOnly(_ shown: Reading) -> Bool {
@@ -170,14 +170,14 @@ struct CommandPaletteView: View {
             commit(row, from: shown)
             return
         }
-        if let row = shown.rows.first(where: { $0.id == selection }) ?? shown.rows.first { commit(row, from: shown) }
+        if let row = shown.rows.first(where: { $0.id == selection.id }) ?? shown.rows.first { commit(row, from: shown) }
     }
 
     private func commit(_ row: PartFace.Row, from shown: Reading) {
         guard !committing else { return }
         guard shown.state == .ready, shown.query == query else { issue = "Read the current search before choosing a result."; return }
         committing = true
-        selection = row.id
+        selection.id = row.id
         if let desk {
             if let command = shown.commands.first(where: { $0.handle == row.id }) {
                 desk.onCommand(command)
@@ -234,17 +234,92 @@ struct CommandPaletteView: View {
     private func missingPage(_ name: String) -> PartCallError {
         .init(code: "palette_page_unavailable", message: "This search destination is absent from the window: " + name)
     }
+}
 
-    private func commandBanner(_ command: String, from shown: Reading) -> String {
-        let target: PartFace.Row?
-        if verbOnly(shown) { target = shown.rows.first { $0.id == shown.selectedHandle } }
-        else { target = shown.rows.first { $0.id == selection } ?? shown.rows.first }
+private struct CommandPaletteBanner: View {
+    let command: String
+    let verbOnly: Bool
+    let selectedHandle: String?
+    let rows: [PartFace.Row]
+    let selection: CommandPaletteSelection
+
+    var body: some View {
+        let target: PartFace.Row? = if verbOnly {
+            rows.first { $0.id == selectedHandle }
+        } else {
+            rows.first { $0.id == selection.id } ?? rows.first
+        }
+        Text(text(for: target))
+    }
+
+    private func text(for target: PartFace.Row?) -> String {
         guard let target else { return "Select the Desk item before submitting this command, or type part of its title." }
         switch command {
         case "close": return "Enter closes “" + target.title + "”."
         case "defer": return "Enter selects “" + target.title + "” and opens its park choices."
         case "note": return "Enter selects “" + target.title + "” and opens the note editor."
         default: return "This command is not recognized."
+        }
+    }
+}
+
+private struct CommandPaletteRows: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let rows: [PartFace.Row]
+    let selection: CommandPaletteSelection
+    let committing: Bool
+    let onCommit: (PartFace.Row) -> Void
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(rows, id: \.id) { row in
+                        CommandPaletteRow(row: row, selection: selection, committing: committing) {
+                            onCommit(row)
+                        }
+                        .id(row.id)
+                    }
+                }
+            }.frame(maxHeight: 360)
+            .onChange(of: selection.scrollToken) { _, _ in
+                if let id = selection.scrollTarget, id == selection.id {
+                    withAnimation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion)) {
+                        proxy.scrollTo(id, anchor: .center)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct CommandPaletteRow: View {
+    let row: PartFace.Row
+    let selection: CommandPaletteSelection
+    let committing: Bool
+    let onCommit: () -> Void
+
+    var body: some View {
+        let isSelected = selection.id == row.id
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(row.title).font(ShellType.labelMedium).lineLimit(1)
+                if let detail = row.detail { Text(detail).font(ShellType.caption).foregroundStyle(.secondary).lineLimit(2) }
+            }
+            Spacer()
+            if let state = row.value { Text(state).font(ShellType.caption).foregroundStyle(.secondary) }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(isSelected ? NativeAgentShell.softFill : Color.clear)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onCommit)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(.default, onCommit)
+        .onContinuousHover { phase in
+            if !committing, commandPaletteShouldAdoptHover(phase.isActive, eventType: NSApp.currentEvent?.type), selection.id != row.id {
+                selection.id = row.id
+            }
         }
     }
 }
@@ -277,7 +352,6 @@ private extension HoverPhase {
     }
 }
 
-// MARK: - Arrow / escape key catcher
 // Observe local keys because SwiftUI does not surface focused TextField arrow events.
 
 private struct KeyCatcher: NSViewRepresentable {

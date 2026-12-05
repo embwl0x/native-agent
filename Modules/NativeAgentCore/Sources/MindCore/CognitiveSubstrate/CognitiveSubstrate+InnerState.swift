@@ -1,23 +1,17 @@
-// Introspection pulls a bounded, pure projection of existing records without changing state or injecting context. Felt readings expose labels and signals,
-// never summaries or subject IDs; the agent's cares and its own dream-authored self-reading retain their words.
 
 import Foundation
 import PersistenceCore
 
 // Blueprint: | `CognitiveSubstrate+InnerState.swift` | `CognitiveSubstrate.innerStateReading`: bounded mind/body introspection |
 
-// MARK: - The reading
 
-/// Cap every list at construction so future producers cannot widen this payload-free surface.
 public struct CognitiveInnerStateReading: Sendable, Equatable {
 
-    /// Compact and full share one reading; detail changes length only.
     public enum Detail: String, Sendable, Equatable, CaseIterable {
         case compact
         case full
     }
 
-    /// Name felt moments by subject and measurements, never message text.
     public struct FeltNode: Sendable, Equatable {
         /// Moments identify whether intensity or recency selected them, keeping quiet recent work visible.
         public enum Selection: String, Sendable, Equatable {
@@ -43,7 +37,6 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
         }
     }
 
-    /// Expose only expectation label, due time and affect sign; magnitude and source content stay private.
     public struct Expectation: Sendable, Equatable {
         public let label: String
         public let due: Date
@@ -57,7 +50,6 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
         }
     }
 
-    /// Expose only dream mood and date; dream text remains an explicit read.
     public struct DreamResidue: Sendable, Equatable {
         public let moodWord: String
         public let date: String
@@ -68,7 +60,6 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
         }
     }
 
-    /// Use only the horizon register's payload-free label, source, sign and dates.
     public struct Toward: Sendable, Equatable {
         public let label: String
         public let sourceKind: String
@@ -95,7 +86,6 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
         public let about: String
         public let depth: String
         public let with: [String]
-        /// Only an observed story movement supplies its felt word.
         public let felt: String?
         public let charge: Double
         public let open: String?
@@ -119,7 +109,6 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
         }
     }
 
-    // MARK: Bounds (design law 6 — everything is bounded)
 
     public static let subjectLabelCharacters = 32
     public static let careSubjectCharacters = 90
@@ -128,11 +117,8 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
     public static let strongestFeltNodes = 8
     public static let recentFeltNodes = 4
     public static let maximumExpectations = 5
-    /// Compact truncates by charge while full includes every live care.
     public static let compactCares = 8
-    /// Keep the week readable in one breath.
     public static let maximumGrowthWeekLines = 12
-    /// Compact is not a different report — it is the same report, shorter.
     public static let compactFeltNodes = 4
     public static let compactListItems = 2
 
@@ -144,21 +130,18 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
         let recentPool = nodes.filter { $0.selection == .recent }
         let recentShare = max(1, cap * recentFeltNodes / maximumFeltNodes)
         var recentTake = min(recentPool.count, recentShare)
-        // Backfill the unused remainder: strongest first, then newest.
         let strongTake = min(strongPool.count, cap - recentTake)
         recentTake = min(recentPool.count, cap - strongTake)
         return Array(strongPool.prefix(strongTake)) + Array(recentPool.prefix(recentTake))
     }
 
     public static let minimumWindowHours: Double = 1
-    /// A week widens the felt-node scan; `maximumFeltNodes` still bounds the answer.
     public static let maximumWindowHours: Double = 168
     public static let defaultWindowHours: Double = 6
 
     /// Thirty minutes covers an exchange but separates sittings, so the same subject felt again is not discarded as an echo.
     public static let feltEchoInterval: TimeInterval = 30 * 60
 
-    // MARK: Fields
 
     public let generatedAt: Date
     public let windowHours: Double
@@ -166,20 +149,14 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
     /// False when cognition or affect is switched off. Everything below is then honestly empty rather than zero-shaped: absence reads as absence.
     public let available: Bool
 
-    /// The felt fingerprint as the capsule would render it right now, or nil below the intensity floor. Silence is honest (design law 4).
     public let fingerprint: String?
-    /// Only a leading felt subject can give the fingerprint aboutness; otherwise leave it absent.
     public let fingerprintSubject: String?
-    /// The feeling her after-turn judgment named, with its strength and when; nil when none holds.
     public var namedFeeling: CognitiveAffectState.NamedFeeling? = nil
-    /// The feeling words she read on recent turns, by when (epoch seconds); full detail only.
     public var feltHistory: [Double: String] = [:]
 
     public let moodValence: Double
     public let moodBasis: Int
-    /// Reuse the capsule mood bands to keep vocabulary consistent.
     public let moodWord: String
-    /// The last self-choice stays recallable after its stretch ends.
     public let chosenRegister: CognitiveChosenRegister?
     public let registerChoices: [CognitiveChosenRegister]
     public let registerChoicesIssue: String?
@@ -188,24 +165,18 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
 
     public let feltNodes: [FeltNode]
 
-    /// Reuse body vocabulary; a neutral or disabled body contributes no words.
     public let chemistryWords: [String]
 
-    // Consume optional body reads when supplied; absent readings remain unknown and never block.
     public let fatigue: Double?
     public let timeOfDayPhase: String?
 
     public let expectations: [Expectation]
-    /// Pull day-claim confidence into words without injecting it into every turn.
     public let personDayTitle: String?
     public let personDay: [String]
-    /// The nearest open horizon, or nil when the agent is facing nothing — which renders as silence, not as a flat word.
     public let toward: Toward?
     public let dream: DreamResidue?
-    /// Full readings expose the growth surface's same week only when requested.
     public let growthWeek: [String]
     public let cares: [Care]
-    /// Full detail alone exposes bounded depth and night decisions.
     public let story: [String]
     /// Retain exact nightly evidence so the self reading remains attributable.
     public let selfKnowledge: CognitiveSelfKnowledge?
@@ -280,16 +251,13 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
         self.personDay = personDay.prefix(3).map { String($0.prefix(400)) }
     }
 
-    /// The honest "cognition is off" answer. Not zeros pretending to be a mood.
     public static func unavailable(at date: Date, windowHours: Double, detail: Detail) -> Self {
         CognitiveInnerStateReading(
             generatedAt: date, windowHours: windowHours, detail: detail, available: false)
     }
 }
 
-// MARK: - Optional organism reads the caller may already hold
 
-/// The runtime supplies optional body evidence because the substrate does not own it; missing fields remain absent.
 public struct CognitiveInnerStateOrganismReads: Sendable {
     public var projection: OrganismReadout?
     public var fatigue: Double?
@@ -321,7 +289,6 @@ public struct CognitiveInnerStateOrganismReads: Sendable {
     public static let none = CognitiveInnerStateOrganismReads()
 }
 
-// MARK: - The read
 
 extension CognitiveSubstrate {
 
@@ -348,7 +315,6 @@ extension CognitiveSubstrate {
         let windowSeconds = window * 3600
         let feltCandidates = nodes
             .filter { node in
-                // Diagnostic traffic cannot contribute a lived feeling.
                 guard node.turnKind.contributesToLivedState else { return false }
                 // Tool observations affect the body but do not count as lived moments in this readout.
                 guard node.kind != .toolObservation else { return false }
@@ -393,7 +359,6 @@ extension CognitiveSubstrate {
                 arousal: node.emotionalArousal, warmth: node.emotionalWarmth))
         }
 
-        // Strongest moments lead; newest remaining moments fill the cap with selection provenance.
         let strongest = ranked.prefix(CognitiveInnerStateReading.strongestFeltNodes)
         let recent = ranked
             .dropFirst(strongest.count)
@@ -411,7 +376,6 @@ extension CognitiveSubstrate {
         return felt
     }
 
-    /// Reads never advance decay, move anchors, evict, persist or call a model.
     public func innerStateReading(
         windowHours: Double = CognitiveInnerStateReading.defaultWindowHours,
         detail: CognitiveInnerStateReading.Detail = .compact,
@@ -448,7 +412,6 @@ extension CognitiveSubstrate {
         let growthInput = shownDetail == .full ? growthWeekInput(at: now) : nil
         let dyn = read.personalityDynamics
         let mood = read.mood
-        // The canonical bounded workspace is selected on a copied field.
         let capsuleItems = read.workspace.items
             .filter { capsuleEligibleWorkspaceNode($0.node) }
 
@@ -460,14 +423,13 @@ extension CognitiveSubstrate {
             from: capsuleItems, request: request, frozenRead: read)
         let fingerprintParts = signals.flatMap { Self.feltFingerprint(
             $0, intensityFloor: dyn.feltIntensityFloor) }
-        // One feeling, one set of words: the reading says what her frame would say this instant (the named feeling, the counter and
-        // the axes included), so it, her paragraph and the felt history are the same words. Nothing here is recorded as shown.
+        // One feeling, one set of words: the reading says what the agent's frame would say this instant (the named feeling, the counter and
+        // the axes included), so it, the agent's paragraph and the felt history are the same words. Nothing here is recorded as shown.
         var unshown = read.capsulePresentationState
         let line = signals.flatMap { feltFingerprintLine(signals: $0, workspaceItems: capsuleItems,
             reachable: Self.capsuleReachableCares(for: request, from: read), request: request, from: read, turn: nil) }
         let frameWords = feelingFrame(request: request, read: read, dreamFeeling: "", leadWord: line?.leadWord,
             counterWord: line?.counterWord, object: line?.object, presentationState: &unshown, turn: nil).words
-        // When the frame says no word (at rest, or with her mood unread) the reading says none either.
         let fingerprint = frameWords.isEmpty ? nil : frameWords.joined(separator: ", ")
 
         let dominant = Self.feltDominantNode(
@@ -548,15 +510,12 @@ extension CognitiveSubstrate {
             selfKnowledgeIssue: frozenSelfIssue,
             carePeopleIssue: frozenPeopleIssue
         )
-        // What her after-turn judgment named, while it still holds: she can read it where she reads the rest of how she feels.
         reading.namedFeeling = read.affect.namedFeeling.flatMap { $0.strength >= Self.namedFeelingFloor ? $0 : nil }
         if shownDetail == .full { reading.feltHistory = read.capsulePresentationState.feltHistory }
         return reading
     }
 
-    // MARK: - Word choice (numbers choose words; nothing else does — design law 1)
 
-    /// Reuse capsule thresholds for mood words.
     static func innerStateMoodWord(_ valence: Double) -> String {
         if valence >= moodPhrasingValenceThreshold { return "good" }
         if valence <= -moodPhrasingValenceThreshold { return "heavy" }
@@ -565,7 +524,6 @@ extension CognitiveSubstrate {
         return "even"
     }
 
-    /// Words for the persisted disposition; never a reading of the agent's prose.
     static func innerStateDispositionWord(_ valence: Double) -> String {
         if valence >= moodCongruenceValenceThreshold { return "settled" }
         if valence <= -moodCongruenceValenceThreshold { return "heavy" }

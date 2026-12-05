@@ -5,14 +5,11 @@ import DeskCore
 import PersistenceCore
 import ProviderRouting
 import NativeAgentShared
+// Blueprint: | `NativeCognitionRuntime+ProviderVitals.swift` | Read persisted provider vitals and admit somatic transitions |
 
-// Blueprint: | `NativeCognitionRuntime+ProviderVitals.swift` | `NativeCognitionRuntime`. |
 
-// Route passive provider health transitions through the existing graded somatic path so felt sluggishness needs no new capsule slot.
-// Reuse actual lifecycle evidence without provider calls or inbox cards.
 
 extension NativeCognitionRuntime {
-    /// The sensor validates snapshot age and rows; absent or stale snapshots start cold.
     func restoreProviderVitalsSnapshot() async {
         do {
             _ = try await providerVitalsSensor.restoreSnapshot(dataRoot: dataRoot, now: now())
@@ -26,14 +23,12 @@ extension NativeCognitionRuntime {
         await providerVitalsSensor.persistSnapshot(dataRoot: dataRoot)
     }
 
-    /// Observe actual lifecycle calls in memory only; ingest a body signal solely on health-band transitions.
     func feedProviderVitals(_ event: LLMCallLifecycleEvent) async {
         if let transition = await providerVitalsSensor.ingest(lifecycle: event) {
             await ingestProviderVitalsTransition(transition)
         }
     }
 
-    /// Map health bands through graded somatic evidence so degradation intensity and recovery relief share the existing body path.
     private func ingestProviderVitalsTransition(_ transition: ProviderVitalsTransition) async {
         let importance: Double
         switch (transition.direction, transition.to) {
@@ -69,7 +64,6 @@ extension NativeCognitionRuntime {
         )
 
         guard let signal = CognitiveSomaticSignals.signal(from: event, id: UUID()) else { return }
-        // Lifecycle evidence is not semantic context; coalesce its persistence.
         await ingestPreparedOrganismSignal(
             signal, persistSynchronously: false
         )

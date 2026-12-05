@@ -37,7 +37,7 @@ public struct TrustCenterMacControlPolicyProvider: MacControlPolicyProvider {
     }
 
     /// Remote actions obey Pause everything and declared-class command authority. App scripts retain per-event target checks; command text grants no authority.
-    /// The local workbench carries the person's own decision.
+    /// The local workbench carries the user's own decision.
     public func authorize(tool: String, input: [String: JSONValue], turn: Turn) async -> (level: String, reason: String, remedy: JSONValue?)? {
         guard admittedPolicy == nil, operatorOrigin == nil else { return nil }
         do {

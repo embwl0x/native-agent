@@ -20,10 +20,14 @@ set -euo pipefail
 # Report the failing command and line.
 trap 'echo "[install_app.sh] FAILED line $LINENO: $BASH_COMMAND" >&2' ERR
 
+launch_receipt=""
 for arg in "$@"; do
     case "$arg" in
         --force-checkout-switch)
             FORCE_CHECKOUT_SWITCH=1
+            ;;
+        --launch-receipt=*)
+            launch_receipt="${arg#--launch-receipt=}"
             ;;
         --help|-h)
             cat <<'USAGE'
@@ -43,6 +47,27 @@ USAGE
             ;;
     esac
 done
+
+launch_requested=0
+finish_install() {
+    local status="$1"
+    if [[ -n "${TEMP_BUNDLE:-}" ]]; then
+        if [[ -d "$APP_OLD" && ! -d "$APP_DEST" ]]; then
+            echo "[install_app.sh] installation incomplete; previous artifact retained at $APP_OLD. Fix the selected install forward." >&2
+        else
+            rm -rf "$TEMP_BUNDLE" || true
+        fi
+    fi
+    if [[ -n "$launch_receipt" && "$status" != 0 ]]; then
+        if [[ "$launch_requested" == 0 ]]; then
+            exit 78
+        fi
+        if [[ "$status" == 78 ]]; then
+            exit 1
+        fi
+    fi
+}
+trap 'finish_install "$?"' EXIT
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/script/lib/development_bundle_validation.sh"
@@ -80,13 +105,6 @@ if [[ ! -x "$DIST_BUNDLE/Contents/MacOS/NativeAgentSenseHost" \
 fi
 TEMP_BUNDLE="$(dirname "$APP_DEST")/.NativeAgent.app.tmp.$$"
 APP_OLD="${APP_DEST}.old.$$"
-trap '
-    if [ -d "$APP_OLD" ] && [ ! -d "$APP_DEST" ]; then
-        echo "[install_app.sh] installation incomplete; previous artifact retained at $APP_OLD. Fix the selected install forward." >&2
-    else
-        rm -rf "$TEMP_BUNDLE" || true
-    fi
-' EXIT
 trap 'exit 1' INT TERM HUP
 rm -rf "$TEMP_BUNDLE"
 cp -R "$DIST_BUNDLE" "$TEMP_BUNDLE"
@@ -214,9 +232,10 @@ if [ -d "$APP_DEST" ]; then
     mv "$APP_DEST" "$APP_OLD"
 fi
 mv "$TEMP_BUNDLE" "$APP_DEST"
+TEMP_BUNDLE=""
 # Staging is now installed. Keep the previous artifact for diagnosis until
 # the selected app proves its authenticated runtime identity and chat readiness.
-trap - EXIT ERR INT TERM HUP
+trap - ERR INT TERM HUP
 
 # 6. Launch
 # Register the bundle and issue one checked LaunchServices request.
@@ -227,16 +246,21 @@ LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchS
 
 _wait_for_nativeagent_launch() { # $1 = bounded seconds
   local deadline=$((SECONDS + $1))
-  while ! pgrep -fx "$APP_DEST/Contents/MacOS/NativeAgentApp" >/dev/null 2>&1 \
+  while ! _nativeagent_app_pids >/dev/null 2>&1 \
       && (( SECONDS < deadline )); do
     sleep 0.25
   done
-  pgrep -fx "$APP_DEST/Contents/MacOS/NativeAgentApp" >/dev/null 2>&1
+  _nativeagent_app_pids >/dev/null 2>&1
 }
 
 _launch_nativeagent_bundle() {
   "$LSREGISTER" -f "$APP_DEST" || return $?
-  /usr/bin/open "$APP_DEST" || return $?
+  if [[ -n "$launch_receipt" ]]; then
+    launch_requested=1
+    /usr/bin/open "$APP_DEST" --args --nativeagent-launch-receipt "$launch_receipt" || return $?
+  else
+    /usr/bin/open "$APP_DEST" || return $?
+  fi
   _wait_for_nativeagent_launch 30
 }
 
@@ -257,7 +281,7 @@ _verify_ready() {
 INSTALL_READY=0
 if _verify_ready; then INSTALL_READY=1; fi
 if [[ "$INSTALL_READY" == "1" ]]; then
-  APP_PID="$(pgrep -fxn "$APP_DEST/Contents/MacOS/NativeAgentApp" || true)"
+  APP_PID="$(_nativeagent_app_pids | tail -n 1 || true)"
   echo "OK — NativeAgentApp ready (pid=$APP_PID)."
   # Install receipts are opt-in via NA_INSTALL_RECEIPT and sent only after readiness.
   # Resolve the authenticated bridge address and token from its descriptor.

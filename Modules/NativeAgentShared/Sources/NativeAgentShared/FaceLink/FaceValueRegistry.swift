@@ -150,6 +150,5 @@ public enum FaceWireError: Error, Sendable, LocalizedError {
         }
     }
 
-    /// The code a window's reverse call answers with when it has no connection to answer on: not connected yet, or any more.
     public static let disconnectedCode = "face_disconnected"
 }

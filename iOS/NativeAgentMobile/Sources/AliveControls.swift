@@ -31,7 +31,6 @@ extension View {
     }
 }
 
-/// Floating search uses glass because it sits over content.
 struct AliveSearchField: View {
     let prompt: String
     @Binding var text: String
@@ -62,7 +61,6 @@ struct AliveSearchField: View {
     }
 }
 
-/// Page notes state one fact and offer at most one recovery action.
 struct AliveStatusNote: View {
     var systemImage = "clock"
     let text: String
@@ -104,7 +102,6 @@ struct AliveNoteAction: View {
     }
 }
 
-// MARK: - Glass for floating controls
 
 extension View {
     /// Glass belongs only to floating controls; Reduce Transparency needs opaque chrome. Never layer glass on content or glass.

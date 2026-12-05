@@ -3,10 +3,10 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `PeerTurnEffectPolicy.swift` | Untrusted peer effects ask; memory retains provenance. |
 
-/// Peer sessions keep ordinary agent context, but untrusted peer-steered effects require the person's decision.
+/// Peer sessions keep ordinary agent context, but untrusted peer-steered effects require the user's decision.
 public enum PeerTurnEffectPolicy {
-    /// The declared contract, not a name or argument reading: a peer-steered call that is not a read needs the person, except the agent's own
-    /// words to its own person (`voice`), which no one's steering turns into the person's approval.
+    /// The declared contract, not a name or argument reading: a peer-steered call that is not a read needs the user, except the agent's own
+    /// words to the user (`voice`), which no one's steering turns into the user's approval.
     public static func requiresPeerApproval(
         _ tool: String,
         input: [String: JSONValue] = [:],
@@ -47,7 +47,7 @@ public enum PeerTurnEffectPolicy {
         ConversationSurfaceProfile(surface).isAgentBridge
     }
 
-    /// Attribute bridge turns and continuations without adding peer framing to the person's own sessions. Callers supply taint from the higher-level runtime
+    /// Attribute bridge turns and continuations without adding peer framing to the user's own sessions. Callers supply taint from the higher-level runtime
     /// and the contact name resolved from Trust.
     public static func peerRequester(
         surface: String,
@@ -63,13 +63,11 @@ public enum PeerTurnEffectPolicy {
         return "another agent (peer \(peerID.prefix(8)))"
     }
 
-    /// Name the requester so the person decides about a known peer rather than a bare call.
     public static func approvalReason(requester: String) -> String {
         let who = requester.trimmingCharacters(in: .whitespacesAndNewlines)
         return "\(who.isEmpty ? "Another agent" : who) is not a trusted agent, so this waits for you."
     }
 
-    /// The floor's card names the peer, quotes its request and states the call's declared class.
     public static func floorReason(tool: String, input: [String: JSONValue] = [:],
                                    requester: String, quote: String, turn: Turn?) throws -> String {
         let who = requester.trimmingCharacters(in: .whitespacesAndNewlines)

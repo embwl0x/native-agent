@@ -41,13 +41,14 @@ public final class InlineInteractionCoordinator {
         root.standardizedFileURL.resolvingSymlinksInPath().path == dataRoot.standardizedFileURL.resolvingSymlinksInPath().path
     }
 
-    /// The transcript supplies provenance; the record fixes its doors at birth, including the person's conversation mirror. The row is the
+    /// The transcript supplies provenance; the record fixes its doors at birth, including the user's conversation mirror. The row is the
     /// card's face on every door: each answer is its door call (a choice or the card's own control is `card.answer`, a failed card's retry
     /// `card.try_again`, Not now `card.not_now`, Open on Mac `inbox.open_on_mac`). A value the card collects (a key, a token) is no answer
     /// here: it goes from the Mac's key entry straight to its owner, never into a call.
     @discardableResult
-    func fileMatter(_ card: InlineInteraction, sessionID: String) async throws -> ForPerson.Filed {
-        let control = await Self.descriptor(for: card, dataRoot: dataRoot)
+    func fileMatter(_ card: InlineInteraction, sessionID: String, descriptor control: InlineInteractionDescriptor,
+                    readOrigin: @MainActor () async throws -> TurnEnvelope?) async throws -> ForPerson.Filed {
+        guard !card.id.hasPrefix("unavailable:") else { throw ResolveError.notFound }
         let model = InlineCards.model(card, descriptor: control)
         let owner = ForPerson.at(dataRoot)
         let existing = try await owner.matter("interaction:" + card.id)
@@ -55,7 +56,7 @@ public final class InlineInteractionCoordinator {
         guard !card.state.isUnknown || existing != nil else { return .unchanged }
         guard model.needsAttention || existing != nil else { return .unchanged }
         let continuationFailed = card.continuationFailure != nil
-        let origin = try await originEnvelope(of: card.id, sessionID: sessionID)
+        let origin = try await readOrigin()
         let thread: Door?
         if let route = origin?.replyRoute, route.surface == "telegram" || route.surface == "slack" {
             guard let destination = route.destinationId, !destination.isEmpty else {
@@ -68,7 +69,7 @@ public final class InlineInteractionCoordinator {
             try Door.asking(thread: thread, unless: sessionID, dataRoot: self.dataRoot, telegramDoor: self.telegramDoor)
         }.value
         let id: [String: PartFace.Value] = ["id": .string(card.id)]
-        // Picks are the card's options and settle from any of the person's doors, except a model card's row that opens Providers; a card with
+        // Picks are the card's options and settle from any of the user's doors, except a model card's row that opens Providers; a card with
         // no options answers with its own control, and that control, a retry and opening the request run on the Mac.
         let picks = !continuationFailed && (card.kind == .choose || card.kind == .modelChoice) ? card.options : []
         let mac = ["mac"]
@@ -81,7 +82,6 @@ public final class InlineInteractionCoordinator {
             answers.append(.init(id: "act", label: "Enter on Mac", role: .primary, doors: mac,
                 call: .init("provider.sign_in", ["provider": .string(control.target)])))
         } else if picks.isEmpty, model.fields.isEmpty, control.isActionable, card.state.isOpen {
-            // A walking permission card's answer is its next step: Continue, or the one restart its launch-applied grants wait on.
             let restart = card.kind == .permission && card.state == .running && model.restartNote != nil
             answers.append(.init(id: "answer", label: model.primaryLabel, role: .primary, doors: mac,
                 call: .init("card.answer", restart ? id.merging(["choice": .string("restart")]) { $1 } : id)))
@@ -113,7 +113,6 @@ public final class InlineInteractionCoordinator {
                     + " This request waits until the saved connection is verified." : ""),
             symbol: "hand.raised.fill", badge: "REQUEST", open: "card:" + card.id,
             choices: !model.needsAttention ? [] : continuationFailed ? answers : answers + (providerEntry ? [] : [
-                // Beside an answer drawn here, opening the request elsewhere is housekeeping.
                 .init(id: "act", label: "Open request", doors: mac, call: .init("inbox.open_on_mac", ["id": .string("interaction:" + card.id)]),
                       aside: answers.isEmpty ? nil : true),
             ]) + [
@@ -146,9 +145,7 @@ public final class InlineInteractionCoordinator {
     /// Replay retained arguments through ordinary gates; reconstructing them would make a different call. Distinguish a dispatched call with no result from a
     /// call that never ran so only real work is checkpointed.
     public enum ReplayOutcome: Sendable {
-        /// The call reached the gated dispatcher and came back. The payload is its serialized result, or nil when it serialized to nothing.
         case dispatched(String?)
-        /// The call never ran. Nothing happened to the world.
         case failed(String)
     }
     /// Process-local ownership distinguishes live claims from those stranded by a relaunch.
@@ -187,7 +184,9 @@ public final class InlineInteractionCoordinator {
     public func interaction(
         id: String,
         sessionID: String) async throws -> InlineInteraction? {
-        let read = try await checkedRows(sessionID)
+        try await interaction(id: id, in: checkedRows(sessionID))
+    }
+    func interaction(id: String, in read: (rows: [JSONValue], lifeID: String)) async throws -> InlineInteraction? {
         return try await Task.detached(priority: .userInitiated) { () throws -> InlineInteraction? in
             for row in read.rows {
                 guard case .object(let object) = row,
@@ -200,7 +199,6 @@ public final class InlineInteractionCoordinator {
             return nil
         }.value
     }
-    /// Read each card with its owning row in one checked snapshot so rendering preserves placement and surfaces failures.
     public func checkedInteractionsByRow(
         sessionID: String) async -> Result<[(rowID: String, interaction: InlineInteraction)], any Error> {
         do {
@@ -329,7 +327,6 @@ public final class InlineInteractionCoordinator {
                 ?? .object(["status": .string("failed"), "reason": .string("continuation_refused"),
                     "detail": .string("The blocked call could not resume; check its card before continuing.")])
         }
-        // The waiting turn is this card's continuation: it takes the card's after_card steps.
         let queued = await AgentScreen.resume(card: current.id, decision: current.state.outcome != nil ? "approved" : "declined",
             completed: current.state.outcome != nil, handOff: true, fileAccessCeiling: turn.fileAccessCeiling, dataRoot: dataRoot)
         try await invalidateContinuation(id: raised.id, sessionID: sessionID, dataRoot: turn.dataRoot)
@@ -340,7 +337,6 @@ public final class InlineInteractionCoordinator {
         if !queued.text.isEmpty { receipt["queued_after_card"] = .string(queued.text) }
         return .object(receipt)
     }
-    /// Permission-remedy asks use the same locked transcript filing boundary. A different conversation or access axis is a different ask.
     public func filePermissionRequest(_ need: InlineInteraction, sessionID: String,
         origin: TurnEnvelope, turn: Turn) async throws -> (id: String, sessionID: String) {
         // Continue after Allow without capturing the failed call, whose effects may already be unknown.
@@ -390,7 +386,10 @@ public final class InlineInteractionCoordinator {
         }
         let operation = "interaction.raise:" + stamped.id
         do {
-            let matter = try await fileMatter(stamped, sessionID: sessionID)
+            let descriptor = await Self.descriptor(for: stamped, dataRoot: dataRoot)
+            let matter = try await fileMatter(stamped, sessionID: sessionID, descriptor: descriptor) {
+                try await self.originEnvelope(of: stamped.id, sessionID: sessionID)
+            }
             changed = changed || matter == .born || matter == .refreshed
         }
         catch {
@@ -407,8 +406,6 @@ public final class InlineInteractionCoordinator {
         ChatTurnCompleted.post(sessionID: sessionID)
         return stamped
     }
-    /// The card's primary action was tapped and the existing control is being opened. Marks the row `running` so a second tap — or the phone — sees that
-    /// this is already in flight.
     @discardableResult
     public func begin(
         id: String,
@@ -443,7 +440,7 @@ public final class InlineInteractionCoordinator {
         return running
     }
     /// Verify completion with the owner before continuing; scope determines whether a model choice persists. Retain non-tap attribution so agent-made answers
-    /// cannot look like the person's tap. Preserve the owner's refusal and verification note on the shared receipt.
+    /// cannot look like the user's tap. Preserve the owner's refusal and verification note on the shared receipt.
     @discardableResult
     public func complete(
         id: String,
@@ -458,7 +455,7 @@ public final class InlineInteractionCoordinator {
         door: String? = nil,
         turn: Turn?) async throws -> InlineInteraction {
         try await refuseAgentOnUsersCard(id, byAgent: byAgent)
-        // A call the person parked on this card stays theirs only when the person answers it.
+        // A call the user parked on this card stays theirs only when the user answers it.
         if byAgent { PersonParkedCalls.agentAnswered(id, dataRoot: dataRoot) }
         let current = try await require(id: id, sessionID: sessionID)
         try checkRevision(current, expectedRevision)
@@ -494,13 +491,12 @@ public final class InlineInteractionCoordinator {
         return card
     }
     /// `continuesStopped`: a settle by any door continues a stopped turn as `begin` does; the agent's own answer does not, as `begin` refuses it.
-    /// `door` names the person's door that answered, when the caller knows it.
+    /// `door` names the user's door that answered, when the caller knows it.
     func finish(
         _ current: InlineInteraction, verification: Verification, sessionID: String,
         attribution: String? = nil, continuesStopped: Bool = true, door: String? = nil, turn: Turn?) async throws -> InlineInteraction {
         switch verification {
         case .failure(let reason):
-            // An unverified card stays answerable and cannot claim connection.
             let failed = current.failed(reason: String(TurnSecretRedactor.redactText(reason).prefix(1_000)))
             try await persist(
                 failed, sessionID: sessionID, ifRevision: current.revision)
@@ -523,7 +519,6 @@ public final class InlineInteractionCoordinator {
             if [.permission, .capability].contains(settled.kind) {
                 for target in settled.allTargets {
                     guard let id = SystemPermissionPreflight.grantTarget(target) else { continue }
-                    // The grant settles the bare ask and the ask in the mode it granted.
                     let asks: [[String: JSONValue]] = [["capability": .string(id)]]
                         + (settled.mode.map { [["capability": .string(id), "mode": .string($0.rawValue)]] } ?? [])
                     for args in asks {
@@ -573,9 +568,6 @@ public final class InlineInteractionCoordinator {
             completed: card.state.outcome != nil, handOff: false, dataRoot: dataRoot)
     }
 
-    /// A card's settlement is that card's receipt: written through the trace bus under the receipt id of each call that raised it (its birth
-    /// and every re-ask), so `trace.recent` with that receipt id (where an expired result handle points) returns what was answered, by whom
-    /// (the door, or the agent) and when, newest first above the call's waiting row. Its own card id reads it as well.
     private func traceSettled(_ card: InlineInteraction, sessionID: String, by: String) {
         // The card's own id reads it too: the agent holds the card id even when it never held the raising call's receipt.
         let ids = [card.id] + (card.receiptIDs ?? []).filter { !$0.isEmpty && $0 != card.id }
@@ -609,7 +601,7 @@ public final class InlineInteractionCoordinator {
         }
         try result.get()
     }
-    /// A mirror in the person's conversation is theirs under every posture; agent decline remains allowed.
+    /// A mirror in the user's conversation is theirs under every posture; agent decline remains allowed.
     private func refuseAgentOnUsersCard(_ id: String, byAgent: Bool) async throws {
         guard byAgent, try await ApprovalChatCards.isMirroredToUser(id, dataRoot: dataRoot) else { return }
         throw ResolveError.usersCard

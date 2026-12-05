@@ -6,7 +6,7 @@ import NativeAgentShared
 import PersistenceCore
 import MacNerves
 import DeskCore
-// Blueprint: | `NativeCognitionRuntime+Readouts.swift` | `NativeCognitionRuntime`, `GrowthWeekFace`. |
+// Blueprint: | `NativeCognitionRuntime+Readouts.swift` | Read checked cognitive observatory and Doctor evidence |
 
 extension NativeCognitionRuntime {
     public func changes() -> AsyncStream<NativeCognitionRuntimeChange> {
@@ -144,28 +144,5 @@ extension NativeCognitionRuntime {
             dynamicContextCharacters: last.capsule.dynamicContext.count,
             truncated: last.capsule.truncated
         )
-    }
-}
-
-/// Keep source epoch with the readout and publication ordering in LatestRead; view rendering cannot launch projection work.
-actor GrowthWeekFace {
-    private let faces: Task<PartFaces, Never>
-    private var previous: JSONValue?
-    private var epoch: UInt64 = 0
-
-    init(dataRoot: URL, engine: @escaping @Sendable () throws -> NativeAgentEngine) {
-        faces = Task { @MainActor in
-            PartFaces(dataRoot: dataRoot) { id, input, version in
-                do { return try await engine().tools.face(id: id, input: input, version: version) }
-                catch { return .failure(.init(code: "door_unavailable", message: error.localizedDescription)) }
-            }
-        }
-    }
-
-    func read(_ input: JSONValue) async -> PartFaceSnapshot {
-        // Reuse the face for an unchanged frozen packet; part edits invalidate through its owner.
-        if input != previous { epoch &+= 1; previous = input }
-        let selectedEpoch = epoch
-        return await faces.value.sourceChanged(id: "growth-week", epoch: selectedEpoch, input: input)
     }
 }

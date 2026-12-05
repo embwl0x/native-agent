@@ -2,7 +2,6 @@ import Foundation
 // Blueprint: | `ApprovalRequest.swift` | Mac-owned consent, execution evidence and exact chat provenance |
 
 public struct ApprovalRequest: Identifiable, Codable, Hashable, Sendable {
-    /// Consent is distinct from execution; unreadable decisions never offer consent.
     public enum Outcome: Sendable, Equatable, Codable {
         case pending, approved, denied, expired, unresolved
 
@@ -32,7 +31,6 @@ public struct ApprovalRequest: Identifiable, Codable, Hashable, Sendable {
     public var payloadPreview: String?
     public var localOnly: Bool?
     public var remoteResolvable: Bool?
-    /// Match the current conversation through canonical inbox `origin.sessionId`, without another approval store.
     public var chatOriginSessionId: String?
     /// The Mac turn projection's exact selected turn; nil without established provenance.
     public var chatOriginTurnId: String? = nil

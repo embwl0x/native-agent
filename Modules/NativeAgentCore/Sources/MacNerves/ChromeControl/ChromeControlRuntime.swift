@@ -6,125 +6,7 @@ import NativeAgentChromeRelayCore
 import PersistenceCore
 import DeskCore
 import NativeAgentCore
-// Blueprint: | `ChromeControlRuntime.swift` | `ChromeControlRuntime`; Listener-fenced relay lifecycle and effect authority. |
-
-public enum ChromeControlRuntimeError: Error, LocalizedError, Sendable, Equatable {
-    case disabled
-    case disconnected
-    case connectionUnavailable(String)
-    case handshakeRejected(String)
-    case invalidResponse
-    case requestTimedOut
-    case extensionRejected(code: String, message: String)
-    case outcomeUnknown(action: String, reason: String)
-    case socketFailure(Int32)
-    case socketPathTooLong
-    case relayUnavailable
-    case unsafeSocketPath
-    case conversationContext(String)
-
-    public var remedy: JSONValue? {
-        switch self {
-        case .disabled:
-            return Repair.why(owner: "trust/policy.json / chromeControlPolicy.enabled",
-                              tap: "NativeAgent > Trust > Mac > Chrome control")
-        case .disconnected:
-            return Repair.remedy(owner: "Chrome native messaging / extension attach",
-                nextCall: .object(["tool": .string("app"), "input": .object(["action": .string("chrome.status")])]), tap: nil)
-        default: return nil
-        }
-    }
-
-    /// Transport-owned evidence. Dispatched mutations use outcomeUnknown; a missing connection cannot have read a page or emitted an action.
-    public var failureEffects: ToolFailureError.Effects? {
-        switch self {
-        case .outcomeUnknown: .unknown
-        case .extensionRejected(let code, _) where ["invalid_url", "url_scheme_not_allowed", "navigation_url_blocked"].contains(code): .some(.none)
-        case .disabled, .disconnected,
-             .connectionUnavailable, .handshakeRejected,
-             .socketPathTooLong, .relayUnavailable, .unsafeSocketPath: .some(.none)
-        case .invalidResponse, .requestTimedOut, .extensionRejected, .socketFailure, .conversationContext: nil
-        }
-    }
-
-    public var errorDescription: String? {
-        switch self {
-        case .disabled: return "Chrome control is off in Trust Center."
-        case .disconnected: return "The Chrome extension's connection to NativeAgent ended. raw view · Chrome native messaging transport; no page was read."
-        case .connectionUnavailable(let reason): return reason + " raw view · Chrome native messaging transport; no page was read."
-        case .handshakeRejected(let reason): return "Chrome handshake rejected: \(reason)"
-        case .invalidResponse: return "Chrome returned an invalid control response."
-        case .requestTimedOut: return "Chrome did not answer before the control deadline."
-        case .extensionRejected(let code, let message):
-            let next: String = switch code {
-            case "tab_not_owned": " browser.chrome_navigate{url} opens a new tab in the NativeAgent group."
-            case "tab_strip_locked": " Ask the person to finish the drag or restart Chrome; do not repeat the call."
-            case "tab_not_painted": " The tab was not activated; mac.look {app:\"Google Chrome\", pixels:true} shows the window as it is."
-            case "snapshot_stale", "node_stale": " The page changed since that read; nothing was done. Read the page again and act on its new rows."
-            default: ""
-            }
-            return "Chrome refused the control request (\(code)): \(message)" + next
-        case .outcomeUnknown(let action, let reason):
-            return """
-                Chrome did not confirm \(action) after dispatch. \(reason) The action may have completed; do not automatically repeat it. Observe the page \
-                before retrying.
-                """
-        case .socketFailure(let code): return "Chrome control socket failed (errno \(code))."
-        case .socketPathTooLong: return "Chrome control socket path is too long."
-        case .relayUnavailable: return "The bundled NativeAgent Chrome relay is unavailable."
-        case .unsafeSocketPath: return "Chrome control refused to replace a non-socket filesystem entry."
-        case .conversationContext(let message): return message
-
-        }
-    }
-}
-
-public enum ChromeControlEffect: String, Sendable, CaseIterable {
-    // Transport greeting alone grants no app action.
-    case attach
-    case reloadExtension = "extension.reload"
-    case closeTab = "tab.close"
-    case navigate
-    case snapshot = "page.snapshot.read"
-    case look = "page.look"
-    /// Local Screen pane only; never an agent-facing action or image slot.
-    case preview = "page.preview"
-    case click = "page.element.click"
-    case fill = "page.element.fill"
-    case type = "page.element.type"
-    case select = "page.element.select"
-    case keypress = "page.element.keypress"
-    case setChecked = "page.element.set_checked"
-    case doubleClick = "page.element.double_click"
-    case drag = "page.element.drag"
-    case wait = "page.wait"
-    case scroll = "page.scroll"
-    case media = "page.media"
-
-    var requiresEffectTimeAuthorization: Bool { self != .attach }
-
-    var mayChangeExternalState: Bool {
-        switch self {
-        case .attach, .snapshot, .look, .preview, .wait: false
-        default: true
-        }
-    }
-
-    var requiresDriver: Bool { mayChangeExternalState && self != .reloadExtension }
-
-}
-
-public enum ChromeControlConnectionState: Sendable, Equatable {
-    case extensionNotLoaded, disconnected, connected
-}
-
-public struct ChromeActiveTab: Sendable, Equatable {
-    public let windowId: Int
-    public let tabId: Int
-    public let title: String?
-    public let url: String?
-    public let audible: Bool
-}
+// Blueprint: | `ChromeControlRuntime.swift` | Chrome relay listener, handshake ownership, effect authority and teardown |
 
 public actor ChromeControlRuntime {
     public struct ConnectionDidChange: NotificationCenter.AsyncMessage {
@@ -207,7 +89,7 @@ public actor ChromeControlRuntime {
 
     public func activeTabUpdates() -> AsyncStream<ChromeActiveTab?> {
         let id = UUID()
-        // Only where the person is now matters: a slow reader gets the newest tab, never a backlog.
+        // Only where the user is now matters: a slow reader gets the newest tab, never a backlog.
         let (stream, continuation) = AsyncStream<ChromeActiveTab?>.makeStream(bufferingPolicy: .bufferingNewest(1))
         continuation.yield(channel != nil && !runtimeStopped ? activeTab : nil)
         guard !runtimeStopped else { continuation.finish(); return stream }
@@ -271,11 +153,9 @@ public actor ChromeControlRuntime {
         connectingChannel = nil
         publishConnectionState()
     }
-    /// Only the listener that accepted a descriptor may install its channel.
     var listenerGeneration: UInt64 = 0
     private var installationGeneration: UInt64 = 0
     var policyGeneration: UInt64 = 0
-    /// Teardown reaches every accepted descriptor still awaiting authentication.
     private var handshakingDescriptors: [Int32: UInt64] = [:]
     /// Teardown removes only the socket and token files this listener created.
     private var socketIdentity: ChromeHostIdentity.FileIdentity?
@@ -319,6 +199,7 @@ public actor ChromeControlRuntime {
     }
 
     func authorizeEffect(origin: SecurityOriginContext?, turn: Turn?) async throws {
+        guard !runtimeStopped else { throw ChromeControlRuntimeError.stopped }
         do { try await authority(origin, turn) }
         catch ChromeControlAuthorityError.disabled {
             throw ChromeControlRuntimeError.disabled
@@ -327,19 +208,19 @@ public actor ChromeControlRuntime {
                 effects: .none, owner: "trust/policy.json",
                 tap: "NativeAgent > Trust > Advanced > Backups > a verified Trust policy backup > Restore > Restore backup")
         }
+        guard !runtimeStopped else { throw ChromeControlRuntimeError.stopped }
     }
 
-    /// Listener administration is local; every effect separately authorizes its calling turn.
     func transportAvailable() async -> Bool {
         guard !runtimeStopped else {
-            transportAuthorityFailure = ChromeControlRuntimeError.disconnected
+            transportAuthorityFailure = ChromeControlRuntimeError.stopped
             return false
         }
         let origin = SecurityOriginContext(surface: "chat", source: "chrome_transport", isRemote: false)
         do {
             try await authorizeEffect(origin: origin, turn: nil)
             guard !runtimeStopped else {
-                transportAuthorityFailure = ChromeControlRuntimeError.disconnected
+                transportAuthorityFailure = ChromeControlRuntimeError.stopped
                 return false
             }
             transportAuthorityFailure = nil
@@ -463,8 +344,7 @@ public actor ChromeControlRuntime {
     }
 
     private func startListenerIfNeeded( context: MacOperationContext) throws {
-        // A stopped runtime never recreates its socket, credential or registration.
-        guard !runtimeStopped else { throw ChromeControlRuntimeError.disconnected }
+        guard !runtimeStopped else { throw ChromeControlRuntimeError.stopped }
         guard listenerDescriptor < 0 else { return }
         // Establish identity before publishing the listener or credential, even without registration ownership.
         let expectedPeers = try expectedPeerExecutablePaths()
@@ -479,7 +359,6 @@ public actor ChromeControlRuntime {
         let token = ChromeControlHandshake.mintToken()
         try SwiftNativePersistenceCore.writeDataAtomicDurable(Data(token.utf8),
             to: URL(fileURLWithPath: ChromeHostIdentity.tokenPath(forSocketPath: socketPath)))
-        // Claim the credential immediately so teardown can remove it if subsequent setup fails.
         tokenIdentity = ChromeHostIdentity.FileIdentity(path: ChromeHostIdentity.tokenPath(forSocketPath: socketPath))
         let descriptor = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw ChromeControlRuntimeError.socketFailure(errno) }
@@ -545,7 +424,6 @@ public actor ChromeControlRuntime {
         }
     }
 
-    /// Bundle identity is independent of which install administers native-host registration.
     private func expectedPeerExecutablePaths() throws -> Set<String> {
         let relay = ChromeNativeHostRegistration.bundledRelayURL()
         guard FileManager.default.isExecutableFile(atPath: relay.path) else {
@@ -573,7 +451,6 @@ public actor ChromeControlRuntime {
         publishConnectionState()
         if let previous { await previous.shutdown() }
         if let previousConnecting { await previousConnecting.shutdown() }
-        // Stop or a newer connection during shutdown retires this installation.
         guard generation == listenerGeneration,
               installation == installationGeneration else {
             Darwin.close(descriptor)
@@ -682,7 +559,6 @@ public actor ChromeControlRuntime {
     }
 
     private func stopLocked() async {
-        // Transport stop retires passive resources; reconciliation rearms them, public stop closes admission.
         browserObservationID = nil
         browserLaunchObserver?.cancel()
         browserLaunchObserver = nil
@@ -692,11 +568,13 @@ public actor ChromeControlRuntime {
         extensionFileEvents = nil
         reconnectDeadline?.cancel()
         reconnectDeadline = nil
-        let waiters = reloadWaiters.values
-        reloadWaiters.removeAll()
-        for waiter in waiters {
-            waiter.result = .failure(ChromeControlRuntimeError.disconnected)
-            waiter.done.resume()
+        if !runtimeStopped || extensionReload?.pending != true {
+            let waiters = reloadWaiters.values
+            reloadWaiters.removeAll()
+            for waiter in waiters {
+                waiter.result = .failure(runtimeStopped ? ChromeControlRuntimeError.stopped : ChromeControlRuntimeError.disconnected)
+                waiter.done.resume()
+            }
         }
         if extensionReload?.pending == true {
             finishExtensionReload(
@@ -733,18 +611,17 @@ public actor ChromeControlRuntime {
             try? unlinkSocketIfPresent(path: socketPath)
         }
         socketIdentity = nil
-        // The secret dies with the listener that minted it.
         let tokenPath = ChromeHostIdentity.tokenPath(forSocketPath: socketPath)
         if let tokenIdentity, tokenIdentity == ChromeHostIdentity.FileIdentity(path: tokenPath) {
             try? FileManager.default.removeItem(atPath: tokenPath)
         }
         tokenIdentity = nil
-        // Retire all listener-owned state before yielding to channel cleanup.
+        let shutdownError: ChromeControlRuntimeError = runtimeStopped ? .stopped : .disabled
         if let existing {
-            await existing.shutdown()
+            await existing.shutdown(error: shutdownError)
         }
         if let existingConnecting {
-            await existingConnecting.shutdown()
+            await existingConnecting.shutdown(error: shutdownError)
         }
     }
 

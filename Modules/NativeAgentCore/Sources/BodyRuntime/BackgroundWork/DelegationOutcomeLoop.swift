@@ -12,7 +12,6 @@ public struct DelegationOutcomeLoop: LoopRunner {
     public let wake: OrganWake
 
     private let readJobs: @Sendable () async -> DelegationJobsRead
-    /// Failed publication leaves the job uncarded for the next reconciliation.
     private let fileCard: @Sendable (DelegationOutcomeCard, DelegationJobsRead) async -> Bool
     /// Records downstream transition evidence. `false` keeps the cursor
     /// unsettled so the same transition is retried on the next reconciliation.
@@ -148,7 +147,6 @@ public struct DelegationOutcomeLoop: LoopRunner {
                               outcome: card.outcome, deliveryReceiptVersion: job.deliveryReceiptVersion)
                 filed += 1
             } else {
-                // Stop on failed settlement; exact identity remains pending.
                 failed += 1
                 break
             }
@@ -175,7 +173,6 @@ public struct DelegationOutcomeLoop: LoopRunner {
         do {
             try cursor.write(to: cursorPath)
         } catch {
-            // Cards landed without their cursor; surface the failure before a retry repeats them.
             return .failed(error: "delegation outcome cursor write failed after \(filed) card(s): \(error)")
         }
         // Publish capped work only after durable cursor progress to avoid a failed-write retry loop.
@@ -189,7 +186,6 @@ public struct DelegationOutcomeLoop: LoopRunner {
             result += "; \(failed) outcome settlement write(s) failed and will retry next tick"
         }
         if totalDeferred > 0 { result += "; \(totalDeferred) more deferred for contiguous settlement" }
-        // Settlement write failures make the tick fail so loop health reports them.
         if failed > 0 || recoveryNote != nil {
             return .failed(error: result)
         }

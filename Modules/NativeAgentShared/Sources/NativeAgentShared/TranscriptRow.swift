@@ -1,7 +1,6 @@
 import Foundation
 // Blueprint: | `TranscriptRow.swift` | The row a conversation's face is built from, the same on the Mac and the iPhone, and its groups: tool runs, mirrored cards, replies, quiet gaps, and the reply that hosts a run's cards |
 
-/// One transcript row as both devices hold it: the Mac's own rows and the records the phone receives are the same row.
 public protocol TranscriptRow: Sendable, Equatable {
     var id: String { get }
     var role: String { get }
@@ -14,8 +13,6 @@ public protocol TranscriptRow: Sendable, Equatable {
 
 extension ChatMessageRecord: TranscriptRow {}
 
-/// Consecutive tool rows fold as one run; a mirrored card is its own run; every other row is its own group. `gapAbove` marks an hour of
-/// quiet before the group.
 public struct TranscriptGroup<Row: TranscriptRow>: Identifiable, Sendable {
     public var id: String
     public var messages: [Row]
@@ -65,7 +62,6 @@ public enum TranscriptGrouping {
         return result
     }
 
-    /// Cards persist on tool rows and mount under the next readable reply: reply id → the run's rows whose cards it hosts.
     public static func cardHosts<Row: TranscriptRow>(_ groups: some RandomAccessCollection<TranscriptGroup<Row>>) -> [String: [String]] {
         var hosts: [String: [String]] = [:]
         var index = groups.startIndex

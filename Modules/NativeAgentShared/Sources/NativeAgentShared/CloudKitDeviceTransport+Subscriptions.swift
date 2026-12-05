@@ -4,7 +4,6 @@ import OSLog
 // Blueprint: | `CloudKitDeviceTransport+Subscriptions.swift` | Visible alerts, silent chat/results and exact registration proof |
 
 extension CloudKitDeviceTransport {
-    // MARK: subscriptions (ordinary alerts and silent cross-device triggers)
 
     func subscribeToChatChanges() async throws {
         try await registerBroadSubscription(

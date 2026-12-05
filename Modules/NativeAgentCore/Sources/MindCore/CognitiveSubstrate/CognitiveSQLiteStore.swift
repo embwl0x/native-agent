@@ -41,7 +41,6 @@ private let cognitiveProtectedArtifactMinimums: [String: Int] = [
     "reflection_receipt": 32,
 ]
 
-/// Receipt floors prioritize critical history for retention without overriding the hard cap.
 private let cognitiveProtectedReceiptMinimums: [String: Int] = [
     "reflection.persona_context": 32,
     "reflection.persona_load_failed": 32,
@@ -110,7 +109,7 @@ public actor CognitiveSQLiteStore {
         var config = Configuration()
         config.busyMode = .immediateError
         config.prepareDatabase { db in
-            try db.execute(sql: "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 0")
+            try db.execute(sql: "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 0; PRAGMA temp_store = MEMORY")
             db.add(function: DatabaseFunction("artifactDurability", argumentCount: 1, pure: true) { args in
                 guard let status = String.fromDatabaseValue(args[0]) else {
                     throw CognitiveSQLiteReadError.malformedRow(table: "cognitive_artifacts", id: "<unknown>", detail: "missing status")
@@ -123,7 +122,6 @@ public actor CognitiveSQLiteStore {
         try Self.migrator(newStore: newStore).migrate(dbPool)
     }
 
-    /// Consistent online snapshot through the mounted writer before Doctor restores.
     public func backupForDoctor() throws -> URL {
         let name = "cognition.sqlite.doctor-bak-\(NativeTimestampFormat.fractionalZulu(Date()).replacingOccurrences(of: ":", with: ""))-\(UUID().uuidString)"
         let destination = databaseURL.deletingLastPathComponent().appendingPathComponent(name)
@@ -197,10 +195,12 @@ public actor CognitiveSQLiteStore {
     }
 
     func commitArtifactTransition(
+        epoch: UInt64,
         artifacts: [CognitiveArtifactWrite],
         at now: Date
     ) async throws {
         try await dbPool.write { db in
+            try Self.checkMindEpoch(db, epoch)
             for artifact in artifacts {
                 try Self.upsertArtifact(db, artifact: artifact, at: now)
             }
@@ -210,6 +210,7 @@ public actor CognitiveSQLiteStore {
     /// Commit one replay integration as a single SQLite transition. Episodes, schema changes, timeline lineage, and the correlated receipt either all become
     /// durable or none do; evidence is never permanently consumed by a partial sequence of best-effort artifact writes.
     func commitReplayIntegration(
+        epoch: UInt64,
         artifacts: [CognitiveArtifactWrite],
         receiptPayload: JSONValue?,
         maxArtifacts: Int,
@@ -217,6 +218,7 @@ public actor CognitiveSQLiteStore {
         at now: Date
     ) async throws {
         try await dbPool.write { db in
+            try Self.checkMindEpoch(db, epoch)
             for artifact in artifacts {
                 try Self.upsertArtifact(db, artifact: artifact, at: now)
             }
@@ -239,6 +241,7 @@ public actor CognitiveSQLiteStore {
     /// Commit one complete cognition-maintenance transition. Affect, consumed residue, emotional consolidation, the exact node snapshot, and their receipts all
     /// become durable or none do. This deliberately remains inside the one canonical cognition store; maintenance does not gain a second ledger.
     func commitMaintenance(
+        epoch: UInt64,
         nodes: [CognitiveNode],
         artifacts: [CognitiveArtifactWrite],
         deletedArtifactIDs: [UUID],
@@ -249,6 +252,7 @@ public actor CognitiveSQLiteStore {
     ) async throws {
         let rows = try nodes.map { (id: $0.id.uuidString, fields: try Self.nodeValues($0)) }
         try await dbPool.write { db in
+            try Self.checkMindEpoch(db, epoch)
             try self.writeChangedNodes(db, rows: rows, at: now)
 
             for artifact in artifacts {
@@ -292,15 +296,18 @@ public actor CognitiveSQLiteStore {
         }
     }
 
-    /// The durable forgetting epoch of `domain` (0 before its first forgetting).
     public nonisolated func loadEpoch(_ domain: String) async throws -> UInt64 {
-        try await dbPool.read { db -> UInt64 in
-            let value = try Int64.fetchOne(
-                db, sql: "SELECT epoch FROM cognitive_epochs WHERE domain = ?", arguments: [domain])
-            let epoch = value ?? 0
-            guard epoch >= 0 else { throw CognitiveSQLiteCounterError.outsideStorageRange(domain) }
-            return UInt64(epoch)
-        }
+        try await dbPool.read { db in try Self.loadEpoch(db, domain: domain) }
+    }
+
+    private static func loadEpoch(_ db: Database, domain: String) throws -> UInt64 {
+        let epoch = try Int64.fetchOne(db, sql: "SELECT epoch FROM cognitive_epochs WHERE domain = ?", arguments: [domain]) ?? 0
+        guard epoch >= 0 else { throw CognitiveSQLiteCounterError.outsideStorageRange(domain) }
+        return UInt64(epoch)
+    }
+
+    private static func checkMindEpoch(_ db: Database, _ epoch: UInt64) throws {
+        guard epoch >= (try loadEpoch(db, domain: "mind")) else { throw CognitiveWriteDiscarded() }
     }
 
     static func sqliteCounter(_ value: UInt64, named name: String) throws -> Int64 {
@@ -362,7 +369,6 @@ public actor CognitiveSQLiteStore {
 
     static let mindClearedDomain = "mind.cleared_ms"
 
-    /// When the mind was last forgotten; the distant past before its first forgetting.
     public nonisolated func loadMindClearedAt() async throws -> Date {
         let ms = try await loadEpoch(Self.mindClearedDomain)
         return ms == 0 ? .distantPast : Date(timeIntervalSince1970: Double(ms) / 1000)
@@ -656,6 +662,9 @@ public actor CognitiveSQLiteStore {
 
                 """)
             try createLivedMomentsSchema(db)
+        }
+        migrator.registerMigration("cognitive_receipts_created_index") { db in
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_cognitive_receipts_created ON cognitive_receipts(created_at DESC, id ASC)")
         }
         return migrator
     }

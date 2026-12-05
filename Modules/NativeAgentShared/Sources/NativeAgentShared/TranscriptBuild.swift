@@ -1,20 +1,15 @@
 import Foundation
 // Blueprint: | `TranscriptBuild.swift` | Content-keyed conversation blocks for the press and phone |
 
-/// What a door shows of one conversation. The rows are the transcript's own (the Mac's, or the records the phone received), each read through
-/// its face; the agent's words come from the presentation part; cards are the ids a row carries. The door adds only its physics.
 public struct TranscriptThread<Row: TranscriptRow> {
     public var groups: [TranscriptGroup<Row>]
     public var exchanges: [OtherRoomExchange]
-    /// Mac-owned presentation, or the explicitly local row's own presentation.
     public var face: (Row) -> TranscriptRowFace
     /// The agent's words by key ("headline:<first fold row id>", "detail:<row id>") when the door holds them live; a face's carried words otherwise.
     public var words: ((String) -> String?)?
-    /// The card ids a row carries, in mount order.
     public var cards: (String) -> [String]
     /// Changes when a face's inputs beyond its row change, so built groups read their faces again.
     public var faceEpoch: String
-    /// The press's completed markdown and open tail, already parsed for the live row.
     public var livePieces: [String: [TranscriptPiece]]
     /// Asked once per run content whose headline is not prepared yet (the Mac prepares it; the phone receives it).
     public var wanted: (([Row]) -> Void)?
@@ -30,7 +25,6 @@ public struct TranscriptThread<Row: TranscriptRow> {
     }
 }
 
-/// One door's physics around the conversation: never a second reading of it.
 public struct TranscriptDoor: Equatable, Sendable {
     /// The reply streaming here: its first word block is its waiting line until words arrive, so the words replace it in place.
     public struct Live: Equatable, Sendable {
@@ -39,11 +33,8 @@ public struct TranscriptDoor: Equatable, Sendable {
         public init(rowID: String, waiting: String) { (self.rowID, self.waiting) = (rowID, waiting) }
     }
 
-    /// Before the first row (the phone's earlier-history action).
     public var leading: [TranscriptBlock]
-    /// After a row's own blocks, by row id (the phone's send-now, whole-message and retry actions).
     public var after: [String: [TranscriptBlock]]
-    /// After everything (the Mac's trouble line).
     public var trailing: [TranscriptBlock]
     public var live: Live?
 
@@ -89,10 +80,7 @@ public enum TranscriptBuilder {
         }
     }
 
-    // MARK: Groups
 
-    /// The cards a group draws, in order: a reply hosts the cards relocated from the run before it, a run keeps the cards of its rows that
-    /// stayed, and a mirrored card is its own.
     static func slots(_ group: TranscriptGroup<some TranscriptRow>, hosts: [String: [String]], relocated: Set<String>,
                       cards: (String) -> [String]) -> [TranscriptCardSlot] {
         let rowIDs: [String]
@@ -130,9 +118,7 @@ public enum TranscriptBuilder {
         }
     }
 
-    // MARK: Rows
 
-    /// Row content and attachments retain their order; voice notes carry their own words.
     static func rowBlocks(_ row: some TranscriptRow, face: TranscriptRowFace, slots: [TranscriptCardSlot],
                           live: TranscriptDoor.Live?, prepared: [TranscriptPiece]?) -> [TranscriptBlock] {
         let id = row.id
@@ -186,7 +172,6 @@ public enum TranscriptBuilder {
         return out + TranscriptDocument.stamp(pieces, messageID: id, role: role, lead: lead) + cardBlocks(slots)
     }
 
-    /// Tool rows fold beneath their authored headline; receipts and decisions remain visible.
     static func runBlocks<Row: TranscriptRow>(_ group: TranscriptGroup<Row>, slots: [TranscriptCardSlot], thread: TranscriptThread<Row>)
         -> (blocks: [TranscriptBlock], wordKeys: [String], foldRows: [Row]) {
         if group.messages.count == 1, group.messages[0].metadata?.interactionMirror != nil { return (cardBlocks(slots), [], []) }
@@ -219,7 +204,6 @@ public enum TranscriptBuilder {
         return (blocks + cardBlocks(slots), wordKeys, foldRows.map(\.row))
     }
 
-    /// Authored detail and its observed duration, or the missing presentation evidence.
     static func detailLine(_ row: some TranscriptRow, words: String?) -> String {
         let line = words ?? "Waiting for activity detail · " + row.id
         guard let ms = row.metadata?.durationMs else { return line }
@@ -227,14 +211,11 @@ public enum TranscriptBuilder {
     }
 }
 
-/// The cards one row contributes to a group, in mount order.
 public struct TranscriptCardSlot: Equatable, Sendable {
     public let rowID: String
     public let cardIDs: [String]
 }
 
-/// Built blocks per group, reused while the group's rows, gap, cards, face epoch, live line and the agent's words are unchanged. A door keeps one
-/// for the conversation it shows.
 public final class TranscriptBuildCache<Row: TranscriptRow> {
     struct Entry {
         var rows: [Row]
@@ -249,7 +230,6 @@ public final class TranscriptBuildCache<Row: TranscriptRow> {
     }
 
     var entries: [String: Entry] = [:]
-    /// The rows each run's headline was last asked for, by its words key.
     var asked: [String: [Row]] = [:]
     let limit: Int
 
@@ -286,7 +266,6 @@ public final class TranscriptBuildCache<Row: TranscriptRow> {
         return blocks
     }
 
-    /// Past the limit, groups outside the current reading go; a group seen again builds once.
     func trim(retaining groups: Set<String>) {
         guard entries.count > limit else { return }
         entries = entries.filter { groups.contains($0.key) }

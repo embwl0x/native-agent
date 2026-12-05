@@ -9,16 +9,14 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `ChatToolOutcome.swift` | `ChatToolOutcome`: Share exact classification; preserve effect and repair evidence. |
 
-/// Trace and persisted tool rows use the same success/failure classification.
 extension ChatToolOutcome {
-    /// Normalize only failures so success payloads retain their original bytes.
     public static func normalizedFailure(_ output: JSONValue, tool: String? = nil, throughAppDoor: Bool = false) -> JSONValue {
         let reply = ToolResult(output)
+        if reply.executionUnconfirmed { return output }
         guard !outputLooksSuccessful(reply.payload, verdict: reply.outcome),
               !isWaitingApproval(reply.payload), !reply.isWaitingInteraction,
               !InlineInteractionNeed.isWaiting(reply.payload),
               case .object(var object) = output else { return output }
-        // The refusing owner's own answer sits beside the receipt or inside its result, where the door hands an action's answer back.
         let owned: [String: JSONValue] = if case .object(let inner)? = object["result"] { inner } else { [:] }
         func text(_ key: String, in fields: [String: JSONValue]? = nil) -> String? {
             (fields ?? object)[key]?.trimmedString
@@ -71,25 +69,20 @@ extension ChatToolOutcome {
                 ? "none" : "unknown")
         let explained: String? = candidates.first { !isCode($0) && $0 != code }
             ?? oldReason.flatMap { isCode($0) || $0 == code ? nil : $0 }
-        // A code is the owner's reason when it gave no words; the generic line is only for an answer that named nothing at all.
         let message = explained ?? processFailure
             ?? (genericCodes.contains(code) ? "The action supplied no explanation." : "The action answered \(code), with no words of its own.")
-        // Preserve prose reasons and refusals; failure_code projects the authoritative coded cause.
         object["failure_code"] = .string(code)
         if oldReason == nil || oldReason.map(isCode) == true { object["reason"] = .string(code) }
-        // Project error-only and nested explanations; canonical prose needs no duplicate.
         let hasExplanation = ["detail", "message", "summary"].contains { text($0) != nil }
             || oldReason.map { !isCode($0) && $0 != code } == true
         if object["message"] == nil, !hasExplanation { object["message"] = .string(message) }
         if object["argument_path"] == nil { object["argument_path"] = .null }
         if object["accepted"] == nil { object["accepted"] = .null }
         if object["effects"] == nil { object["effects"] = .string(effects) }
-        // Folded failures name their known outcome only when the owner has not named a status itself.
         if effects == "none", reply.outcome == .failed, object["status"] == nil, object["state"] == nil {
             object["status"] = .string("failed")
         }
         if object["remedy"] == nil || object["remedy"] == .null {
-            // Project the owner's lever; naming an action makes no lookup or replay a repair.
             object["remedy"] = nil
             let door = throughAppDoor
             let argument = text("argument_path")
@@ -114,7 +107,6 @@ extension ChatToolOutcome {
         return AppActionBinding.repairOperation(action, args)
     }
 
-    /// Name a lever as its act; reads and restarts change no owner and settle no repair.
     static func leverOperation(_ remedy: JSONValue?, turn: Turn) throws -> String? {
         guard case .object(let fields)? = remedy, case .object(let call)? = fields["next_call"],
               case .string(let tool)? = call["tool"] else { return nil }
@@ -152,7 +144,6 @@ extension ChatToolOutcome {
         }
         if let refusal = error as? AgentConversationStore.Failure { object["effects"] = .string(refusal.effects.rawValue) }
         if error is AgentWorkspaceFailure { object["effects"] = .string("none") }
-        // A part's save or read refused for its shape or state wrote nothing.
         if let refusal = error as? PartError {
             object["effects"] = .string("none")
             if case .notFound = refusal { object["execution"] = .string("not_run") }
@@ -202,20 +193,18 @@ extension ChatToolOutcome {
         return result == .succeeded ? "ok" : result.isFailure ? "failed" : "unknown"
     }
 
-    /// Exact classification owns failure shape; unknown is not failure except skipped calls or needs.
     package static func outputLooksSuccessful(_ output: JSONValue, verdict: ExactResultClass? = nil) -> Bool {
         let reply = ToolResult(output)
+        if reply.executionUnconfirmed { return false }
         switch verdict ?? reply.outcome {
         case .unknown:
             guard case .object(let object) = output, case .string(let status)? = object["status"] else { return true }
-            // This predicate historically lowercases without trimming.
             guard status.lowercased() == reply.status else { return true }
             return !reply.said("skipped") && !reply.said("needs_input")
         case let result: return !result.isFailure
         }
     }
 
-    /// A synthetic cancelled slot never ran and proves neither an effect nor a failure.
     public static func wasCancelled(_ output: JSONValue) -> Bool {
         let reply = ToolResult(output)
         return reply.outcome == .cancelled
@@ -233,15 +222,12 @@ extension ChatToolOutcome {
             || reply.said("pending_approval")
     }
 
-    /// Parked waits must not be mistaken for model work.
     public static func isWaitingOnPerson(_ output: JSONValue, verdict: ExactResultClass? = nil) -> Bool {
         let reply = ToolResult(output)
-        // A supplied verdict still owns the waiting decision.
         return isWaitingApproval(reply.payload)
             || (verdict.map { isWaitingInteraction(reply.payload, verdict: $0) } ?? reply.isWaitingInteraction)
     }
 
-    /// Held, unoffered, skipped and unrun cancelled calls prove neither progress nor effects.
     public static func neverRan(_ output: JSONValue) -> Bool {
         let reply = ToolResult(output)
         guard case .object(let object) = output else { return false }
@@ -254,7 +240,6 @@ extension ChatToolOutcome {
             || object["held_for_results"] == .bool(true) || object["not_offered"] == .bool(true)
     }
 
-    /// Preserve effect evidence carried by cancellation receipts.
     public static func effectsUnknown(_ output: JSONValue) -> Bool {
         let reply = ToolResult(output)
         guard case .object(let object) = output else { return false }
@@ -282,7 +267,6 @@ extension ChatToolOutcome {
         switch resultClass {
         case .succeeded: return .succeeded
         case .failed, .refused, .timeout: return .failed
-        // A cancelled slot never reached implementation and contributes no failure evidence.
         case .cancelled: return .unknown
         case .unknown: return .unknown
         }
@@ -297,18 +281,25 @@ extension ChatToolOutcome {
             return nil
         }
         var parts: [String] = []
-        func take(_ key: String, label: String? = nil) {
-            guard let text = object[key]?.scalarText else { return }
+        func take(_ key: String, label: String? = nil, from fields: [String: JSONValue]? = nil) {
+            guard let text = (fields ?? object)[key]?.scalarText else { return }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
-            // Keep distinct error/reason text once when the envelope repeats it.
             let rendered = label.map { "\($0)=\(trimmed)" } ?? trimmed
             guard !parts.contains(rendered), !parts.contains(trimmed) else { return }
             parts.append(rendered)
         }
+        take("errorDetail")
         take("error_code", label: "code")
         take("errorCode", label: "code")
         take("failure_code", label: "code")
+        take("code", label: "code")
+        for key in ["errorDetail", "detail", "error"] {
+            if let failure = object[key]?.objectValue {
+                take("code", label: "code", from: failure)
+                take("message", from: failure)
+            }
+        }
         if object["reason"] != object["failure_code"] { take("reason") }
         take("status", label: "status")
         take("message")
@@ -319,12 +310,10 @@ extension ChatToolOutcome {
         return boundedDetail(parts.joined(separator: " | "))
     }
 
-    /// Thrown failures use the same redaction and cap as returned failures.
     package static func failureDetail(error: any Error) -> String {
         failureDetail(failure(error: error)) ?? "The tool failed."
     }
 
-    /// Keep returned and thrown evidence distinct in receipt classification.
     package static func receiptFailureClass(_ output: JSONValue, verdict: ExactResultClass? = nil) -> String {
         let reply = ToolResult(output)
         switch verdict ?? reply.outcome {

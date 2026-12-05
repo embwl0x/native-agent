@@ -92,7 +92,6 @@ extension AppModel {
         }
     }
 
-    /// Every door must share the engine's checked provider presentation.
     @MainActor
     @discardableResult
     func loadProvidersForChat() async -> Bool {
@@ -104,7 +103,6 @@ extension AppModel {
         }
     }
 
-    // MARK: Providers
     /// Remove the registry row before sign-in; only a durable removal may claim success.
     func disconnectProvider(_ id: String) async -> (ok: Bool, detail: String, cause: String?) {
         do {

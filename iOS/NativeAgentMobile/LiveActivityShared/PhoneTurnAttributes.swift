@@ -1,6 +1,7 @@
 import ActivityKit
 import Foundation
 import NativeAgentShared
+// Blueprint: | `PhoneTurnAttributes.swift` | Shared state for phone turn and work Live Activities |
 
 struct PhoneTurnAttributes: ActivityAttributes, Sendable {
     typealias ContentState = MobileWorkActivity.ContentState

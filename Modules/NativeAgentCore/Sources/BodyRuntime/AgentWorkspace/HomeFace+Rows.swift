@@ -5,13 +5,13 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `HomeFace+Rows.swift` | Home's sections as keyed facts with the stem's verdict codes; approvals and the night's trials as the person's levers |
+// Blueprint: | `HomeFace+Rows.swift` | Home's sections as keyed facts with the stem's verdict codes; approvals and the night's trials as the user's levers |
 
 extension HomeFace {
     static let queueDoneOutcome = "Marked done from Home."
     static let queueDropOutcome = "Dropped from Home."
 
-    /// The person's say over the agent on Home: each approval waiting on the person, and the night's trials, drawn by the stem beside whatever
+    /// The user's say over the agent on Home: each approval waiting on the user, and the night's trials, drawn by the stem beside whatever
     /// the face draws. A read that has not landed or failed stands here too, so a missing reading never reads as nothing to decide.
     static func levers(_ world: AgentWorld, now: Date, dataRoot: URL) -> [PartFace.Section] {
         let night = trials(world, now: now)
@@ -19,7 +19,6 @@ extension HomeFace {
             + (night.isEmpty ? [] : [.init(id: TrialLevers.sectionID, title: TrialLevers.sectionTitle, style: .list, rows: night)])
     }
 
-    /// A refused run is an answer with a cause, not a repair debt. Home reads its accounting owner directly.
     private static func refusedRuns(_ world: AgentWorld) -> [PartFace.Section] {
         var rows = world.abilityRuns.compactMap { id, value -> (id: String, run: [String: JSONValue])? in
             guard let run = value.objectValue?["lastRun"]?.objectValue, run["outcome"] == .string("refused") else { return nil }
@@ -40,7 +39,6 @@ extension HomeFace {
         return rows.isEmpty ? [] : [.init(id: "ability-runs", title: "Refused ability runs", style: .list, rows: rows)]
     }
 
-    /// The night's trials (`TrialLevers`, the producer every page shares), or the stem's words for a record not read yet or failed.
     static func trials(_ world: AgentWorld, now: Date) -> [PartFace.Row] {
         var rows = TrialLevers.rows(world.trials, agent: world.profile.map { AgentScreen.clip($0.name, 40) } ?? "The agent", now: now)
         if let failure = world.failures["trials"] {
@@ -51,7 +49,6 @@ extension HomeFace {
         return rows
     }
 
-    /// Each approval waiting on the person.
     static func approvals(_ world: AgentWorld, dataRoot: URL) -> [PartFace.Section] {
         var rows = world.approvals.map { approval in
             let matter = approval.matter(dataRoot: dataRoot)
@@ -67,7 +64,6 @@ extension HomeFace {
         return rows.isEmpty ? [] : [.init(id: "approvals", title: "Asking first", style: .list, rows: rows)]
     }
 
-    /// The agent's latest thoughts: when, how each settled, whether a care moved after it, and what it attended.
     static func thoughts(_ world: AgentWorld) -> [JSONValue] {
         world.thoughts.map { line -> JSONValue in
             let thought = line.thought
@@ -82,7 +78,6 @@ extension HomeFace {
         }
     }
 
-    /// What is owed, newest twelve, and how many in all.
     static func owed(_ world: AgentWorld) -> JSONValue {
         .object(["count": .int(Int64(world.owedToMe.count)), "rows": .array(world.owedToMe.prefix(12).compactMap { owed -> JSONValue? in
             guard case .object(var fields)? = owed.happening.map(happening) else { return nil }
@@ -147,7 +142,6 @@ extension HomeFace {
         return subject.isEmpty ? title : title + ": " + subject.joined(separator: ", ")
     }
 
-    /// The repair call's verb alone (its action, else its tool); the call's arguments stay with the debt.
     static func repairVerb(_ call: String?) throws -> String? {
         guard let call else { return nil }
         guard case .object(let fields) = try JSONValue.parse(Data(call.utf8)) else {
@@ -158,12 +152,10 @@ extension HomeFace {
         throw PersistenceCoreError.ioFailure("The recorded repair call names neither an input.action nor a tool key; repair its next_call claim.")
     }
 
-    /// MY QUEUE's steps with the stem's verdict on each (`state`): `unread` (its condition evidence has not landed), `blocked` (with `blockers`),
-    /// `cycle`, `deferred`, `conditions`, `conditions_unavailable`, `ready`, `stopped`, `waits` (with `when`) or `unavailable` (with `detail`).
     static func queue(_ world: AgentWorld, now: Date, keys: inout RowKeys) -> [JSONValue] {
         var rows: [JSONValue] = []
         if let desk = world.desk {
-            let plan = DeskSequencing.compute(desk, now: now)
+            let plan = world.deskPlan ?? DeskSequencing.compute(desk, now: now)
             for entry in MyQueue.entries(desk) {
                 var state = "unread", blockers: [String] = [], when: String?, detail: String?
                 let blocked = plan.byHandle[entry.item.handle]?.effectiveBlockers ?? []
@@ -269,9 +261,6 @@ extension HomeFace {
         }
     }
 
-    /// The agents in conversation with this agent, newest exchange first, with the stem's verdict on each (`state`): `unread`, `unavailable`,
-    /// `send_failed`, `problem` (with `problem`), `ready`, `replied_in_chat`, `replied`, `waiting`, `asks_input`, `send_unconfirmed`,
-    /// `needs_attention`, `sent`, `none`, or `execution` (with `run`, `delivery`, `failed`); then discovery offers.
     static func people(_ world: AgentWorld, keys: inout RowKeys) -> [JSONValue] {
         var rows = world.contacts.map { contact -> (at: String?, fact: JSONValue) in
             let record = AgentScreen.latest(contact, records: world.records), chat = world.threads[contact.id]
@@ -332,8 +321,6 @@ extension HomeFace {
         return rows.map(\.fact) + found
     }
 
-    /// Helpers, running ones first then by latest run, with the stem's verdict (`state`): `unread` (the run queue is not read), `running`,
-    /// `never`, or the latest run's status (with `failed`).
     static func helpers(_ world: AgentWorld, keys: inout RowKeys) -> [JSONValue] {
         world.bots.sorted {
             (world.running.contains($0.id) ? 1 : 0, world.latest[$0.id]?.runAt ?? .distantPast)
@@ -370,17 +357,22 @@ extension HomeFace {
         return rows
     }
 
-    /// The newest speaker on each door (each bridge conversation its own), five at most.
     static func elsewhere(_ world: AgentWorld, person: String, keys: inout RowKeys) -> [JSONValue] {
-        var doors: Set<String> = []
-        let peers = Dictionary(world.routes.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-        return world.doors.filter { doors.insert($0.door == "bridge" ? $0.session : $0.door).inserted }.prefix(5).map { line -> JSONValue in
-            // A row is one door (each bridge conversation its own), so the door is its key: two of the person's doors can share a conversation.
-            let key = "elsewhere:" + (line.door == "bridge" ? line.session : line.door)
-            keys.add(key, open: "chat:" + line.session)
-            return fact(["key": .string(key), "door": .string(line.door),
-                "who": .string(AgentScreen.who(line, person: person, peers: peers)), "at": .string(clock(line.at))])
+        let conversations = world.today?.conversations ?? []
+        var rows = conversations.prefix(12).map { entry -> JSONValue in
+            let activity = entry.activity
+            let line = AgentScreen.todayLine(entry, world: world, person: person)
+            let key = "elsewhere:" + activity.session
+            keys.add(key, open: "chat:" + activity.session, actions: [
+                (PartFace.Call("chat.search", ["session_id": .string(activity.session), "sort": .string("newest"), "limit": .int(12)]), false),
+            ])
+            return fact(["key": .string(key), "title": .string(line.title),
+                "detail": .string(line.detail), "at": .string(clock(activity.last))])
         }
+        if conversations.count > rows.count {
+            rows.append(fact(["key": .string("today:more"), "title": .string("+\(conversations.count - rows.count) more today")]))
+        }
+        return rows
     }
 
     static func places(_ world: AgentWorld, dataRoot: URL, layout: SurfaceLayoutAvailability, keys: inout RowKeys) -> [JSONValue] {
@@ -392,7 +384,7 @@ extension HomeFace {
                 at = nil
             } else if place == "desk", let state = world.desk {
                 detail = "board: \(world.split.active.count) active · \(world.split.parked.count) parked · \(world.split.waiting.count) waiting · "
-                    + state.boardCountSummary
+                    + (world.deskBoardCountSummary ?? state.boardCountSummary)
                 at = world.readings["desk"]?.at
             } else {
                 let badge = AgentReadBadges.shared.latest(place, dataRoot: dataRoot)

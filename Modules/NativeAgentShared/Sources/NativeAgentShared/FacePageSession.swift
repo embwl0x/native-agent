@@ -5,7 +5,9 @@ import Observation
 public struct FaceItemID: Hashable, Sendable {
     public let section: String
     public let row: String
-    public init(section: String, row: String) { self.section = section; self.row = row }
+    let block: Bool
+    public init(section: String, row: String, block: Bool = false) { self.section = section; self.row = row; self.block = block }
+    var stateKey: String { block ? row : section + "\u{0}" + row }
 }
 
 enum FaceFocus: Hashable {
@@ -24,7 +26,6 @@ enum FaceFocus: Hashable {
     public let collections = FaceCollectionReads()
     public let children = FacePageSessions()
     @ObservationIgnored public var scrollAnchor: FaceItemID?
-    /// A list longer than this shows its first rows and says how many more it holds.
     static let foldAfter = 8
     public var selection: FaceItemID?
     var filter = ""
@@ -96,7 +97,6 @@ enum FaceFocus: Hashable {
 
     public init() {}
 
-    /// Native leaves use the same held query and row vocabulary as the surrounding collection.
     public func matchesFilter(_ row: PartFace.Row) -> Bool {
         filter.isEmpty || row.descendants.contains { child in
             [child.title, child.detail ?? "", child.value ?? ""].joined(separator: " ")
@@ -106,7 +106,6 @@ enum FaceFocus: Hashable {
 
     func visibleRows(_ section: PartFace.Section) -> [(row: PartFace.Row, depth: Int)] {
         func flatten(_ rows: [PartFace.Row], depth: Int) -> [(row: PartFace.Row, depth: Int)] {
-            // A row's inline group is drawn on the row's own line, never as rows of its own beneath it; what lies beneath is `beneath`.
             rows.flatMap { row in
                 let open = row.holdsBeneath && self[open: .row(.init(section: section.id, row: row.id))]
                 return [(row, depth)] + (open ? flatten(row.beneath, depth: depth + 1) : [])
@@ -116,7 +115,7 @@ enum FaceFocus: Hashable {
         return flatten(Array(section.rows.prefix(section.rows.count - hiddenRows(section))), depth: 0)
     }
 
-    /// How many of a long list's rows wait behind its "more" line. None while the person filters, once they opened it, or when the row
+    /// How many of a long list's rows wait behind its "more" line. None while the user filters, once they opened it, or when the row
     /// they selected or were sent to is among them. A list is shortened once: a section that folds as a whole opens whole, so only a
     /// section that is always open keeps a "more" line.
     func hiddenRows(_ section: PartFace.Section) -> Int {
@@ -153,7 +152,7 @@ enum FaceFocus: Hashable {
     private func releaseIfIdle() { if !retained { released?() } }
 
     func held(_ item: FaceItemID) -> Bool {
-        guard let operation = operation(for: item.row) else { return false }
+        guard let operation = operation(for: item.stateKey) else { return false }
         return operation.checking || operation.outcome == nil || operation.outcome?.unresolved == true
     }
 
@@ -161,7 +160,7 @@ enum FaceFocus: Hashable {
                 undoOf: UUID? = nil, values: [String: PartFace.Value]? = nil, formRevision: String? = nil,
                 formEdits: [String: String] = [:], expectedPageRevision: String? = nil) {
         guard !held(item) else { return }
-        let state = editRow(item.row)
+        let state = editRow(item.stateKey)
         guard let call else {
             let failure = WireFailure(code: "drawn_call_missing", message: "Read the page again; this action has no drawn call.",
                                       cause: nil, effects: .none)
@@ -187,7 +186,7 @@ enum FaceFocus: Hashable {
     }
 
     public func check(_ item: FaceItemID, door: any FaceDoor) {
-        guard let state = rows[item.row], let operation = state.operation, operation.outcome?.unresolved == true, !operation.checking else { return }
+        guard let state = rows[item.stateKey], let operation = state.operation, operation.outcome?.unresolved == true, !operation.checking else { return }
         let original = operation.submission
         let read = FaceActSubmission(id: original.id, row: original.row, action: original.action, value: original.value,
                                      expectedCall: original.expectedCall, checking: true, values: original.values,
@@ -255,7 +254,7 @@ enum FaceFocus: Hashable {
     }
 
     public func cancel(_ item: FaceItemID) {
-        guard let state = rows[item.row], let operation = state.operation, operation.outcome == nil || operation.checking else { return }
+        guard let state = rows[item.stateKey], let operation = state.operation, operation.outcome == nil || operation.checking else { return }
         state.operation?.cancelling = true
         state.operation?.task?.cancel()
     }

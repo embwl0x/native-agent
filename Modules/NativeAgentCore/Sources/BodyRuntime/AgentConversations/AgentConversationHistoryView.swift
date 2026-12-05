@@ -5,7 +5,6 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `AgentConversationHistoryView.swift` | `AgentConversationHistoryView` enum; `adding` |
 
-/// Scrollback reads the contact’s canonical session across doors; it must not replay messages or feed a peer’s model context.
 enum AgentConversationHistoryView {
     static func take(_ result: JSONValue, turn: Turn) {
         var ids: [String] = [], timing: [String] = []
@@ -52,7 +51,6 @@ enum AgentConversationHistoryView {
                        peers: [AgentPeerContact]? = nil, startingWith unseen: [AgentConversationExchange] = []) -> JSONValue {
         guard case .object(var result) = presentation else { return presentation }
         if before != nil || exchange != nil {
-            // Preserve live reply readiness while giving the selected historical moment reading space.
             for key in ["reply", "reply_state", "reply_truncated", "artifacts", "parts", "evidence", "untrusted_remote_data"] { result.removeValue(
                 forKey: key) }
             result["viewing"] = .string(
@@ -69,7 +67,6 @@ enum AgentConversationHistoryView {
             metadata["status"] = .string("unavailable")
             metadata["detail"] = .string(detail)
             result["session_history"] = .object(metadata)
-            // A selected history read owns its failure; the retained send's status cannot explain this read.
             if before != nil || exchange != nil {
                 result["status"] = .string("unavailable")
                 result["detail"] = .string(detail)
@@ -140,11 +137,9 @@ enum AgentConversationHistoryView {
             selected = lines[start..<end]
             if start > 0 { metadata["earlier_before"] = .string(lines[start].id) }
         }
-        // Only a history read failure carries its own status beside the send.
         if lines.isEmpty, unseen.isEmpty {
             metadata["detail"] = .string("The saved session read returned no messages; this does not prove that no earlier conversation exists.")
         }
-        // Read send state from its owning ledger, or its retained row after ledger pruning.
         let sends: Result<[String: AgentConversationExchange], Error> = Result {
             Dictionary(try AgentConversationStore(dataRoot: dataRoot).records(reconcilingApprovals: unseen.isEmpty)
                 .flatMap { ($0.exchanges ?? []) + ($0.releasing ?? []) }.map { ($0.id, $0) },
@@ -155,17 +150,18 @@ enum AgentConversationHistoryView {
             if let source = line.source { names[source] = names[PeerTrust.principal(source, dataRoot: dataRoot, peers: peers)] ?? source }
         }
         var untrusted = metadata["held_answers"] != nil
-        let projected = ContactThread.project(selected, person: "the person, from the contact's thread", names: names)
+        let projected = ContactThread.project(selected, person: "the user, from the contact's thread", names: names)
         let trust = PeerTrust.read(projected.flatMap(\.speakers), dataRoot: dataRoot, peers: peers)
         let messages: [JSONValue] = projected.map { line in
             let full = exchange != nil
             var value: [String: JSONValue] = [
                 "message": .string(line.id), "at": .string(NativeTimestampFormat.fractionalZulu(line.at)),
-                // The person wrote it in the contact's thread; it isn't yours to answer.
                 "from": .string(line.speaker),
                 "text": .string(full ? line.text : String(line.text.prefix(800)))
             ]
-            // The page shows the start of a long message; the session keeps it whole, and the call here opens it whole.
+            if line.role == "assistant" {
+                value["based_on"] = ConversationReader.basedOn(line.metadata, dataRoot: dataRoot)
+            }
             if !full, line.text.count > 800 {
                 value["text_truncated"] = .bool(true)
                 value["whole_text_chars"] = .int(Int64(line.text.count))
@@ -190,7 +186,7 @@ enum AgentConversationHistoryView {
                 let principals = speakers.map { trust.principal($0) }
                 let trusted = principals.allSatisfy { trust.ownerTrusts($0) }
                 if !line.mine { value["agent_id"] = .string(principals[0]) }
-                // A contact's message is the peer's data whether or not the person trusts it; the trust is its own fact.
+                // A contact's message is the peer's data whether or not the user trusts it; the trust is its own fact.
                 value["untrusted_remote_data"] = .bool(true)
                 value["trusted"] = .bool(trusted)
                 untrusted = true

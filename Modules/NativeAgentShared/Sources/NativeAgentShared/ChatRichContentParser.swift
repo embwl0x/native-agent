@@ -1,15 +1,5 @@
-import Synchronization
 import Foundation
-// Blueprint: | `ChatRichContentParser.swift` | `ChatRichContentParser`: checked grammar; `ChatContentCache`: bounded FIFO |
-
-// Split fences before inline parsing so code remains literal on both platforms.
-/// Identity is deliberately NOT derived from the block's contents: a message can repeat the same prose or the same snippet twice, and content-derived
-/// ids would collide inside one `ForEach`. The list is recomputed atomically from a single content string, so positional identity is both correct and
-/// stable.
-public enum ChatContentBlock: Equatable, Sendable {
-    case prose(String)
-    case code(language: String?, code: String)
-}
+// Blueprint: | `ChatRichContentParser.swift` | Checked fenced-code and inline Markdown grammar |
 
 public enum ChatRichContentParser {
     /// A failed parse is never a successfully rendered literal message. Keep its cause and source together through caches and presentation.
@@ -159,60 +149,5 @@ public enum ChatRichContentParser {
         }
 
         return blocks.isEmpty ? [.prose(content)] : blocks
-    }
-}
-
-// Untrusted links outside the allowlist lose their link attribute, retaining text.
-public enum ChatLinkPolicy {
-    public static let allowedSchemes: Set<String> = ["http", "https", "mailto"]
-
-    public static func isAllowed(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased() else { return false }
-        return allowedSchemes.contains(scheme)
-    }
-
-    /// Collect ranges before clearing untrusted links: mutation coalesces runs.
-    public static func sanitized(_ attributed: AttributedString) -> AttributedString {
-        let doomed = attributed.runs.compactMap { run -> Range<AttributedString.Index>? in
-            guard let url = run.link, !isAllowed(url) else { return nil }
-            return run.range
-        }
-        guard !doomed.isEmpty else { return attributed }
-        var copy = attributed
-        for range in doomed { copy[range].link = nil }
-        return copy
-    }
-}
-
-/// Process-local FIFO storage; callers own parsing and admission outside the lock.
-public final class ChatContentCache<Value: Sendable>: Sendable {
-    private struct State {
-        var cache: [String: Value] = [:]
-        var order: [String] = []
-        var totalChars = 0
-    }
-    private let state = Mutex(State())
-    private let capacity = 300
-    private let charBudget = 4_000_000
-
-    public init() {}
-
-    public func lookup(_ content: String) -> Value? {
-        return state.withLock { $0.cache[content] }
-    }
-
-    public func insertIfAbsent(_ parsed: Value, for content: String) {
-        state.withLock { state in
-            if state.cache[content] == nil {
-                state.cache[content] = parsed
-                state.order.append(content)
-                state.totalChars += content.count
-                while state.order.count > capacity || (state.totalChars > charBudget && state.order.count > 1) {
-                    let evicted = state.order.removeFirst()
-                    state.totalChars -= evicted.count
-                    state.cache.removeValue(forKey: evicted)
-                }
-            }
-        }
     }
 }

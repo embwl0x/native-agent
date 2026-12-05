@@ -16,11 +16,13 @@ public enum Keyring {
         public var clientSecret: String?
         public var clientAuth: String?
         public var refreshToken: String
-        /// Nil means the service supplied no expiry; renew before the next use.
+        /// Nil means the service supplied no expiry; it is renewed when the service rejects it.
         public var expires: Date?
-        public init(token: String, clientID: String, clientSecret: String?, clientAuth: String?, refreshToken: String, expires: Date?) {
+        public var resource: String?
+        public init(token: String, clientID: String, clientSecret: String?, clientAuth: String?, refreshToken: String, expires: Date?,
+                    resource: String? = nil) {
             self.token = token; self.clientID = clientID; self.clientSecret = clientSecret; self.clientAuth = clientAuth
-            self.refreshToken = refreshToken; self.expires = expires
+            self.refreshToken = refreshToken; self.expires = expires; self.resource = resource
         }
     }
 
@@ -39,8 +41,12 @@ public enum Keyring {
         public var renewal: Renewal?
         public var at: Date
         public var account: String?
-        public init(value: String, hosts: [String], programs: [Program], renewal: Renewal?, at: Date, account: String? = nil) {
+        /// The granted secrets whose request earned this one; it goes only where they go and leaves with them.
+        public var earnedBy: [String]?
+        public init(value: String, hosts: [String], programs: [Program], renewal: Renewal?, at: Date, account: String? = nil,
+                    earnedBy: [String]? = nil) {
             self.value = value; self.hosts = hosts; self.programs = programs; self.renewal = renewal; self.at = at; self.account = account
+            self.earnedBy = earnedBy
         }
     }
 
@@ -97,7 +103,8 @@ public enum Keyring {
     }
 
     public static func remove(_ name: String) throws {
-        try lock.withLock { _ in try DeviceSecretKeychain.delete(service: service, account: name) }
+        let earned = try kept().filter { $0.entry.earnedBy?.contains(name) == true }.map(\.name)
+        try lock.withLock { _ in for gone in [name] + earned { try DeviceSecretKeychain.delete(service: service, account: gone) } }
         changed()
     }
 

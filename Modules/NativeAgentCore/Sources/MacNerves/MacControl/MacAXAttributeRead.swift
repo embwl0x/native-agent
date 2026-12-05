@@ -6,7 +6,6 @@ import NativeAgentShared
 import ApplicationServices
 // Blueprint: | `MacAXAttributeRead.swift` | Checked AX reads isolate node gaps, retain sibling evidence and share ordering |
 
-/// Shared checked copies keep perception and actuation on the same native evidence.
 package enum MacAXAttributeRead {
     /// Transport/preparation failures belong to the transaction. Only an optional attribute's AXError.failure inside an element read is a gap.
     final class Evidence: Sendable {
@@ -237,7 +236,6 @@ package enum MacAXAttributeRead {
         }
     }
 
-    /// Whether the element lets the attribute be written; an unreadable answer is no.
     package static func isSettable(_ element: AXUIElement, _ attribute: String, context: MacOperationContext) -> Bool {
         guard prepare(element, context: context) else { return false }
         defer { if context.readDeadline != nil { _ = AXUIElementSetMessagingTimeout(element, 0) } }
@@ -511,7 +509,6 @@ package enum MacAXAttributeRead {
     }
 
     static let placeholderRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
-    /// The roles whose value is words a person typed or reads; only these can hold a secret of their own.
     static let textValueRoles = placeholderRoles.union(MacScreenViewBuilder.textRoles).union(["AXSecureTextField"])
 
     static func valueReadable(role: String, context: MacOperationContext) -> Bool {
@@ -620,7 +617,6 @@ package enum MacAXAttributeRead {
         return names
     }
 
-    /// Both position and size must be readable; never fabricate a missing half.
     package static func copyFrame(_ element: AXUIElement, context: MacOperationContext) -> MacAXFrame? {
         do { return try checkedFrame(element, context: context, gaps: context.attributeGaps) }
         catch { failed(error, context: context); return nil }

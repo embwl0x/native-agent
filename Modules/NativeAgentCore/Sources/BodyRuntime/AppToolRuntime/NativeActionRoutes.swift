@@ -6,7 +6,6 @@ import MacNerves
 // Blueprint: | `NativeActionRoutes.swift` | `NativeActionRoutes`, `runNativeAction`, `swiftNativeActionRecords`; canonical native receipts |
 
 public enum NativeActionRoutes {
-    /// Only explicit dataRoot overrides persona/workspace resolution; nil preserves the shared resolver.
     public static func runNativeAction(
         id: String, dryRun: Bool, input: [String: Any], dataRoot: URL?, browser: BrowserActionRoutes,
         turn: Turn?, execution: AppActionExecution

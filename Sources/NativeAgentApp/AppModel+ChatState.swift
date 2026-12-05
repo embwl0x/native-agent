@@ -63,7 +63,6 @@ extension AppModel {
 @MainActor
 extension AppModel {
 
-    // MARK: - Defaults-backed settings, kept live
 
     /// Observe defaults changes once so bridge and external writes reach the running settings without a relaunch.
     func installDefaultsBackedSettingsObserver() {

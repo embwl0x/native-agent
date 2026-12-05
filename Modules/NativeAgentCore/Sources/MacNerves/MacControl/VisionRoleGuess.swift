@@ -1,8 +1,6 @@
 import Foundation
-// Blueprint: | `VisionRoleGuess.swift` | `VisionRoleGuess` |
+// Blueprint: | `VisionRoleGuess.swift` | Infer visual control roles and state from OCR and geometry |
 
-// MARK: - Role and STATE guesses
-// Roles are shape-based guesses in the shared AX vocabulary; unknown evidence stays AXUnknown with low confidence.
 
 public enum VisionRoleGuess {
     public static let button = "AXButton"
@@ -12,7 +10,6 @@ public enum VisionRoleGuess {
     public static let scrollArea = "AXScrollArea"
     public static let unknown = "AXUnknown"
 
-    /// Only actionable roles create target ambiguity; overlapping decoration does not.
     public static let actionable: Set<String> = [button, textField, row, checkBox]
 
     public struct Guess: Sendable, Equatable {
@@ -48,7 +45,6 @@ public enum VisionRoleGuess {
             let frame = imageSize.width * imageSize.height
             return frame > 0 ? rect.area / frame : 0
         }
-        /// Centered captions suggest buttons while left-inset text suggests fields.
         var textIsCentred: Bool {
             guard let text = textBounds else { return false }
             let offset = abs(text.centerX - rect.centerX)
@@ -96,7 +92,6 @@ public enum VisionRoleGuess {
                 confidence: 0.45
             )
         }
-        // Near-square regions with their own fill may indicate checkable controls.
         let minSide = min(inputs.rect.w, inputs.rect.h)
         if aspect >= 0.7, aspect <= 1.4, minSide <= max(28, inputs.imageSize.height * 0.05),
            inputs.containedText.isEmpty {
@@ -106,7 +101,6 @@ public enum VisionRoleGuess {
         if !inputs.containedText.isEmpty, short, inputs.textIsCentred, aspect >= 1.2, aspect <= 12 {
             return Guess(role: button, confidence: 0.6)
         }
-        // Wide empty or left-inset regions suggest text entry.
         if aspect >= 2.5, inputs.containedText.isEmpty || inputs.textIsLeftAligned {
             return Guess(
                 role: textField,
@@ -114,20 +108,17 @@ public enum VisionRoleGuess {
             )
         }
         if !inputs.containedText.isEmpty, short, aspect >= 1.2 {
-            // Uncentered narrow captions justify only a lower-confidence role guess.
             return Guess(role: button, confidence: 0.35)
         }
         return Guess(role: unknown, confidence: 0.15)
     }
 
-    // MARK: - State
 
     /// Use caption luminance spread: blended means can make white-on-dark and grey-on-grey captions indistinguishable. Between disabled and live contrast
     /// thresholds, publish no state rather than an invented false.
     public static let disabledContrast = 0.18
     public static let liveContrast = 0.30
 
-    /// Every actionable row needs a confidence-bearing disabled guess so hopeful clicks cannot rely on a bare enabled boolean.
     public static func stateGuess(
         role: String,
         fillLuminance: Double?,
@@ -148,7 +139,6 @@ public enum VisionRoleGuess {
                     confidence: 0.5
                 )
             }
-            // Between thresholds, absence means unknown.
         }
 
         var selected: VisionStateFlag?
@@ -174,7 +164,6 @@ public enum VisionRoleGuess {
         return VisionStateGuess(selected: selected, checked: checked, disabled: disabled)
     }
 
-    // MARK: - Destructive-action risk
 
     /// Irreversible verbs need stronger caller confirmation; retain a risk tag on the row rather than inventing a refusal here.
     public static let destructiveTokens: [String] = [

@@ -1,7 +1,6 @@
 import Foundation
 // Blueprint: | `MobileVoicePreference.swift` | Read-only Mac voice preference carried by the core mobile snapshot |
 
-/// A projection of VoicePreference, never a second editable voice setting.
 public struct MobileVoicePreference: Codable, Sendable, Equatable {
     public let name: String
     public let quiet: Bool

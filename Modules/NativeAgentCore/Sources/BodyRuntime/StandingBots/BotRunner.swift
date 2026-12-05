@@ -8,14 +8,12 @@ import PersistenceCore
 /// Inject the helper's turn runner so scheduling and accounting do not own its model/tool loop.
 public typealias BotRunnerSession = @Sendable (BotDefinition, String, Turn, BotRunScope, BotRunOptions) async throws -> BotTurnReply
 
-/// The helper call stack, carried explicitly through nested helper calls.
 public struct BotRunScope: Sendable {
     public let ancestry: Set<UUID>
     public init(ancestry: Set<UUID> = []) { self.ancestry = ancestry }
     public func entering(_ id: UUID) -> BotRunScope { .init(ancestry: ancestry.union([id])) }
 }
 
-/// The one run's result contract; ordinary and nested chats do not acquire it.
 public struct BotRunOptions: Sendable {
     public let conditionSessionID: String?
     public init(conditionSessionID: String? = nil) { self.conditionSessionID = conditionSessionID }
@@ -105,7 +103,6 @@ public actor BotRunner {
         catch BotRunAdmissionError.paused { return nil }
         defer { queue.finish(bot: id) }
         let bot = claimed.bot
-        // Recheck authority before provider admission and daily reservation.
         let held: Bool
         do {
             held = try await holdUnattended(bot)
@@ -127,7 +124,7 @@ public actor BotRunner {
         let ask = condition.flatMap { $0.isEmpty ? nil : $0 }.map {
             """
                 \n\nTell me if: \($0)\nAfter finishing your work and calls, return only a JSON job result (no Markdown fence): \
-                {\"reply\":\"your complete result for the person\",\"condition_met\":true}. condition_met must be a JSON boolean: true \
+                {\"reply\":\"your complete result for the user\",\"condition_met\":true}. condition_met must be a JSON boolean: true \
                 if this run's result meets the condition, false if it does not. If you cannot determine it, use null. The app presents \
                 reply and uses this structured verdict for the requested notification.
                 """
@@ -136,14 +133,13 @@ public actor BotRunner {
             Execute your standing job now. Complete the work and return its result in this turn; do not invoke or wait on your own \
             Run control.
             """ + woke + ask
-        var turn = helperTurn(bot, parent: parent, message: message, sources: claimed.steeringSources)
+        var turn = helperTurn(bot, parent: parent, message: message, run: claimed.runID, sources: claimed.steeringSources)
         turn.botEventProvenance = claimed.provenance
         if let ceiling = claimed.fileAccessCeiling { turn.fileAccessCeiling = ceiling }
         return try await perform(bot, message: message, requestID: claimed.runID,
             turn: turn, scope: scope.entering(id), judgesCondition: !ask.isEmpty)
     }
 
-    /// Return status and cause with the reply so a failed empty answer cannot read as success.
     public func ask(bot id: UUID, question: String, parent: Turn?, scope: BotRunScope) async throws -> ShelfEntry {
         guard !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw StandingBotsError.invalidValue("question is empty")
@@ -153,11 +149,11 @@ public actor BotRunner {
         defer { queue.finish(bot: id) }
         do { try await prepare(bot, requestID: claimed.runID) }
         catch { throw retireRefusal(claimed, cause: error) }
-        let turn = helperTurn(bot, parent: parent, message: question)
+        let turn = helperTurn(bot, parent: parent, message: question, run: claimed.runID)
         let entry = try await perform(bot, message: question, requestID: claimed.runID,
             turn: turn, scope: scope.entering(id), asked: true)
-        if let parent, let held = parent.peerSteering, let steering = turn.peerSteering {
-            for source in steering.checkpointSources { held.mark(dataRoot: parent.dataRoot, peer: source) }
+        if let parent, let held = parent.peerSteering {
+            for source in entry.sources ?? [] { held.mark(dataRoot: parent.dataRoot, peer: source) }
         }
         return entry
     }
@@ -171,13 +167,13 @@ public actor BotRunner {
             guard bot == saved, !bot.paused, !(await holdUnattended(bot)) else { throw BotRunnerError.notPermitted }
             try await prepare(bot, requestID: claimed.runID)
         } catch { throw retireRefusal(claimed, cause: error) }
-        let turn = helperTurn(bot, parent: parent, message: message)
+        let turn = helperTurn(bot, parent: parent, message: message, run: claimed.runID)
         return try await perform(bot, message: message, requestID: claimed.runID,
             turn: turn, scope: scope.entering(bot.id))
     }
 
-    private func helperTurn(_ bot: BotDefinition, parent: Turn?, message: String, sources: [String] = []) -> Turn {
-        var turn = (parent?.derived() ?? Turn(dataRoot: dataRoot)).with(\.session, bot.sessionID)
+    private func helperTurn(_ bot: BotDefinition, parent: Turn?, message: String, run: UUID, sources: [String] = []) -> Turn {
+        var turn = (parent?.derived() ?? Turn(dataRoot: dataRoot)).with(\.session, bot.sessionID).with(\.run, run.uuidString)
         let inherited = parent.map { PeerDataTaint.carried(turn: $0).sources } ?? []
         let steering = PeerDataTaint(dataRoot: turn.dataRoot, restoring: inherited + sources)
         steering.keep(line: message)
@@ -199,7 +195,6 @@ public actor BotRunner {
         }
     }
 
-    /// Share provider/accounting admission across entry points and retire refusals under their exact claim lock.
     private func prepare(_ bot: BotDefinition, requestID: UUID) async throws {
         try Task.checkCancellation()
         if let problem = bot.modelChoiceProblem { throw BotRunnerError.cannotRun(problem) }
@@ -260,7 +255,6 @@ public actor BotRunner {
             health = outcome.reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? .nothingNew : .ok
         case .failed: health = .failed
-        // Waiting on a person is a partial result, not damaged execution.
         case .stopped, .interrupted, .waitingForApproval, .waitingOnPerson: health = .partial
         }
         var entry = ShelfEntry(id: requestID, botId: bot.id, briefVersion: bot.briefVersion,
@@ -275,6 +269,8 @@ public actor BotRunner {
         entry.sessionID = bot.sessionID
         entry.model = outcome.model ?? bot.model
         entry.approvalID = outcome.approvalID
+        let carried = Array(Set(PeerDataTaint.carried(turn: turn).sources)).sorted()
+        if !carried.isEmpty { entry.sources = carried }
         if asked { entry.asked = true }
         if judgesCondition {
             entry.conditionMet = outcome.conditionMet

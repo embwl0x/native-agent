@@ -15,7 +15,6 @@ public struct ContextBudgetUsage: Codable, Equatable, Sendable {
     public let usedCharacters: Int
     public let mandatoryCharacters: Int
 }
-/// Generation-pinned lexical material compiled once for the RAM hot path. The canonical atom remains authoritative; this is rebuildable derived state.
 public struct ContextSelectionIndexEntry: Equatable, Sendable {
     public let bodyTokens: Set<String>
     public let searchableTokens: Set<String>
@@ -132,10 +131,8 @@ extension ContextSelectionReceipt: Codable {
         try values.encode(memoryPopulation, forKey: .memoryPopulation)
     }
 }
-/// Separate lexical-only touch from population-relative semantic touch and history-based reachability.
 public struct ContextMemoryRecallScore: Codable, Equatable, Sendable {
     public let atomID: ContextAtomID
-    /// Relative relevance, or the model-scaled semantic contribution when fewer than three comparable memories are available.
     public let relevance: Double?
     public let reachability: Double
     public let rested: Bool

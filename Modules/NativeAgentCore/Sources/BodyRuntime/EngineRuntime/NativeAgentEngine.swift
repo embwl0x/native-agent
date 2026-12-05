@@ -9,7 +9,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `NativeAgentEngine.swift` | Root composition; Chrome refusals tell ForPerson and Activity follows its changes |
 
-// MARK: - Engine root
 
 /// Compose every chat client and tool chain from one root and native ports. Roots without bodies cannot borrow process-global tools, live organism or
 /// Context projections; authority remains in SecurityCenter, TrustCenter and the per-turn gate.
@@ -52,7 +51,6 @@ public final class NativeAgentEngine: Sendable {
     public let dataRoot: URL
     let partBinding: AppActionBinding.PartLookup
     let messagesByCommand: AgentHostLaunches.Reader
-    /// What her faces draw: her owners post finished values here, and each face (the Mac window, the phone) applies them per frame.
     public let face = FaceFeedSource()
     @MainActor public lazy var faceActs = EngineFaceActs(engine: self)
     public let countsFeed: CountsFeedProjection
@@ -67,22 +65,17 @@ public final class NativeAgentEngine: Sendable {
     public let bodyField: BodyField?
     /// Only body-backed roots own the resident mind's lifetime.
     public let mind: MindLifetime?
-    /// The running mind, read when asked: nil before setup has finished, after a reset closed it, and on roots without a body.
     public var cognition: NativeCognitionRuntime? { mind?.runtime }
     public let cognitionView: CognitionViewFacade
     public let doctor: DoctorFacade
-    /// Share persisted turn evidence between Mac Inspector and phone summaries.
     public let trace: TurnInspectorFeed
     let abandonedTurns: AbandonedTurnReconciliation
     /// Only body-backed roots may own phone sync.
     public let deviceSync: DeviceSync?
-    /// Settings projects the same canonical sync owner.
     public let sync: SyncFacade
     public let memory: MemoryFacade
     public let graphUpkeep: GraphUpkeepOwner
-    /// Share one saved persona presentation between Mac and phone.
     public let persona: PersonaFacade
-    /// Every approval and inbox surface observes the same root-specific owners.
     public let approvals: ApprovalsFacade
     public let inbox: InboxFacade
     public let chrome: ChromeControlRuntime
@@ -101,13 +94,11 @@ public final class NativeAgentEngine: Sendable {
     public let senses: SensesFacade
     public let make: MakeStudio.Shelf
     public let today: TodayReadout
-    /// Every page's face (the agent's JS pages and the native ones) and the one port what a row does returns through, for every door.
     public let pages: PartFaces
     /// The same Memories part over the memory owner's ios-disclosed packet; never a copy of the unrestricted Mac face.
     let phoneMemoryPages: PartFaces
     public let desk: DeskFacade
     public let bots: BotRunnerScheduler
-    /// Every chat surface observes the root’s same transcript and turn owners.
     public let transcripts: TranscriptsFacade
     public let turns: TurnsFacade
     let sessionDelivery: SessionTurnDelivery.Resolver?
@@ -257,7 +248,7 @@ public final class NativeAgentEngine: Sendable {
             guard let origin = job.commission.origin else { throw JobRefusal("This job has no commissioning origin proof. Nothing ran.") }
             var permission = await SwiftNativeSecurityCenter(dataRoot: dataRoot).drivenAgentLaunchPermission(origin: origin, turn: nil)
             let steering = PeerDataTaint(dataRoot: dataRoot, restoring: (job.peers ?? []) + (job.elevated ?? []), elevated: elevated)
-            if permission == .fullMac, steering.isTainted(dataRoot: dataRoot)
+            if permission == .fullMac, steering.hasUnansweredEffectSources(dataRoot: dataRoot)
                 || (PeerTurnEffectPolicy.isPeerBridge(surface: origin.surface) && steering.checkpointSources.isEmpty) { permission = .restricted }
             let rule = await SwiftToolDispatcher.agentProgramLaunch(permission, dataRoot: dataRoot)
             switch rule.launch {
@@ -312,7 +303,6 @@ public final class NativeAgentEngine: Sendable {
         )
     }
 
-    /// Scheduled and explicit helper runs share app tool gates.
     public func standingBotSession(admitted: Bool = false, attachments: [MultimodalAttachment] = [],
                                    fileAccess: String = "auto", progress: TurnEventSink? = nil,
                                    continuation: DeskContinuationTurn? = nil) -> BotRunnerSession {
@@ -330,7 +320,6 @@ public final class NativeAgentEngine: Sendable {
         }
     }
 
-    /// Share mind/body, ContextFlow, memory and provider lifecycle across dispatchers while preserving restricted inventories and canonical first-run gates.
     public func chatClient(
         tools: any ToolDispatchClient,
         approvalFiler: (any ApprovalFiler)? = nil,

@@ -2,10 +2,10 @@ import Foundation
 import Darwin
 import PersistenceCore
 import NativeAgentCore
-// Blueprint: | `SenseHelperProcess.swift` | Request and watch supervision; pending calls join settlement and receipts retain returned effects |
+// Blueprint: | `SenseHelperProcess.swift` | Sense helper request framing, admission, reply service and settlement |
 
 actor SenseHelperProcess {
-    private struct Pending {
+    struct Pending {
         let id: Int
         let events: AsyncThrowingStream<JSONValue, Error>.Continuation
         var worker: Task<SenseOutcome, Never>?
@@ -13,7 +13,7 @@ actor SenseHelperProcess {
         var interruption: SenseFailure?
         var returnedActions: [JSONValue] = []
     }
-    private let record: SenseRecord
+    let record: SenseRecord
     private let dataRoot: URL
     private let script: String
     private let notebook: URL
@@ -24,25 +24,25 @@ actor SenseHelperProcess {
     private let transport: OwnedProgramProcess
     private let onExit: @Sendable (SenseFailure?) async -> Void
     private let onSettled: @Sendable () async -> Void
-    private let onSourceChange: @Sendable () -> Void
+    let onSourceChange: @Sendable () -> Void
     private var nextID = 0
-    private var pending: Pending?
-    private var stopped = false
-    private var watching = false {
+    private(set) var pending: Pending?
+    private(set) var stopped = false
+    var watching = false {
         didSet {
             if watching != oldValue { NotificationCenter.default.post(SenseNewsBoard.PresentationDidChange()) }
         }
     }
-    private var lastAppObservation: JSONValue?
-    private var sourceUnavailable = false
-    private var newsGeneration = 0
-    private var sourceAddress: String?
+    var lastAppObservation: JSONValue?
+    var sourceUnavailable = false
+    private(set) var newsGeneration = 0
+    private(set) var sourceAddress: String?
     private var sourceFile: String?
     private var sourceTab: String?
-    private var observation: Task<Void, Never>?
-    private var pendingChange: SenseMaterial?
-    private var observedSource: (any SenseSourceProvider)?
-    private var observationGeneration = UUID()
+    var observation: Task<Void, Never>?
+    var pendingChange: SenseMaterial?
+    var observedSource: (any SenseSourceProvider)?
+    var observationGeneration = UUID()
     private var pendingDone = ScopedWaiter()
     private var reader: Task<Void, Never>?
     private var termination: Task<SenseFailure?, Never>?
@@ -140,7 +140,6 @@ actor SenseHelperProcess {
         }
     }
 
-    /// Prepare the request, then read its replies through completion.
     private func runRequestWorker(_ request: SenseRequest, source: any SenseSourceProvider, operation: SenseReadOperation,
                                   changed: SenseMaterial?, isEvent: Bool, eventRoute: SenseNewsBoard.ViewRoute?, perform: SenseActionContext.Perform?, id: Int,
                                   stream: AsyncThrowingStream<JSONValue, Error>) async -> SenseOutcome {
@@ -159,7 +158,6 @@ actor SenseHelperProcess {
         }
     }
 
-    /// Capture source material, send the request and start its stall window.
     private func sendRequest(_ request: SenseRequest, source: any SenseSourceProvider, operation: SenseReadOperation,
                              changed: SenseMaterial?, isEvent: Bool, eventRoute: SenseNewsBoard.ViewRoute?, id: Int) async throws -> (JSONValue, Data?, String?) {
         let address: String?
@@ -211,7 +209,6 @@ actor SenseHelperProcess {
         return (wire, attachment, address)
     }
 
-    /// Service helper messages until the request has an outcome.
     private func receiveRequest(_ request: SenseRequest, source: any SenseSourceProvider, operation: SenseReadOperation,
                                 changed: SenseMaterial?, isEvent: Bool, perform: SenseActionContext.Perform?, id: Int,
                                 stream: AsyncThrowingStream<JSONValue, Error>, wire: JSONValue, attachment: Data?, address: String?) async throws -> SenseOutcome {
@@ -479,7 +476,7 @@ actor SenseHelperProcess {
         return true
     }
 
-    private func terminate(failure: SenseFailure?, interruption: SenseFailure? = nil) async {
+    func terminate(failure: SenseFailure?, interruption: SenseFailure? = nil) async {
         _ = await beginTermination(failure: failure, interruption: interruption).value
     }
 
@@ -613,7 +610,7 @@ actor SenseHelperProcess {
                     } else { args = [key, value] + options }
                 } else { args = [key] }
             }
-            let call = try AbilityStore.NotebookCall(String(type.dropFirst("state_".count)), args, legacy: false)
+            let call = try AbilityStore.NotebookCall(String(type.dropFirst("state_".count)), args, allowsDefaultEntry: false)
             _ = try call.checkedWriteValue()
             let value = try AbilityStore.withLock {
                 if call.writes, record.status != .draft {
@@ -662,120 +659,6 @@ actor SenseHelperProcess {
         }
     }
 
-    private func resetObservation() {
-        observationGeneration = UUID()
-        observation?.cancel(); observation = nil
-        observedSource = nil; pendingChange = nil; watching = false
-    }
-
-    private func receiveChange(_ change: SenseSourceChange, generation: UUID) async {
-        guard !stopped, !Task.isCancelled, generation == observationGeneration else { return }
-        if case .absent = change {
-            // Checked absence supplies no helper bytes; retain the source watch and report absence through sense news.
-            do {
-                try await postNews(SenseNews(senseID: record.id, version: record.version,
-                    address: sourceAddress ?? record.corner.key,
-                    summary: "Watched path is absent.", at: Date()))
-                pendingChange = nil
-                sourceUnavailable = false
-            } catch {
-                await terminate(failure: HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record)))
-            }
-            return
-        }
-        guard case .changed(let material, _, _) = change else {
-            if case .unavailable(let failure) = change {
-                sourceUnavailable = true
-                do {
-                    try await postNews(SenseNews(senseID: record.id, version: record.version,
-                        address: sourceAddress ?? record.corner.key,
-                        summary: "Source observation unavailable: " + failure.message, at: Date()))
-                } catch {
-                    await terminate(failure: HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record)))
-                }
-            }
-            return
-        }
-        if sourceUnavailable {
-            do {
-                try await postNews(SenseNews(senseID: record.id, version: record.version,
-                    address: sourceAddress ?? record.corner.key, summary: "Source observation available again.", at: Date()))
-                sourceUnavailable = false
-            } catch {
-                await terminate(failure: HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record)))
-                return
-            }
-        }
-        if case .app = record.corner, let content = Self.appObservation(material) {
-            guard content != lastAppObservation else { return }
-            lastAppObservation = content
-        }
-        pendingChange = material
-        if pending == nil, watching { onSourceChange() }
-    }
-
-    private func observationEnded(_ generation: UUID) async {
-        guard generation == observationGeneration, !stopped, !Task.isCancelled else { return }
-        observation = nil; observedSource = nil; pendingChange = nil; watching = false
-        let summary: String
-        switch record.corner {
-        case .site: summary = "Stopped following this site because its Chrome source events ended."
-        case .app: summary = "Stopped following this corner because its source events ended."
-        case .fileKind, .stream, .need: summary = "Stopped following this file because its source events ended."
-        }
-        do {
-            try await postNews(SenseNews(senseID: record.id, version: record.version,
-                address: sourceAddress ?? record.corner.key, summary: summary, at: Date()))
-        } catch {
-            await terminate(failure: HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record)))
-            return
-        }
-        guard generation == observationGeneration, !stopped, !Task.isCancelled else { return }
-        await terminate(failure: nil)
-    }
-
-    private static func appObservation(_ material: SenseMaterial) -> JSONValue? {
-        guard case .accessibility(.object(var fields)) = material else { return nil }
-        // Selection-frame changes are bookkeeping and must not become world news.
-        fields.removeValue(forKey: "frame_id")
-        // Compare the same app content fields for baseline and events; subscription coverage belongs to the observer.
-        fields.removeValue(forKey: "ax_watch_coverage")
-        return .object(fields)
-    }
-
-    func drainChange() async {
-        guard !stopped, watching, pending == nil, pendingChange != nil, let source = observedSource else { return }
-        let generation = observationGeneration
-        do {
-            if let registry = SensesHub.shared.registry {
-                guard let current = try await registry.sense(for: record.corner), current.id == record.id,
-                      current.version == record.version, current.status == .on else {
-                    await stop(); return
-                }
-            }
-            guard !stopped, !Task.isCancelled, pending == nil,
-                  watching && observationGeneration == generation, let material = pendingChange else { return }
-            pendingChange = nil
-            let previousNews = newsGeneration
-            let outcome = await request(.watch, source: source, operation: .init(turn: nil, passive: true), changed: material)
-            guard !stopped, !Task.isCancelled, observationGeneration == generation else { return }
-            if case .failed(let failure) = outcome {
-                try await postNews(SenseNews(senseID: record.id, version: record.version,
-                    address: sourceAddress ?? record.corner.key,
-                    summary: """
-                        Live change could not be read: \(ContextSecretContentPolicy.redactedFragment(failure.code)): \
-                        \(ContextSecretContentPolicy.redactedFragment(failure.message))
-                        """, at: Date()))
-            } else if case .app = record.corner, newsGeneration == previousNews {
-                try await postNews(SenseNews(senseID: record.id, version: record.version,
-                    address: sourceAddress ?? record.corner.key, summary: "App view changed.", at: Date()))
-            }
-        } catch {
-            guard !stopped, !Task.isCancelled, observationGeneration == generation else { return }
-            await terminate(failure: HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record)))
-        }
-    }
-
     private func boundPage(_ input: NativePage, material: JSONValue) throws -> NativePage {
         var page = input
         if record.status == .on && !record.verbsEnabled { for i in page.things.indices { page.things[i].verbs = [] } }
@@ -801,7 +684,7 @@ actor SenseHelperProcess {
         try reply(fields, type: type, value: .fromEncodable(SenseFailure(error, code: "bad_output")), field: "failure")
     }
 
-    private func postNews(_ news: SenseNews, fromEntry: Bool = false) async throws {
+    func postNews(_ news: SenseNews, fromEntry: Bool = false) async throws {
         guard let registry = SensesHub.shared.registry else {
             throw SenseFailure(code: "source_unavailable", message: "Sense news registry is not installed.")
         }

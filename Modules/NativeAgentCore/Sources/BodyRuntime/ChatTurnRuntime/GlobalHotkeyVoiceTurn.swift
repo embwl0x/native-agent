@@ -19,7 +19,6 @@ public final class GlobalHotkeyVoiceTurn {
 
     private let requestPermission: () async -> VoiceInputPermissionResult
     private let isVoiceHoldCurrent: () -> Bool
-    /// Report why capture cannot begin instead of claiming listening started.
     private let beginCapture: () -> String?
     private let stopCapture: () async -> VoiceInputStopResult
     private let discardCapture: () -> Void

@@ -27,7 +27,7 @@ public enum ChromeExtensionFolder {
             throw ToolFailureError("The bundled Chrome extension is incomplete.", effects: .none,
                 owner: "NativeAgent app bundle / NativeAgentChrome",
                 instruction: """
-                    Tell the person: this copy of NativeAgent has an incomplete bundled Chrome extension. Preserve saved data and all Trust and macOS \
+                    Tell the user: this copy of NativeAgent has an incomplete bundled Chrome extension. Preserve saved data and all Trust and macOS \
                     grants.
                     """)
         }
@@ -52,13 +52,12 @@ public enum ChromeExtensionFolder {
             throw ToolFailureError("Could not copy the Chrome extension: \(reason)", effects: .none,
                 owner: destination.path,
                 instruction: """
-                    Ask the person to repair file access from \(bundled.path) to \(destination.path), preserving existing bytes and all Trust and macOS \
+                    Ask the user to repair file access from \(bundled.path) to \(destination.path), preserving existing bytes and all Trust and macOS \
                     grants; then run chrome.setup.
                     """)
         }
     }
 
-    /// Refresh only a person-approved copy; shared installs let only Chrome's registered host update it.
     public static func refreshIfPresent() {
         guard FileManager.default.fileExists(atPath: visible.path),
               ChromeNativeHostRegistration.ownsOrUnclaimed() else { return }
@@ -66,7 +65,6 @@ public enum ChromeExtensionFolder {
         catch { nativeLog("[chrome] %@", error.localizedDescription) }
     }
 
-    /// Setup uses the same hands and permission law as an ordinary Mac act.
     @concurrent public static func setUp(chrome: ChromeControlRuntime, dataRoot: URL, origin: SecurityOriginContext, turn: Turn,
         context: MacOperationContext) async throws -> URL {
         func require(_ reply: MacFourVerbsReply) throws {

@@ -23,11 +23,11 @@ struct AppDoctorPort: EngineDoctorPlatformPort {
         .unverified(await NativeAgentEngine.liveDeviceSync.engine.repairPhoneSync())
     }
 
-    func doctorStartBridge(name: String) async {
+    func doctorStartBridge(name: String, settled: AsyncStream<String>.Continuation) async {
         switch name {
-        case "ClaudeBridge": await ClaudeBridgeRuntime.shared.startServer()
-        case "BrowserIPC": await BrowserWindowController.shared.startIPCServer()
-        default: break
+        case "ClaudeBridge": await ClaudeBridgeRuntime.shared.startServer(settled: settled)
+        case "BrowserIPC": await BrowserWindowController.shared.startIPCServer(settled: settled)
+        default: settled.finish()
         }
     }
 

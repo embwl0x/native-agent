@@ -7,45 +7,7 @@ import NativeAgentCore
 import DeskCore
 import PersistenceCore
 import ProviderRouting
-
-// Blueprint: | `NativeCognitionRuntime+Organism.swift` | Organism signal admission and checked field-repair part calls |
-
-actor FieldRepairPart {
-    enum Key: NativeAgentCore.TurnPart { static let unset: FieldRepairPart? = nil }
-    static let id = "native-field-repair"
-    let input: JSONValue
-    let reading: OrganismDreamRepair.Reading
-    private(set) var plan: OrganismDreamRepair.Plan?
-
-    init(_ reading: OrganismDreamRepair.Reading) {
-        self.reading = reading
-        input = reading.input
-    }
-
-    func read(root: URL, parent: Turn?) async throws -> OrganismDreamRepair.Plan {
-        let engine = NativeAgentEngine.forRoot(root)
-        let envelope = parent?.envelope ?? TurnEnvelope.native("background:field-repair", surface: "field-repair")
-        var turn = parent ?? Turn(dataRoot: root, session: "field-repair")
-        if turn[AppActionBinding.Parts.self] == nil { turn[AppActionBinding.Parts.self] = engine.partBinding }
-        turn[Key.self] = self
-        let input = self.input
-        let result = try await engine.withPartDoor(envelope: envelope, fileAccess: turn.fileAccess ?? "auto", turn: turn) { door in
-            await Parts(root: root).call(id: Self.id, input: input,
-                within: .init(actions: [], capabilities: []), invocation: door.invocation, as: JSONValue.self)
-        }
-        switch result {
-        case .success:
-            guard let plan else {
-                throw PartCallError(code: "bad_field_repair", message: "The organism received no verified field repair plan.")
-            }
-            return plan
-        case .failure(let error) where error.code == "cancelled": throw CancellationError()
-        case .failure(let error): throw error
-        }
-    }
-
-    func keep(_ plan: OrganismDreamRepair.Plan) { self.plan = plan }
-}
+// Blueprint: | `NativeCognitionRuntime+Organism.swift` | Admit organism signals and affect updates |
 
 extension NativeCognitionRuntime {
     func startApprovalLifecycleObservationIfNeeded() async {
@@ -53,7 +15,6 @@ extension NativeCognitionRuntime {
         let stream = await ApprovalLifecycleBus.shared.events()
         guard !isFlushedForTermination, approvalLifecycleObservationTask == nil else { return }
         approvalLifecycleObservationTask = Task { [weak self] in
-            // Approval expectations follow both request and decision.
             for await event in stream where event.phase == .requested || event.phase == .resolved {
                 guard !Task.isCancelled else { return }
                 await self?.ingestApprovalLifecycleEvent(event)
@@ -150,8 +111,7 @@ extension NativeCognitionRuntime {
     }
 
     /// Ingest notable resolutions directly into substrate, never back through the somatic bus, to prevent a body feedback loop.
-    /// Both kernel-feed paths share this source-bounded bridge.
-    func drainFeltResolutionsIntoSubstrate() async {
+    func drainFeltResolutionsIntoSubstrate(mindEpoch: UInt64? = nil) async {
         for felt in await organismKernel.drainResolutionFelt() {
             let isRelief = felt.kind == .relief
             var metadata: [String: JSONValue] = [
@@ -172,7 +132,6 @@ extension NativeCognitionRuntime {
                 kind: .organismResolutionFelt,
                 subject: CognitiveSubjectReference(
                     type: "organism_path",
-                    // Keep distinct felt-event IDs while grouping by path label.
                     id: "\(felt.sourceOrgan)#\(UUID().uuidString.prefix(8))",
                     label: felt.pathKind.rawValue
                 ),
@@ -184,7 +143,7 @@ extension NativeCognitionRuntime {
                 importance: 0.65,
                 metadata: metadata
             )
-            if await substrate.ingestResident(feltEvent).accepted {
+            if await substrate.ingestResident(feltEvent, expectedEpoch: mindEpoch).accepted {
                 scheduleDirtyMicrocycle(
                     reason: "felt_resolution:\(felt.kind.rawValue)"
                 )
@@ -193,12 +152,13 @@ extension NativeCognitionRuntime {
     }
 
     /// Dormant bodies owe no effect; awake bodies acknowledge only durable identity claims so retries cannot sleep twice.
-    public func completeDreamSignal(id: UUID, occurredAt: Date, metadata: [String: JSONValue], parent: Turn) async throws -> Bool {
+    public func completeDreamSignal(id: UUID, occurredAt: Date, metadata: [String: JSONValue], epoch: UInt64, parent: Turn) async throws -> Bool {
         await bootstrap()
         guard !isFlushedForTermination else {
             throw PersistenceCoreError.ioFailure("dream completion awaits the running mind")
         }
         if let bootstrapFailure { throw PersistenceCoreError.ioFailure(bootstrapFailure) }
+        guard await substrate.forgettingEpochs().mind == epoch else { throw CognitiveWriteDiscarded() }
         // Dream completion is independent of optional body effects; the journal checkpoint witnesses no-effect settlement.
         if !(await organismKernel.snapshot().enabled) {
             _ = await runEventDrivenReplay(
@@ -213,7 +173,9 @@ extension NativeCognitionRuntime {
             let signal = SomaticSignal(id: id, kind: .dreamCompleted, sourceOrgan: "dream",
                 occurredAt: occurredAt, intensity: 0.62, valence: 0.35, arousal: 0.12, metadata: metadata)
             // Once admitted, Stop cannot abandon the body mutation's save.
-            let saved = await settle { [self] in await self.settleDreamSignal(signal, parent: parent) }
+            let saved = await settle { [self] in
+                await self.settleDreamSignal(signal, mindEpoch: epoch, parent: parent)
+            }
             try saved.get()
         } else {
             guard await persistOrganismContinuity(reason: "dream:\(id.uuidString)") else {
@@ -226,13 +188,13 @@ extension NativeCognitionRuntime {
         return true
     }
 
-    private func settleDreamSignal(_ signal: SomaticSignal, parent: Turn) async -> Result<Void, PersistenceCoreError> {
+    private func settleDreamSignal(_ signal: SomaticSignal, mindEpoch: UInt64, parent: Turn) async -> Result<Void, PersistenceCoreError> {
         do {
             try await organismKernel.ingest(signal, movesFeelings: CognitiveSomaticSignals.movesFeelings(.dreamCompleted), parent: parent)
         } catch {
             return .failure(.ioFailure("Dream completion field repair remains owed: " + DreamPart.redact(error.localizedDescription)))
         }
-        await drainFeltResolutionsIntoSubstrate()
+        await drainFeltResolutionsIntoSubstrate(mindEpoch: mindEpoch)
         bodyReadOrder.write { cachedBodyRead = nil }
         guard await organismKernel.hasCompletedDream(signal.id),
               await persistOrganismContinuity(reason: "dream:\(signal.id.uuidString)") else {
@@ -249,6 +211,7 @@ extension NativeCognitionRuntime {
         arousal: Double? = nil,
         metadata: [String: JSONValue] = [:],
         reflectionMaterial: [String: CognitiveReflectionCause] = [:],
+        reflectionEpoch: UInt64? = nil,
         persistSynchronously: Bool = true
     ) async {
         let signal = SomaticSignal(
@@ -263,28 +226,30 @@ extension NativeCognitionRuntime {
         )
         await ingestPreparedOrganismSignal(
             signal,
-            reflectionMaterial: reflectionMaterial,
+            reflectionMaterial: reflectionMaterial, reflectionEpoch: reflectionEpoch,
             persistSynchronously: persistSynchronously
         )
     }
 
-    /// Feed prebuilt vitals signals through the same ordered organism tail as every other body signal.
     func ingestPreparedOrganismSignal(
         _ signal: SomaticSignal,
         reflectionMaterial: [String: CognitiveReflectionCause] = [:],
+        reflectionEpoch: UInt64? = nil,
         persistSynchronously: Bool = true
     ) async {
+        let material: ReplayReflectionMaterial?
+        if signal.kind == .dreamCompleted || signal.kind == .remIntegrated {
+            let epoch: UInt64
+            if let reflectionEpoch { epoch = reflectionEpoch } else { epoch = await substrate.forgettingEpochs().mind }
+            material = (epoch, reflectionMaterial)
+        } else { material = nil }
         await bootstrap()
-        await ingestPreparedOrganismSignalAfterBootstrap(
-            signal,
-            reflectionMaterial: reflectionMaterial,
-            persistSynchronously: persistSynchronously
-        )
+        await ingestPreparedOrganismSignalAfterBootstrap(signal, reflectionMaterial: material, persistSynchronously: persistSynchronously)
     }
 
     private func ingestPreparedOrganismSignalAfterBootstrap(
         _ signal: SomaticSignal,
-        reflectionMaterial: [String: CognitiveReflectionCause] = [:],
+        reflectionMaterial: ReplayReflectionMaterial? = nil,
         persistSynchronously: Bool
     ) async {
         let kind = signal.kind
@@ -307,8 +272,7 @@ extension NativeCognitionRuntime {
         if !isAdmissionClosed, kind == .dreamCompleted || kind == .remIntegrated {
             let reason = "replay_event:\(kind.rawValue)"
             // Replay owns flight and terminal accounting; journal acknowledgement prevents duplicate dream reflection.
-            _ = await runEventDrivenReplay(reason: reason,
-                material: reflectionMaterial)
+            _ = await runEventDrivenReplay(reason: reason, material: reflectionMaterial)
         }
     }
 
@@ -372,7 +336,6 @@ extension NativeCognitionRuntime {
         return await organismKernel.snapshot()
     }
 
-    /// Restore a failed reset baseline only while its kernel revision still owns the state, preserving newer events.
     /// Keep substrate and body epochs aligned on every exit so later caring, reaction and correction effects remain admissible.
     func syncBodyEpoch() async {
         let read = await organismKernel.epochAtRevision()
@@ -394,7 +357,6 @@ extension NativeCognitionRuntime {
     }
 
     private func applyOrganismContinuity(reset: Bool) async -> OrganismContinuityApplyOutcome {
-        // Restore before mutation; reset holds the door against folds.
         await bootstrap()
         if reset { await enterDoor() }
         defer { if reset { leaveDoor() } }
@@ -440,7 +402,6 @@ extension NativeCognitionRuntime {
         let window: TurnQuietHoursWindow?
         do { window = try TurnQuietHoursWindow.checkedRead(dataRoot: dataRoot) }
         catch {
-            // Withhold diurnal projection while its preference is unavailable; nil disables this input.
             await organismKernel.configureDiurnalClock(nil)
             return
         }
@@ -460,7 +421,6 @@ extension NativeCognitionRuntime {
 
     func organismBodySample() async -> (read: OrganismBodyRead, fixedAt: Date) {
         let (resourcePressure, fixedAt) = await resourcePressureSample()
-        // Refresh the clock for frozen turn reads as well as background projection.
         await refreshOrganismDiurnalClockIfInvalidated()
         var liveRead: OrganismBodyRead
         if let cached = cachedBodyRead, fixedAt.timeIntervalSince(cached.at) < 2.0 {
@@ -491,7 +451,6 @@ extension NativeCognitionRuntime {
             ), fixedAt)
         } else {
             organismDebugBodyOverride = nil
-            // Provider, tool, memory, phone and thermal facts guide operational posture, never feelings.
             return (liveRead, fixedAt)
         }
     }

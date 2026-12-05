@@ -25,7 +25,6 @@ public protocol SettingsFaceExtrasSnapshot: Sendable {
     func sections() -> [PartFace.Section]
 }
 
-/// A setting's control or action calls `setting.set` on that setting, the same call the agent makes; the change arrives as `value`.
 func settingSetCall(_ id: String, _ value: PartFace.Value? = nil) -> PartFace.Call {
     PartFace.Call("setting.set", value.map { ["setting": .string(id), "value": $0] } ?? ["setting": .string(id)])
 }
@@ -48,7 +47,6 @@ extension NativeAgentEngine {
         var search: QuietSetting.Descriptor?
         for setting in try QuietSettings.settings(forPage: "settings", host: host) {
             try Task.checkCancellation()
-            // The search service draws its own field and Find under Advanced, read from the search owner.
             if setting.id == Self.searchService { search = setting.descriptor; continue }
             settings.append(try await setting.snapshot(host: host))
         }
@@ -94,10 +92,8 @@ extension NativeAgentEngine {
         ("preferences.look", "How I look", ["settings.dark_mode", "settings.haze_color", "settings.view_mode", "settings.window_follows"]),
         ("preferences.shortcuts", "Shortcuts", ["settings.global_hotkey", "settings.shotgun_shortcut"]),
     ]
-    /// Developer dials, drawn last under Advanced with the search service.
     private static let advancedSettings = ["settings.daily_reflection_budget"]
 
-    /// One parent row per group whose nested rows are its settings' own rows, unchanged; a group with none of its settings is not drawn.
     private static func preferenceGroups(_ rows: [PartFace.Row], search: PartFace.Row) -> [PartFace.Row] {
         let named = Set(preferenceGroupMembers.flatMap { $0.settings } + advancedSettings)
         let members: ([String]) -> [PartFace.Row] = { ids in ids.flatMap { id in rows.filter { $0.id == id } } }
@@ -111,7 +107,6 @@ extension NativeAgentEngine {
         }
     }
 
-    /// A group's state in a few words: how many of its switches are on, each choice's selection, and how many could not be read.
     private static func groupValue(_ rows: [PartFace.Row]) -> String? {
         let switches = rows.compactMap { $0.control?.on }
         let on = switches.filter { $0 }.count
@@ -146,7 +141,6 @@ extension NativeAgentEngine {
                      footer: "Nothing is raised unasked while this is off.", rows: rows + [history])
     }
 
-    /// The search service is read from its saved configuration; a field sends the address, and Find sends auto, through the registry's write.
     private func settingsFaceSearchService(setting: QuietSetting.Descriptor?) async throws -> PartFace.Row {
         guard let setting else {
             return .init(id: Self.searchService, title: "Search service", detail: "The settings registry has no search service setting.",
@@ -170,7 +164,6 @@ extension NativeAgentEngine {
 
     private func settingsFaceRow(_ snapshot: QuietSetting.ReadSnapshot) async throws -> PartFace.Row {
         let setting = snapshot.setting
-        // The face is the person's: every writable setting draws its control, whose call setting.set's one law decides for whoever makes it.
         let editable = setting.editable
         let call = settingSetCall(setting.id)
         let offered = snapshot.choices

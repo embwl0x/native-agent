@@ -1,28 +1,16 @@
-# NativeAgent Data Bounds
+# NativeAgent data bounds
 
-Selected live limits enforced by the Swift runtime. These are store-specific
-policies, not a global disk quota. Paths are relative to the app's data root.
+This answers which common stores have limits and what the app retains when
+they fill. The limits belong to individual stores.
 
-Quiet never ends what they holds. A conversation is held whole until the request
-reaches the input budget; then the oldest whole turns go in half-budget jumps.
-The input budget is min(model window minus response allowance, 200,000 tokens).
-History fitting uses the input budget; refusal and result pointers use model
-window minus response allowance, the physical limit.
-
-| Store | Limit | Enforcement / owner |
-|---|---|---|
-| Phone presence evidence | 64 place events and 64 sense/setup events; each organ's latest setup and observation and the first movement since physical Mac input retained within the cap | Atomic histories in `mobile/place-events.json` and `mobile/sense-events.json`; bridge-only writers. Motion, Focus, charging, battery, app audio route, network path, Music metadata, scoped photo count and Places setup use the same sense owner. Current inference requires evidence within 15 minutes; history is not current presence. The sense owner holds one pending reading per slot (each source's observation and setup) and sends every slot each publication; the Places owner holds at most 128 pending changes and sends at most 8 per publication. See [mobile presence](mobile_companion.md#where-the-person-is). |
-| MemoryV2 memories | 2,000 active rows by default | Value/use rank archives overflow; pinned/identity/correction last. `MemoryV2+Storage.swift` |
-| Approvals | 300 records | On overflow, evict oldest eligible settled records; pending requests are never aged out; refuse creation if insufficient space remains. `ApprovalStorage.swift` |
-| Chat hot index | 200 sessions, protected sessions excepted | Canonical transcripts and locator rows move to durable `chat/archive/`; no automatic expiry. `ChatSessionRetention.swift` |
-| Chat streaming tail boxes | Cache target 8; active or consumer-held boxes protected regardless of count | On cache demand, `TranscriptsFacade` prunes only unreferenced boxes outside active streaming rows. Mounted bubbles and scroll observers retain the same box through their observation lifetime. `TranscriptsFacade.pruneStreamingTailBoxes`, `ChatStreamingTailBox.swift` |
-| Held conversation | Input budget above; whole-turn jumps | `ContextBudgetPolicy`, `SessionHistoryTail`; current input may use the physical limit; [contract](conversation-context-history.md). |
-| Cognitive active nodes | 256 by default | Configured by `CognitiveConfiguration.swift` |
-| Cognitive artifacts | Derived from node and reflection budgets; minimum 64. Cares, their migration marker, retired preserved families and reflection receipts still owing effects or dream-journal acknowledgment are excluded. Owed receipts also bypass the settled reflection restore cap. | `CognitiveSubstrate+Persistence.swift` computes the cap; `CognitiveSQLiteStore.swift` prunes by artifact family |
-| Turn evidence and receipts | 14 days | `ExperienceStore` details in `experiences/experiences.sqlite`; forgotten after writes, no retention loop |
-| Activity events | 5,000-row trigger → 4,000 retained | `activity/events.jsonl`; retains a sample of rare event kinds |
-| Browser observations | 128 MiB, 256 capture groups, 7 days | Enforced on capture writes by `BrowserCaptureCache.swift` |
-
-Row triggers on the amortized trace/activity feeds can overshoot by up to 127
-rows between checks. Browser artifacts and diagnostic traces can expire;
-recapture or reread the source when needed.
+| Store | Limit and owner |
+|---|---|
+| Phone presence evidence | `PhonePlaceHistory` retains the 64 newest place events. `PhoneSenseHistory` retains up to 64 sense events, protecting the latest setup and observation per source and the first movement after Mac input when present. |
+| Active memory | `MemoryV2` defaults to 2,000 active rows. Its [memory retention policy](MEMORY_SYSTEM_MAP.md) governs archival and protection. |
+| Approvals | `SwiftNativeApprovalInbox` applies the [approval retention policy](approval-schema.md#approval-receipts). |
+| Hot conversations | `ChatSessionRetention` targets 200 unprotected hot sessions. Pins, the conversation anchor, mapped doors and protected contact sessions stay hot. Eligible conversations can move into the archive. |
+| Streaming transcript tails | `TranscriptsFacade` targets eight cached boxes. Active and consumer-held boxes can keep the count above that target. |
+| Model conversation replay | `ContextBudgetPolicy` and `SessionHistoryTail` apply the [conversation input budget](conversation-context-history.md#the-conversation-is-held). |
+| Active cognitive nodes | `CognitiveConfiguration` defaults to 256. |
+| Cognitive artifacts | `CognitiveSubstrate` budgets active-node limit + 14 × daily reflection-call budget + 64, using nonnegative inputs. `CognitiveSQLiteStore` exempts `care`, `care_migration`, `care_retired_migration`, `standing_view`, `thought_seed`, `attention_landing` and owed `reflection_receipt` rows from pruning. Owed reflection receipts also bypass the bounded restore read. |
+| Traces, receipts and captures | See [runtime storage limits](runtime-storage-limits.md) for the experience horizon and each diagnostic rotation policy. |

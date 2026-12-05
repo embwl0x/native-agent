@@ -243,7 +243,6 @@ extension CognitiveSQLiteStore {
         }
     }
 
-    /// Settle a moment `lived` or `refused` (with its reason): payloads dropped, identity kept. A settled moment stays as it was.
     public func settleMoment(_ id: String, as state: CognitiveMomentState, reason: String? = nil) async throws {
         try await dbPool.write { db in
             try db.execute(sql: """

@@ -4,6 +4,10 @@ import PersistenceCore
 // Blueprint: | `FileSenseRegistry+Storage.swift` | Sealed source validation, bounded manifests, timestamp validation and path/symlink fences |
 
 extension FileSenseRegistry {
+    var signingKeyPath: URL {
+        root.deletingLastPathComponent().appendingPathComponent("tools/.manifest_signing_key")
+    }
+
     public func sourceFiles(_ record: SenseRecord) throws -> [String: Data] {
         if let digest = record.candidateDigest {
             let candidate = try programs.load(id: record.id, digest: digest)
@@ -19,8 +23,7 @@ extension FileSenseRegistry {
             }
             var result = try JSONDecoder().decode([String: Data].self, from: files.serializedData(pretty: false))
             if record.status == .on, manifest["scope"] != .string("") {
-                guard let key = try CheckedFixedSizeSecretFile.peekExisting(
-                    at: root.deletingLastPathComponent().appendingPathComponent("tools/.manifest_signing_key")) else {
+                guard let key = try CheckedFixedSizeSecretFile.peekExisting(at: signingKeyPath) else {
                     throw Self.failure("Validation authority is missing. Try and keep this sense in the installed app.")
                 }
                 _ = try programs.proof(candidate, key: key)

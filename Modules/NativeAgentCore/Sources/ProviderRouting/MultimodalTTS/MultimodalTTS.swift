@@ -1,12 +1,9 @@
-// OpenAI speech uses the caller's model, a 4096-scalar input cap and a 60-second timeout. The unread remainder is reported with the raw audio.
-// TrustCenter denies before credential/network work unless multimodalPolicy.tts_openai is enabled. LLMCredentialResolver owns keys.
 
 import Foundation
 import PersistenceCore
 import DeskCore
 // Blueprint: | `MultimodalTTS.swift` | `MultimodalTTSError`, `SwiftOpenAITTSClient` |
 
-/// Typed failures retain diagnostic details while `LocalizedError` supplies plain messages for the read-aloud UI.
 public enum MultimodalTTSError: Error, Equatable, Sendable, LocalizedError {
     case trustDenied
     case notConfigured
@@ -41,7 +38,6 @@ public enum MultimodalTTSError: Error, Equatable, Sendable, LocalizedError {
 
 public final class SwiftOpenAITTSClient: Sendable {
     public static let ttsURL = URL(string: "https://api.openai.com/v1/audio/speech")!
-    /// The caller supplies the speech model from its route's catalog entry.
     public let model: String
     public static let userAgent = "NativeAgent/0.2.0"
     public static let maxInputChars = 4096
@@ -61,7 +57,6 @@ public final class SwiftOpenAITTSClient: Sendable {
         )
     }
 
-    /// The audio, and how many scalars past the provider's per-request cap it does not read.
     public func synthesize(text: String, voice: String, format: String) async throws -> (audio: Data, unread: Int) {
         // Deny before input validation, credential resolution or network work.
         guard try ttsOpenAIAllowed() else { throw MultimodalTTSError.trustDenied }

@@ -11,7 +11,6 @@ extension CognitiveSubstrate {
         let counterAxis: FeltDim?
     }
 
-    /// A rendered felt line retains its carried state so presentation receipts need no string parsing.
     struct FeltLineRender: Sendable, Equatable {
         var text: String
         var family: String
@@ -48,7 +47,6 @@ extension CognitiveSubstrate {
         return best
     }
 
-    // MARK: - The felt object
 
     static func feltExchangeCares(
         for node: CognitiveNode, among cares: [CognitiveCare], at now: Date
@@ -115,11 +113,11 @@ extension CognitiveSubstrate {
     }
 
     private static func canNameFeltHorizon(_ request: CognitiveCapsuleRequest, turn: Turn?) -> Bool {
-        request.fromUser && turn?.steeringStamp().isEmpty == true
+        guard let turn, !turn.untrustedSteering else { return false }
+        return request.fromUser || PeerDataTaint.trustedTurn(turn)
     }
 
     static func feltTowardLabel(_ raw: String, maxCharacters: Int) -> String? {
-        // Render dashed horizon names as words, subject to the same short-name and payload refusals as node objects.
         let spaced = raw
             .replacingOccurrences(of: "-", with: " ")
             .replacingOccurrences(of: "_", with: " ")
@@ -148,7 +146,6 @@ extension CognitiveSubstrate {
             let label = node.subjectReference.label?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
             !label.isEmpty,
-            // Sorting distinct safe terms makes topic identity independent of word order.
             case let terms = CognitiveSubstrate.feltSafeObjectTerms(in: label),
             !terms.isEmpty {
             return "topic|\(normalizedFamily)|\(terms.sorted().joined(separator: " "))"
@@ -183,7 +180,7 @@ extension CognitiveSubstrate {
     }
 
     static func feltOwnMovement(_ moment: CognitiveCare.Moment) -> Bool {
-        moment.by != .them || moment.who == CognitiveCare.ownerKey
+        moment.by.current != .them || moment.who == CognitiveCare.ownerKey
     }
 
     private static func feltCarePartner(
@@ -206,7 +203,7 @@ extension CognitiveSubstrate {
             return direction * own.charge(at: now)
         }
         let seen = Set(reachable.map(\.id))
-        // Feelings she has had about what this speaker may see; a hidden care speaks only in these.
+        // Feelings the agent has had about what this speaker may see; a hidden care speaks only in these.
         var lived: Set<String> = []
         for care in reachable {
             for moment in care.story where moment.moved != 0 && moment.at <= now && feltOwnMovement(moment) {
@@ -225,7 +222,7 @@ extension CognitiveSubstrate {
                 guard strength >= dyn.feltAmbivalenceNodeFloor else { continue }
                 let said = word(moment.felt)
                 guard seen.contains(care.id) || lived.contains(said) else { continue }
-                // The sentence takes an adjective: a care's own word is said only when it is one of her feeling words.
+                // The sentence takes an adjective: a care's own word is said only when it is one of the agent's feeling words.
                 guard let word = Self.feltFamilyWords.values.joined().first(where: { $0.name == said })?.frameWord,
                       picked.allSatisfy(word.canAccompany), signals.compatibleWithNamedFeeling(word) else { continue }
                 let gates = Self.signalGatedFeltWords.lazy.filter { $0.name == said }
@@ -245,11 +242,10 @@ extension CognitiveSubstrate {
             }
         }
         guard let best else { return nil }
-        // A hidden care is never identified, even in her own trace: a peer session can read a why.
+        // A hidden care is never identified, even in the agent's own trace: a peer session can read a why.
         return (best.strength, best.word, seen.contains(best.care.id) ? "care:" + best.care.id.uuidString : "care:held")
     }
 
-    /// The felt line carries the fingerprint, its contributing object and at most one counter word.
     func feltFingerprintLine(
         signals: FeltSignals,
         workspaceItems: [CognitiveWorkspaceItem],
@@ -279,7 +275,6 @@ extension CognitiveSubstrate {
         let nodeObject = isNamedLead ? nil : contribution.label
         var object = nodeObject
 
-        // THE FORWARD OBJECT — only into an EMPTY slot, never a second one.
         if !isNamedLead, object == nil,
            let toward = request.toward,
            toward.peerStartedAt == nil,
@@ -346,11 +341,7 @@ extension CognitiveSubstrate {
 
     /// The frame and the association selectors share the frozen care disclosure and rejection boundary.
     static func capsuleReachableCares(for request: CognitiveCapsuleRequest, from read: CognitiveFrozenRead) -> [CognitiveCare] {
-        let speaker = request.speaker.map { CognitiveCareProvenance.personKey($0, aliases: read.carePersonAliases) }
-            .flatMap { read.carePeopleAvailable || CognitiveCareProvenance.independentPersonKey($0) ? $0 : nil }
-        return capsuleLiveCares(for: request, from: read).filter { care in
-            care.with.isEmpty || speaker == CognitiveCare.ownerKey || speaker.map(care.with.contains) == true
-        }
+        capsuleLiveCares(for: request, from: read)
     }
 
     /// Descriptions cover quiet states too; missing chemistry never becomes a feeling. Warmth and bracing are independent dimensions.
@@ -487,15 +478,17 @@ extension CognitiveSubstrate {
         }
 
         let reachable = cognitionAvailable ? Self.capsuleReachableCares(for: request, from: read) : []
+        // What is on her mind is what moved her lately, on a thought's clock for every care; a deep care's long-lasting feeling alone does not
+        // keep its place.
         var charged: [(CognitiveCare, Double)] = []
         for care in reachable {
-            let charge = abs(care.charge(at: read.fixedAt))
-            if charge > 0 { charged.append((care, charge)) }
+            let onMind = abs(care.onMind(at: read.fixedAt))
+            if onMind > 0 { charged.append((care, onMind)) }
         }
         charged.sort { left, right in left.1 != right.1 ? left.1 > right.1 : left.0.id.uuidString < right.0.id.uuidString }
         var named: [CognitiveCare] = charged.prefix(2).map { $0.0 }
         // A hurt has an object: the reachable care hurting most takes the weaker place, so bracing is about something. It holds that place on its
-        // own charge, which only her later movement on it or its own clock eases; a larger glad care never pushes it out.
+        // own charge, which only the agent's later movement on it or its own clock eases; a larger glad care never pushes it out.
         var hurting: CognitiveCare?
         var deepest = -read.personalityDynamics.feltAmbivalenceNodeFloor
         for care in reachable {
@@ -509,11 +502,15 @@ extension CognitiveSubstrate {
             named = Array(named.prefix(1)) + [hurting]
         }
         let cares: [String] = named.map { care in
-            // The hurting care speaks with the word of the movement that hurt, not a later kinder one.
+            // The hurting care speaks with the word of the movement that hurt, not a later kinder one; any other with the moment most on her mind
+            // now, so a faint newest nudge never stands in for what moved her.
             let hurts = care.id == hurting?.id
-            let movement = care.story.last { moment in
-                guard moment.at <= read.fixedAt else { return false }
-                return hurts ? moment.moved < 0 : moment.moved != 0
+            let movement: CognitiveCare.Moment?
+            if hurts {
+                movement = care.story.last(where: { $0.at <= read.fixedAt && $0.moved < 0 })
+            } else {
+                let moved = care.story.filter { $0.at <= read.fixedAt && $0.moved != 0 }
+                movement = moved.max(by: { abs(care.onMind($0, at: read.fixedAt)) < abs(care.onMind($1, at: read.fixedAt)) })
             }
             let subject: String
             if care.origin == .seed, let movement, !movement.note.isEmpty { subject = movement.note }
@@ -561,7 +558,6 @@ extension CognitiveSubstrate {
             - read.affect.uncertainty * dyn.feltWarmthUncertaintyCooling).clamped01()
     }
 
-    /// One frozen epoch keeps every fingerprint contributor consistent.
     func feltSignalsForCapsule(
         from workspaceItems: [CognitiveWorkspaceItem],
         request: CognitiveCapsuleRequest,
@@ -572,15 +568,12 @@ extension CognitiveSubstrate {
         guard dyn.feltWarmthEarnedSpan != nil else { return nil }
         let currentAffect = read.affect
         let mood = read.mood
-        // Workspace tint weights recent felt moments more strongly than the slow mood background.
         let feltNodes = feltTintNodes(from: workspaceItems)
         let effectiveValence: Double
         if feltNodes.isEmpty {
-            // Without felt nodes, use the slow mood with the same asymmetric relational bias.
             let bias = dyn.personaValenceLift * (1 - Self.smoothstep(0.08, 0.20, -mood.valence))
             effectiveValence = (mood.valence + bias).clampedSigned()
         } else {
-            // Recency-weighted mean plus a strength-weighted peak lets fresh feelings outweigh the slow mood.
             var wsum = 0.0, wtot = 0.0
             for n in feltNodes {
                 let age = max(0, now.timeIntervalSince(n.lastActivatedAt))

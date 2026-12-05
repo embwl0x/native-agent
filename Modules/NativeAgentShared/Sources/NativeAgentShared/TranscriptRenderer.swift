@@ -8,40 +8,30 @@ import UIKit
 
 // Blueprint: | `TranscriptRenderer.swift` | `TranscriptRenderer`, `TranscriptLook`, `TranscriptFoldLink`: one block as one styled paragraph on the press, shared header and provenance heights, and each platform's look |
 
-/// How one platform's transcript reads: its values, its fonts and colours, and the few rules where the Mac and the phone differ.
-/// Each platform builds it inside the press's render call from that call's width, scale or text-size category.
 public struct TranscriptLook {
     public static let provenanceHeight: CGFloat = 16
     public static let codeHeaderHeight: CGFloat = 22
 
     /// Room between the text container's edges and the column: the Mac's container includes its gutters, the phone's is the column.
     public var gutter: CGFloat
-    /// A user bubble never comes closer than this to the column's leading edge.
     public var userSeatRoom: CGFloat
     public var userTextMax: CGFloat
     public var bubblePadH: CGFloat
     public var replyLineSpacing: CGFloat
     public var userLineSpacing: CGFloat
-    /// A quiet reply's line spacing by its row's role.
     public var quietLineSpacing: (_ role: String) -> CGFloat
     public var listMarkerColumn: CGFloat
     public var listMarkerGap: CGFloat
-    /// A list item's first-line indent past the gutter at its depth.
     public var listIndent: (_ depth: Int) -> CGFloat
     public var quoteIndent: CGFloat
-    /// A fold's text sits past its chevron.
     public var foldIndent: CGFloat
-    /// Code text's inset from each side of its fill.
     public var codePad: CGFloat
-    /// The space between one message and the next.
     public var messageGap: CGFloat
 
     public var body: TranscriptFont
-    /// Quiet replies, fold details and the separator under every fold line.
     public var quiet: TranscriptFont
     public var heading: TranscriptFont
     public var code: TranscriptFont
-    /// The time line after an hour of quiet.
     public var caption: TranscriptFont
     public var foldHeadline: TranscriptFont
     /// The code block's language label, carried as `languageFontSize` for a fragment that draws it at the reader's size; nil writes none.
@@ -53,9 +43,7 @@ public struct TranscriptLook {
     /// Read where a failure is drawn, so the colour is resolved only for a failed line.
     public var trouble: () -> TranscriptColor
 
-    /// Styles a run that carries a link; the link itself is already set.
     public var styleLink: (_ link: URL, _ base: TranscriptFont, _ attributes: inout [NSAttributedString.Key: Any]) throws -> Void
-    /// The link a fold headline carries to its tool run. A throw draws the headline with the failure in place of the link.
     public var foldLink: (_ group: String) throws -> Any
 
     public init(gutter: CGFloat, userSeatRoom: CGFloat, userTextMax: CGFloat, bubblePadH: CGFloat, replyLineSpacing: CGFloat,
@@ -99,7 +87,6 @@ public struct TranscriptLook {
 /// Renders one block as one paragraph. Every paragraph is one NSTextParagraph: newlines inside a block become line separators.
 /// Rendering runs on the press actor.
 public struct TranscriptRenderer {
-    /// The text container's width: the column, or less in a narrow window or on a narrow screen.
     public let width: CGFloat
     public let look: TranscriptLook
 
@@ -240,8 +227,6 @@ public struct TranscriptRenderer {
         }
     }
 
-    /// Right-seated and hugging its text: the text box is measured, then indented from the leading edge so it ends inside the column's
-    /// trailing edge by the bubble's padding.
     private func userStyle(_ runs: [TranscriptRun]) throws -> NSParagraphStyle {
         let measure = try inline(runs, font: look.body, color: look.label)
         if measure.length == 0 { measure.append(NSAttributedString(string: " ", attributes: [.font: look.body])) }
@@ -315,7 +300,6 @@ public struct TranscriptRenderer {
         return font
     }
 
-    /// "Today 3:04 PM" after an hour of quiet.
     public static func gapLabel(_ date: Date) -> String {
         let calendar = Calendar.current
         let time = date.formatted(date: .omitted, time: .shortened)

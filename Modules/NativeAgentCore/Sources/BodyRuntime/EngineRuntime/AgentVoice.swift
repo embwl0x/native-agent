@@ -2,7 +2,6 @@ import Synchronization
 import Foundation
 // Blueprint: | `AgentVoice.swift` | Agent name grammar and lock-protected live voice shared across presentation surfaces |
 
-/// Use name-based agreement without gender; settings speak as the agent.
 public struct AgentVoice: Equatable, Sendable {
     public let name: String
 
@@ -13,11 +12,8 @@ public struct AgentVoice: Equatable, Sendable {
 
     public static func current(name: String) -> AgentVoice { AgentVoice(name: name) }
 
-    // MARK: words
-    // Keep call sites readable as sentences.
 
     public var subject: String { name }
-    /// Names retain their own capitalization at sentence starts.
     public var Subject: String { name }
     public var object: String { name }
     public var possessive: String { name + "'s" }
@@ -38,7 +34,6 @@ public struct AgentVoice: Equatable, Sendable {
 extension AgentVoice {
     private static let current = Mutex(AgentVoice(name: "The agent"))
 
-    /// Keep non-view copy in sync with persona name changes.
     public static var live: AgentVoice {
         get { current.withLock { $0 } }
         set { current.withLock { $0 = newValue } }

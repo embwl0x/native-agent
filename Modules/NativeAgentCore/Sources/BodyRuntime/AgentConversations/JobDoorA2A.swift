@@ -3,8 +3,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `JobDoorA2A.swift` | `A2AJobDoor`: a job as an A2A task, followed until it ends; its returned artifacts are written into the job's folder |
 
-/// A remote agent takes a job as an A2A task. The brief is sent once; the task is then read until it ends, with no deadline. What it returns as
-/// artifacts is kept: written into the job's folder (when the job may write there) and reported as the deliverable, never stripped. Its words are its report.
 struct A2AJobDoor: JobRunner {
     let dataRoot: URL
     let live = JobDoorLive()
@@ -24,7 +22,6 @@ struct A2AJobDoor: JobRunner {
             request = try AgentA2AWire.messageRequest(text: job.brief, messageID: UUID().uuidString.lowercased(), interface: link.interface,
                                                       requestID: UUID().uuidString.lowercased(), streaming: false)
         } catch { throw JobRefusal("\(job.contact.name)'s message could not be built: \(error.localizedDescription). Nothing was sent.") }
-        // From here the brief may have reached it: a failure is the stem's to record, never a refusal.
         let first = try await Self.exchange(request, link: link, contact: job.contact, task: nil)
         return try follow(job, from: first, link: link)
     }
@@ -40,7 +37,6 @@ struct A2AJobDoor: JobRunner {
 
     func cancel(session: String) async throws { await live.stop(Self.door + ":" + session) }
 
-    /// The contact's checked card and key, or why nothing could be sent.
     static func link(_ peer: AgentPeerContact) async throws -> Link {
         let token: String?
         do { token = peer.credentialKey == nil ? nil : try AgentPeerCredentials.read(peerID: peer.id) }
@@ -133,8 +129,6 @@ struct A2AJobDoor: JobRunner {
         }
     }
 
-    /// Writes what the task returned into the job's folder: each file part as its own file, an artifact's text as one Markdown file, its data as JSON.
-    /// Nothing is overwritten. A job that may not write keeps the words in its report and names what was not written.
     static func keep(_ result: AgentA2AWire.Result, interface: AgentA2AWire.Interface, job: JobStart) -> (files: [URL], gap: String?) {
         var pieces: [(name: String, data: Data)] = [], skipped: [String] = []
         func canonical(_ value: JSONValue) -> [String: JSONValue]? {

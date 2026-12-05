@@ -7,7 +7,6 @@ import DeskCore
 import SenseCore
 // Blueprint: | `AppToolExecutor+ChromeFields.swift` | `AppToolExecutor`, `resolveChromeTarget`, `chromeFields`, `runChromeFieldsCall`; observed-field batches |
 
-/// Every field act clears the extension's Trust gate independently, even when a form is filled and submitted in one call.
 extension AppToolExecutor {
     public typealias ChromeRun = (String, [String: JSONValue]) async throws -> JSONValue
 
@@ -24,7 +23,6 @@ extension AppToolExecutor {
         "browser.chrome_scroll_target": ["scroll"],
     ]
 
-    /// Resolve defaults from this tab's last served page; refuse labels that it did not show.
     public func resolveChromeTarget(_ actionId: String, _ input: inout [String: JSONValue], turn: Turn, execution: AppActionExecution) -> JSONValue? {
         guard let refusal = resolveChromeRows(actionId, &input, turn: turn, execution: execution) else { return nil }
         guard case .object(var fields) = refusal else { return refusal }
@@ -223,7 +221,6 @@ extension AppToolExecutor {
         let page: ChromePageMirror.Page
         do { page = try await readChromeFieldsPage(batch, session: session, turn: turn, run: run) }
         catch { return chromeFieldsRefused(batch, "The page could not be read, so nothing was filled: " + error.localizedDescription) }
-        // Row numbers mean the page the agent saw (or, with none, this first read).
         if seen == nil { seen = page }
         switch planChromeFields(fields, page: page, seen: seen, valueActs: valueActs, session: session, batch: batch) {
         case .refused(let result): return result
@@ -256,7 +253,6 @@ extension AppToolExecutor {
         }
     }
 
-    /// Read the current page and bind the returned snapshot to its mirror.
     private func readChromeFieldsPage(_ batch: ChromeFieldBatch, session: String?, turn: Turn,
                                       run: ChromeRun) async throws -> ChromePageMirror.Page {
         // Offscreen fields still belong to the same form.
@@ -291,7 +287,6 @@ extension AppToolExecutor {
         return page
     }
 
-    /// Resolve every field and the submit button before any input is sent.
     private func planChromeFields(_ fields: ChromeFields, page: ChromePageMirror.Page, seen: ChromePageMirror.Page?,
                                   valueActs: Set<String>, session: String?, batch: ChromeFieldBatch) -> ChromeFieldPlanning {
         // Find every field (and the button) first: a missing or ambiguous name leaves the form untouched. Then fill in page order.
@@ -322,7 +317,6 @@ extension AppToolExecutor {
         return .ready(plan)
     }
 
-    /// Describe why the current page cannot satisfy a field reference.
     private func chromeFieldIssue(_ target: String, page: ChromePageMirror.Page, seen: ChromePageMirror.Page?) -> String {
         switch ChromePageMirror.find(target, wants: [], in: page, seen: seen) {
         case .row(let row): return row.actionBlock?.reason ?? "The observed row does not offer this action."
@@ -331,13 +325,11 @@ extension AppToolExecutor {
         }
     }
 
-    /// Report an unsent batch with the navigation receipts already earned.
     private func chromeFieldsRefused(_ batch: ChromeFieldBatch, _ why: String) -> JSONValue {
         .object(["ok": .bool(false), "error": .string("fields_not_sent"), "receipt": .array(batch.receipts),
                  "reason": .string((batch.head + [why]).joined(separator: "\n"))])
     }
 
-    /// Choose the action offered by this field.
     private func chromeFieldTool(for row: ChromePageMirror.Row) -> String? {
         if row.acts.contains("select") { return "browser.chrome_select" }
         if row.acts.contains("set_checked"), !row.acts.contains("fill") { return "browser.chrome_set_checked" }
@@ -345,7 +337,6 @@ extension AppToolExecutor {
         return row.acts.contains("type") ? "browser.chrome_type" : nil
     }
 
-    /// Recheck and send each planned action, then return the batch receipt.
     private func sendChromeFieldPlan(_ plan: ChromeFieldPlan, fields: ChromeFields, page: ChromePageMirror.Page,
                                      seen: ChromePageMirror.Page?, valueActs: Set<String>, session: String?,
                                      actionId: String, input: [String: JSONValue], direct: Bool, surface: String,
@@ -411,7 +402,6 @@ extension AppToolExecutor {
         return .object(result)
     }
 
-    /// Recheck Trust and send one action against the current observed target.
     private func actChromeField(_ tool: String, target: String, wants: Set<String>, extra: [String: JSONValue], shown: String,
                                 submission: Bool = false, page: ChromePageMirror.Page, seen: ChromePageMirror.Page?,
                                 input: [String: JSONValue], actionId: String, surface: String, turn: Turn,
@@ -455,7 +445,6 @@ extension AppToolExecutor {
         }
     }
 
-    /// Snapshot rows remain attached to their workspace and exact tab until it closes.
     func mirrorChromePage(_ result: JSONValue, projection: ChromePageText.VisiblePageText, turn: Turn, closedBy actionId: String? = nil) {
         guard case .object(let page) = result else { return }
         if actionId == "browser.chrome_close_tab" {
@@ -473,7 +462,6 @@ extension AppToolExecutor {
 
     /// Compare address, viewport and all shared rows; reads of different scopes can prove position only.
     public static func chromePageUnchanged(before: String, after: String) -> Bool {
-        // Compare captured content and scroll position, excluding display row numbers.
         func print(_ text: String) -> [String] {
             let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             let second = lines.count > 1 ? lines[1] : ""
@@ -520,7 +508,6 @@ extension AppToolExecutor {
         // Keep the observed rows when the viewport changed (or its comparison is incomplete), even if a previous document read included them.
         lines = new == 0 && viewportChanged != false
             ? page.split(separator: "\n", omittingEmptySubsequences: false) : kept
-        // Place omission evidence before the footer so it stays associated with the rows.
         let lastRow = ChromePageText.rowRanges(lines.map(String.init)).last
         var at = lastRow?.upperBound
             ?? lines.firstIndex(where: { $0.isEmpty }).map { $0 + 1 } ?? lines.count
@@ -537,7 +524,6 @@ extension AppToolExecutor {
         return (lines.joined(separator: "\n"), new)
     }
 
-    /// Compact act summaries omit ids already carried by the page.
     public static func chromeReceiptLine(_ actionId: String, _ obj: [String: JSONValue]) -> String {
         if actionId == "browser.chrome_scroll" {
             func number(_ key: String) -> Int? {

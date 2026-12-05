@@ -4,7 +4,6 @@ import NativeAgentShared
 import SwiftUI
 // Blueprint: | `FacePageView.swift` | Page slots, answering doors and document demands; MacFaceLinks owns destinations |
 
-/// Every faced page draws the same description; navigation and owner answers are the Mac's only adapters.
 struct FacePageView: View {
     static let standaloneInset: CGFloat = 20
     let page: String
@@ -13,6 +12,7 @@ struct FacePageView: View {
     var isReading = false
     @Environment(AppModel.self) private var appModel
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var feedback: String?
     @State private var topRequest = UUID()
     @State private var activityTarget: ActivityTarget?
@@ -25,7 +25,6 @@ struct FacePageView: View {
         var id: String { reference.kind.rawValue + ":" + reference.id }
     }
 
-    /// A row's document as the page's owner answered it, or the owner's words for why it could not.
     private struct PageDocument: Identifiable {
         let id: UUID
         let subject: DocumentSubject
@@ -69,7 +68,7 @@ struct FacePageView: View {
         } else if let only {
             VStack(alignment: .leading, spacing: 0) {
                 if let face = snapshot?.drawnFace {
-                    FaceView(face: PartFace(sections: face.sections.filter { $0.id == only }),
+                    FaceView(face: PartFace(sections: face.sections.filter { $0.id == only }.map { var open = $0; open.folded = nil; return open }),
                              door: door, session: session, leaf: { Self.leaf($0) })
                 } else {
                     Text(snapshot?.error?.message ?? pageIssue ?? "Waiting on the table's reading.").foregroundStyle(.secondary)
@@ -114,6 +113,7 @@ struct FacePageView: View {
                 .faceList()
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
+                .scrollPosition(id: Binding(get: { session.scrollAnchor }, set: { session.scrollAnchor = $0 }), anchor: .top)
                 .pageScrollColumn()
                 .environment(\.faceListColumnWidth, TodayMetrics.contentWidth)
                 .contentMargins(.bottom, quietOffscreenRead ? 32 : 48, for: .scrollContent)
@@ -133,12 +133,10 @@ struct FacePageView: View {
     }
 
     private var scrollingContent: some View {
-        // The page is one frame: its header holds still and only what is under it scrolls.
         VStack(alignment: .leading, spacing: AliveMetrics.sectionSpacing) {
         pinnedHeader
         ScrollViewReader { reader in
         ScrollView {
-            // Nothing empty takes a section's space: the first thing shown sits at the top, under the rail's tabs when it is a tab.
             VStack(alignment: .leading, spacing: AliveMetrics.sectionSpacing) {
                 // A page that shows its face never moves while it re-reads: the read status stands only until the first face arrives.
                 if isReading, snapshot == nil { PageReadStatus(text: "Reading " + title + "…") }
@@ -158,8 +156,9 @@ struct FacePageView: View {
             .id("face-top")
         }
         .scrollPosition(id: Binding(get: { session.scrollAnchor }, set: { session.scrollAnchor = $0 }), anchor: .top)
-        // A link within this page (an item opened in place) shows what it opened at the top.
-        .onChange(of: topRequest) { withAnimation(.snappy) { reader.scrollTo("face-top", anchor: .top) } }
+        .onChange(of: topRequest) {
+            withAnimation(Animation.respecting(.snappy, reduceMotion: reduceMotion)) { reader.scrollTo("face-top", anchor: .top) }
+        }
         }
         .pageScrollColumn()
         }
@@ -196,7 +195,6 @@ struct FacePageView: View {
 
     private func open(_ link: String) {
         feedback = nil
-        // A row of this page that opens its own document reads it from the page's owner, the same answer the agent's door reads.
         Task {
             do {
                 if page == "personality", case .page("personality", item: let item?)? = FaceLink(link) {
@@ -226,10 +224,12 @@ struct FacePageView: View {
 
 extension AppModel {
     func documentPresentation(_ subject: DocumentSubject) async throws -> FaceDocumentPresentation {
-        let value = try FaceWindowReply.value(await client.act(.requestDocument(.init(id: UUID(), subject: subject, presentation: true))))
-        return try await Task.detached(priority: .userInitiated) {
-            try JSONDecoder().decode(FaceDocumentPresentation.self, from: JSONEncoder().encode(value))
-        }.value
+        let reply = try await client.act(.requestDocument(.init(id: UUID(), subject: subject, presentation: true)))
+        guard case .documentPresentation(let presentation) = reply else {
+            try FaceWindowReply.check(reply)
+            throw PartCallError(code: "document_unconfirmed", message: "The document owner did not return its presentation.")
+        }
+        return presentation
     }
 
     func pageDoor(page: String, open: @escaping (String) -> Void) -> ClosureFaceDoor {
@@ -242,11 +242,13 @@ extension AppModel {
             }
             return text
         }, pageRead: { request in
-            let reply = try FaceWindowReply.value(await client.act(.requestDocument(.init(id: request.id,
-                subject: .pageItem(page: page, item: request.key), pageRead: request))))
-            return try await Task.detached(priority: .userInitiated) {
-                try JSONDecoder().decode(PartFace.self, from: JSONEncoder().encode(reply))
-            }.value
+            let reply = try await client.act(.requestDocument(.init(id: request.id,
+                subject: .pageItem(page: page, item: request.key), pageRead: request)))
+            guard case .pageRead(let face) = reply else {
+                try FaceWindowReply.check(reply)
+                throw PartCallError(code: "document_unconfirmed", message: "The page owner did not return its presentation.")
+            }
+            return face
         }, releaseFace: { request in
             do {
                 try FaceWindowReply.check(await client.act(.requestDocument(.init(id: request.id, subject: .pageItem(page: page, item: request.key),
@@ -267,17 +269,9 @@ extension AppModel {
     }
 }
 
-/// The Mac's places for a row's link, for every page it draws (the link itself is read by `FaceLink`). A link into the page being drawn goes
-/// to `here` first (a Home room); a card opens its own conversation; an approval opens through `card`. Returns the page a page link opened.
 enum MacFaceLinks {
     @MainActor static func follow(_ destination: FaceDestination, appModel: AppModel) async throws {
-        if let session = destination.session {
-            try FaceWindowReply.check(await appModel.client.act(.selectConversation(session: session, userInitiated: true)))
-            appModel.pendingChatMessageID = destination.message
-            ApplicationLifetime.shared.request(.sidebar(.chat))
-            return
-        }
-        try await openPage(destination.page, item: destination.item, appModel: appModel)
+        _ = try await ApplicationLifetime.shared.navigate(.init(destination: destination, policy: .foreground), byPerson: true)
     }
 
     @MainActor static func follow(_ link: String, appModel: AppModel, here: (String, String?) -> Bool = { _, _ in false },
@@ -285,8 +279,8 @@ enum MacFaceLinks {
         guard let target = FaceLink(link) else { throw PartCallError(code: "bad_link", message: "This row has no supported destination.") }
         switch target {
         case .chat(let id):
-            try FaceWindowReply.check(await appModel.client.act(.selectConversation(session: id, userInitiated: true)))
-            ApplicationLifetime.shared.request(.sidebar(.chat))
+            _ = try await ApplicationLifetime.shared.navigate(
+                .init(destination: .init(page: "chat", item: nil, session: id, message: nil), policy: .foreground), byPerson: true)
         case .dream(let date):
             ApplicationLifetime.shared.request(.savedThing(.dream(date)))
         case .page(let page, let item):
@@ -295,7 +289,10 @@ enum MacFaceLinks {
                 ApplicationLifetime.shared.request(.activity(section))
                 return nil
             }
-            return try await openPage(page, item: item, appModel: appModel)
+            let reply = try await ApplicationLifetime.shared.navigate(
+                .init(destination: .init(page: page, item: item, session: nil, message: nil), policy: .foreground), byPerson: true)
+            if case .navigation(let receipt) = reply { return receipt.destination?.page }
+            return nil
         case .approval(let id): card(.init(kind: .approval, id: id))
         case .card(let id):
             // A card opens in its own conversation, where it is answered; following the link answers nothing.
@@ -306,38 +303,6 @@ enum MacFaceLinks {
             }
         }
         return nil
-    }
-
-    @MainActor @discardableResult
-    private static func openPage(_ name: String, item: String?, appModel: AppModel) async throws -> String {
-        guard let page = QuietPages.navigationPage(named: name, appModel: appModel) else {
-            throw PartCallError(code: "page_unavailable", message: "The opened page is absent from my current face.")
-        }
-        let destination = page.navigationItem
-        if let item {
-            if destination == .desk {
-                try FaceWindowReply.check(await appModel.client.act(.deskCommand(.init(command: "select", handle: item, arguments: [:]))))
-            } else if destination == .memories, let memory = MemoriesFaceTarget(row: item) {
-                try await SettingsLink.openChecked(.memories, tab: "memories", appModel: appModel)
-                appModel.pendingMemoryFaceTarget = .init(page: "memories", item: memory.row, session: nil, message: nil)
-                return page.id
-            } else {
-                let parent = SidebarItem.shellHome(for: destination)?.parent ?? destination
-                if let tab = ShellRailTab.match(item, page: parent, layout: appModel.shellLayout) {
-                    try await SettingsLink.openChecked(parent, tab: tab, appModel: appModel)
-                    return page.id
-                }
-                if destination == .diagnostics {
-                    _ = try FaceWindowReply.value(await appModel.client.act(.readRun(id: item)))
-                    ApplicationLifetime.shared.request(.sidebar(.diagnostics))
-                    appModel.diagnosticsRunID = item
-                    return page.id
-                }
-                throw PartCallError(code: "page_item_unavailable", message: "This page has no current item named " + item + ".")
-            }
-        }
-        ApplicationLifetime.shared.request(destination == .ownPage ? .ownPage(page.id) : .sidebar(destination))
-        return page.id
     }
 }
 

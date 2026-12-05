@@ -8,7 +8,6 @@ import NativeAgentShared
 import Observation
 // Blueprint: | `TurnTraceGrouping.swift` | Stable grouping and exact metrics with coverage gaps |
 
-/// Shared grouping keeps chronological evidence and metrics identical across Inspector and phone.
 public struct TurnTraceGroup: Identifiable, Sendable {
     public let id: String
     public let surface: String?
@@ -38,7 +37,6 @@ public enum TurnTraceGrouping {
                 return $0.index < $1.index
             }
             let sorted = sortedPairs.map(\.event)
-            // An empty group cannot supply the Inspector's required first event.
             guard let started = sorted.first?.ts, let last = sorted.last?.ts else { continue }
             // Surface and session are turn-wide; missing rows can borrow the first recorded value.
             let surface = sorted.lazy.compactMap { $0.surface }.first
@@ -56,7 +54,6 @@ public enum TurnTraceGrouping {
                 measurementError: measurementError
             ))
         }
-        // Break equal start times by turn ID for deterministic card order.
         return cards.sorted {
             if $0.startedAt != $1.startedAt { return $0.startedAt > $1.startedAt }
             return $0.id > $1.id
@@ -90,7 +87,6 @@ public enum TurnTraceGrouping {
 
 }
 
-/// Recorded measurements are nonnegative integers; totals must remain exact.
 enum TraceMeasurement {
     /// The recorder's current token vocabulary, shared by grouping and row titles.
     static func tokens(_ payload: [String: JSONValue]) throws -> (input: Int64?, output: Int64?) {

@@ -13,7 +13,6 @@ public struct MacFourVerbsSupplementalTarget: Sendable, Equatable {
     public let sourceAXPath: [Int]?
     public let enabled: Bool?
     public let label: MacScreenText?
-    /// Aliases share one target and ordinary ambiguity rules; they do not create another address.
     public let aliases: [String]
     public let kind: String
     public let secret: Bool
@@ -74,7 +73,6 @@ public struct MacFourVerbsSupplementalTarget: Sendable, Equatable {
     }
 }
 
-/// Vision adds evidence without replacing AX; semantic targets win where both describe the same region.
 public struct MacFourVerbsSupplement: Sendable, Equatable {
     public let appName: String?
     public let bundleIdentifier: String?
@@ -85,9 +83,7 @@ public struct MacFourVerbsSupplement: Sendable, Equatable {
     public let controls: [MacScreenRender.Control]
     public let values: [MacScreenRender.Value]
     public let targets: [MacFourVerbsSupplementalTarget]
-    /// Occluding windows bound where physical acts may land or pass, regardless of the pixels’ source.
     public let obstructions: [MacAXFrame]
-    /// Capture omissions remain visible; fusion telemetry supplies no action authority.
     public let diagnostics: [String: JSONValue]
 
     public init(
@@ -119,7 +115,6 @@ public struct MacFourVerbsSupplement: Sendable, Equatable {
 
 public protocol MacFourVerbsSupplementalPerceptionSource: Sendable {
     func observe(app: String?, turn: Turn, context: MacOperationContext) async -> MacFourVerbsSupplement?
-    /// Discard supplements from another window so retained pixels cannot contaminate this look.
     func rejected()
 }
 
@@ -136,7 +131,6 @@ public enum MacTypeMode: String, Sendable {
     case replace, append
 }
 
-/// Image points stay in delivered-image pixels; only the hands resolve them to screen coordinates.
 public struct MacImagePlace: Sendable, Equatable {
     public let image: String?
     public let at: MacPointerPosition
@@ -149,7 +143,6 @@ public struct MacImagePlace: Sendable, Equatable {
     }
 }
 
-/// Batch steps share single-act addressing and held-input semantics; repeats belong outside the step.
 public struct MacActStep: Sendable, Equatable {
     public let verb: String
     public let target: String
@@ -182,9 +175,7 @@ public struct MacActStep: Sendable, Equatable {
     }
 }
 
-// MARK: - The reply
 
-/// Diagnostics retain workspace-owned exact references; named actions still resolve against a fresh observation.
 public struct MacFourVerbsReply: Sendable, Equatable {
     public let ok: Bool
     public let text: String
@@ -193,7 +184,6 @@ public struct MacFourVerbsReply: Sendable, Equatable {
     /// Keep complete readouts for effect comparison; render bounded SAYS text once and expose the rest through screen(part:).
     public var agentDetail: [String: JSONValue] {
         var visible = detail.filter { $0.key != "vision_value_text" && $0.key != "vision_effect_value_text" }
-        // Keep motor settlement types private while the receipt explains the observed verdict.
         if visible["verification"] == .string("satisfied") { visible["verification"] = .string("verified") }
         return visible
     }
@@ -220,7 +210,7 @@ public struct MacFourVerbsReply: Sendable, Equatable {
         return permissionRemedy(capability, name: pane)
     }
 
-    /// The name the person sees for the Accessibility grant: macOS 27 calls it Device Control and Data Access. Its pane anchor and TCC service are
+    /// The name the user sees for the Accessibility grant: macOS 27 calls it Device Control and Data Access. Its pane anchor and TCC service are
     /// unchanged. SystemPermissionPreflight's grant vocabulary reads this one name.
     public static let accessibilityGrantName = ProcessInfo.processInfo.isOperatingSystemAtLeast(
         OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)) ? "Device Control and Data Access" : "Accessibility"

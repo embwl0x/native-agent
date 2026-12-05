@@ -38,12 +38,10 @@ final class MacSightCaptureBinding: Sendable {
         get { state.withLock { $0.read } }
         set { state.withLock { $0.read = newValue; $0.compiledPercept = nil } }
     }
-    /// Retain the compiler's contextual redaction verdict so downstream rendering never rejudges isolated text.
     var percept: MacLookPercept? {
         get { state.withLock { $0.compiledPercept } }
         set { state.withLock { $0.compiledPercept = newValue } }
     }
-    /// The exact window this look read: its pid, its own AX window and the document AX names for it.
     var window: MacAXWindowIdentity? {
         get { state.withLock { $0.sightedWindow } }
         set { state.withLock { $0.sightedWindow = newValue } }
@@ -58,8 +56,6 @@ final class MacSightCaptureBinding: Sendable {
 }
 
 extension MacFourVerbs {
-    /// `seek`: a name the caller is about to act on. When the ordinary walk stops short of it, the look searches deeper and frames it (`seekScoped`).
-    /// `requiresWindow`: acts need targets; a plain look can observe their absence.
     @concurrent func sight(part: String?, app: String? = nil, seek: String? = nil,
                observed: MacSightCaptureBinding? = nil, requiresWindow: Bool = true, turn: Turn, context: MacOperationContext) async -> Sighted {
         let captureBinding = observed ?? MacSightCaptureBinding(frameID: UUID().uuidString)
@@ -82,7 +78,6 @@ extension MacFourVerbs {
         return renderSighting(sighting, scoped: scoped)
     }
 
-    /// Read the window through the look and accept it: a blind reply for a failed, empty, own-app, locked or front-unknown read; otherwise its percept.
     private func lookForSight(captureBinding: MacSightCaptureBinding, app: String?, part: String?, seek: String?, requiresWindow: Bool,
                               turn: Turn, context: MacOperationContext) async -> SightStep<SightState> {
         let result: MacControlResult
@@ -103,7 +98,6 @@ extension MacFourVerbs {
            output["running"] == .bool(false) || Self.windowlessApp(output) {
             var detail = Self.operationDetail(result).merging(output) { _, new in new }
             if requiresWindow {
-                // A successful empty observation supplies no window targets. Keep that fact, but refuse a caller that needs one to act.
                 detail["status"] = .string("refused")
                 detail["error"] = .string(output["running"] == .bool(false) ? "app_not_running" : "no_window_in_app")
             }
@@ -127,9 +121,8 @@ extension MacFourVerbs {
                     : Self.lookRefusalWords(result.error ?? Self.string(output["status"]) ?? "unknown"))
             return .done(.blind(MacFourVerbsReply(
                 ok: false,
-                // Her own window is never hers to look at; "right now" would promise a later that does not come.
+                // The agent can never look at its own window; "right now" would promise a later that does not come.
                 text: Self.runningAppsLine(output) + (result.error == "self_inspection_refused" ? "" : "I can't see the screen right now. ") + why,
-                // Keep refusal wording unwrapped so callers can supply their own lead without parsing prose.
                 detail: Self.operationDetail(result).merging([
                     "error": .string(result.error ?? "look_failed"),
                     "message": .string(why),
@@ -155,7 +148,6 @@ extension MacFourVerbs {
             isFront: isFront))
     }
 
-    /// Every row, control and landmark of the percept as a natural target, before any render limit.
     private func collectSightTargets(_ sighting: SightState) {
         let percept = sighting.percept
         let (rows, controls) = Self.partition(percept)
@@ -259,7 +251,6 @@ extension MacFourVerbs {
                 let duplicateIndex = Self.supplementalDuplicateIndex(candidate, among: targets)
                 if let duplicateIndex {
                     if let path = candidate.sourceAXPath { mergedAXPaths.insert(path) }
-                    // Enrich the existing semantic handle so a physical point cannot create a competing target identity.
                     let existing = targets[duplicateIndex]
                     let mergedLabel = existing.label ?? display
                     let mergedFrame = existing.frame ?? candidate.frame
@@ -338,7 +329,6 @@ extension MacFourVerbs {
         return nil
     }
 
-    /// The focused control keeps one address: its existing handle gains aliases, or it joins the targets.
     private func focusSightTarget(_ sighting: SightState) {
         let percept = sighting.percept
         var targets = sighting.targets
@@ -348,7 +338,6 @@ extension MacFourVerbs {
             let kind = MacScreenRender.kindName(role: focus.role)
             let label = focus.displayLabel ?? "focused \(kind)"
             if let index = targets.firstIndex(where: { $0.handle == handle }) {
-                // Give unnamed focused editors aliases on their existing handle so naming cannot mint a second address.
                 if targets[index].label == nil {
                     focusedControl = (label, kind)
                     targets[index].label = label
@@ -382,7 +371,6 @@ extension MacFourVerbs {
         sighting.focusedControl = focusedControl
     }
 
-    /// The native page the look compiled, its names bound to the targets and scoped to the named part.
     private func nativeSightPage(_ sighting: SightState, part: String?) -> SightStep<SightPage> {
         let result = sighting.result
         let output = sighting.output
@@ -405,7 +393,6 @@ extension MacFourVerbs {
             return "POINTER: \(x)%,\(y)% of the observed surface (system position)."
         }()
         let windowKind = Self.string(output["window_kind"])
-        // A walk its caps cut must not read as the whole window: say so, and how to reach the rest (a named act searches past the cut).
         let cutLine: String? = !percept.truncated ? nil
             : percept.truncationReasons.contains("ax_error")
             ? "partial: the app didn't answer every accessibility read; this is only the content read so far."
@@ -413,7 +400,6 @@ extension MacFourVerbs {
             ? "partial: budget reached; this is only the accessibility content read so far."
             : "partial: some accessibility content was not read (\(percept.truncationReasons.joined(separator: ", ")))."
         let rendererNote = Self.string(Self.object(output["seam"])["renderer_wait_note"])
-        // Native blocks own AX presentation; the pixel renderer adds only independently recognized regions and canvas evidence.
         guard var nativePage = result.nativePage else {
             return .done(.blind(MacFourVerbsReply(ok: false,
                 text: "raw view · accessibility · The look reader did not return a native screen page.",
@@ -493,7 +479,6 @@ extension MacFourVerbs {
             nativePage: nativePage, fullNativeText: fullNativeText, nativeZoomNote: nativeZoomNote))
     }
 
-    /// Render the sighting: notes, the page, withheld pixels and the cut, with every target, detail and secure fact the act needs.
     private func renderSighting(_ sighting: SightState, scoped: SightPage) -> Sighted {
         let captureBinding = sighting.captureBinding
         let output = sighting.output
@@ -547,7 +532,6 @@ extension MacFourVerbs {
             }
         }
         if let name = percept.app?.name {
-            // Scrollbar positions are raw state, never document readouts.
             sawWindow?(name, windowKind, percept.readouts.filter { $0.role != "AXValueIndicator" }.compactMap(\.displayText))
         }
         return .seen(Sighting(
@@ -565,7 +549,6 @@ extension MacFourVerbs {
             windowFrame: Self.frame(output["window_frame"]),
             targets: targets,
             frameId: frameId,
-            zoomNote: nativeZoomNote,
             controls: .object([
                 "frame_id": .string(frameId),
                 "app": output["app"] ?? .null,
@@ -619,7 +602,6 @@ extension MacFourVerbs {
         ))
     }
 
-    /// Discard supplements from another app; separate captures cannot manufacture one mixed screen.
     static func sameApp(percept: MacLookPercept, supplement: MacFourVerbsSupplement) -> Bool {
         if let lookID = percept.app?.bundleIdentifier, let viewID = supplement.bundleIdentifier {
             return lookID == viewID
@@ -629,13 +611,11 @@ extension MacFourVerbs {
     }
 
 
-    /// A sight stage either goes on with what it read or ends the sight with its reply.
     private enum SightStep<Value> {
         case next(Value)
         case done(Sighted)
     }
 
-    /// One sight's state, from the accepted look through the targets and native page to the rendering. It lives for one call.
     private final class SightState {
         let captureBinding: MacSightCaptureBinding
         let result: MacControlResult
@@ -664,7 +644,6 @@ extension MacFourVerbs {
         }
     }
 
-    /// The native page a sight renders, scoped and bound to its targets, with the notes that frame it.
     private struct SightPage {
         let zoom: (paths: [[Int]], visual: Bool, pixelText: String, fullPixelText: String)
         let pointerLine: String?

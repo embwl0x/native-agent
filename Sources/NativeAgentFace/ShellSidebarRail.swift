@@ -34,7 +34,6 @@ struct ShellRailItem: View {
     var help: String
     var identifier: String
     var isSelected: Bool
-    /// Show only whether attention is needed; the page owns the details.
     var needsYou: Bool = false
     var attentionUnavailable = false
     var onSelect: () -> Void
@@ -54,7 +53,7 @@ struct ShellRailItem: View {
                     // Scope hover animation to the word so selection-bar travel keeps the rail's transaction.
                     .animation(
                         Animation.respecting(NativeAgentMotion.quick, reduceMotion: reduceMotion),
-                        value: hovering
+                        value: [isSelected, hovering]
                     )
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
@@ -97,6 +96,7 @@ struct ShellRailItem: View {
         // Return must activate a focused button just as Space does.
         .onKeyPress(.return) { onSelect(); return .handled }
         .onHover { hovering = $0 }
+        .onDisappear { hovering = false }
         .help(help)
         .accessibilityIdentifier(identifier)
         .accessibilityLabel(attentionUnavailable
@@ -135,12 +135,9 @@ struct ShellRailFocusRing: View {
 struct ShellSidebarRail: View {
     @Environment(AppModel.self) private var appModel
     @Environment(\.layoutProfile) private var layoutProfile
-    /// The surface the window shows: the one its selected page belongs to.
     var surface: ShellSurface
-    /// Choosing a surface, with the pages the layout shows of it.
     var choose: (ShellSurface, [ShellRailRow]) -> Void
 
-    /// One identity preserves the bar's continuity between rows.
     static let selectionBarID = "shell.rail.selection-bar"
     @Namespace private var selectionBar
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -189,8 +186,6 @@ struct ShellSidebarRail: View {
     }
 }
 
-/// One place's row, the same in Advanced's rail and Simple's sidebar: its word, the pages it holds as help, and on Desk whether something
-/// waits on the person.
 struct ShellPlaceRow: View {
     @Environment(AppModel.self) private var appModel
     let place: ShellSurfacePages
@@ -201,7 +196,6 @@ struct ShellPlaceRow: View {
 
     var body: some View {
         let title = place.surface.title(agentName: appModel.agentDisplayName, simple: simple)
-        // The row's help names the pages it holds, in the order its tabs show them.
         let words = ShellPageWords(appModel, pages: place.pages)
         let help = place.pages.map { words.title($0) }.joined(separator: ", ")
         let identifier = "sidebar.surface.\(place.surface.rawValue)"
@@ -217,7 +211,7 @@ struct ShellPlaceRow: View {
     }
 }
 
-/// The Desk row carries whether something waits on the person; reading it here keeps the count's changes from redrawing the rail.
+/// The Desk row carries whether something waits on the user; reading it here keeps the count's changes from redrawing the rail.
 private struct ShellAttentionRailItem: View {
     @Environment(AppModel.self) private var appModel
     let title: String

@@ -97,7 +97,6 @@ extension MemoryStorage {
         }
     }
 
-    /// Project canonical mutations through one USER.md owner.
     public func attachUserMDGenerator(_ generator: UserMDGenerator) async {
         guard !projectionsClosed else { await generator.shutdown(); return }
         guard userMDGenerator !== generator else { return }
@@ -129,7 +128,6 @@ extension MemoryStorage {
         }
     }
 
-    /// Wake graph indexing by identity; its transaction reads canonical eligibility.
     public func attachKnowledgeGraphHook(
         _ hook: @escaping @Sendable (String) async -> Void
     ) {
@@ -295,7 +293,7 @@ extension MemoryStorage {
     }
 
     /// Carry pinned person facts and whether any eligible person facts exist, from one disclosure-filtered read.
-    public func userPromptCore(surface: String) async throws -> (facts: [String], established: Bool) {
+    public func userPromptCore(surface: String, rehearsing: Bool = false) async throws -> (facts: [String], established: Bool) {
         let now = Date()
         return try await dbPool.read { db in
             let rows = try Row.fetchAll(db, sql: """
@@ -306,9 +304,16 @@ extension MemoryStorage {
                 MemoryRecordDisclosurePolicy.classify(MemoryRecord(stored: $0), at: now)?
                     .permits(surface: surface, personaID: nil) == true
             }
+            func userFacts(_ memories: [StoredMemory]) throws -> some Sequence<String> {
+                if rehearsing, memories.contains(where: { !MemoryDataProvenance.recorded(in: $0.metadata).isEmpty }) {
+                    throw MemoryV2Error.underlying("Reading these facts requires live contact trust.")
+                }
+                return UserMDGenerator.userFacts(dataRoot: self.dataRoot, memories: memories, now: now)
+            }
             let pinned = rows.filter { Self.metadataFlag($0.metadata, "pinned") }
-            return (Array(UserMDGenerator.userFacts(dataRoot: self.dataRoot, memories: pinned, now: now)),
-                    UserMDGenerator.userFacts(dataRoot: self.dataRoot, memories: rows, now: now).contains { _ in true })
+            let facts = Array(try userFacts(pinned))
+            if !facts.isEmpty { return (facts, true) }
+            return (facts, try userFacts(rows).contains { _ in true })
         }
     }
 }

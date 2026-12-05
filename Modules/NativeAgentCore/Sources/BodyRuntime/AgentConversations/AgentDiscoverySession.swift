@@ -10,7 +10,6 @@ import ProviderRouting
 import os
 // Blueprint: | `AgentDiscoverySession.swift` | `AgentDiscoveryCandidate`, `AgentDiscoverySession`, `app.installed` |
 
-/// Discovery observations must not write contacts, settings or credentials.
 public struct AgentDiscoveryCandidate: Sendable, Equatable, Identifiable {
     public let name: String
     public let detail: String
@@ -22,7 +21,6 @@ public struct AgentDiscoveryCandidate: Sendable, Equatable, Identifiable {
     public var foundBy: [String] = []
     public var version: String?
     public var connectable = true
-    /// A policy refusal belongs to the person’s control, not repair debt.
     public var decision: JSONValue?
     public var draft: AgentHostRow?
     public init(name: String, detail: String, hostID: String?, settingsPath: String?, cardURL: URL?, endpoint: URL?) {
@@ -47,7 +45,7 @@ public struct AgentDiscoveryCandidate: Sendable, Equatable, Identifiable {
             fields["settings_file"] = .string(settingsPath)
             let workspace = row?.requiresWorkspace == true
             fields["setup"] = .string("agent_connect for \"\(name)\""
-                + (workspace ? " with workspace set to the folder the person chose." : " sets this one up."))
+                + (workspace ? " with workspace set to the folder the user chose." : " sets this one up."))
         }
         if let hostID, let row = AgentHostDirectory.row(named: hostID) {
             fields["route"] = .string(row.route.rawValue)
@@ -77,7 +75,6 @@ public struct AgentDiscoveryCandidate: Sendable, Equatable, Identifiable {
                 fields["reference_version"] = .string(acp.referenceVersion)
             }
         }
-        // Report the peer’s own name and version as evidence, independent of whether its route is offered.
         if draft?.acp != nil { fields["untrusted_remote_data"] = .bool(true) }
         if let draft, setupFailure == nil {
             fields["setup"] = .string(
@@ -86,7 +83,6 @@ public struct AgentDiscoveryCandidate: Sendable, Equatable, Identifiable {
                 updatedAt: "", source: "written", digest: "", host: draft))
         }
         if !connectable { fields["setup"] = nil; fields["description"] = .string(detail) }
-        // Separate correctable discovery evidence from the person’s policy decisions.
         if let decision { fields["remedy"] = decision }
         else if let setupFailure {
             let verify = hostID != nil && hostID != "app-index"
@@ -108,8 +104,6 @@ public struct AgentDiscoveryCandidate: Sendable, Equatable, Identifiable {
     }
 }
 
-/// Ordinary contact reads never discover; only explicit discovery and the Agents view probe programs. Launch and install refreshes retain probe findings while
-/// connecting settings hosts and offering other routes once.
 public actor AgentDiscoverySession {
     public static let shared = AgentDiscoverySession()
     private var cached: [AgentDiscoveryCandidate]?
@@ -126,7 +120,6 @@ public actor AgentDiscoverySession {
     private var generation = UUID()
     private var observing = true
 
-    /// Close observation before retiring the resident scan.
     public func stop() {
         observing = false
         generation = UUID()
@@ -145,7 +138,6 @@ public actor AgentDiscoverySession {
         await candidates(refresh: refresh, probe: probe, launch: nil, dataRoot: dataRoot)
     }
 
-    /// Without explicit launch admission, discovery probes may only read.
     package func candidates(refresh: Bool, probe: Bool = true, launch: AgentPeerDiscovery.Launch?,
                             dataRoot: URL) async -> [AgentDiscoveryCandidate] {
         if !refresh { return cached ?? [] }
@@ -189,7 +181,6 @@ public actor AgentDiscoverySession {
             let found = await probing
             guard self.generation == generation, !Task.isCancelled else { return cached ?? [] }
             if let found {
-                // Read-only passes retain the evidence from the last executed probe.
                 probed = found.map { new in
                     guard launch == nil, let ran = probed.first(where: { $0.id == new.id
                         && $0.foundBy.contains { $0.hasPrefix("initialize:") || $0.hasPrefix("entry:") } }) else { return new }
@@ -210,7 +201,6 @@ public actor AgentDiscoverySession {
         return await task.value
     }
 
-    /// Each whole installed bundle version except this app's is one world happening and the parts' `app.installed` signal.
     /// The first scan establishes a silent baseline.
     private func arrived(_ bundles: [AgentPeerDiscovery.Bundle], dataRoot: URL) {
         let url = dataRoot.appendingPathComponent("agents/installed-apps.json")
@@ -235,7 +225,6 @@ public actor AgentDiscoverySession {
         catch { nativeLog("AgentDiscoverySession: could not keep installed apps: %@", error.localizedDescription) }
     }
 
-    /// Spotlight gathering and update edges own arrivals; register once.
     public func watchInstalls(dataRoot: URL) {
         guard installs == nil, !Task.isCancelled else { return }
         observing = true
@@ -306,7 +295,6 @@ public actor AgentDiscoverySession {
         _ = await discover(MacAppIndex.shared.readyApps() ?? [], dataRoot: dataRoot)
     }
 
-    /// Successful connection ends its offer in the same call.
     public func settle(dataRoot: URL) { offer(cached ?? [], dataRoot: dataRoot) }
 
     private func setupFailed(_ detail: String, for found: [AgentDiscoveryCandidate], dataRoot: URL) {
@@ -359,7 +347,6 @@ public actor AgentDiscoverySession {
                         hosts.insert(row.id)
                     } catch let decided as ToolFailureError where decided.personDecides {
                         repairFailed = true
-                        // A policy refusal establishes no repair debt.
                         if let index = cached?.firstIndex(where: { $0.id == candidate.id }) {
                             cached?[index].setupFailure = decided.message
                             cached?[index].decision = Repair.why(owner: decided.owner ?? row.expandedConfigPath, tap: decided.tap ?? decided.message)
@@ -417,7 +404,6 @@ public actor AgentDiscoverySession {
         }
     }
 
-    /// A dismissal survives program updates.
     public func dismiss(name: String, dataRoot: URL) -> JSONValue {
         let file = AgentDiscoveryOffer.url(dataRoot)
         func failed(_ reason: String, _ detail: String, effects: String) -> JSONValue {

@@ -43,8 +43,10 @@ import SwiftUI
 
     private func select(_ handle: String) {
         Task {
-            do { sheets.actionMessage = try FaceWindowReply.message(await appModel.client.act(.deskCommand(.init(
-                command: "select", handle: handle, arguments: [:])))) }
+            do {
+                try FaceWindowReply.check(await appModel.client.act(.deskCommand(.init(command: "select", handle: handle, arguments: [:]))))
+                sheets.actionMessage = "Desk item selected."
+            }
             catch { sheets.actionMessage = error.localizedDescription }
         }
     }
@@ -53,7 +55,13 @@ import SwiftUI
         guard let command = sheets.paletteAction else { return }
         sheets.paletteAction = nil
         Task {
-            do { sheets.actionMessage = try FaceWindowReply.message(await appModel.client.act(.deskCommand(command))) }
+            do {
+                let reply = try await appModel.client.act(.deskCommand(command))
+                if command.command == "close", case .object(let receipt) = try FaceWindowReply.value(reply),
+                   case .string(let confirmation)? = receipt["confirmation"] {
+                    sheets.actionMessage = confirmation
+                } else { sheets.actionMessage = try FaceWindowReply.message(reply) }
+            }
             catch { sheets.actionMessage = error.localizedDescription }
         }
     }
@@ -99,14 +107,16 @@ private struct DeskFaceNoteSheet: View {
             }
             do {
                 let result = try FaceWindowReply.committed(await appModel.client.act(.addDeskNote(handle: handle, text: text)))
-                return .init(words: "Note added.", failure: result.publicationFailure, effects: result.effects, accepted: true,
+                var words = "Note committed."
+                if case .object(let fields) = result.value, case .object(let proof)? = fields["world_evidence"],
+                   case .string(let reason)? = proof["reason"] { words += " " + reason }
+                return .init(words: words, failure: result.publicationFailure, effects: result.effects, accepted: true,
                              committed: [.init(id: "text", value: .string(submitted))])
             } catch { return .interrupted(error) }
         })
     }
 }
 
-/// The window's Desk sheets. The renderer's reverse-call router asks through `present`; the Desk page in the window draws what is set here.
 @MainActor @Observable final class DeskWindowPresentation {
     static let shared = DeskWindowPresentation()
     var note: String?

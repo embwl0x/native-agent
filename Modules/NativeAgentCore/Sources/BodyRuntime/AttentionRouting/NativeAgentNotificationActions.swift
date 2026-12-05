@@ -1,6 +1,6 @@
 import Foundation
 import NativeAgentCore
-// Blueprint: | `NativeAgentNotificationActions.swift` | `NativeAgentNotificationActions` |
+// Blueprint: | `NativeAgentNotificationActions.swift` | Handle notification responses and copy callback values |
 
 public enum NativeAgentNotificationActions {
     public static let approvalCategory = "nativeagent.approval"

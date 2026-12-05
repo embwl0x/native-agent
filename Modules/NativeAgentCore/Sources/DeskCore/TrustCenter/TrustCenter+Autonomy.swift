@@ -5,18 +5,15 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `TrustCenter+Autonomy.swift` | `PermissionLaw`: one posture, class, reach and level for authorization and scheduling; `verdict` by act kind |
 
-// MARK: - The permission law
 
 public enum PermissionPosture: Sendable {
     case fullMac
-    /// Work asks before sends or changes to the person's world.
     case work
-    /// Safe: nothing beyond the agent's own domain changes.
     case readOnly
 }
 
 /// Every executor shares judgment from declared class, saved posture, integration switch and steering authority. The agent's data and workspace roots are its
-/// own; external paths, accounts, apps and shared remotes reach the person. Irreversible changes on the person's side always ask (the gate lets the
+/// own; external paths, accounts, apps and shared remotes reach the user. Irreversible changes on the user's side always ask (the gate lets the
 /// agent undo its own act: remove what its own create made, `AgentMade`); Safe cannot change that side.
 public enum PermissionLaw {
     package struct BoundPersonCall: TurnPart, Sendable {
@@ -72,7 +69,6 @@ public enum PermissionLaw {
                     JSONValue.objectOrEmpty(policy["filePolicy"])["outsideWorkspaceDefault"])?.scalarText ?? "")
     }
 
-    /// All gates read the same saved pair so it cannot express different postures.
     public static func posture(permissionLevel: String, outsideWorkspaceDefault: String) -> PermissionPosture {
         if outsideWorkspaceDefault == "allow" || permissionLevel == "full_mac_os" { return .fullMac }
         return permissionLevel == "strict" ? .readOnly : .work
@@ -82,7 +78,6 @@ public enum PermissionLaw {
         posture == .fullMac && CapabilityLifecycle.turnWriteCheck(turn)() == nil
     }
 
-    /// Authorization and by-name Trust reads share the same effective answer and remedy.
     public static func answer(tool: String, input: [String: JSONValue]?, policy: [String: JSONValue],
                               dataRoot: URL, turn: Turn?) throws -> (toolClass: ToolClass, level: String, reason: String, remedy: JSONValue?) {
         let roots = SwiftNativeSecurityCenter.trustedWorkspaceRoots(
@@ -107,17 +102,16 @@ public enum PermissionLaw {
             return (toolClass, "blocked", refusal.localizedDescription, refusal.remedy())
         }
         if let input, personDecided(tool: tool, input: input, turn: turn) {
-            return (toolClass, level, "The person decided \(named) themself; it runs as theirs.", nil)
+            return (toolClass, level, "The user decided \(named) themself; it runs as theirs.", nil)
         }
         if let input, let lever = try lever(tool: tool, input: input, turn: turn),
            !(lever.asks && agentOwnsLevers(posture: posture, turn: turn)) {
-            let why = "\(named)" + (lever.name.isEmpty ? "" : " (\(lever.name))") + " is the person's lever: \(lever.why)."
-            // The card says the act in words, never the action id.
-            let reason = level == "confirm" ? "\(lever.name.isEmpty ? named : lever.name) is the person's to decide: \(lever.why). It runs only if they approve."
+            let why = "\(named)" + (lever.name.isEmpty ? "" : " (\(lever.name))") + " is the user's lever: \(lever.why)."
+            let reason = level == "confirm" ? "\(lever.name.isEmpty ? named : lever.name) is the user's to decide: \(lever.why). It runs only if they approve."
                 : lever.asks ? why + " Safe allows no ask for it; nothing ran."
-                : why + " It needs the person themself, so the agent's call is refused; nothing ran."
-            return (toolClass, level, reason, Repair.why(owner: "the person's lever \(named)",
-                tap: level == "confirm" ? "the card it raised (Approve or Decline)" : "its own row, on the person's Mac or phone"))
+                : why + " It needs the user themself, so the agent's call is refused; nothing ran."
+            return (toolClass, level, reason, Repair.why(owner: "the user's lever \(named)",
+                tap: level == "confirm" ? "the card it raised (Approve or Decline)" : "its own row, on the user's Mac or phone"))
         }
         var reason = "trust/policy.json: \(mode) judges \(named) as \(toolClass), autonomy=\(level)."
         if capped, let peer {
@@ -137,11 +131,10 @@ public enum PermissionLaw {
         return (toolClass, level, reason, remedy)
     }
 
-    /// The call's class, reach and posture decide act, ask or refuse. With no input, only its declaration counts.
     static func judge(tool: String, input: [String: JSONValue]?, posture: PermissionPosture,
                       capabilities: CapabilitySet?, turn: Turn?) throws -> (toolClass: ToolClass, level: String) {
         let toolClass = try toolClass(tool, input: input ?? [:], turn: turn)
-        // The person's own act decides its exact call at every posture: a posture is what the agent may do, never what the person may.
+        // The user's own act decides its exact call at every posture: a posture is what the agent may do, never what the user may.
         if let input, personDecided(tool: tool, input: input, turn: turn) { return (toolClass, "auto") }
         if let input, let lever = try lever(tool: tool, input: input, turn: turn),
            !(lever.asks && agentOwnsLevers(posture: posture, turn: turn)) {
@@ -151,7 +144,6 @@ public enum PermissionLaw {
         return (toolClass, verdict(toolClass, reachesPerson: users, posture: posture))
     }
 
-    /// The law's table: a class, which side it reaches and the posture decide act ("auto"), ask ("confirm") or refuse ("blocked").
     static func verdict(_ toolClass: ToolClass, reachesPerson: Bool, posture: PermissionPosture) -> String {
         switch (toolClass, posture) {
         case (.read, _): "auto"
@@ -171,21 +163,18 @@ public enum PermissionLaw {
     /// The kinds of act the table tells apart, read whole for one standing: the Trust page draws what each kind gets at the saved posture from
     /// `verdict(_:posture:)`, the same table `judge` reads for every call, so the page cannot lock what runs or leave out what asks.
     public enum Act: String, CaseIterable, Sendable {
-        /// A change that reaches the person's side: their files and apps, the Mac, command lines, remote machines.
+        /// A change that reaches the user's side: their files and apps, the Mac, command lines, remote machines.
         case change
-        /// A send to other people.
         case send
-        /// An irreversible change on the person's side: permanent deletion, an irreversible command line, a macOS privacy reset.
+        /// An irreversible change on the user's side: permanent deletion, an irreversible command line, a macOS privacy reset.
         case delete
-        /// The person's own lever over the agent that a card can carry (Trust, models, keys, who may reach the agent, forgetting, reset).
+        /// The user's own lever over the agent that a card can carry (Trust, models, keys, who may reach the agent, forgetting, reset).
         case lever
         /// A change on the agent's own side: its data and the workspace roots.
         case own
-        /// A read.
         case read
     }
 
-    /// What the gate does with every call of this kind under this posture: "auto", "confirm" or "blocked".
     public static func verdict(_ act: Act, posture: PermissionPosture) -> String {
         switch act {
         case .change: verdict(.write, reachesPerson: true, posture: posture)
@@ -229,12 +218,11 @@ public enum PermissionLaw {
             (!action.readWhen.isEmpty && AppActionBinding.builtInToolName(action.tool)))
     }
 
-    /// Whether the person decided this exact call (`Turn.personAct`): the call itself, or the tool it folds into as the door runs it.
     public static func personDecided(tool: String, input: [String: JSONValue], turn: Turn?) -> Bool {
         personForm(tool: tool, input: input, turn: turn) != nil
     }
 
-    /// The gate's admission of a dispatch: the turn keeps the person's act only for the call it covers, once per form in one run; any other
+    /// The gate's admission of a dispatch: the turn keeps the user's act only for the call it covers, once per form in one run; any other
     /// call, and the same call made again inside the run, is judged without it (as the agent's).
     public static func admitting(tool: String, input: [String: JSONValue], turn: Turn) -> Turn {
         guard let act = turn.personAct else { return turn }
@@ -247,9 +235,9 @@ public enum PermissionLaw {
         let input = if tool == "app", let binding = turn?[BoundPersonCall.self], binding.act === act,
                        PersonAct.sameAppCall(binding.bound, input) { binding.submitted } else { input }
         if act.covers(tool: tool, input: input) { return .call }
-        // A card the person approved for several calls together decides each of them by its own place in the list, as the door runs
+        // A card the user approved for several calls together decides each of them by its own place in the list, as the door runs
         // them in order: the first matching place not yet admitted, so two identical calls are two places, each admitted once. When every
-        // matching place is admitted, the first names the call (still the person's, but a further admission of it is refused).
+        // matching place is admitted, the first names the call (still the user's, but a further admission of it is refused).
         if act.input["actions"] != nil, ToolNameAliases.canonical(tool) == "app" {
             let calls = decidedCalls(act)
             let places = calls.indices.filter { PersonAct.sameAppCall(calls[$0], input) }
@@ -258,7 +246,7 @@ public enum PermissionLaw {
         guard act.tool == "app", case .string(let action)? = act.input["action"],
               let binding = AppActionBinding.declaredBinding(action), binding.folded else { return nil }
         let ran = ToolNameAliases.ranCall("app", input: act.input)
-        // The folded tool's own call: the person's arguments under its names, plus only what the action itself fixes (and the door's own
+        // The folded tool's own call: the user's arguments under its names, plus only what the action itself fixes (and the door's own
         // `__` keys, which carry no argument).
         guard ran.tool == ToolNameAliases.canonical(tool), ran.input.allSatisfy({ input[$0.key] == $0.value }),
               input.filter({ !$0.key.hasPrefix("__") }).allSatisfy({ ran.input[$0.key] != nil || binding.fixedInput[$0.key] == $0.value })
@@ -266,17 +254,17 @@ public enum PermissionLaw {
         return .folded
     }
 
-    /// The `app` calls the person's act decides: its own call, or each call of a list they approved together, read as the door reads a
+    /// The `app` calls the user's act decides: its own call, or each call of a list they approved together, read as the door reads a
     /// step of `app {actions:[…]}` (the step's own `expect`, `as` and `cleanup` are the list's, never the call's).
     public static func decidedCalls(_ act: PersonAct) -> [[String: JSONValue]] {
         guard act.tool == "app" else { return [] }
         guard case .array(let entries)? = act.input["actions"] else { return [act.input] }
         return entries.map { entry in
-            ToolNameAliases.doorCall("app", (entry.objectValue ?? [:]).filter { !["expect", "as", "cleanup"].contains($0.key) })
+            ToolNameAliases.normalizedBatchStep((entry.objectValue ?? [:]).filter { !ToolNameAliases.appStepKeys.contains($0.key) })
         }
     }
 
-    /// Whether the person decided setting `id` to `value`, alone or with others: the change itself, whatever reason the agent's call gave
+    /// Whether the user decided setting `id` to `value`, alone or with others: the change itself, whatever reason the agent's call gave
     /// beside it (`because`), since a setting's own check holds only the setting and the value.
     public static func personDecided(setting id: String, value: JSONValue, turn: Turn?) -> Bool {
         guard let act = turn?.personAct else { return false }
@@ -289,13 +277,12 @@ public enum PermissionLaw {
         }
     }
 
-    /// The agent's own words to its own person (`AppActionBinding.voice`, `chat.post`): no act on anyone's world, so no gate holds it, not
+    /// The agent's own words to the user (`AppActionBinding.voice`, `chat.post`): no act on anyone's world, so no gate holds it, not
     /// a posture, a request's read-only ceiling, an unauthenticated remote origin, nor another agent's steering. Every gate reads this one.
     public static func voice(tool: String, input: [String: JSONValue], turn: Turn?) -> Bool {
         (try? AppActionBinding.action(tool: tool, input: input, turn: turn))?.voice == true
     }
 
-    /// The lever this call is, if it is one (`AppActionBinding.lever`): an `app` action, or a tool an `app` lever folds into.
     public static func lever(tool: String, input: [String: JSONValue], turn: Turn?) throws -> AppActionBinding.Lever? {
         // A preview changes nothing, so it asks no one.
         guard !(tool == "app" && input["preview"] == .bool(true)) else { return nil }
@@ -310,7 +297,7 @@ public enum PermissionLaw {
         return try toolClass(ran.tool, input: ran.input, turn: turn, parts: parts)
     }
 
-    /// Unknown reach counts on the person's side, including arbitrary command lines. Owned data, workspace and extension tabs remain the agent's; folded calls
+    /// Unknown reach counts on the user's side, including arbitrary command lines. Owned data, workspace and extension tabs remain the agent's; folded calls
     /// are judged under their tool.
     static func reachesUser(_ tool: String, input: [String: JSONValue]?, capabilities: CapabilitySet, turn: Turn?) throws -> Bool {
         let name = ToolNameAliases.canonical(tool)
@@ -320,7 +307,7 @@ public enum PermissionLaw {
         return try AppActionBinding.binding(ToolNameAliases.authoredAction(name), turn: turn)?.reach != .agent
     }
 
-    /// Irreversible effects on the person's side need their tap even under Full Mac, including cards carrying nested tool arguments.
+    /// Irreversible effects on the user's side need their tap even under Full Mac, including cards carrying nested tool arguments.
     public static func humanDecides(action: String, payload: JSONValue, turn: Turn?, parts: AppActionBinding.PartLookup? = nil) throws -> Bool {
         guard case .object(let payload) = payload else { return false }
         var input: [String: JSONValue] = [:]
@@ -328,7 +315,7 @@ public enum PermissionLaw {
         return try toolClass(action, input: input, turn: turn, parts: parts) == .destructive
     }
 
-    /// Own data, model and localhost reach the agent's side; all other declared permissions reach the person.
+    /// Own data, model and localhost reach the agent's side; all other declared permissions reach the user.
     public static func reach(ofPermissions permissions: [String]) -> ToolReach {
         permissions.contains { PartReachGrant($0)?.agentOwned != true } ? .person : .agent
     }

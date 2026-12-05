@@ -31,16 +31,13 @@ extension ProviderModelInfo {
 
 public enum OpenRouterModelCatalog {
     public enum CachedModelAvailability: Equatable, Sendable {
-        /// Saved provider rows establish membership for their bound credential.
         case available
         /// Only a complete provider response establishes absence.
         case unavailable
-        /// No usable catalog establishes membership or absence.
         case unknown
     }
     public static let endpoint = URL(string: "https://openrouter.ai/api/v1/models?output_modalities=text")
 
-    /// The cache owns credential binding and publication; OpenRouter owns the wire format.
     static let cache = ModelCatalogCache(
         route: "openrouter",
         cachePath: { cachePath(dataRoot: $0) },
@@ -50,7 +47,6 @@ public enum OpenRouterModelCatalog {
         fetchLive: { try await fetchLiveModels(key: $0, session: $1) }
     )
 
-    /// Discovery provenance retains whether the network was reached and why not.
     public static func modelsWithFreshness(
         dataRoot: URL = PersistenceCore.defaultDataRoot(),
         session: URLSession = ProviderHTTP.session,
@@ -64,7 +60,6 @@ public enum OpenRouterModelCatalog {
         of modelID: String,
         dataRoot: URL = PersistenceCore.defaultDataRoot()
     ) -> CachedModelAvailability {
-        // Membership and completeness come from one decode of the same bytes.
         let decoded: DecodedModelCatalog?
         do { decoded = try cache.currentCache(dataRoot: dataRoot) }
         catch { return .unknown }
@@ -104,10 +99,8 @@ public enum OpenRouterModelCatalog {
     /// Pagination requires a nonempty continuation value; null, empty and false mean no further page.
     private static let continuationKeys = ["next", "next_page", "next_cursor", "cursor"]
 
-    /// Continuation evidence may be nested under these envelope keys.
     private static let continuationContainerKeys = ["pagination", "links", "meta"]
 
-    /// Only a complete list may exclude a selected model. Pagination metadata marks an incomplete list only when it names another page.
     static func responseIsComplete(_ root: [String: Any]?) -> Bool {
         guard let root else { return true }
         if envelopeSaysMore(root) { return false }
@@ -224,10 +217,8 @@ public enum OpenRouterModelCatalog {
         if let raw = reasoning["default_effort"], !(raw is NSNull) {
             guard let declared = raw as? String, gatewayEfforts.contains(declared),
                   supported.isEmpty || supported.contains(declared) || (declared == "none" && reasoning["mandatory"] as? Bool != true) else { throw invalid() }
-            // A model with no effort selector still executes with its provider's default.
             defaultEffort = supported.contains(declared) ? declared : "default"
         } else { defaultEffort = "default" }
-        // "default" is the explicit choice to omit this optional request control. It is not an effort guessed from the model's family or name.
         return (defaultEffort, ["default"] + supported)
     }
 
@@ -286,12 +277,9 @@ public enum OpenRouterModelCatalog {
     private static let decodedCache = ModelCatalogDecodeCache()
 
     private static func readDecodedCache(dataRoot: URL) throws -> DecodedModelCatalog? {
-        try decodedCache.read(url: cachePath(dataRoot: dataRoot)) {
-            guard let decoded = try decodeCache(data: $0) else {
-                throw ProviderRoutingError.configurationFailed("The saved OpenRouter model catalog is malformed. Refresh its models in Providers.")
-            }
-            return decoded
-        }
+        try decodedCache.read(url: cachePath(dataRoot: dataRoot),
+            malformed: ProviderRoutingError.configurationFailed("The saved OpenRouter model catalog is malformed. Refresh its models in Providers."),
+            decode: decodeCache(data:))
     }
 
     private static func decodeCache(data: Data) throws -> DecodedModelCatalog? {

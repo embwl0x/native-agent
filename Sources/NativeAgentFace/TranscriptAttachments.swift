@@ -5,17 +5,40 @@ import SwiftUI
 
 // Blueprint: | `TranscriptAttachments.swift` | The Mac's hosted attachment views on the Shared hosts: conversation data, box, host and model |
 
-/// The Mac's hosted views: each block's box reads the conversation's resolved attachments, and its card or other-room row can open
-/// a contact thread or retry a message through the view.
 @MainActor final class TranscriptAttachments: TranscriptAttachmentHosts<TranscriptAttachmentBox, TranscriptAttachmentRoot> {
-    /// Set by the view. An other-room row was clicked: open that contact thread.
     var openExchange: (OtherRoomExchange) -> Void = { _ in }
     var retryMessage: (String) -> Void = { _ in }
 
+    private struct HostTraits: Equatable {
+        let dynamicTypeSize: DynamicTypeSize
+        let legibilityWeight: LegibilityWeight?
+        let quietCaptureSession: ObjectIdentifier?
+        let quietOffscreenRead: Bool
+        let reduceMotion: Bool
+        let reduceTransparency: Bool
+        let colorScheme: ColorScheme
+        let contrast: ColorSchemeContrast
+        let controlActiveState: ControlActiveState
+        let isEnabled: Bool
+
+        init(_ environment: EnvironmentValues) {
+            dynamicTypeSize = environment.dynamicTypeSize
+            legibilityWeight = environment.legibilityWeight
+            quietCaptureSession = environment.quietCaptureSession.map(ObjectIdentifier.init)
+            quietOffscreenRead = environment.quietOffscreenRead
+            reduceMotion = environment.accessibilityReduceMotion
+            reduceTransparency = environment.accessibilityReduceTransparency
+            colorScheme = environment.colorScheme
+            contrast = environment.colorSchemeContrast
+            controlActiveState = environment.controlActiveState
+            isEnabled = environment.isEnabled
+        }
+    }
+
     private var data: TranscriptAttachmentData?
     private var environment: EnvironmentValues?
+    private var hostTraits: HostTraits?
 
-    /// The same block id returns the same attachment while the block lives.
     func attachment(blockID: String, ref: TranscriptAttachmentRef, role: String) -> NSTextAttachment {
         retained(blockID: blockID, ref: ref, role: role, rebind: { box in
             box.model = data.map { TranscriptAttachmentModel(ref, blockID: blockID, role: role, in: $0) }
@@ -27,7 +50,6 @@ import SwiftUI
             box.resized = resized
             box.open = { [weak self] exchange in self?.openExchange(exchange) }
             box.retry = { [weak self] message in self?.retryMessage(message) }
-            // The controller's view (an NSHostingView) is the attachment's view; the controller measures it at the column width.
             let host = NSHostingController(rootView: TranscriptAttachmentRoot(box: box))
             // TextKit places the view by frame; the host neither drives Auto Layout nor insets for the window's bars.
             host.sizingOptions = []
@@ -38,21 +60,33 @@ import SwiftUI
         }
     }
 
-    /// Fresh data, SwiftUI environment and column width before every document edit; live hosted views refresh from it.
+    func updateEnvironment(_ environment: EnvironmentValues) {
+        let nextTraits = HostTraits(environment)
+        self.environment = environment
+        guard hostTraits != nextTraits else { return }
+        hostTraits = nextTraits
+        refresh(columnWidth: columnWidth) { entry, _ in
+            entry.box.environment = environment
+            return true
+        }
+    }
+
     func update(_ data: TranscriptAttachmentData, environment: EnvironmentValues, columnWidth: CGFloat) {
         self.data = data
         self.environment = environment
+        if hostTraits == nil { hostTraits = HostTraits(environment) }
         refresh(columnWidth: columnWidth) { entry, blockID in
-            entry.box.environment = environment
+            let hadEnvironment = entry.box.environment != nil
+            if !hadEnvironment { entry.box.environment = environment }
+            if entry.box.model.matchesSelfContained(entry.ref) { return !hadEnvironment }
             let model = TranscriptAttachmentModel(entry.ref, blockID: blockID, role: entry.role, in: data)
-            guard model != entry.box.model else { return false }
+            guard model != entry.box.model else { return !hadEnvironment }
             entry.box.model = model
             return true
         }
     }
 }
 
-/// What the attachment side reads when it builds or refreshes a hosted view. The document view hands over a fresh snapshot before every edit.
 struct TranscriptAttachmentData: Equatable {
     var sessionID: String
     var state: FaceReadState?
@@ -86,7 +120,6 @@ final class TranscriptAttachmentBox {
     }
 }
 
-/// Resolve an attachment's reference against the document's input snapshot.
 enum TranscriptAttachmentModel: Equatable {
     case resolved(FaceResolvedAttachment, ref: TranscriptAttachmentRef, role: String)
     case table(ChatMarkdownTable, cells: [[AttributedString]])
@@ -121,6 +154,13 @@ enum TranscriptAttachmentModel: Equatable {
             case .ready:
                 self = .waiting("Waiting on attachment \(blockID)'s resolved presentation. Its absence does not settle it.")
             }
+        }
+    }
+
+    func matchesSelfContained(_ ref: TranscriptAttachmentRef) -> Bool {
+        switch (self, ref) {
+        case (.table(let current, _), .table(let next)): current == next
+        default: false
         }
     }
 }

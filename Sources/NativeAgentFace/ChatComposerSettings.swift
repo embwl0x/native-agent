@@ -39,7 +39,6 @@ struct ChatComposerSettings: View {
     }
 
     var focusWordToken: Int
-    /// Show hand-back only when it can act.
     private var handoffWouldChange: Bool {
         appModel.face.slot(.macControl).select("handoffWouldChange", as: MacControlFace.self) { $0?.handoffWouldChange == true }
     }
@@ -104,7 +103,6 @@ struct ChatComposerSettings: View {
                     .accessibilityLabel(handoffProblem)
                     .padding(.trailing, 12)
             }
-            // Offer hand-back only below Full Mac when a Mac action needs the driver held by the user.
             if handoffWouldChange {
                 Button("Let \(appModel.agentDisplayName) use the Mac") {
                     guard NativePersonInput.currentActivation else { return }
@@ -159,7 +157,6 @@ struct ChatComposerSettings: View {
                 .accessibilityHint(routing.isBotConversation ? "Opens Helpers" : "Turns Fast off")
             }
 
-            // Keep the last assembled context receipt reachable from its usage ring.
             contextRing
 
             separator
@@ -223,7 +220,6 @@ struct ChatComposerSettings: View {
         cardState?.enqueueControl(operation, session: session)
     }
 
-    /// Keep both resting and active words at least secondary for contrast.
     /// Reserve the widest label at its scaled font size so routing label changes cannot move the row beneath an open pane.
     private var widestEffortWordWidth: CGFloat? {
         let labels = routing.efforts.map(\.label)
@@ -235,12 +231,10 @@ struct ChatComposerSettings: View {
             .map { ceil($0) }
     }
 
-    /// Bind menus and receipts to their opening word.
     private func isActive(_ card: ChatComposerCard) -> Bool {
         cardState?.activePane == card
     }
 
-    /// Punctuation separates hit targets without becoming a control.
     private var separator: some View {
         Text("·")
             .font(ShellType.label)
@@ -249,7 +243,6 @@ struct ChatComposerSettings: View {
             .accessibilityHidden(true)
     }
 
-    /// Mouse and keyboard must open the same native receipt.
     private var contextRing: some View {
         Button {
             toggleContextPopover()
@@ -300,7 +293,6 @@ struct ChatComposerSettings: View {
         else { cardState?.open(.context) }
     }
 
-    /// Hand Tab back to the window at either end of the words.
     private func tab(_ card: ChatComposerCard, _ press: KeyPress) -> KeyPress.Result {
         let ring = ChatComposerSettings.ring
         guard let index = ring.firstIndex(of: card) else { return .ignored }
@@ -311,7 +303,6 @@ struct ChatComposerSettings: View {
         return .handled
     }
 
-    /// Let native submenus own model navigation and placement.
     @ViewBuilder
     private var modelMenuWord: some View {
         if routing.isBotConversation {

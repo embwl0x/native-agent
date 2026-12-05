@@ -30,7 +30,6 @@ public var defaultReasoningEffortOptions: [ReasoningEffortOption] {
 public struct ProviderModelInfo: Codable, Hashable, Identifiable, Sendable {
     public var id: String
     public var name: String
-    /// Tokens, or 0 when the provider catalog states no window.
     public var context_length: Int
     public var supports_streaming: Bool
     public var supports_vision: Bool
@@ -45,7 +44,6 @@ public struct ProviderModelInfo: Codable, Hashable, Identifiable, Sendable {
     /// False for a row the build knows that stands where the provider's list is missing: its contract still runs, shows and adjusts the model,
     /// but no picker offers it. Nil and true are offered.
     public var offered: Bool? = nil
-    /// What a picker shows beside such a row when it is a slot's current model ("Saved. Anthropic has not listed it yet.").
     public var offer_note: String? = nil
 
     public var isOffered: Bool { offered != false }
@@ -94,7 +92,6 @@ public struct ProviderInfo: Codable, Hashable, Identifiable, Sendable {
     public var models: [ProviderModelInfo]
     public var auth_mode: String?
     public var default_model: String?
-    /// Explains an unavailable or last-known fetched catalog.
     public var models_note: String? = nil
     /// Hash of the configuration bytes read under their writer's lock; contains no credential bytes.
     public var connectionRevision: String? = nil
@@ -120,11 +117,9 @@ public struct ProviderInfo: Codable, Hashable, Identifiable, Sendable {
         self.connectionRevision = connectionRevision
     }
 
-    /// The rows a picker lists: the ones the provider offers.
     public var offeredModels: [ProviderModelInfo] { models.filter(\.isOffered) }
 }
 
-/// The one question every model choice asks.
 public enum ModelSlot {
     /// May this slot hold this model? Yes when its row is offered, or when it is the model already in the slot (saved there or inherited into it):
     /// re-saving it with other Think or Fast is not a choice. `rowOffered` is the model's row's flag, nil when the account has no row for it.
@@ -137,7 +132,6 @@ public enum ModelSlot {
         mayHold(model, rowOffered: row?.isOffered, savedInSlot: savedInSlot)
     }
 
-    /// The refusal a choice of a not-offered model gets: the account's own sentence.
     public static func refusal(note: String?, accountName: String) -> String {
         "No models to choose yet: " + (note ?? "\(accountName) has not listed its models. Refresh to try again.")
     }
@@ -169,7 +163,6 @@ public struct ProviderTestResult: Codable, Hashable, Sendable {
     public var model_used: String?
     public var detail: String?
     public var error: String?
-    /// The failed check's typed cause, encoded by the provider router; absent on success.
     public var cause: String? = nil
     /// Short hash of the exact key the check sent, taken before it was sent.
     public var credential: String? = nil
@@ -197,7 +190,6 @@ public struct ProviderTestResult: Codable, Hashable, Sendable {
     }
 }
 
-/// The three model choices share this membership and presentation vocabulary.
 public struct ProviderSurfaceMember: Sendable, Equatable {
     public let surface: String
     public let label: String
@@ -261,7 +253,6 @@ public enum ProviderSurfaceGroups {
     )
     public static let all: [ProviderSurfaceGroup] = [chat, work, mind]
 
-    /// Every label, keyed by surface — the page reads its row names from here so a name can never drift from the group that owns it.
     public static let labels: [String: String] = Dictionary(
         uniqueKeysWithValues: all.flatMap(\.members).map { ($0.surface, $0.label) }
     )

@@ -2,88 +2,18 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `ManagedLoopRunner.swift` | LoopExecutionGate, ManagedLoopRunner: one run per registration until exit and accounting; agent passes await setup |
-
-/// Coalesce requests against active execution and join its physical exit instead of invoking the worker twice.
-
-internal actor LoopExecutionGate {
-    struct Snapshot: Sendable {
-        let executing: Bool
-        let executionStartedAt: Date?
-    }
-
-    private var active = false
-    private var accepting = true
-    private var worker: Task<LoopTickOutcome, Never>?
-    private var activeSince: Date?
-    private var idle = ScopedWaiter()
-    /// `finish` only releases the execution that owns this token.
-    private var generation: UInt64 = 0
-
-    /// Give the owner its token; coalesced callers wait for settlement and receive nil.
-    func acquireOrJoin(startedAt: Date) async -> UInt64? {
-        guard accepting, !Task.isCancelled else { return nil }
-        guard active else {
-            active = true
-            idle = ScopedWaiter()
-            activeSince = startedAt
-            generation &+= 1
-            return generation
-        }
-        await idle.park()
-        return nil
-    }
-
-    /// Releases exactly one acquire after its body and accounting settle.
-    func finish(token: UInt64) {
-        guard active, token == generation else { return }
-        active = false
-        activeSince = nil
-        idle.resume()
-    }
-
-    func retain(_ task: Task<LoopTickOutcome, Never>, token: UInt64) async {
-        guard active, token == generation else {
-            task.cancel()
-            _ = await task.value
-            return
-        }
-        worker = task
-        if !accepting { task.cancel() }
-    }
-
-    func close() {
-        accepting = false
-        worker?.cancel()
-    }
-
-    func join() async {
-        _ = await worker?.value
-        if active { await idle.park() }
-        _ = await worker?.value
-    }
-    func reopen() { if !active { accepting = true } }
-
-    func snapshot() -> Snapshot {
-        Snapshot(
-            executing: active,
-            executionStartedAt: activeSince
-        )
-    }
-}
+// Blueprint: | `ManagedLoopRunner.swift` | Runs admitted managed-loop ticks and reports their outcome |
 
 internal struct ManagedLoopRunner: LoopRunner {
     let underlying: any LoopRunner
     let gate: LoopExecutionGate
     let onFinished: @Sendable () async -> Void
-    /// Whether the agent exists yet (setup finished); read at each start of a pass that needs the agent.
     let agentExists: @Sendable () -> Bool
 
     var loopId: String { underlying.loopId }
     var wake: OrganWake { underlying.wake }
     var waitingOn: String { underlying.waitingOn }
 
-    /// Managed registrations require the manager's explicit accounting handshake.
     func tickOutcome() async -> LoopTickOutcome {
         .failed(error: "Background work must start through its manager so its result is recorded.")
     }

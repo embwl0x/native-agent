@@ -1,8 +1,10 @@
+import Foundation
 import Observation
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import NativeAgentShared
+// Blueprint: | `ShareViewController.swift` | Share extension's attachment handoff and target selection |
 
 final class ShareViewController: UIViewController {
     override func viewDidLoad() {

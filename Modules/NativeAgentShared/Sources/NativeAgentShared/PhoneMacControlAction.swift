@@ -11,6 +11,8 @@ public enum PhoneMacControlAction: String, Sendable {
     case notification = "notify"
     case shell = "runShell"
 
+    public static let pathPrefix = "/v1/mac_control/"
+
     public var path: String {
         let action: String = switch self {
         case .appleScript: "applescript"
@@ -28,7 +30,7 @@ public enum PhoneMacControlAction: String, Sendable {
         case .notification: "notify"
         case .shell: "shell"
         }
-        return "/v1/mac_control/\(action)"
+        return Self.pathPrefix + action
     }
 
     public static func resolve(_ payload: [String: String]) -> Self? {

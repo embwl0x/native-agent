@@ -10,13 +10,13 @@ struct ContentView: View {
     @Environment(AppModel.self) private var appModel
     @SceneStorage("selection") private var selectionRaw = SidebarItem.chat.rawValue
     @FacePreference("nativeagent.showTour") private var showTour = false
-    @FacePreference(ShellViewMode.key) private var viewModeRaw = ""
+    @FacePreference(SimpleViewMode.key) private var viewModeRaw = ""
     @FacePreference(WorkPaneState.sidebarsHiddenKey) private var sidebarsHidden = false
     private var displayedViewMode: String {
-        showTour && appModel.shellLayout?.value != nil ? ShellViewMode.advanced : viewModeRaw
+        showTour && appModel.shellLayout?.value != nil ? SimpleViewMode.advanced : viewModeRaw
     }
-    private var showsSimpleView: Bool { displayedViewMode == ShellViewMode.simple }
-    private var showsAgentView: Bool { displayedViewMode == ShellViewMode.agent }
+    private var showsSimpleView: Bool { displayedViewMode == SimpleViewMode.simple }
+    private var showsAgentView: Bool { displayedViewMode == SimpleViewMode.agent }
     @State private var didCheckFirstRunOnboarding = false
     @State private var showFirstRunOnboarding = false
     @State private var firstRunReadError: String?
@@ -28,7 +28,6 @@ struct ContentView: View {
     @State private var simplePane: SimpleShellView.Pane = .agent
     @State private var agentRoom = "home"
     @State private var tourID = UUID()
-    /// The page last shown in each surface during this run of the window, which choosing the surface shows again.
     @State private var surfacePages: [ShellSurface: ShellRailRow] = [:]
 
     /// The page of the agent's own the window shows: the selection holds it as `page:<id>`, the same name the rail's layout block has.
@@ -39,7 +38,6 @@ struct ContentView: View {
     private var selection: Binding<SidebarItem> {
         Binding {
             if ownPageID != nil { return .ownPage }
-            // A stored selection that names no page any more opens Chat, the rail's first page.
             let item = SidebarItem(rawValue: selectionRaw) ?? .chat
             if let home = SidebarItem.shellHome(for: item) { return home.parent }
             return item
@@ -52,25 +50,21 @@ struct ContentView: View {
         selection.wrappedValue
     }
 
-    /// The page the window shows, as the layout's rail block names it.
     private var shownRow: ShellRailRow {
         ownPageID.map(ShellRailRow.page) ?? .item(activeContentItem)
     }
 
-    /// The place of the page shown, so every writer of the selection also lands on its place and tab, in Simple and Advanced alike.
     private var shownSurface: ShellSurface { ShellSurface(activeContentItem) }
 
-    /// Keep Chat mounted; visibility affects drawing and hit testing only.
     private var isShowingChat: Bool {
         selection.wrappedValue == .chat
     }
 
     var body: some View {
         let windowAction = appModel.windowActions.first
-        FacePreferences(keys: ["nativeagent.showTour", ShellViewMode.key, WorkPaneState.sidebarsHiddenKey]) { preferenceContent }
-            // Choosing Simple starts on the conversation: it is the view a person meets first, whatever page Advanced was on.
+        FacePreferences(keys: ["nativeagent.showTour", SimpleViewMode.key, WorkPaneState.sidebarsHiddenKey]) { preferenceContent }
             .onChange(of: viewModeRaw) { old, new in
-                if new == ShellViewMode.simple, !old.isEmpty, old != new { selectSidebarItem(.chat) }
+                if new == SimpleViewMode.simple, !old.isEmpty, old != new { selectSidebarItem(.chat) }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(alignment: .leading, spacing: 8) {
@@ -105,13 +99,14 @@ struct ContentView: View {
                     Text("View unavailable").font(.title2)
                     Text(failure).textSelection(.enabled)
                     HStack {
-                        Button("Choose Simple") { viewModeRaw = ShellViewMode.simple }
-                        Button("Choose Advanced") { viewModeRaw = ShellViewMode.advanced }
-                        Button("Choose Agent") { viewModeRaw = ShellViewMode.agent }
+                        Button("Choose Simple") { viewModeRaw = SimpleViewMode.simple }
+                        Button("Choose Advanced") { viewModeRaw = SimpleViewMode.advanced }
+                        Button("Choose Agent") { viewModeRaw = SimpleViewMode.agent }
                     }
                 }.padding(24)
             } else if showsSimpleView {
                 SimpleShellView(pane: $simplePane, shown: shownRow, choose: { chooseSurface($0, pages: $1) }, select: { selectRow($0) })
+                    .environment(\.chatPageIsVisible, !showFirstRunOnboarding)
                     .task(id: selectionRaw) { await refreshShownPage() }
             } else if showsAgentView {
                 AgentScreenView(room: $agentRoom)
@@ -135,7 +130,6 @@ struct ContentView: View {
                     .accessibilityHidden(!isShowingChat)
                     .accessibilityElement(children: isShowingChat ? .contain : .ignore)
 
-                // Chat stays mounted above; every other page draws in its place's page area.
                 ShellPlacePage(shown: shownRow) { selectRow($0) }
                 }
                 // Refresh by selection so mounted Chat also receives its arrival refresh.
@@ -151,19 +145,25 @@ struct ContentView: View {
                 ApplicationLifetime.shared.sceneShown()
             }
 
-            if showTour, let layout = appModel.shellLayout?.value {
-                OnboardingTourOverlay(
-                    layout: layout,
-                    onComplete: {
-                        showTour = false
-                    },
-                    onSelectTab: { item in
-                        selectionRaw = item.rawValue
-                    }
-                )
-                .id(tourID)
-                .transition(NativeAgentMotion.fade)
+            ZStack {
+                if showTour, let layout = appModel.shellLayout?.value {
+                    OnboardingTourOverlay(
+                        layout: layout,
+                        onComplete: {
+                            showTour = false
+                        },
+                        onSelectTab: { item in
+                            selectionRaw = item.rawValue
+                        }
+                    )
+                    .id(tourID)
+                    .transition(NativeAgentMotion.fade)
+                }
             }
+            .animation(
+                Animation.respecting(NativeAgentMotion.standard, reduceMotion: reduceMotion),
+                value: showTour
+            )
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             if case .unavailable = appModel.shellLayout {
@@ -203,19 +203,28 @@ struct ContentView: View {
             }
             shownBodyToasts = Set(toasts.map(\.id))
         }
-        .animation(
-            Animation.respecting(NativeAgentMotion.standard, reduceMotion: reduceMotion),
-            value: showTour
-        )
         .onAppear {
             guard navigationMountID == nil else { return }
             navigationMountID = ApplicationLifetime.shared.mountMainScene(visiblePageInput: {
                 switch displayedViewMode {
-                case ShellViewMode.agent: return ["page": .string("agent_view"), "item": .string(agentRoom)]
+                case SimpleViewMode.agent: return ["page": .string("agent_view"), "item": .string(agentRoom)]
                 default:
                     if let page = ownPageID { return ["page": .string(page)] }
-                    return QuietPages.shown(activeContentItem).map { ["page": .string($0.id)] }
+                    guard let page = QuietPages.shown(activeContentItem)?.id else { return nil }
+                    var input: [String: PartFace.Value] = ["page": .string(page)]
+                    if page == "desk", let face = appModel.face.slot(.page(page)).value(as: PartFaceSnapshot.self)?.drawnFace {
+                        if let opened = face.opened, case .page("desk", let handle)? = FaceLink(opened.link), let handle {
+                            input["item"] = .string(handle)
+                        } else if let execution = face.sections.first(where: { $0.id == "selected-execution" })?.rows.first?.id,
+                                  execution.hasPrefix("execution-detail:") {
+                            input["item"] = .string("execution:" + execution.dropFirst("execution-detail:".count))
+                        }
+                    }
+                    return input
                 }
+            }, landingVisible: {
+                !showFirstRunOnboarding && !(showTour && appModel.shellLayout?.value != nil)
+                    && appModel.settingsViewModeIssue == nil && chatShortcut == nil
             }, chatIsVisible: {
                 isShowingChat && !showsAgentView && (!showsSimpleView || simplePane == .agent)
                     && !showFirstRunOnboarding && !(showTour && appModel.shellLayout?.value != nil)
@@ -236,6 +245,9 @@ struct ContentView: View {
         .onChange(of: visibleScene, initial: true) { previous, report in
             if previous?.destination != report?.destination { appModel.faceRefreshIssue = nil }
             if let report { FaceReports.shared.submit(.reportScene(report)) }
+        }
+        .onChange(of: ApplicationLifetime.shared.navigationReadID) { _, id in
+            if id != nil { ApplicationLifetime.shared.sceneApplied() }
         }
         .task {
             await appModel.reloadPersonality()
@@ -303,12 +315,10 @@ struct ContentView: View {
         }
     }
 
-    /// The shown page's arrival refresh, the same in Simple and Advanced.
     private func refreshShownPage() async {
         appModel.faceRefreshIssue = nil
         let item = activeContentItem
         if item == .activity {
-            // Today's source owner posts its face; opening it only draws that face.
         } else if item == .settings || item == .ownPage
                     || (item == .memories
                         && ShellRailTabStore.shared.value(for: .memories, default: "memories") != "knowledge") {
@@ -359,11 +369,11 @@ struct ContentView: View {
         }
         chatShortcut = nil
         // Simple and Advanced show every page in place; any other view has none, so a non-chat destination opens Advanced.
-        if destination != .sidebar(.chat), viewModeRaw != ShellViewMode.simple {
-            viewModeRaw = ShellViewMode.advanced
+        if destination != .sidebar(.chat), viewModeRaw != SimpleViewMode.simple {
+            viewModeRaw = SimpleViewMode.advanced
         }
         // Agent view has no chat pane: a conversation it opens shows in Simple, and Choose Agent returns.
-        if destination == .sidebar(.chat), viewModeRaw == ShellViewMode.agent { viewModeRaw = ShellViewMode.simple }
+        if destination == .sidebar(.chat), viewModeRaw == SimpleViewMode.agent { viewModeRaw = SimpleViewMode.simple }
         switch destination {
         case .chatShortcut: break
         case .ownPage(let page):
@@ -409,14 +419,13 @@ struct ContentView: View {
         } catch { appModel.statusText = error.localizedDescription; appModel.systemToasts.push(error: appModel.statusText) }
     }
 
-    /// Choosing a surface shows the page last shown in it, or the page it opens on. The choice is the person's.
     private func chooseSurface(_ surface: ShellSurface, pages: [ShellRailRow]) {
         ApplicationLifetime.shared.personChose()
         if let page = surface.opening(pages, last: surfacePages[surface]) { selectRow(page) }
     }
 
     /// A tab or surface selects its page the way every other writer does: an app page by its item, a page of the agent's own by its id.
-    /// The rail, the tabs and Simple's sidebar are the person's own choices, a tab included where the page shown stays the same.
+    /// The rail, the tabs and Simple's sidebar are the user's own choices, a tab included where the page shown stays the same.
     private func selectRow(_ row: ShellRailRow) {
         ApplicationLifetime.shared.personChose()
         switch row {

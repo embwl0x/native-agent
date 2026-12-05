@@ -3,7 +3,6 @@ import Foundation
 
 public struct OrganismResidualRepairOpportunity: Sendable, Equatable {
     public var generatedAt: Date
-    /// Combine residuals for bounded local repair without a model judgment.
     public var pressure: Double
     public var components: OrganismSleepPressureComponents
     public var fieldUncertaintyResidual: Double

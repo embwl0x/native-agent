@@ -5,10 +5,8 @@ import PersistenceCore
 import MacNerves
 import SenseCore
 import DeskCore
-
 // Blueprint: | `InboxCardActions.swift` | Inbox actions change the matter's reading; putting away an open ask first declines through its resolver |
 
-/// Assembly and presentation bindings; the transaction owns ordering and receipts.
 public protocol InboxCardActionEffects: Sendable {
     func interactionAction(id: String, action: String, dataRoot: URL, quiet: Bool, turn: Turn) async throws
     func resolveApproval(id: String, decision: String, dataRootOverride: URL?, turn: Turn) async throws
@@ -32,9 +30,8 @@ public enum InboxCardActions {
             do {
                 try await effects.interactionAction(id: id, action: putsAway ? "reject" : normalizedAction, dataRoot: root, quiet: quiet, turn: turn)
             } catch InlineInteractionCoordinator.ResolveError.alreadySettled where putsAway {
-                // A decision already settled (or failed) has nothing left to decline; putting its card away is all the person asked.
+                // A decision already settled (or failed) has nothing left to decline; putting its card away is all the user asked.
             }
-            // Save the requested inbox disposition after its underlying decision; other card actions own their delivery reconciliation.
             if !putsAway { return }
         }
         if normalizedAction == "reply" {
@@ -61,7 +58,7 @@ public enum InboxCardActions {
             try await setReading(id: id, action: endpointAction, dataRoot: root)
             return
         }
-        if ["approve", "approve_task", "reject"].contains(endpointAction) {
+        if InboxActionVocabulary.isApprovalDecision(endpointAction) {
             do {
                 try await effects.resolveApproval(id: id, decision: endpointAction, dataRootOverride: dataRootOverride, turn: turn)
             } catch ApprovalInboxError.alreadyResolved(let resolvedID, let status) {
@@ -231,7 +228,7 @@ public enum InboxCardActions {
             switch outcome {
             case .posted(let destination, _):
                 return destination
-            case .duplicate(let destination):
+            case .duplicate(let destination, _):
                 return destination
             }
         } catch let error as ProactiveSpeechError {

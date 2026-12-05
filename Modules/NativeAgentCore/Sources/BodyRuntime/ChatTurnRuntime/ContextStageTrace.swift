@@ -1,12 +1,9 @@
-import Foundation
-import Synchronization
+import Dispatch
 import NativeAgentCore
-import PersistenceCore
 import SenseCore
+import PersistenceCore
+// Blueprint: | `ContextStageTrace.swift` | Bounded context timings, counts and recall outcomes |
 
-// Blueprint: | `ContextStageTrace.swift` | `ContextStageTrace`; Payload-free bounded context telemetry |
-
-/// Keep summary stage names closed so producers cannot invent indistinguishable trace kinds.
 enum ContextStageName: String, CaseIterable, Sendable {
     case contextFlowAttention = "contextFlow.attention"
     case contextFlowPrepare = "contextFlow.prepare"
@@ -26,7 +23,6 @@ enum ContextStageName: String, CaseIterable, Sendable {
     case factsElsewhere = "context.facts.elsewhere"
     case factsArrivals = "context.facts.arrivals"
     case factsRuntime = "context.facts.runtime"
-    case contextFlowAttentionActorAdmission = "contextFlow.attention.actorAdmission"
     case promptRead = "history.prompt_read"
     case recallQuery = "history.recall_query"
     case contextBase = "context.base"
@@ -72,116 +68,8 @@ enum ContextStageName: String, CaseIterable, Sendable {
     case dispatchRemainder = "turn.dispatch_remainder"
 }
 
-/// Keep the out-of-band stage vocabulary closed so unrelated producers cannot impersonate memory promotion.
 enum ContextStageEmissionName: String, CaseIterable, Sendable {
     case memoryPromotion = "memory.promotion"
-}
-
-/// The engine binds one turn-local collector so attention timings stay in the existing payload-free summary, without another writer.
-public final class CognitiveAttentionTraceRecorder: Sendable {
-    public struct Snapshot: Sendable, Equatable {
-        public let admissionMilliseconds: Int64?
-        public let cancellationObserved: Bool
-        public let completed: Bool
-        public let totalMilliseconds: Int64
-    }
-
-    private let startedNs = DispatchTime.now().uptimeNanoseconds
-    private let state = Mutex<(admissionMilliseconds: Int64?, cancellationObserved: Bool, completed: Bool)>((nil, false, false))
-
-    public init() {}
-
-    public func recordAdmission() {
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        let elapsed = nowNs >= startedNs ? Int64((nowNs - startedNs) / 1_000_000) : 0
-        state.withLock { $0.admissionMilliseconds = max(0, elapsed) }
-    }
-
-    public func markCancellationObserved() {
-        state.withLock { $0.cancellationObserved = true }
-    }
-
-    public func markCompleted() {
-        state.withLock { $0.completed = true }
-    }
-
-    public func snapshot() -> Snapshot {
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        let total = nowNs >= startedNs ? Int64((nowNs - startedNs) / 1_000_000) : 0
-        return state.withLock {
-            Snapshot(admissionMilliseconds: $0.admissionMilliseconds, cancellationObserved: $0.cancellationObserved,
-                     completed: $0.completed, totalMilliseconds: max(0, total))
-        }
-    }
-}
-
-public enum CognitiveAttentionTraceContext {
-    @TaskLocal public static var recorder: CognitiveAttentionTraceRecorder?
-}
-
-public enum TurnLifecycleMilestone: String, CaseIterable, Sendable {
-    case turnAccepted = "turn.accepted"
-    case contextReady = "context.ready"
-    case providerRequestStarted = "provider.requestStarted"
-    case providerFirstDelta = "provider.firstDelta"
-    case surfaceOutputEnqueued = "surface.outputEnqueued"
-    case surfaceFirstRender = "surface.firstRender"
-}
-
-/// Only the owning surface or provider can name its observation boundary; trace only timings, counts and bounded identifiers.
-public enum TurnLifecycleTelemetry {
-    public static func emit(
-        _ milestone: TurnLifecycleMilestone,
-        surface: String,
-        sessionId: String? = nil,
-        observedBy: String,
-        since startNs: UInt64? = nil,
-        counts: [String: Int64] = [:],
-        flags: [String: Bool] = [:],
-        turnId: String? = TurnTraceContext.turnId,
-        on bus: TurnTraceBus? = nil,
-        turn: Turn?
-    ) {
-        guard let turnId else { return }
-        var payload: [String: JSONValue] = [
-            "schema": .string("turn.lifecycle.v1"),
-            "milestone": .string(milestone.rawValue),
-            "observedBy": .string(observedBy),
-        ]
-        if let startNs {
-            payload["elapsedMs"] = .int(elapsedMs(since: startNs))
-        }
-        if !counts.isEmpty {
-            payload["counts"] = .object(counts.mapValues { .int(max(0, $0)) })
-        }
-        if !flags.isEmpty {
-            payload["flags"] = .object(flags.mapValues(JSONValue.bool))
-        }
-        TurnTraceBus.fire(TurnTraceEvent(
-            turnId: turnId,
-            kind: milestone.rawValue,
-            sessionId: sessionId,
-            surface: surface,
-            payload: .object(payload),
-            turn: turn
-        ), on: bus ?? TurnTraceContext.bus ?? .shared)
-    }
-
-    private static func elapsedMs(since startNs: UInt64) -> Int64 {
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        guard nowNs >= startNs else { return 0 }
-        return Int64((nowNs - startNs) / 1_000_000)
-    }
-}
-
-actor TurnLifecycleFirstOutputGate {
-    private var claimed = false
-
-    func claim() -> Bool {
-        guard !claimed else { return false }
-        claimed = true
-        return true
-    }
 }
 
 enum MemoryRecallTraceOutcome: Sendable, Equatable {
@@ -226,12 +114,9 @@ struct ContextStageTrace: Sendable {
     }
 
     private let startedNs: UInt64
-    /// The parent this trace's own interval stands for; its steps sum to `totalNs`.
     private let root: ContextStageName?
     private var timings: [Timing] = []
-    /// Clock-read intervals by stage name, so a parent recorded here has an exact whole.
     private var spanNs: [String: UInt64] = [:]
-    /// Partition steps by parent name, then step name.
     private var stepNs: [String: [String: UInt64]] = [:]
     private var counts: [String: Int64] = [:]
     private var flags: [String: Bool] = [:]
@@ -273,7 +158,6 @@ struct ContextStageTrace: Sendable {
         keep(name, nanoseconds: elapsedNs, of: parent)
     }
 
-    /// A step whose duration its owner measured and returned rather than this trace's own clock reads.
     mutating func record(_ name: ContextStageName, nanoseconds: UInt64, of parent: ContextStageName) {
         timings.append(Timing(name: name.rawValue, elapsedMs: Int64(nanoseconds / 1_000_000)))
         keep(name, nanoseconds: nanoseconds, of: parent)
@@ -291,7 +175,6 @@ struct ContextStageTrace: Sendable {
         counts[name.rawValue + "Micros"] = bounded
     }
 
-    /// Preserve microseconds so sub-millisecond stages remain measurable on the same clock.
     mutating func recordMicroseconds(_ name: ContextStageName, since startNs: UInt64, of parent: ContextStageName? = nil) {
         let elapsedNs = DispatchTime.now().uptimeNanoseconds &- startNs
         setMicroseconds(name, microseconds: Int64(clamping: elapsedNs / 1_000))
@@ -355,7 +238,6 @@ struct ContextStageTrace: Sendable {
             payload["injectedMemoryIds"] = .array(injectedMemoryIDs.map(JSONValue.string))
         }
         if let memoryRecallOutcome {
-            // memory.recallHits counts direct ∪ packet hits reaching the turn; memory.recallHits.direct counts only direct reads.
             payload["memoryRecall"] = memoryRecallOutcome.payload(
                 injectedHitCount: Int(counts["memory.recallHits"] ?? 0)
             )

@@ -10,7 +10,6 @@ public enum ContextGenerationSnapshotError: Error, Equatable, Sendable {
     case duplicatePersona(ContextPersonaID)
 }
 
-/// Immutable, generation-consistent data used for an entire provider/tool loop.
 public struct ContextGenerationSnapshot: Sendable, Equatable {
     public private(set) var generationID: Int64
     public private(set) var sourceFingerprint: String

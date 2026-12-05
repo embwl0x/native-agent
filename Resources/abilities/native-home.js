@@ -15,7 +15,8 @@ function face(input) {
     const keys = input.keys;
     const {row} = kit;
     const open = id => (keys[id] || {}).open;
-    const LABEL = {"queue.done": "Done", "queue.drop": "Drop", "desk.close": "Close", "agent.read": "Read job"};
+    const LABEL = {"queue.done": "Done", "queue.drop": "Drop", "desk.close": "Close", "agent.read": "Read job",
+        "chat.search": "Read conversation"};
     const actions = id => {
         const held = (keys[id] || {}).actions || [];
         return held.length ? held.map(a => row({id: a.id, label: LABEL[a.id] || a.id,
@@ -111,16 +112,17 @@ function face(input) {
         senses: () => input.senses.map(s => s.failure
             ? row({id: s.key, title: "Sense source unavailable", detail: s.failure, tone: "failed", open: open(s.key)})
             : row({id: s.key, title: s.words, at: s.at, open: open(s.key)})),
-        elsewhere: () => input.elsewhere.map(e => row({id: e.key, title: e.door, detail: e.who, at: e.at, open: open(e.key)})),
+        elsewhere: () => input.elsewhere.map(e => row({id: e.key, title: e.title, detail: e.detail, at: e.at,
+            open: open(e.key), actions: actions(e.key)})),
         places: () => input.places.map(p => row({id: p.key, title: p.name, detail: p.detail, at: p.at, open: open(p.key)})),
         mac: () => input.mac.map(m => row({id: m.key, title: m.app, detail: m.about, value: m.readout, at: m.at, open: open(m.key)}))
     };
     const TITLE = {notable: "Notable", waits: capital(person) + " waits", queue: "My queue", working: "Working",
-        people: "People", helpers: "Helpers", senses: "My senses", elsewhere: "Elsewhere", places: "Places", mac: "Mac"};
+        people: "People", helpers: "Helpers", senses: "My senses", elsewhere: "Today", places: "Places", mac: "Mac"};
     const EMPTY = {
         waits: "Nothing waiting on " + person + ".", queue: "Nothing queued.", working: "Nothing running.",
         people: "No recent people.", helpers: "No helpers.", senses: "No senses.",
-        elsewhere: "No recent messages elsewhere.", places: "No recent places.", mac: "No recent Mac reads."
+        elsewhere: "No conversations have moved today.", places: "No recent places.", mac: "No recent Mac reads."
     };
     const COVERAGE = {
         notable: "Prior Mail previews, not a current inbox scan.",
@@ -129,7 +131,7 @@ function face(input) {
         working: "Jobs and lines at work; agent.jobs lists them all.",
         people: "Contacts, exchanges, discovery offers and local health; no full Doctor check.",
         helpers: "Definitions, latest shelf results and run queue; not full run history.", senses: "Abilities, senses and watches at the last read.",
-        elsewhere: "Latest speakers across recent transcripts; not a complete activity log.",
+        elsewhere: input.day || "Every conversation that moved today, newest first.",
         places: "Navigation, Chrome connection and prior read badges; browser tabs stay with their conversation.",
         mac: "Recorded reads/actions retained at their last write; no fresh window content."
     };

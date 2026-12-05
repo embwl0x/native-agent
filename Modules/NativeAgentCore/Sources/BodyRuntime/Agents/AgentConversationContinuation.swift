@@ -9,10 +9,8 @@ import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import Synchronization
+// Blueprint: | `AgentConversationContinuation.swift` | Queued send resumption, delayed contact replies and retained reply delivery. |
 
-// Blueprint: | `AgentConversationContinuation.swift` | Read delayed replies on the one clock without resending. |
-
-/// Read delayed replies under the delegation runner’s lifecycle; stored routes grant no execution authority and never authorize resends.
 public struct AgentConversationContinuation: Sendable {
     let dataRoot: URL
     let engine: NativeAgentEngine.Reference
@@ -26,6 +24,9 @@ public struct AgentConversationContinuation: Sendable {
         var pending: Set<String> = []
         var stopped = false
         var queuesResumed = false
+        var healthGeneration: UInt64 = 0
+        var lastHealthDigest: [AgentConversationRecord.PeerHealthInput]?
+        var inFlightHealthDigest: [AgentConversationRecord.PeerHealthInput]?
     }
     private final class Work: Sendable {
         let state = Mutex(ReplyWork())
@@ -42,11 +43,9 @@ public struct AgentConversationContinuation: Sendable {
         self.completionSender = completionSender
     }
 
-    private var store: AgentConversationStore { AgentConversationStore(dataRoot: dataRoot) }
-    private var lifecycle: CodexCompletionLifecycle {
-        CodexCompletionLifecycle(
-            receiptURL: dataRoot.appendingPathComponent("agent-conversations/completions.jsonl"),
-            ownerInstanceId: CodexCompletionLifecycle.processOwnerInstanceId, dataRoot: dataRoot)
+    var store: AgentConversationStore { AgentConversationStore(dataRoot: dataRoot) }
+    var lifecycle: ReplyCompletionLedger {
+        ReplyCompletionLedger.contactReplies(dataRoot: dataRoot)
     }
 
     /// Resume through the original gated chain without an approval filer; card-requiring sends stay held with their reason.
@@ -91,7 +90,6 @@ public struct AgentConversationContinuation: Sendable {
         guard restoreQueues else { return }
         // IPC conversation changes arrive by push, never polling.
         let peers = try AgentPeerStore(dataRoot: dataRoot).list()
-        // Authored contact routes retain exchanges through the ordinary conversation owner.
         let dotAgents = Set(peers.filter { $0.ability == nil && ChatGPTDotIPCTransport.owns($0) }.map { "peer:" + $0.id })
         _ = try store.dropUnsettleable(dot: dotAgents, saved: Set(peers.map { "peer:" + $0.id }))
         let orphaned = try await AgentConversationSession.orphanedQueues(dataRoot: dataRoot) { row, peer in
@@ -123,6 +121,9 @@ public struct AgentConversationContinuation: Sendable {
         await settle {
             let tasks = replyWork.state.withLock { state in
                 state.stopped = true
+                state.healthGeneration &+= 1
+                state.lastHealthDigest = nil
+                state.inFlightHealthDigest = nil
                 return Array(state.tasks.values)
             }
             for task in tasks { task.cancel() }
@@ -138,8 +139,8 @@ public struct AgentConversationContinuation: Sendable {
     }
 
     public func reconcileReplies() async throws {
-        let lifecycle = CodexCompletionLifecycle.claudeReplies(dataRoot: dataRoot)
-        let human = CodexCompletionLifecycle(receiptURL: dataRoot.appendingPathComponent("chat/human-reply-delivery/receipts.jsonl"), dataRoot: dataRoot)
+        let lifecycle = ReplyCompletionLedger.claudeReplies(dataRoot: dataRoot)
+        let human = ReplyCompletionLedger.humanReplies(dataRoot: dataRoot)
         var firstError: Error?
         // Let each independent owner recover before reporting any one owner’s fault.
         for owner in [lifecycle, human, self.lifecycle] {
@@ -171,10 +172,34 @@ public struct AgentConversationContinuation: Sendable {
         do { try await resumeQueues(workspace: workspace) }
         catch is CancellationError { throw CancellationError() }
         catch { firstError = error }
-        Task.detached(priority: .utility) { await AgentContactHealth.shared.refresh(dataRoot: dataRoot) }
+        let recipes = AgentRecipeStore.snapshot()
         let dotAgents = Set(try AgentPeerStore(dataRoot: dataRoot).list().filter { $0.ability == nil && ChatGPTDotIPCTransport.owns(
-            $0) }.map { "peer:" + $0.id })
+            $0, recipes: recipes) }.map { "peer:" + $0.id })
         let rows = try store.records()
+        let healthDigest = AgentConversationRecord.peerHealthDigest(rows)
+        let healthFilePresent = FileManager.default.fileExists(atPath: AgentLocalHealth.url(dataRoot).path)
+        let healthRefreshGeneration: UInt64? = replyWork.state.withLock { state in
+            guard !state.stopped, !Task.isCancelled else { return nil }
+            let needsRefresh = state.lastHealthDigest != healthDigest || !healthFilePresent
+            guard needsRefresh, state.inFlightHealthDigest != healthDigest else { return nil }
+            state.healthGeneration &+= 1
+            state.inFlightHealthDigest = healthDigest
+            return state.healthGeneration
+        }
+        if let generation = healthRefreshGeneration {
+            let replyWork = self.replyWork
+            let root = dataRoot
+            Task.detached(priority: .utility) {
+                await AgentContactHealth.shared.refresh(dataRoot: root)
+                let settled = FileManager.default.fileExists(atPath: AgentLocalHealth.url(root).path)
+                replyWork.state.withLock { state in
+                    guard state.healthGeneration == generation else { return }
+                    state.inFlightHealthDigest = nil
+                    guard !state.stopped, settled else { return }
+                    state.lastHealthDigest = healthDigest
+                }
+            }
+        }
         let now = Date()
         let due = rows.filter {
             ($0.notice != nil || !dotAgents.contains($0.agent) && $0.automaticRead && ($0.phase == "waiting" || $0.deliveryState == "delivering"))
@@ -199,7 +224,6 @@ public struct AgentConversationContinuation: Sendable {
                     let read: Bool
                     do {
                         read = try await readDueReplies(contact: contact, noticesOnly: dotAgents.contains(contact))
-                        // A read that went through settles any earlier read debt for this contact.
                         _ = RepairOwed.settle(dataRoot, operation: "contact.reply.read:" + contact, evidence: .init(source: "contact-read", id: contact))
                     }
                     catch is CancellationError { read = false }
@@ -269,7 +293,6 @@ public struct AgentConversationContinuation: Sendable {
                 guard let peer = try AgentPeerStore(dataRoot: dataRoot).list().first(where: {
                     "peer:" + $0.id == row.agent
                 }), [.nativeAgent, .a2a].contains(peer.transport)
-                    // Queued follow-up answers share the same handover path.
                     || row.deliveryState == "delivering",
                     AgentConversationStore.sameRoute(row.peerRouteFingerprint, peer),
                     NativeAgentChatSessionID.normalizedPathComponent(row.scopeSessionID) != nil
@@ -318,7 +341,7 @@ public struct AgentConversationContinuation: Sendable {
                     }
                 }
                 if settled, row.personInitiated == true {
-                    // Person-initiated answers settle in their thread without running an agent turn.
+                    // User-initiated answers settle in their thread without running an agent turn.
                     try await finish(row, delivered: true, runID: nil, sessionID: row.scopeSessionID)
                     continue
                 }
@@ -341,7 +364,7 @@ public struct AgentConversationContinuation: Sendable {
         return row.nextReadAt.map { $0 <= now } == true
     }
 
-    private func deliver(_ row: AgentConversationRecord, receipt: JSONValue, peer: AgentPeerContact? = nil,
+    func deliver(_ row: AgentConversationRecord, receipt: JSONValue, peer: AgentPeerContact? = nil,
                          bot: (id: UUID, name: String)? = nil, notice: AgentConversationNotice? = nil) async throws {
         // Inline waiters take precedence; helper outcomes return as receipts, not additional model turns. A reply the waiting call already
         // showed is delivered: its delivery settles once here, so neither this reader nor recovery arms it again.
@@ -388,7 +411,7 @@ public struct AgentConversationContinuation: Sendable {
             incoming = incomingText(receipt, peer: peer, label: row.label, retainedText: retainedReply?.text)
         } else { throw StandingBotsError.invalidValue("A reply must have an identified author.") }
         // The turn is the agent's own; the words it carries have a speaker. The contact steers it as a peer source, so trust is judged at each
-        // effect (a contact the person trusts restricts nothing) and its words never run with the agent's authority unexamined. No elevation is read here.
+        // effect (a contact the user trusts restricts nothing) and its words never run with the agent's authority unexamined. No elevation is read here.
         if let peer { origin.peerSources = ["peer:" + peer.id] }
         let steeredOrigin = origin
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
@@ -454,7 +477,6 @@ public struct AgentConversationContinuation: Sendable {
             // Never a second turn for one event; the thread itself is untouched.
             try attention(row, "Reply handling was interrupted. The original reply is retained; no second turn or message was started.", receipt: receipt)
         case .settled(let result?) where result.status == "steered":
-            // The reading turn owns its answer and checkpoint; only this arrival is settled here.
             try await finish(row, delivered: true, runID: nil, sessionID: session)
         case .settled(let result):
             try await finish(row, delivered: result?.status == "completed" || result?.status == "sent_unconfirmed", runID: row.deliveryRunID,
@@ -469,7 +491,6 @@ public struct AgentConversationContinuation: Sendable {
     enum Answered {
         case delivered(AgentBridgeCompletionDelivery, runID: String)
         case settled(AgentBridgeCompletionDelivery?)
-        /// In progress, of unknown outcome, or claimed with other content: never a second turn.
         case held
     }
     struct NotStarted: Error {}
@@ -487,7 +508,6 @@ public struct AgentConversationContinuation: Sendable {
                                         route: route, principal: principal, source: principal) {
         case .cached(let cached):
             response = cached
-            // A saved delivery is a new native operation over an already-produced answer.
             turn = TurnRequest(message: cached.output, sessionID: cached.sessionId, surface: route.surface,
                 envelope: .native("completion.delivery"), pinnedRunID: cached.runId).turn(dataRoot: dataRoot)
         case .settled(let result): return .settled(result)
@@ -539,181 +559,13 @@ public struct AgentConversationContinuation: Sendable {
         try told(row, notice)
     }
 
-    /// Delivery or a saved repair owns the event now; clear only its notice, leaving the thread's own state as it is.
     private func told(_ row: AgentConversationRecord, _ notice: AgentConversationNotice) throws {
         _ = try store.update(id: row.id, operationID: row.operationID, touch: false) {
             if $0.notice == notice { $0.notice = nil }
         }
     }
 
-    /// Only explicitly requested runs have bookmarks; scheduled history must not create unsolicited turns.
-    private func handleBotRun(_ row: AgentConversationRecord) async throws -> Bool {
-        guard NativeAgentChatSessionID.normalizedPathComponent(row.scopeSessionID) != nil,
-              let input = row.readInput, let agent = input["agent"]?.nonblankString, agent.hasPrefix("bot:"),
-              let botID = UUID(uuidString: String(agent.dropFirst(4))),
-              row.agent == "bot-run:" + botID.uuidString,
-              let request = input["message_id"]?.nonblankString, let requestID = UUID(uuidString: request) else {
-            try attention(row, "This requested check has lost its exact return reference. No run was repeated.")
-            return false
-        }
-        // Helper-session results already belong there; running an agent turn inside that session would corrupt speaker identity.
-        let askedByItself = row.scopeSessionID.lowercased() == "bot-" + botID.uuidString.lowercased()
-        if row.deliveryState == "delivering", let receipt = row.receipt {
-            if askedByItself { try await finishBotRunOnOwnPage(row, botID: botID, requestID: requestID, receipt: receipt) }
-            else { try await deliver(row, receipt: receipt, bot: (botID, row.name)) }
-            return true
-        }
-        let shelf = ShelfStore(dataRoot: dataRoot)
-        func exactEntry() throws -> ShelfEntry? {
-            do {
-                let found = try shelf.entry(requestID)
-                guard found.botId == botID else { throw StandingBotsError.corruptStore("bot result identity mismatch") }
-                return found
-            } catch StandingBotsError.notFound(let missing) where missing == requestID { return nil }
-        }
-        var entry = try exactEntry()
-        if entry == nil {
-            switch try BotRunQueue(dataRoot: dataRoot).presence(bot: botID, requestID: requestID) {
-            case .queued, .running: return false
-            case .absent:
-                // Completion may have landed between the first shelf read and the queue/claim check. Reread after proving no live writer.
-                entry = try exactEntry()
-            }
-        }
-        // Only the queue owner's positive refusal proves no turn executed. Missing queue/shelf evidence cannot manufacture an interrupted run.
-        if entry == nil {
-            if let detail = try BotRunQueue(dataRoot: dataRoot).refusal(bot: botID, requestID: requestID) {
-                let receipt: JSONValue = .object(["agent": .string(agent), "message_id": .string(requestID.uuidString),
-                    "status": .string("refused"), "effects": .string("none"), "completed": .bool(false), "detail": .string(detail)])
-                _ = try store.update(id: row.id, operationID: row.operationID) { $0.receipt = receipt }
-                if askedByItself { try await finishBotRunOnOwnPage(row, botID: botID, requestID: requestID, receipt: receipt) }
-                else { try await deliver(row, receipt: receipt, bot: (botID, row.name)) }
-                return true
-            }
-            try attention(row, """
-                This requested check has no queue, claim, result or refusal evidence. Its outcome is unavailable; repair the exact request evidence \
-                before deciding what happened. No run was repeated.
-                """)
-            return true
-        }
-        var fields: [String: JSONValue] = ["agent": .string(agent), "message_id": .string(requestID.uuidString)]
-        fields["read_with"] = .object(["action": .string("bot.reply"),
-            "args": .object(["id": .string(requestID.uuidString), "bot_id": .string(botID.uuidString)])])
-        guard let entry else { throw StandingBotsError.corruptStore("requested result was not saved") }
-        fields["status"] = .string(entry.runtimeStatus.rawValue)
-        fields["reply"] = .string(String(entry.actualReply.prefix(16000)))
-        fields["reply_truncated"] = .bool(entry.actualReply.count > 16000)
-        if let detail = entry.statusDetail { fields["detail"] = .string(detail) }
-        if let approvalID = entry.approvalID { fields["approval_id"] = .string(approvalID) }
-        fields["completed"] = .bool(entry.runtimeStatus == .completed)
-        let artifacts = entry.artifacts ?? []
-        let shown: [JSONValue] = artifacts.prefix(8).compactMap { artifact in
-            guard artifact.name.utf8.count <= 512, artifact.path.utf8.count <= 2048 else { return nil }
-            var reference: [String: JSONValue] = ["name": .string(artifact.name), "path": .string(artifact.path)]
-            if let type = artifact.type, type.utf8.count <= 128 { reference["type"] = .string(type) }
-            if let mime = artifact.mime, mime.utf8.count <= 256 { reference["mime"] = .string(mime) }
-            if let size = artifact.byteSize { reference["byte_size"] = .int(Int64(size)) }
-            return .object(reference)
-        }
-        if !shown.isEmpty { fields["artifacts"] = .array(shown) }
-        if artifacts.count > shown.count { fields["artifacts_truncated"] = .int(Int64(artifacts.count - shown.count)) }
-        // Preserve useful exact references even for unusually large Unicode replies; the complete answer remains with the shelf owner.
-        if (try? JSONEncoder().encode(JSONValue.object(fields)).count) ?? Int.max > 90 * 1024 {
-            if let reply = fields["reply"]?.nonblankString { fields["reply"] = .string(String(reply.prefix(4000))) }
-            fields["reply_truncated"] = .bool(true)
-        }
-        let receipt = AgentConversationStore.cacheReceipt(.object(fields))
-        _ = try store.update(id: row.id, operationID: row.operationID) { $0.receipt = receipt }
-        if askedByItself { try await finishBotRunOnOwnPage(row, botID: botID, requestID: requestID, receipt: receipt) }
-        else { try await deliver(row, receipt: receipt, bot: (botID, row.name)) }
-        return true
-    }
 
-    /// Only refusals need a native receipt row; execution already wrote its reply. Deduplicate resumed writes by operation identity before settling delivery.
-    private func finishBotRunOnOwnPage(_ row: AgentConversationRecord, botID: UUID, requestID: UUID,
-                                     receipt: JSONValue) async throws {
-        if case .object(let fields) = receipt, fields["status"] == .string("refused") {
-            guard let detail = try BotRunQueue(dataRoot: dataRoot).refusal(bot: botID, requestID: requestID) else {
-                throw StandingBotsError.corruptStore("Exact helper refusal unavailable: \(requestID)")
-            }
-            let name = row.name.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-            let turn = TurnRequest(message: detail, sessionID: row.scopeSessionID, surface: row.sourceSurface,
-                envelope: .native("bot.receipt"), pinnedRunID: "requested-result:agent-conversation:" + row.operationID).turn(dataRoot: dataRoot)
-            try await engine.resolve().chatClient(profile: .bridge).appendAnswerForAskingChat(sessionID: row.scopeSessionID,
-                text: name + ": refused · " + detail, attachments: [], surface: row.sourceSurface,
-                deliveryID: "requested-result:agent-conversation:" + row.operationID, mechanicalRow: .botReceipt, turn: turn)
-        }
-        try await finish(row, delivered: true, runID: nil, sessionID: row.scopeSessionID)
-    }
-
-    /// Deliver saved outcomes through the existing claim, router and transcript owner without another model judgment.
-    private func deliverBotResult(_ row: AgentConversationRecord, receipt: JSONValue,
-                                  bot: (id: UUID, name: String)) async throws {
-        guard case .object(let fields) = receipt,
-              let request = fields["message_id"]?.nonblankString, let requestID = UUID(uuidString: request) else {
-            throw StandingBotsError.invalidValue("The requested result has no exact shelf entry.")
-        }
-        let status: String
-        let refusal = try BotRunQueue(dataRoot: dataRoot).refusal(bot: bot.id, requestID: requestID)
-        if refusal != nil { status = "refused" }
-        else {
-            let entry = try ShelfStore(dataRoot: dataRoot).entry(requestID)
-            guard entry.botId == bot.id else { throw StandingBotsError.corruptStore("bot result identity mismatch") }
-            status = entry.runtimeStatus.rawValue
-        }
-        let name = bot.name.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        let read: JSONValue = .object(["action": .string("bot.reply"), "args": .object([
-            "id": .string(requestID.uuidString), "bot_id": .string(bot.id.uuidString)])])
-        // This row is the app’s receipt; helper prose stays on its shelf under its own provenance.
-        let detail: String
-        if let refusal { detail = refusal }
-        else { detail = try read.serialize(pretty: false) }
-        let line = name + ": " + status + " · " + detail
-        let deliveryID = "agent-conversation:" + row.operationID
-        let digest = try await lifecycle.cachedRequestDigest(deliveryId: deliveryID)
-            ?? SHA256.hash(data: try JSONEncoder().encode(receipt)).map { String(format: "%02x", $0) }.joined()
-        let route = AgentBridgeCompletionRoute(asking: row, turnSessionId: row.scopeSessionID)
-        let answered = try await answer(deliveryID, digest: digest, session: row.scopeSessionID,
-            route: route, principal: row.agent, start: {
-                _ = try store.update(id: row.id, operationID: row.operationID) {
-                    $0.deliveryState = "delivering"; $0.receipt = receipt
-                }
-            }) { runID, _ in
-                let turn = TurnRequest(message: line, sessionID: row.scopeSessionID, surface: row.sourceSurface,
-                    envelope: .native("bot.receipt"), pinnedRunID: runID).turn(dataRoot: dataRoot)
-                // The peer's asking-chat writer is idempotent by delivery ID. The result-delivery identity also lets the router attach its notification intent
-                // to this actual row without a model turn.
-                try await engine.resolve().chatClient(profile: .bridge).appendAnswerForAskingChat(sessionID: row.scopeSessionID,
-                    text: line, attachments: [], surface: row.sourceSurface, deliveryID: "requested-result:" + deliveryID,
-                    mechanicalRow: .botReceipt, turn: turn)
-                AgentConversationStore.returnNews(row, scope: row.scopeSessionID, once: "reply:" + row.operationID,
-                    words: line, dataRoot: dataRoot)
-                // A bot receipt is written directly, never a turn, so it is never read by another.
-                return .ran((ChatResponse(runId: runID, model: "native", output: line,
-                    sessionId: row.scopeSessionID, providerCallCount: 0), turn))
-            }
-        let result: AgentBridgeCompletionDelivery?
-        switch answered {
-        case .delivered(let delivery, _), .settled(let delivery?): result = delivery
-        case .settled(nil), .held:
-            try attention(row, """
-                Result delivery is already claimed or has an unknown outcome. Its saved result remains available; no helper run or delivery turn \
-                was repeated.
-                """, receipt: receipt)
-            return
-        }
-        if let result, ["completed", "sent_unconfirmed"].contains(result.status) {
-            try await finish(row, delivered: true, runID: nil, sessionID: row.scopeSessionID,
-                             sentUnconfirmed: result.status == "sent_unconfirmed")
-        } else {
-            _ = try store.update(id: row.id, operationID: row.operationID) {
-                $0.phase = "waiting"; $0.deliveryState = "delivering"; $0.automaticRead = true
-                $0.nextReadAt = nil
-            }
-        }
-    }
-
-    /// The waiting call showed this reply: its owed delivery is accepted, and the row stops delivering.
     private func settleShownInline(_ row: AgentConversationRecord) async throws {
         let deliveryID = "agent-conversation:" + row.operationID
         if let owed = try await lifecycle.reconciliationRows().first(where: {
@@ -728,7 +580,7 @@ public struct AgentConversationContinuation: Sendable {
         }
     }
 
-    private func finish(_ row: AgentConversationRecord, delivered: Bool, runID: String?, sessionID: String, sentUnconfirmed: Bool = false) async throws {
+    func finish(_ row: AgentConversationRecord, delivered: Bool, runID: String?, sessionID: String, sentUnconfirmed: Bool = false) async throws {
         // Delivery of an earlier completion must not overwrite a conversation the agent has already advanced.
         _ = try store.update(id: row.id, operationID: row.operationID) {
             $0.phase = delivered ? "ready" : "attention"
@@ -741,7 +593,7 @@ public struct AgentConversationContinuation: Sendable {
         }
     }
 
-    private func attention(_ row: AgentConversationRecord, _ detail: String, receipt: JSONValue? = nil) throws {
+    func attention(_ row: AgentConversationRecord, _ detail: String, receipt: JSONValue? = nil) throws {
         _ = try store.update(id: row.id, operationID: row.operationID) {
             $0.phase = "attention"; $0.automaticRead = false; $0.nextReadAt = nil
             if let receipt { $0.receipt = AgentConversationStore.cacheReceipt(receipt) }
@@ -760,7 +612,6 @@ public struct AgentConversationContinuation: Sendable {
         var turn = Turn(dataRoot: dataRoot, session: row.scopeSessionID)
         turn.verifiedSessionID = row.scopeSessionID
         turn.envelope = .native("contact.reply.read")
-        // Reads re-enter the app action's gate with one operation shared by its pages.
         let invocation = ChatToolInvocation()
         let first = try await tools.dispatch(tool: "agent_read", input: input, surface: "chat", turn: turn, invocation: invocation)
         guard peer.transport == .nativeAgent, case .object(var fields) = first,
@@ -785,11 +636,19 @@ public struct AgentConversationContinuation: Sendable {
     }
 
     private func incomingText(_ receipt: JSONValue, peer: AgentPeerContact, label: String, retainedText: String? = nil) -> String {
-        guard case .object(let fields) = receipt else { return "The contact's reply is unreadable." }
-        let body = (retainedText ?? fields["reply"]?.nonblankString ?? (fields["status"] == .string("failed") ? fields["detail"]?.nonblankString : nil))
-            .map(AgentBridgeSurface.quotingImpersonation)
-        var message = AgentBridgeSurface.contactLines(name: peer.name, id: peer.id, conversation: label, answering: true)
-        message += body ?? "The contact reported \(fields["status"]?.nonblankString ?? "an unknown outcome") without reply text."
+        guard case .object(let fields) = receipt else { return "Status for \(peer.name): unreadable receipt." }
+        let answer = AgentConversationExchange.answer(fields).text
+        let retained = answer != nil || fields["reply_location"]?.objectValue != nil ? retainedText : nil
+        guard let body = retained.flatMap({ JSONValue.string($0).nonblankString }) ?? answer else {
+            let status = (fields["status"] ?? fields["state"])?.nonblankString ?? "unknown"
+            if fields["reason"] == .string("runtime_restarted") {
+                return "Runtime status for \(peer.name): \(status) after restart, no reply text."
+            }
+            return "Status from \(peer.name): \(status), no reply text."
+        }
+        var message = AgentBridgeSurface.contactLines(name: peer.name, id: peer.id, conversation: label, answering: true,
+            trusted: PeerTrust.ownerTrusts("peer:" + peer.id, dataRoot: dataRoot))
+        message += AgentBridgeSurface.quotingImpersonation(body)
         let remoteHasMore: Bool = if case .object(let evidence)? = fields["remote_evidence"] {
             evidence["has_more"] == .bool(true)
         } else { false }
@@ -799,11 +658,4 @@ public struct AgentConversationContinuation: Sendable {
         return message
     }
 
-}
-
-private extension AgentConversationRecord {
-    func receiptField(_ key: String) -> JSONValue? {
-        guard case .object(let fields)? = receipt else { return nil }
-        return fields[key]
-    }
 }

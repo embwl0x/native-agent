@@ -39,7 +39,6 @@ public struct MacAttentionActivity: Sendable, Equatable {
     }
 }
 
-/// Passive event source; never suppresses, edits or records key contents. AppKit monitors and app-activation notifications supply system events.
 public protocol MacAttentionEventSource: Sendable {
     var isAvailable: Bool { get }
     func start(
@@ -106,7 +105,7 @@ public struct SystemMacAttentionEventSource: MacAttentionEventSource {
                 guard NativePersonInput.isPerson(input) else { return nil }
                 let targetPID = Int32(clamping: input.getIntegerValueField(.eventTargetUnixProcessID))
                 if PersonOnlyWindows.isFaceProcess(targetPID) { return nil }
-                // While the person's own chat is up, only Stop hands back control; otherwise physical input revokes it immediately.
+                // While the user's own chat is up, only Stop hands back control; otherwise physical input revokes it immediately.
                 if PersonOnlyWindows.isShowing {
                     PersonOnlyWindows.notePersonInput()
                     return nil

@@ -4,7 +4,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `DeskParking.swift` | `DeskDeferPreset`; deferred-work interpretation |
 
-/// Park untouched, nonexecuting work after two weeks, or an unstarted plan after one week.
 public enum DeskParking {
     public static let quietDays = 14
     public static let untouchedPlanDays = 7

@@ -1,5 +1,6 @@
 import PersistenceCore
 import Foundation
+import MindCore
 import NativeAgentCore
 import NativeAgentShared
 import CoreData
@@ -266,7 +267,6 @@ public struct MacSyncMobileNotificationRelay: Sendable {
             return try await sendSignedNotification(title: notificationTitle, subtitle: subtitle, body: body,
                                                     userInfo: userInfo, eventID: eventID)
         } catch let unknown as DeviceSyncSendOutcomeUnknown {
-            // Server acceptance is unknown: the prediction stays open, never a confirmed failure.
             throw NotificationDeliveryFailure(.unknown(sent: true, reason: unknown.localizedDescription), unknown.localizedDescription)
         } catch is CancellationError {
             throw NotificationDeliveryFailure(
@@ -281,14 +281,12 @@ public struct MacSyncMobileNotificationRelay: Sendable {
         }
     }
 
-    /// CloudKit renders ordinary alerts; signed readers deliver results. Transport failure cannot select another renderer.
     private func sendSignedNotification(title: String, subtitle: String?, body: String, userInfo: [String: String],
                                         eventID: String) async throws -> MobileNotificationDeliveryReceipt {
         var eventInfo = userInfo
         eventInfo["eventId"] = eventID
         let publication = try await retainPublication(
             title: title, subtitle: subtitle, body: body, userInfo: eventInfo, eventID: eventID, timestamp: Date())
-        // The retained intent is what goes out on every attempt, byte for byte. The phone's notification service draws the subtitle.
         var metadata = ["kind": "notification", "title": publication.title, "body": publication.body]
         if let subtitle = publication.subtitle { metadata["subtitle"] = subtitle }
         for (key, value) in publication.userInfo { metadata["userInfo.\(key)"] = value }
@@ -310,7 +308,6 @@ public struct MacSyncMobileNotificationRelay: Sendable {
         let body: String
         let userInfo: [String: String]
         let timestamp: Date
-        // Existing events keep the signed payload shape used for exact replay.
         let bindsReplyPairing: Bool?
     }
 
@@ -354,47 +351,32 @@ public struct MacSyncMobileNotificationRelay: Sendable {
     }
 
     public func beginDeliveryPrediction(eventID: String, source: String) async {
-        guard NativeAgentDeviceEventIdentity.isCanonical(eventID) else { return }
-        await sync.cognition?.ingestOrganismSignal(
-            kind: .phoneDeliveryStarted,
-            sourceOrgan: "phone.\(eventID)",
-            intensity: 0.30,
-            metadata: [
-                "predictionCorrelationId": .string(eventID),
-                "eventId": .string(eventID),
-                "source": .string(source),
-            ],
-            persistSynchronously: false
-        )
+        await recordDeliveryPrediction(eventID: eventID, kind: .phoneDeliveryStarted, intensity: 0.30,
+                                       valence: nil, detailKey: "source", detail: source)
     }
 
     func receiveDeliveryPrediction(eventID: String, channel: String) async {
-        guard NativeAgentDeviceEventIdentity.isCanonical(eventID) else { return }
-        await sync.cognition?.ingestOrganismSignal(
-            kind: .phoneDeliveryReceived,
-            sourceOrgan: "phone.\(eventID)",
-            intensity: 0.60,
-            valence: 0.15,
-            metadata: [
-                "predictionCorrelationId": .string(eventID),
-                "eventId": .string(eventID),
-                "channel": .string(channel),
-            ],
-            persistSynchronously: false
-        )
+        await recordDeliveryPrediction(eventID: eventID, kind: .phoneDeliveryReceived, intensity: 0.60,
+                                       valence: 0.15, detailKey: "channel", detail: channel)
     }
 
     public func failDeliveryPrediction(eventID: String, source: String) async {
+        await recordDeliveryPrediction(eventID: eventID, kind: .phoneDeliveryFailed, intensity: 0.65,
+                                       valence: -0.35, detailKey: "source", detail: source)
+    }
+
+    private func recordDeliveryPrediction(eventID: String, kind: SomaticSignalKind, intensity: Double,
+                                          valence: Double?, detailKey: String, detail: String) async {
         guard NativeAgentDeviceEventIdentity.isCanonical(eventID) else { return }
         await sync.cognition?.ingestOrganismSignal(
-            kind: .phoneDeliveryFailed,
+            kind: kind,
             sourceOrgan: "phone.\(eventID)",
-            intensity: 0.65,
-            valence: -0.35,
+            intensity: intensity,
+            valence: valence,
             metadata: [
                 "predictionCorrelationId": .string(eventID),
                 "eventId": .string(eventID),
-                "source": .string(source),
+                detailKey: .string(detail),
             ],
             persistSynchronously: false
         )
@@ -425,7 +407,6 @@ public struct MacSyncMobileNotificationRelay: Sendable {
         info["eventId"] = request.eventID
         guard NotificationChannelPreference.push() else { return false }
         do {
-            // A reply's identity is its request's event: the retained publication and the phone's receipt keep it on repeat.
             let receipt = try await sendNotification(title: request.title, body: request.body, userInfo: info)
             return receipt.notificationOutcome == .delivered
         } catch {
@@ -473,7 +454,6 @@ public struct MacSyncMobileNotificationRelay: Sendable {
 
 }
 
-/// Only bounded, redacted reply requests cross the provider boundary; acceptance cannot prove phone display.
 struct ICloudReplyPushNotificationRequest: Sendable, Equatable {
     let title: String
     let body: String

@@ -1,10 +1,9 @@
-
 import Synchronization
 import Foundation
 import CryptoKit
 import CloudKit
 import OSLog
-// Blueprint: | `CloudKitDeviceTransport.swift` | `CloudKitDeviceTransport`: checked account, push and cursor ownership |
+// Blueprint: | `CloudKitDeviceTransport.swift` | Checked CloudKit account, push and cursor ownership |
 
 let devicePushLog = Logger(subsystem: "NativeAgent.DeviceSync", category: "subscription")
 
@@ -20,7 +19,6 @@ enum DeviceCloudKitSubscriptionID {
     }
 }
 
-/// CloudKit completion or cancellation settles the call; failures retain their original cause.
 func withDeviceCKOperation<T: Sendable>(
     _ label: String,
     onFailure: (@Sendable (Error) async -> Void)? = nil,
@@ -62,13 +60,11 @@ final class DeviceCKRecordNameHolder: Sendable {
     }
 }
 
-/// One oldest-page retention query. Confirmed deletions advance the next sweep; no server traversal cursor is retained or resumed.
 struct DeviceCKSweepPage: Sendable {
     let names: [String]
     let fetched: Int
 }
 
-/// One record family's confirmed deletions and remaining backlog.
 struct DeviceCKSweepOutcome {
     var deleted = 0
     var backlog = false
@@ -110,7 +106,6 @@ struct DeviceCKPullResult: Sendable {
     var payloadError: DeviceSyncError?
 }
 
-// MARK: - CloudKitDeviceTransport
 
 public final class CloudKitDeviceTransport: Sendable {
     public let role: NADeviceRole
@@ -205,7 +200,7 @@ public final class CloudKitDeviceTransport: Sendable {
         { error in await self.reportAccountFailure(error) }
     }
 
-    fileprivate init(
+    init(
         role: NADeviceRole,
         containerIdentifier: String
     ) {
@@ -225,7 +220,6 @@ public final class CloudKitDeviceTransport: Sendable {
         "NADeviceSync.cursor.\(role.rawValue).\(container)"
     }
 
-    /// Quiet successful pulls advance the in-memory high watermark on every drain, but do not need to dirty preferences on every repeated drain.
     static let emptyCursorPersistenceInterval: TimeInterval = 5 * 60
 
     static func shouldPersistPullCursor(
@@ -263,11 +257,6 @@ public final class CloudKitDeviceTransport: Sendable {
     var database: CKDatabase {
         CKContainer(identifier: containerIdentifier).privateCloudDatabase
     }
-
-    // MARK: helpers
-
-    // MARK: locked state accessors (synchronous — never call lock from an async
-    // context; scoped critical sections only, matching MemoryV2+CloudKit).
 
     func setIncomingHandler(_ h: @escaping @Sendable (BridgeMessage) async -> Bool) {
         state.withLock { $0.incomingHandler = h }
@@ -333,7 +322,6 @@ public final class CloudKitDeviceTransport: Sendable {
             return persist
         }
         guard shouldPersist else { return }
-        // Cursor persistence is thread-safe; its role and container key components are immutable.
         UserDefaults.standard.set(date.timeIntervalSince1970,
                                   forKey: Self.cursorKey(role: role, container: containerIdentifier))
     }
@@ -404,6 +392,13 @@ public final class CloudKitDeviceTransport: Sendable {
         return out
     }
 
+    nonisolated func saveRecord(_ record: CKRecord, policy: CKModifyRecordsOperation.RecordSavePolicy) async throws {
+        let op = CKModifyRecordsOperation(recordsToSave: [record], recordIDsToDelete: nil)
+        op.savePolicy = policy
+        op.qualityOfService = .userInitiated
+        try await performModifyRecords(op)
+    }
+
     func performModifyRecords(_ op: CKModifyRecordsOperation) async throws {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
@@ -467,29 +462,7 @@ public final class CloudKitDeviceTransport: Sendable {
     }
 }
 
-// MARK: - Entitled construction
-
-public extension DeviceSyncTransportResolver {
-    static func makeCloudKitTransport(
-        role: NADeviceRole,
-        containerIdentifier: String,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        hasEntitlement: () -> Bool = DeviceCloudKitPreflight.hasCloudKitEntitlement,
-        grantsContainer: (String) -> Bool = DeviceCloudKitPreflight.entitlementGrantsContainer
-    ) throws -> CloudKitDeviceTransport {
-        try requireCloudKitConfiguration(environment: environment)
-        guard hasEntitlement() else {
-            throw DeviceSyncTransportConstructionFailure.missingEntitlement
-        }
-        guard grantsContainer(containerIdentifier) else {
-            throw DeviceSyncTransportConstructionFailure.missingContainer(containerIdentifier)
-        }
-        return CloudKitDeviceTransport(role: role, containerIdentifier: containerIdentifier)
-    }
-}
-
 enum PairingSlot: Sendable { case empty, holds(Data) }
-/// Where a Mac stands on the account's Mac pairing record.
 enum PairingClaim: Sendable { case unread, held, elsewhere }
 /// One sent record on a bell, with when its sender saw it saved (the sender's clock).
 struct DeviceBellEntry: Codable, Sendable { let name: String; let sentAt: Date }

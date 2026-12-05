@@ -3,9 +3,7 @@ import DeskCore
 import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `CarriedHabits.swift` | `CarriedHabits`: bounded trials; daily offers never bind |
-// Retain at most eight handling trials and measured costs; the shared Expectation law permits only one offer per day.
 
-/// The agent's handling, as lived in carried wake turns. This is evidence for a choice in the carried line, never another runner or an automatic binding.
 package actor CarriedHabits {
     package static let shared = CarriedHabits()
     private struct Trial: Codable {
@@ -67,7 +65,7 @@ package actor CarriedHabits {
                 guard Expectation.stands(hits: hits.count, tries: record.trials.count, cHit: cHit, cMiss: cMiss, among: nil).stands else { return nil }
                 record.offered = at; ledger.steps[item.handle] = record
                 try Self.write(ledger, to: url)
-                let authored = handling.first.flatMap { $0.hasPrefix("authored.") ? $0 : nil }
+                let authored = handling.count == 1 ? handling.first(where: { $0.hasPrefix("authored.") }) : nil
                 let keep = authored == nil ? " Keep that handling as an ability first." : ""
                 let id = try JSONValue.string("desk." + item.alias).serialize(pretty: false)
                 let action = try JSONValue.string(authored ?? "<authored id>").serialize(pretty: false)

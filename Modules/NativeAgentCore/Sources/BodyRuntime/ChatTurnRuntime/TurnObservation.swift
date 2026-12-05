@@ -5,18 +5,14 @@ import ProviderRouting
 import SenseCore
 // Blueprint: | `TurnObservation.swift` | `TurnObservation` enum; `text`, `apply`, shared trace emission in `record` |
 
-/// What changed is input to the next round, never a replacement for the reply.
 enum TurnObservation {
     enum Kind {
-        /// A completed words-only round is followed by saved arrivals, so the turn reads them before ending.
         case arrival
-        /// Hearing closed a generating round; its arrival may leave before the boundary reads it.
         case cut(arrivalRead: Bool)
         case lengthLimit(chars: Int)
         case boundary(LLMToolBoundaryReason)
         case malformedCall(why: String)
-        /// Report exact started-call identities that lack receipts so recovery retains unknown outcomes.
-        case restarted(stepsDone: Int, unknownStep: Int?, started: [String] = [])
+        case restarted(stepsDone: Int, unknownStep: Int?, landed: [String], started: [String])
         /// Turn-program recovery is reported after the turn, never injected into its own model input.
         case healed(from: String, to: String, why: String)
     }
@@ -73,9 +69,10 @@ enum TurnObservation {
             }
         case .malformedCall(let why):
             happened = "The call was malformed: \(line(why)); no calls from that reply ran. Correct the call using this conversation's format."
-        case .restarted(let steps, let unknown, let started):
-            happened = "The app restarted after step \(steps); the recorded results are below"
-                + (unknown.map { "; step \($0)'s effect is unknown" } ?? "") + "."
+        case .restarted(let steps, let unknown, let landed, let started):
+            happened = "The app restarted after step \(steps)."
+                + (landed.isEmpty ? "" : " Before the restart I already ran: " + landed.joined(separator: ", ") + " (landed).")
+                + (unknown.map { " Step \($0)'s effect is unknown." } ?? "")
                 + " Oversize results from before the restart still read through result.page."
                 + (started.isEmpty ? "" : " Started without a receipt: " + started.joined(separator: "; ") + ".")
                 + " Calls without receipts may have taken effect; inspect their affected state before repeating them."

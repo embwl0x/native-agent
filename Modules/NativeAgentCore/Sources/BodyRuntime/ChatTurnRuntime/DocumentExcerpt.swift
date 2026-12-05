@@ -2,8 +2,6 @@ import Foundation
 
 // Blueprint: | `DocumentExcerpt.swift` | `DocumentExcerpt.selected`; Bounded query-scored passages; absence stays explicit |
 
-/// Rank bounded line windows against the request so oversized attachments retain relevant clauses with source line ranges.
-/// One pass and bounded sorting run only on oversized attachments; declined selection remains explicit and sends no guessed prefix.
 enum DocumentExcerpt {
     enum Selection {
         case passages(String)
@@ -13,7 +11,6 @@ enum DocumentExcerpt {
     /// Keep clauses and nearby context together while allowing several windows within a 40k allowance.
     static let windowLines = 24
 
-    /// Preserve no-match separately from a query or budget that cannot be read.
     static func selected(text: String, query: String, allowance: Int) -> Selection {
         guard allowance > 200 else { return .unavailable("The remaining passage allowance is too small.") }
         let terms = self.terms(query)

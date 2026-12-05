@@ -10,8 +10,8 @@ Both primitives resume continuations after releasing their mutex. The producer s
 
 A busy sidecar parks the caller while a dedicated thread waits in `flock`. Stop releases the caller with `CancellationError`. If the thread subsequently acquires the lock, it releases the descriptor itself. A one-attempt async acquisition reports `FileLockError.busy` on contention. A transaction that entered its body propagates the body's own error. A checked secret read or creation that fails reports `CheckedFixedSizeSecretFile.Unavailable` with the path and cause.
 
-Mac workspace edges reach listeners synchronously so a launch is attributed while its work is still active. The Mac body nerve posts the notification representation of its typed `Edge` for that reason. Consent writes can deliver asynchronously because the receipt is durable before `ConsentDidWrite` is posted.
+The Mac body nerve posts a typed `Edge`. Its synchronous workspace listeners observe the message on the posting thread, so a launch is attributed while its work is active. Consent writes post `ConsentDidWrite` after the receipt is durable.
 
-Ability changes and signals, bot-queue changes, and shelf writes likewise post the notification representation of their typed messages. Existing observers on the posting thread still see the same name, object, and payload before the writer returns. A bot definition change has no queue root; an enqueue carries its data root.
+Ability changes and signals, bot-queue changes and shelf writes post typed messages. An ability change identifies its path. A bot definition change has no queue root. An accepted enqueue carries its data root.
 
 A managed process group records a signal or reap failure under its mutex, then notifies its owner after unlocking. Deadline changes and Stop still belong to the held turn; releasing a lock never decides whether its work settled.

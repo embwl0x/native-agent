@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import CryptoKit
 import Darwin
-// Blueprint: | `CapabilityLifecycle+FileAdmission.swift` | CapabilityLifecycle file-write admission, peer-content protection and owner-off reconciliation |
+// Blueprint: | `CapabilityLifecycle+FileAdmission.swift` | CapabilityLifecycle file-write admission, peer-content protection, user off-switch reconciliation |
 
 extension CapabilityLifecycle {
     private static let offStatuses = ["off", "disabled", "trashed", "archived", "quarantined", "dormant", "rejected"]
@@ -55,7 +55,7 @@ extension CapabilityLifecycle {
                 let tap = current?["inputSchema"] != nil ? "Tools > \(name) > Approve"
                     : current?["corner"] != nil ? "Senses > \(name) > switch (senses.switch.\(id))"
                     : "Skills > \(name) > Review > Install"
-                throw ToolFailureError("\(name)'s retained record has disabledBy=owner. Only the person can turn it back on at \(tap).",
+                throw ToolFailureError("\(name)'s retained record has disabledBy=owner. Only the user can turn it back on at \(tap).",
                     effects: .none, owner: "abilities/\(id) > record.disabledBy=owner", tap: tap, personDecides: true)
             }
             for field in [key, "phase", "enabledAt"] + retirementFields {
@@ -63,7 +63,7 @@ extension CapabilityLifecycle {
             }
             row["disabledBy"] = .string("owner")
         } else {
-            // Off belongs to the owner when the owner acts, else the recorded non-owner actor, else the agent.
+            // Off belongs to the user when they act, else the recorded actor other than the user, else the agent.
             let recorded = row["disabledBy"]?.stringValue.flatMap { offActors.contains($0) && $0 != "owner" ? $0 : nil }
             row["disabledBy"] = offStatuses.contains(row[key]?.stringValue ?? "") ? .string(ownerAuthorized ? "owner" : recorded ?? "hers") : nil
             if enabling, !offStatuses.contains(row[key]?.stringValue ?? "") {
@@ -83,7 +83,7 @@ extension CapabilityLifecycle {
         return try JSONDecoder().decode(Record.self, from: JSONValue.object(row).serializedData(pretty: false))
     }
 
-    /// Selected part/sense rows share one rule; a new sense id retains its corner's owner-off attribution.
+    /// Selected part/sense rows share one rule; a new sense id retains its corner's user off-switch attribution.
     public static func preservingOwnerOff(_ proposed: JSONValue, before current: JSONValue,
                                           ownerAuthorized: Bool = false, enabling: Bool = false, senseRecords: Bool = false,
                                           turn: Turn?) throws -> JSONValue {

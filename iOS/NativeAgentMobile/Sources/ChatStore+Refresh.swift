@@ -1,6 +1,8 @@
+import Foundation
 import SwiftUI
 import UIKit
 import NativeAgentShared
+// Blueprint: | `ChatStore+Refresh.swift` | Pairing-checked transcript refresh and current conversation adoption |
 
 extension ChatStore {
     func refresh(using client: MacBridgeClient) {

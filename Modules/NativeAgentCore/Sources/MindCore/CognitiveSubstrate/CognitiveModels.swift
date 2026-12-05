@@ -21,11 +21,8 @@ public enum CognitiveNodeKind: String, Sendable, Equatable, CaseIterable {
     case correction
     case providerHealth
     case appLifecycle
-    /// Felt resolutions name their resolved path so body feelings retain aboutness.
     case feltResolution
-    /// A care's anchor in the field: worth that touches the care gathers here and fades on the care's depth.
     case care
-    /// A happening's own subject, where worth that touches no care gathers.
     case happening
 }
 
@@ -67,7 +64,6 @@ public struct CognitiveNode: Sendable, Equatable, Identifiable {
     public var summary: String
     public var metadata: [String: JSONValue]
 
-    // Emotional tags default to neutral, clamp every write and blend asymmetrically on reactivation.
     private var _emotionalValence: Double
     private var _emotionalArousal: Double
     private var _emotionalWarmth: Double
@@ -76,17 +72,14 @@ public struct CognitiveNode: Sendable, Equatable, Identifiable {
     /// Worth landed here that no thought has attended yet. Never clamped; it fades on the node's half-life and a thought attending the node drains it.
     public var drive: Double = 0
 
-    /// How positive/negative the moment felt. −1 (aversive) … +1 (positive), 0 neutral.
     public var emotionalValence: Double {
         get { _emotionalValence }
         set { _emotionalValence = (newValue).clampedSigned() }
     }
-    /// How activated/energized the moment felt. 0 (calm) … 1 (highly aroused).
     public var emotionalArousal: Double {
         get { _emotionalArousal }
         set { _emotionalArousal = (newValue).clamped01() }
     }
-    /// How relationally warm the moment felt. 0 (distant) … 1 (deeply warm).
     public var emotionalWarmth: Double {
         get { _emotionalWarmth }
         set { _emotionalWarmth = (newValue).clamped01() }
@@ -96,7 +89,6 @@ public struct CognitiveNode: Sendable, Equatable, Identifiable {
         case warm, stung, charged
     }
 
-    /// Negative valence takes precedence; neutral tags stay silent.
     var feltDirection: FeltDirection? {
         if emotionalValence <= -0.15 { return .stung }
         if emotionalValence >= 0.15 || emotionalWarmth >= 0.35 { return .warm }
@@ -183,7 +175,6 @@ public struct CognitiveCapsulePresentationState: Sendable, Equatable {
     /// A gap cue that lost its slot remains owed on the user's next turn.
     public var owedSinceGap: Date?
     public var lastSessionBridgeAt: Date?
-    /// Retain the last spoken rut set so change-driven nudges distinguish new forms from repetition.
     public var soundRutSignature: String?
     public var soundRutLastSurfacedAt: Date?
     /// Accepted live capsules since the rut nudge last spoke. Counted rather than timed so a burst of turns inside one minute cannot re-fire it.
@@ -201,9 +192,7 @@ public struct CognitiveCapsulePresentationState: Sendable, Equatable {
     /// Dream residue phrase id → when it surfaced. The newest stamp is the line's cooldown; a phrase never surfaces twice in a diary's life. Ids only, never
     /// text.
     public var dreamThemeSurfaced: [String: Date]
-    /// The feeling words she last read, by when (epoch seconds), newest twelve: her own record of her drift. Words from her vocabulary only.
     public var feltHistory: [Double: String] = [:]
-    /// The feeling words as the last delivered frame actually said them, in order; what her history records.
     public var feltShown: String?
 
     public static let remindedOfLedgerCapacity = 16
@@ -251,7 +240,7 @@ public struct CognitiveFrozenRead: Sendable, Equatable {
     public let soundLandingScores: [UUID: Double]
     public let capsulePresentationState: CognitiveCapsulePresentationState
     public let associationSuppressions: [CognitiveAssociationSuppression]
-    public let trustedPeerIds: Set<String>
+    public let trustedPeerIds: Set<String>?
     public let cares: [CognitiveCare]
     public let carePersonAliases: [String: String]
     public let carePeopleAvailable: Bool
@@ -275,7 +264,7 @@ public struct CognitiveFrozenRead: Sendable, Equatable {
         soundLandingScores: [UUID: Double] = [:],
         capsulePresentationState: CognitiveCapsulePresentationState = CognitiveCapsulePresentationState(),
         associationSuppressions: [CognitiveAssociationSuppression] = [],
-        trustedPeerIds: Set<String> = [],
+        trustedPeerIds: Set<String>? = nil,
         mindEpoch: UInt64 = 0,
         cares: [CognitiveCare] = [],
         carePersonAliases: [String: String] = [:],

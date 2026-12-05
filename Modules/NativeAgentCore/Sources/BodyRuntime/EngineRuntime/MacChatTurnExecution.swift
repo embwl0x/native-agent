@@ -90,7 +90,6 @@ extension NativeAgentEngine {
             turns.setStreamingBubbleID(nil, for: requestSessionId)
         }
 
-        // The turn carries the displayed user row id to core persistence.
         let execution = ChatStreamExecution.macChatStream(
             client: client, text: trimmed, attachments: attachments,
             sessionId: requestSessionId, replyRowId: bubbleId,
@@ -143,7 +142,6 @@ extension NativeAgentEngine {
         }
         let settlement = await port.settleMacChatStream(identity: activityIdentity, result: await execution.waitForProducerTermination())
         let stopped = consumerWasCancelled || settlement.state?.presentation.phase == .canceled
-        // Settle through store publication rather than re-reading the view.
         transcripts.settleLive(requestSessionId)
         await Task { [self] in
         switch stopped ? nil : outcome {
@@ -191,7 +189,7 @@ extension NativeAgentEngine {
         }.value
     }
 
-    /// The person's optimistic row, scoped to its request session (detached views included) under the id its turn pins;
+    /// The user's optimistic row, scoped to its request session (detached views included) under the id its turn pins;
     /// shown once, by whichever path shows it first, so an arrival that waited is never appended twice.
     @MainActor
     public func showMacChatUserBubble<Port: MacChatTurnPresentationPort>(
@@ -215,7 +213,6 @@ extension NativeAgentEngine {
         port.animateMacChatMutation { transcripts.appendMessage(bubble, to: sessionId, leads: leads) }
     }
 
-    /// An attachments-only send still shows a row.
     nonisolated static func macChatUserContent(_ trimmed: String, attachments: [NativeAgentShared.MultimodalAttachment]) -> String {
         trimmed.isEmpty ? "(attached \(attachments.count) item(s))" : trimmed
     }
@@ -244,9 +241,8 @@ extension NativeAgentEngine {
         await macChatTurns.pendingStopWrites[session]?.value
         let records = try await macChatTurns.lifecycleStore.records()
         let state: MacChatTurnLifecycleState
-        if let restored = records.first(where: { $0.identity == identity })?.restoredState() { state = restored }
+        if let restored = records.first(where: { $0.identity == identity && !$0.isTerminal })?.restoredState() { state = restored }
         else {
-            // A send saved while the agent worked never began its lifecycle: it begins now, as its own turn.
             guard await port.beginChatTurnLifecycle(identity: identity, generation: generation, at: Date()).persisted,
                   let begun = macChatTurns.lifecycleBySession[session] else { throw MacChatTurnLifecycleStoreError.invalidRecord }
             state = begun
@@ -256,7 +252,6 @@ extension NativeAgentEngine {
         try Task.checkCancellation()
         guard macChatTurns.taskGenerations[session] == generation else { throw CancellationError() }
         let bubble = ChatMessage(sessionId: session, runId: checkpoint.runId)
-        // Resumed streaming replies supersede their saved partials.
         transcripts.appendLive(bubble, to: session, replacing: Set(rows.filter { $0.runId == checkpoint.runId && $0.metadata?.partial == true }.map(\.id)))
         macChatTurns.activeTurnIDsBySession[session] = identity.turnId
         macChatTurns.lifecycleBySession[session] = state
@@ -391,7 +386,7 @@ public extension NativeAgentEngine {
         ) else { return .refused("The retry was not admitted; inspect the conversation's current state before retrying.") }
         let lifecycleIdentity = admission.identity
         let priorText = retrySnapshot.priorUserText
-        // A UI click is the person's local act; chat.regenerate invoked by
+        // A UI click is the user's local act; chat.regenerate invoked by
         // another turn keeps that caller's held provenance, nil included.
         let envelope: TurnEnvelope?
         if let parent { envelope = parent.envelope }
@@ -413,7 +408,6 @@ public extension NativeAgentEngine {
                 origin: retrySnapshot.priorUserOrigin.flatMap { try? JSONValue.fromEncodable($0) }, attachments: [], completion: nil,
                 queryUserMessage: nil, threadKind: nil, ownedSessionID: nil, questionRunID: nil, verifiedSessionID: nil)
         }
-        // Save unsaved questions under their displayed id.
         retryTurn.rows.pinnedUserMessageID = retrySnapshot.userRowPersisted ? nil : retrySnapshot.priorUserMessageId
         await port.runAdmittedMacChatRetry(admission, operation: { [self] retryTurn in
             turns.runtime.busySessions.insert(sessionId)
@@ -475,7 +469,6 @@ public enum MacChatRegenerationOutcome: Sendable {
 
 @MainActor
 public extension NativeAgentEngine {
-    /// Stream frames publish only through the per-session transcript owner.
     func consumeMacChatStream(
         _ stream: AsyncThrowingStream<TurnStreamEvent, Error>,
         port: any MacChatTurnPresentationPort,
@@ -523,7 +516,6 @@ public extension NativeAgentEngine {
 
 @MainActor
 extension NativeAgentEngine {
-    /// Reduce notices and tool activity into the existing lifecycle without a second event bus or payload store.
     func receiveChatTurnActivity(_ activity: MacChatTurnActivity, port: any MacChatTurnPresentationPort) {
         _ = port.applyChatTurnLifecycleInput(MacChatTurnLifecycleInput(
             identity: activity.identity,
@@ -532,7 +524,6 @@ extension NativeAgentEngine {
         ))
     }
 
-    /// Streamed bytes move the card even before they are words; a writing call names itself there.
     func receiveChatTurnMovement(_ writing: TurnCallWriting?, identity: MacChatTurnIdentity, port: any MacChatTurnPresentationPort) {
         _ = port.applyChatTurnLifecycleInput(MacChatTurnLifecycleInput(identity: identity, kind: .moved(writing), occurredAt: Date()))
     }

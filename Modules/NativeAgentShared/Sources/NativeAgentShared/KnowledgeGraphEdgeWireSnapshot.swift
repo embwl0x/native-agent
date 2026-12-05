@@ -2,7 +2,6 @@ import Foundation
 
 // Blueprint: | `KnowledgeGraphEdgeWireSnapshot.swift` | `KnowledgeGraphEdgeWireSnapshot`: checked edge decoding; platforms own UI identity |
 
-/// Common edge snapshot decoding; platform presentation supplies UI identity.
 public struct KnowledgeGraphEdgeWireSnapshot: Decodable, Equatable, Sendable {
     public let from: String
     public let to: String

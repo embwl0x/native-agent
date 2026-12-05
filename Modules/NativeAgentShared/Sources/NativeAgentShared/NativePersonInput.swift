@@ -4,7 +4,7 @@ import AppKit
 import CoreGraphics
 import Darwin
 #endif
-// Blueprint: | `NativePersonInput.swift` | Shared person-event provenance for body input and renderer hand-back controls |
+// Blueprint: | `NativePersonInput.swift` | Shared user-input provenance for body input and renderer hand-back controls |
 
 public enum NativePersonInput {
     #if os(macOS)

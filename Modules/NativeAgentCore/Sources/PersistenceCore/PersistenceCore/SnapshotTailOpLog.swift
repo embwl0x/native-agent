@@ -9,7 +9,7 @@ public enum SnapshotTailOpLog {
 
     // Observation caches compare shared stat identities after their own admission checks. Absence is distinct from failed inspection, which cannot authorize a
     // hit.
-    public enum FileStamp: Sendable, Equatable {
+    public enum FileStamp: Sendable, Hashable {
         case absent
         /// `changeSeconds`/`changeNanoseconds` are the status-change time, so a permission or ownership change counts as a change too.
         case present(device: Int32, inode: UInt64, size: Int64, seconds: Int, nanoseconds: Int,
@@ -47,7 +47,6 @@ public enum SnapshotTailOpLog {
     }
 
     public struct OpLogIntegrity: Sendable, Equatable {
-        /// Exclude the tolerated torn trailing line from unusable-row counts.
         public var malformedLineCount: Int
         public var undecodableRowCount: Int
         public var trailingPartialLine: Bool
@@ -91,7 +90,6 @@ public enum SnapshotTailOpLog {
     public struct OpLogHealth: Sendable, Equatable {
         public enum Status: String, Sendable, Equatable {
             case ok
-            /// Excess size or a torn tail warrants attention before data becomes unusable.
             case warn
             /// Unusable rows block compaction to preserve evidence until a reader understands them.
             case blocked
@@ -100,7 +98,6 @@ public enum SnapshotTailOpLog {
         public let feed: String
         public let path: URL
         public let physicalRowCount: Int
-        /// Missing feeds have zero bytes.
         public let byteCount: Int
         public let compactionThreshold: Int
         public let integrity: OpLogIntegrity
@@ -206,5 +203,37 @@ public enum SnapshotTailOpLog {
         let tailData = try SwiftNativePersistenceCore.serializeJSONL(tailRows)
         try await SwiftNativePersistenceCore.writeDataAtomicDurableAsync(baseData, to: basePath)
         try await SwiftNativePersistenceCore.writeDataAtomicDurableAsync(tailData, to: opsPath)
+    }
+}
+
+package final class StampedMemo<Key: Hashable & Sendable, Value: Sendable>: Sendable {
+    private typealias Stamps = [SnapshotTailOpLog.FileStamp?]
+
+    private let capacity: Int
+    private let cache = Mutex((entries: [Key: (stamps: Stamps, value: Value)](), oldestFirst: [Key]()))
+
+    package init(capacity: Int) {
+        self.capacity = capacity
+    }
+
+    package func value(for key: Key, stamps: () -> [SnapshotTailOpLog.FileStamp?],
+                       compute: () throws -> Value) rethrows -> Value {
+        let before = stamps()
+        guard before.allSatisfy({ $0 != nil && $0 != .absent }) else { return try compute() }
+        if let hit = cache.withLock({ $0.entries[key] }), hit.stamps == before { return hit.value }
+
+        let value = try compute()
+        cache.withLock { state in
+            guard stamps() == before else { return }
+            if state.entries.updateValue((before, value), forKey: key) != nil {
+                state.oldestFirst.removeAll { $0 == key }
+            }
+            state.oldestFirst.append(key)
+            if state.entries.count > capacity {
+                let oldest = state.oldestFirst.removeFirst()
+                state.entries.removeValue(forKey: oldest)
+            }
+        }
+        return value
     }
 }

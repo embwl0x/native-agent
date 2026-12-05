@@ -9,8 +9,8 @@ import os
 /// Nonblocking live multicast with bounded subscriber buffers; overflow drops the oldest buffered event.
 public actor TurnTraceBus {
     public static let shared = TurnTraceBus()
+    package static let silent = TurnTraceBus()
 
-    /// Default per-subscriber ring capacity. Bounded so a stalled consumer can't grow memory without limit.
     public static let defaultBufferCapacity = 512
 
     public struct Subscription: Sendable {
@@ -33,7 +33,6 @@ public actor TurnTraceBus {
         self.persistLane = persistLane
     }
 
-    // MARK: Subscribe / unsubscribe
 
     /// Termination unregisters bounded subscriptions so abandoned consumers cannot retain buffers.
     public func subscribe(
@@ -60,7 +59,6 @@ public actor TurnTraceBus {
         sinks.removeValue(forKey: id)?.finish()
     }
 
-    // MARK: Emit
 
     /// Bounded ingress retains one drain task; overload drops events without allocating a task per event.
     private nonisolated static let emissionPump = _FIFO<PendingEmission>(capacity: 4096)
@@ -179,26 +177,24 @@ public actor TurnTraceBus {
         /// Share queue admission and worker publication under one lock; retire the worker only after final delivery settles.
         @discardableResult
         func enqueue(_ pending: Element, deliver: @escaping @Sendable (Element) async -> Void) -> Bool {
-            return state.withLock { state in
-                guard state.queue.count - state.head < capacity else { return false }
-                state.queue.append(pending)
-                guard state.worker == nil else { return true }
-                state.worker = Task.detached(priority: .utility) { [self] in
-                    while let next = self.next() { await deliver(next) }
-                }
-                return true
-            }
+            enqueue(pending, drain: { [self] in
+                while let next = self.next() { await deliver(next) }
+            })
         }
         /// Batch delivery: the worker takes everything queued (up to `limit`) at once, so one write carries a whole flush.
         @discardableResult
         func enqueue(_ pending: Element, limit: Int, deliverBatch: @escaping @Sendable ([Element]) async -> Void) -> Bool {
-            return state.withLock { state in
+            enqueue(pending, drain: { [self] in
+                while let batch = self.nextBatch(limit) { await deliverBatch(batch) }
+            })
+        }
+
+        private func enqueue(_ pending: Element, drain: @escaping @Sendable () async -> Void) -> Bool {
+            state.withLock { state in
                 guard state.queue.count - state.head < capacity else { return false }
                 state.queue.append(pending)
                 guard state.worker == nil else { return true }
-                state.worker = Task.detached(priority: .utility) { [self] in
-                    while let batch = self.nextBatch(limit) { await deliverBatch(batch) }
-                }
+                state.worker = Task.detached(priority: .utility) { await drain() }
                 return true
             }
         }
@@ -208,7 +204,6 @@ public actor TurnTraceBus {
             while batch.count < limit, let more = takeIfQueued() { batch.append(more) }
             return batch
         }
-        /// The next queued element without retiring the worker when none is queued.
         private func takeIfQueued() -> Element? {
             return state.withLock { state in
                 guard state.head < state.queue.count else { return nil }
@@ -259,8 +254,6 @@ public actor TurnTraceBus {
         await persistQueue.waitUntilIdle()
     }
 
-    /// Flush this turn's already-accepted queue entries, with a five-second deadline. Any prior accepted-write failure on this bus still throws. This is
-    /// ordering evidence only: the caller must still verify the checkpoint and persisted terminal. Queue loss is never completion.
     public nonisolated func flush(turnId: String) async throws {
         try Task.checkCancellation()
         let marker = flushes.capture(turnId)
@@ -279,6 +272,7 @@ public actor TurnTraceBus {
 
     /// Nonblocking emission through bounded ingress and per-bus persistence queues. Events over either queue's capacity are dropped.
     public nonisolated static func fire(_ event: TurnTraceEvent, on bus: TurnTraceBus = .shared) {
+        guard bus !== silent else { return }
         let event = sequencingDispatch(event)
         let tracked = TrackedEvent(event: event, ticket: bus.flushes.begin(event.turnId))
         if !emissionPump.enqueue(.init(tracked: tracked, bus: bus), deliver: { pending in
@@ -310,8 +304,8 @@ public actor TurnTraceBus {
         fire(event, on: TurnTraceContext.bus ?? .shared)
     }
 
-    /// Keep subscriber delivery independent of disk latency.
     public func deliver(_ event: TurnTraceEvent) {
+        guard self !== Self.silent else { return }
         deliver(TrackedEvent(event: event, ticket: flushes.begin(event.turnId)))
     }
 
@@ -333,6 +327,7 @@ public actor TurnTraceBus {
 
     /// A terminal must reach disk before its restart checkpoint can be removed.
     public func deliverDurably(_ event: TurnTraceEvent) async throws {
+        guard self !== Self.silent else { return }
         let wrote = try await persistLane.appendGuarded(event, unless: { current in
             guard event.kind == "turn.terminal", case .object(let payload) = event.payload,
                   case .string(let status)? = payload["status"] else { return false }
@@ -358,7 +353,6 @@ public actor TurnTraceBus {
                 let (next, overflow) = row.next.addingReportingOverflow(1)
                 if overflow { row = DispatchCoverage() } else { row.next = next }
             }
-            // Memory bound only; eviction changes life, never fabricates continuity.
             if rows.count >= 256, rows[event.turnId] == nil, let key = rows.keys.sorted().first { rows[key] = nil }
             rows[event.turnId] = row
             return mark

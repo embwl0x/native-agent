@@ -1,6 +1,6 @@
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `CognitionObservatoryView.swift` | Shared cognition page, context and Desk evidence with retained person commands |
+// Blueprint: | `CognitionObservatoryView.swift` | Shared cognition page, context and Desk evidence with retained user commands |
 
 struct CognitionObservatoryView: View {
     @Environment(AppModel.self) private var appModel

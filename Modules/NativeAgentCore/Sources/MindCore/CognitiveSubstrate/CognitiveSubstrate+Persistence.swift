@@ -6,7 +6,6 @@ import PersistenceCore
 // Blueprint: | `CognitiveSubstrate+Persistence.swift` | `CognitiveSubstrate`: `persistAffectAndNodes`, checked stage repair |
 
 extension CognitiveSubstrate {
-    /// Affect, consumed residue and node watermarks become durable together.
     public func persistAffectAndNodes() async throws {
         guard configuration.enabled, configuration.persistenceEnabled else { return }
         guard store != nil else { throw CognitivePersistenceError.storeUnavailable }
@@ -22,9 +21,13 @@ extension CognitiveSubstrate {
         }
         let now = dependencies.now()
         try await persistMaintenanceTransition(
-            nodes: field.snapshot(at: now, configuration: configuration),
+            epoch: mindEpoch, nodes: field.snapshot(at: now, configuration: configuration),
             artifacts: affectCheckpoint(), receipts: [], at: now
         )
+    }
+
+    func requireMindEpoch(_ epoch: UInt64) throws(CognitiveWriteDiscarded) {
+        guard epoch == mindEpoch else { throw CognitiveWriteDiscarded() }
     }
 
     func affectCheckpoint() -> [CognitiveArtifactWrite] {
@@ -69,7 +72,6 @@ extension CognitiveSubstrate {
         do { try await checkingPersistenceOutcome(stage, read) } catch { /* The checked owner accounts for this failure. */ }
     }
 
-    /// The same accounting when the caller must stop dependent settlement.
     func checkingPersistence(_ stage: String, _ write: () async throws -> Void) async throws {
         try await checkingPersistenceOutcome(stage) {
             try await write()
@@ -79,8 +81,10 @@ extension CognitiveSubstrate {
 
     private func checkingPersistenceOutcome(_ stage: String, _ operation: () async throws -> Bool) async throws {
         guard let store else { throw CognitivePersistenceError.storeUnavailable }
+        let epoch = mindEpoch
         do {
             guard try await operation() else { return }
+            try requireMindEpoch(epoch)
             let wasUnsaved = unsavedStages.remove(stage) != nil
             // Self-file debts may predate this process. Its checked read and write settle only their own claim; routine SQLite checkpoints need no
             // repair-ledger read when no write has failed.
@@ -94,6 +98,7 @@ extension CognitiveSubstrate {
                 lastRestoreAttemptAt: persistenceHealth.lastRestoreAttemptAt,
                 lastSuccessfulRestoreAt: persistenceHealth.lastSuccessfulRestoreAt)
         } catch {
+            try requireMindEpoch(epoch)
             // A write refused because writes are blocked (the agent's mind not yet read, or a failed restore) is not a failed save: health already says writes
             // are blocked, and no repair is owed for it.
             if let refusal = error as? CognitivePersistenceError, case .writesBlocked = refusal { throw error }
@@ -142,7 +147,6 @@ extension CognitiveSubstrate {
         store.databaseURL.deletingLastPathComponent().deletingLastPathComponent()
     }
 
-    /// Observational surfaces preserve unavailable receipt evidence explicitly.
     public func receiptReadSnapshot(limit: Int = 40) async -> CognitiveReceiptRead {
         guard configuration.enabled else { return .unavailable(.cognitionDisabled) }
         guard configuration.persistenceEnabled else { return .unavailable(.persistenceDisabled) }
@@ -155,6 +159,7 @@ extension CognitiveSubstrate {
     }
 
     func persistArtifactChecked(
+        epoch: UInt64,
         kind: String,
         id: UUID,
         status: String,
@@ -162,13 +167,13 @@ extension CognitiveSubstrate {
         payload: JSONValue
     ) async throws {
         try await persistArtifactTransition(
-            artifacts: [CognitiveArtifactWrite(kind: kind, id: id, status: status, score: score, payload: payload)],
+            epoch: epoch, artifacts: [CognitiveArtifactWrite(kind: kind, id: id, status: status, score: score, payload: payload)],
             at: dependencies.now()
         )
     }
 
     func persistArtifactTransition(
-        artifacts: [CognitiveArtifactWrite],
+        epoch: UInt64, artifacts: [CognitiveArtifactWrite],
         at now: Date
     ) async throws {
         guard configuration.persistenceEnabled else { return }
@@ -183,11 +188,11 @@ extension CognitiveSubstrate {
             throw CognitivePersistenceError.writesBlocked(
                 status: persistenceHealth.status, detail: persistenceHealth.failureDetail)
         }
-        try await store.commitArtifactTransition(artifacts: artifacts, at: now)
+        try await store.commitArtifactTransition(epoch: epoch, artifacts: artifacts, at: now)
     }
 
     func persistMaintenanceTransition(
-        nodes: [CognitiveNode],
+        epoch: UInt64, nodes: [CognitiveNode],
         artifacts: [CognitiveArtifactWrite],
         receipts: [CognitiveReceiptWrite],
         at now: Date
@@ -207,7 +212,7 @@ extension CognitiveSubstrate {
                 detail: persistenceHealth.failureDetail
             )
         }
-        let epoch = mindEpoch
+        try requireMindEpoch(epoch)
         let clearEpoch = verificationEvictionEpoch
         let pendingEvictions = pendingVerificationEvictions
         pendingVerificationEvictions.removeAll(keepingCapacity: true)
@@ -222,7 +227,7 @@ extension CognitiveSubstrate {
         }
         do {
             try await store.commitMaintenance(
-                nodes: nodes,
+                epoch: epoch, nodes: nodes,
                 artifacts: artifacts,
                 deletedArtifactIDs: [],
                 receipts: receipts + evictionReceipts,
@@ -252,7 +257,6 @@ extension CognitiveSubstrate {
 
 }
 
-// MARK: - In-memory artifact caps (G-M2)
 
 extension CognitiveSubstrate {
     // Evict oldest settled artifacts to each family's restore bound so resident scans stay bounded. Unfinished reflection work is exempt; disk history
@@ -302,7 +306,7 @@ extension CognitiveSubstrate {
     }
 }
 
-/// A write Clear's hold discarded: not durable. Never a silent success, so a lived moment's part that hit one stays owed.
 public struct CognitiveWriteDiscarded: Error, CustomStringConvertible {
-    public var description: String { "the write was discarded by a Clear in progress and is not saved" }
+    public init() {}
+    public var description: String { "Clear discarded the write" }
 }

@@ -1,10 +1,9 @@
 import Foundation
-import CryptoKit
+import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import Darwin
 import SenseCore
-
 // Blueprint: | `AgentPeerReplayClaimStore.swift` | `AgentPeerReplayClaimStore` |
 
 /// Claim principal, protocol, ID and digest before transcript admission; only identical bytes may reuse a receipt. Receipt-less claims resume only within their
@@ -30,13 +29,12 @@ public struct AgentPeerReplayClaimStore: Sendable {
         directory = dataRoot.appendingPathComponent("agents/peer-claims")
     }
 
-    /// An authenticated principal cannot consume another peer's ids.
     public static func key(principal: String, protocolName: String, messageID: String) -> String {
         "\(principal)\u{1F}\(protocolName)\u{1F}\(messageID)"
     }
 
     private func fileURL(for key: String) -> URL {
-        let hashed = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        let hashed = SHA256Hex.of(utf8: key)
         return directory.appendingPathComponent("\(hashed).json")
     }
 
@@ -104,7 +102,6 @@ public struct AgentPeerReplayClaimStore: Sendable {
         }
     }
 
-    // MARK: - Storage
 
     private struct Record: Codable {
         let lifeID: String?
@@ -186,7 +183,6 @@ public struct AgentPeerReplayClaimStore: Sendable {
         guard tombstones < Self.maximumTombstones else { throw POSIXError(.ENOSPC) }
     }
 
-    /// Storage scans accept exactly the lowercase-hex filenames produced by fileURL(for:).
     static func isClaimRecordName(_ name: String) -> Bool {
         guard name.hasSuffix(".json") else { return false }
         let stem = name.dropLast(5)

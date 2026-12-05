@@ -2,7 +2,6 @@ import Foundation
 
 // Blueprint: | `ConversationSurfaceProfile.swift` | `ConversationSurfaceProfile`; One security-relevant surface identity. |
 
-/// A surface compared by its one spelling; every named bridge lane is the agent bridge. Domain owners still supply trust evidence.
 public struct ConversationSurfaceProfile: Sendable, Equatable, Hashable {
     public let id: String
 

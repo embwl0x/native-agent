@@ -4,7 +4,6 @@ import NativeAgentShared
 // Blueprint: | `CognitiveConfiguration.swift` | `CognitiveConfiguration`: cognition settings, Observatory availability and reflection spend ceilings |
 
 public struct CognitiveConfiguration: Sendable, Equatable {
-    /// A turn's half-life in the agent's field; a conversation quiet longer than this has rested.
     public static let turnHalfLife: TimeInterval = 60 * 60
 
     public var enabled: Bool
@@ -19,7 +18,6 @@ public struct CognitiveConfiguration: Sendable, Equatable {
     public var maximumSummaryCharacters: Int
     public var maximumCapsuleCharacters: Int
     public var maximumWorkspaceItems: Int
-    /// Rolling 24h spend ceiling; quiet hours can leave room for a harder part of the day.
     public var dailyReflectionCallBudget: Int
     public var reflectionSurface: String
 

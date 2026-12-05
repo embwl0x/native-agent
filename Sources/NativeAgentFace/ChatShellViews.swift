@@ -3,11 +3,9 @@ import SwiftUI
 import NativeAgentShared
 // Blueprint: | `ChatShellViews.swift` | Shared header, conversation slot rows, title selections and row-local relative age |
 
-// MARK: - The header: the agent's name and one dot
 
 struct ShellRoomHeader: View {
     var name: String
-    /// The dot reports waits and failures; only the composer states settled trust.
     var status: ChatShellStatus
     var onNewChat: (() -> Void)? = nil
     var notes: InboxNotesCapsule? = nil
@@ -36,7 +34,6 @@ struct ShellRoomHeader: View {
 
             Spacer(minLength: 12)
 
-            // Keep transcript search in Find in Conversation so the header has one role.
 
             work
 
@@ -62,7 +59,6 @@ struct ShellRoomHeader: View {
             }
         }
         .frame(minHeight: NativeAgentShellLayout.columnHeaderMinHeight)
-        // Align header, transcript and composer to one column and gutter.
         .padding(.horizontal, NativeAgentShellLayout.roomGutter)
         .frame(maxWidth: NativeAgentShellLayout.roomColumn, alignment: .topLeading)
         .padding(.leading, NativeAgentShellLayout.roomLeadingInset)
@@ -80,19 +76,17 @@ struct ShellRoomHeader: View {
     }
 }
 
-// MARK: - The conversations column
 
 struct ShellConversationRow: View {
     var face: SessionRowFace
     var selected: Bool
-    /// Show pin controls only while hovered or pinned to keep ordinary rows quiet.
     var onTogglePin: () -> Void = {}
 
     @State private var hovering = false
     @FocusState private var pinFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        // Native List owns selection; rows only display their content.
         let title = face.title
         let pinned = face.isPinned == true
         let pinsKnown = face.isPinned != nil
@@ -102,7 +96,6 @@ struct ShellConversationRow: View {
                 .foregroundStyle(NativeAgentShell.text)
                 .lineLimit(1)
                 .truncationMode(.tail)
-            // Use previews to distinguish conversations without rewriting their titles.
             let preview = face.preview
             HStack(alignment: .firstTextBaseline, spacing: 0) {
                 if !preview.isEmpty {
@@ -139,6 +132,10 @@ struct ShellConversationRow: View {
             .buttonStyle(.plain)
             .focused($pinFocused)
             .opacity(pinned || !pinsKnown || hovering || pinFocused ? 1 : 0)
+            .animation(
+                Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion),
+                value: pinned || !pinsKnown || hovering || pinFocused
+            )
             .allowsHitTesting(pinsKnown && (pinned || hovering || pinFocused))
             .disabled(!pinsKnown)
             .help(pinsKnown ? (pinned ? "Unpin" : "Pin to the top") : "Pinned conversations have not been read; see the list's read notice")
@@ -198,7 +195,7 @@ struct ShellSessionFaceRow: View, Equatable {
             }
             .overlay(alignment: .leading) {
                 if face.isUnread {
-                    Circle().fill(Color.accentColor).frame(width: 6, height: 6).offset(x: -7)
+                    Circle().fill(NativeAgentShell.text).frame(width: 6, height: 6).offset(x: -7)
                         .accessibilityLabel("Unread messages")
                 }
             }
@@ -234,6 +231,7 @@ struct ShellSessionFaceRow: View, Equatable {
 
 /// A minute redraw changes only age text; the engine posts dates only when the conversation changes.
 private struct SessionRowAge: View {
+    @Environment(\.chatPageIsVisible) private var chatPageIsVisible
     let date: Date?
     let surface: String
 
@@ -245,23 +243,31 @@ private struct SessionRowAge: View {
     }()
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-            let timeText = date.map { age($0, at: context.date) } ?? "No time"
-            if !surface.isEmpty, surface != "Mac" {
-                ViewThatFits(in: .horizontal) {
-                    Text("\(surface) · \(timeText)")
-                        .fixedSize()
-                    Text(surface)
-                        .fixedSize()
-                    Text(surface)
-                        .truncationMode(.tail)
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("\(surface), \(timeText)")
-            } else {
-                Text(timeText)
-                    .fixedSize()
+        if let date, chatPageIsVisible {
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                label(age(date, at: context.date))
             }
+        } else {
+            label(date.map { age($0, at: .now) } ?? "No time")
+        }
+    }
+
+    @ViewBuilder
+    private func label(_ timeText: String) -> some View {
+        if !surface.isEmpty, surface != "Mac" {
+            ViewThatFits(in: .horizontal) {
+                Text("\(surface) · \(timeText)")
+                    .fixedSize()
+                Text(surface)
+                    .fixedSize()
+                Text(surface)
+                    .truncationMode(.tail)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(surface), \(timeText)")
+        } else {
+            Text(timeText)
+                .fixedSize()
         }
     }
 
@@ -301,7 +307,6 @@ struct SessionListEmptyNotice: View {
     }
 }
 
-// MARK: - The empty room
 
 struct ShellEmptyRoom: View {
     var personaName: String

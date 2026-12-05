@@ -6,7 +6,6 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import DeskCore
-
 // Blueprint: | `AppToolExecutor+SenseMake.swift` | `AppToolExecutor`; Author captured material under owner-off authority |
 
 extension AppToolExecutor {
@@ -71,7 +70,6 @@ extension AppToolExecutor {
                         "sense": try .fromEncodable(record)])
     }
 
-    /// Sense authoring uses admitted captured material; keeping changes future reads without relaxing sandbox or redaction.
     @MainActor
     func runSenseMake(input: [String: JSONValue], turn: Turn, execution: AppActionExecution) async -> JSONValue {
         let started = ContinuousClock.now
@@ -188,7 +186,6 @@ extension AppToolExecutor {
         var identity: [String: JSONValue] = ["place": .string(view.page.address)]
         var publicationEffects = ToolFailureError.Effects.none
         do {
-            // Existing places keep their identity while gaining a version.
             let existing = try await registry.allChecked().first { $0.corner == corner && $0.origin != .builtIn && $0.language == .javascript }
             let id: String
             if let existing { id = existing.id } else { id = Self.placeID(corner) }
@@ -227,12 +224,13 @@ extension AppToolExecutor {
                 failure["sense_id"] = .string(id); failure["version"] = .int(Int64(record.version))
                 failure["digest"] = .string(candidate.digest); failure["place"] = .string(view.page.address); failure["kit"] = .string(kit)
                 if error.remedy == nil {
-                    failure["remedy"] = Repair.remedy(owner: "sense \(id) version \(candidate.digest)",
-                        nextCall: .object(["tool": .string("app"), "input": .object(["action": .string("sense.make"),
-                            "args": .object(["place": .string(view.page.address), "show": .string("material")])])]), tap: nil,
-                        instruction: """
-                            Read this place's captured material, revise sense.js and run a new sense.make trial. This candidate did not produce a page.
-                            """)
+                    let read = JSONValue.object(["tool": .string("app"), "input": .object(["action": .string("sense.make"),
+                        "args": .object(["place": .string(view.page.address), "show": .string("material")])])])
+                    failure["remedy"] = error.code == "cancelled"
+                        ? .object(["kind": .string("inspect"), "next_call": read,
+                            "instruction": .string("The trial stopped. Read the captured material before starting a new trial.")])
+                        : Repair.remedy(owner: "sense \(id) version \(candidate.digest)", nextCall: read, tap: nil,
+                            instruction: "Read this place's captured material, revise sense.js and run a new sense.make trial. This candidate did not produce a page.")
                 }
                 return .object(failure)
             }
@@ -286,14 +284,13 @@ extension AppToolExecutor {
         let tag = SHA256.hash(data: Data(corner.key.utf8)).prefix(3).map { String(format: "%02x", $0) }.joined()
         return (slug.isEmpty ? "place" : slug) + "-" + tag
     }
-}
 
-/// Only this place's already-admitted read material may reach authoring.
-private struct CapturedSenseSource: SenseSourceProvider {
-    let corner: SenseCorner
-    let material: SenseMaterial
-    func material(for corner: SenseCorner, address: String?, operation: SenseReadOperation) async throws -> SenseMaterial {
-        guard corner == self.corner else { throw SenseFailure(code: "source_unavailable", message: "That place is outside this sense.") }
-        return material
+    private struct CapturedSenseSource: SenseSourceProvider {
+        let corner: SenseCorner
+        let material: SenseMaterial
+        func material(for corner: SenseCorner, address: String?, operation: SenseReadOperation) async throws -> SenseMaterial {
+            guard corner == self.corner else { throw SenseFailure(code: "source_unavailable", message: "That place is outside this sense.") }
+            return material
+        }
     }
 }

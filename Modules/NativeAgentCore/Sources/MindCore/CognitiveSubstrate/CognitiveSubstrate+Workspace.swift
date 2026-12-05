@@ -14,7 +14,6 @@ extension CognitiveSubstrate {
             return CognitiveWorkspaceSnapshot(generatedAt: now, items: [])
         }
         let associatedNodeIds = field.associatedNodeIDs()
-        // Capture mood and affect once for selection and reasons.
         let dyn = dynamics
         let currentAffect = projectedAffect(at: now, dynamics: dyn)
         let mood = derivedMood(at: now, dynamics: dyn, affect: currentAffect)
@@ -39,8 +38,6 @@ extension CognitiveSubstrate {
         let frozenSoundLandingScores = soundLandingScoreSnapshot()
         let frozenPresentationState = capsulePresentationState
         let frozenSuppressions = associationSuppressions
-        let peerIds = Set(field.peekNodes().compactMap { Self.peerIdentity(metadata: $0.metadata, dataRoot: conversationDataRoot) })
-        let frozenTrustedPeers = dependencies.trustedPeers(Array(peerIds))
         var copiedField = field
         let settledNodes = frozenConfiguration.enabled
             ? copiedField.snapshot(at: fixedAt, configuration: frozenConfiguration) : []
@@ -78,7 +75,7 @@ extension CognitiveSubstrate {
             soundLandingScores: frozenSoundLandingScores,
             capsulePresentationState: frozenPresentationState,
             associationSuppressions: frozenSuppressions,
-            trustedPeerIds: frozenTrustedPeers,
+            trustedPeerIds: nil,
             mindEpoch: mindEpoch,
             cares: Array(cares.values),
             carePersonAliases: carePersonAliases,
@@ -282,7 +279,6 @@ extension CognitiveSubstrate {
         let affectBoost = configuration.enabled
             ? min(0.12, currentAffect.taskPressure * 0.08 + currentAffect.uncertainty * 0.04)
             : 0
-        // Mood congruence applies only to felt nodes under a non-neutral mood.
         let congruence = moodCongruence(for: node, mood: mood)
         let base = node.activation * 0.45 + node.salience * 0.35 + node.confidence * 0.2 + kindBoost + affectBoost + congruence
         let turnKindMultiplier: Double
@@ -310,7 +306,6 @@ extension CognitiveSubstrate {
         if turnKind != .live { reasons.append("turn-\(turnKind.rawValue)") }
         if configuration.enabled && currentAffect.taskPressure > 0.4 { reasons.append("task-pressure") }
         if associatedNodeIds.contains(node.id) { reasons.append("spreading-activation") }
-        // Only meaningful mood congruence earns a provenance reason.
         if moodCongruence(for: node, mood: mood) > Self.moodCongruenceReasonThreshold {
             reasons.append("mood-congruent")
         }

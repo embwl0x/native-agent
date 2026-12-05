@@ -8,7 +8,6 @@ import MacNerves
 import DeskCore
 // Blueprint: | `DreamBackgroundWork.swift` | Dream and REM settlement; care and growth approvals tell their one ForPerson face |
 
-// MARK: - Dreams and Memory Loops
 
 public enum DreamBackgroundWork {
     public static func runDream(
@@ -36,13 +35,11 @@ public enum DreamBackgroundWork {
             OrganJudge.beat(dreamOrgan, .worked, note: asked + drops + "wrote \(report.entriesWritten) diary entries, saved \(report.lessonsSaved) lessons",
                             yield: report.lessonsSaved, cadence: dreamCadence)
         } else if report.skipReason != alreadyRunning {
-            // Another run holding the reservation beats its own decision.
             OrganJudge.beat(dreamOrgan, .nothing, note: asked + (report.skipReason ?? "no new entries"), cadence: dreamCadence)
         }
         return report
     }
 
-    /// A disabled cycle is off, a run cut short by Stop stopped; any other thrown run failed.
     private static func beatThrown(_ organ: String, _ error: Error, note prefix: String = "", cadence: TimeInterval) {
         if case DreamREMCycleError.cycleDisabled = error {
             OrganJudge.beatOff(organ, because: "the dream cycle is disabled")
@@ -54,7 +51,6 @@ public enum DreamBackgroundWork {
     }
 
     static let dreamOrgan = "dream"
-    /// The nightly job's interval; a dream silent past two nights is missed.
     static let dreamCadence: TimeInterval = 24 * 60 * 60
     static let remCadence: TimeInterval = 7 * 24 * 60 * 60
     /// DreamCycleRunner's and REMConsolidator's skip while another run holds the reservation.
@@ -68,25 +64,16 @@ public enum DreamBackgroundWork {
         parent: Turn,
         beganAt: Date
     ) async throws -> DreamReport {
-        // Live owed moments, including deferrals, before the dream reads the day.
         await AdaptiveMemoryPromoter.shared.drainOwedAtNight(dataRoot: dataRoot)
         return try await cycle.runDream(trigger: trigger, delivery: { delivery in
             switch delivery.effect {
             case .reflectionJudgment(let material):
-                switch try await cognitionRuntime.produceDreamReflection(id: delivery.id, material: material) {
+                switch try await cognitionRuntime.produceDreamReflection(id: delivery.id, material: material, epoch: delivery.mindEpoch) {
                 case .judged(let receipt): return .reflection(receipt)
                 case .skipped(let reason): return .skipped(reason)
                 }
             case .reflectionIntegration(let receipt):
-                do {
-                    if let reason = try await cognitionRuntime.integrateDreamReflection(receipt) { return .skipped(reason) }
-                } catch let error as CognitiveWriteDiscarded {
-                    if let epoch = receipt.integrationEpoch,
-                       await cognitionRuntime.substrateForIntegration().forgettingEpochs().mind != epoch {
-                        return .skipped("mind cleared after this reflection")
-                    }
-                    throw error
-                }
+                if let reason = try await cognitionRuntime.integrateDreamReflection(receipt) { return .skipped(reason) }
                 return .done
             case .reflectionAcknowledgment(let id):
                 try await cognitionRuntime.substrateForIntegration().acknowledgeDreamReflection(id)
@@ -98,14 +85,6 @@ public enum DreamBackgroundWork {
                 }
                 do {
                     try await passCaresNight(night, dataRoot: dataRoot, cognitionRuntime: cognitionRuntime)
-                } catch let error as CognitiveWriteDiscarded {
-                    if let epoch = night.mindEpoch,
-                       await cognitionRuntime.substrateForIntegration().forgettingEpochs().mind != epoch {
-                        OrganJudge.beat("care_night", .held, note: "the mind was cleared after this care reading")
-                        return .skipped("mind cleared after this care reading")
-                    }
-                    OrganJudge.beat("care_night", .failed, note: error.localizedDescription)
-                    throw error
                 } catch let stopped as CancellationError {
                     OrganJudge.beat("care_night", .stopped, note: "stopped before it finished")
                     throw stopped
@@ -123,13 +102,12 @@ public enum DreamBackgroundWork {
                 if let feltSummary { metadata["feltDaySummary"] = .string(feltSummary) }
                 if let droppedOptionalItems { metadata["droppedOptionalItems"] = .int(Int64(droppedOptionalItems)) }
                 let applied = try await cognitionRuntime.completeDreamSignal(id: delivery.id,
-                    occurredAt: occurredAt, metadata: metadata, parent: parent)
+                    occurredAt: occurredAt, metadata: metadata, epoch: delivery.mindEpoch, parent: parent)
                 return applied ? .done : .skipped("body disabled")
             }
         }, parent: parent, beganAt: beganAt)
     }
 
-    /// Apply approved life depth before the substrate pass; offer each newly eligible care only once.
     static func passCaresNight(
         _ night: CognitiveCareNight, dataRoot: URL, cognitionRuntime: NativeCognitionRuntime
     ) async throws {
@@ -172,7 +150,6 @@ public enum DreamBackgroundWork {
         if !failures.isEmpty { throw PersistenceCoreError.ioFailure(failures.joined(separator: "; ")) }
     }
 
-    /// The weekly job and mind.rem run here, so REM beats here once per run, worked with the proposals it generated.
     public static func runREM(
         dataRoot: URL,
         cycle: SwiftNativeDreamREMCycle,
@@ -200,6 +177,7 @@ public enum DreamBackgroundWork {
         cognitionRuntime: NativeCognitionRuntime,
         force: Bool
     ) async throws -> REMReport {
+        let epoch = await cognitionRuntime.substrateForIntegration().forgettingEpochs().mind
         let result: REMReport
         do { result = try await cycle.runREM(force: force) }
         catch {
@@ -229,7 +207,7 @@ public enum DreamBackgroundWork {
                 "force": .bool(force),
                 "feltDaySummary": .string("REM integrated \(proposals) proposal(s) from recent dream evidence."),
             ],
-            reflectionMaterial: result.reflectionMaterial
+            reflectionMaterial: result.reflectionMaterial, reflectionEpoch: epoch
         )
         if let gaps = result.unavailableDreamSections, !gaps.isEmpty {
             throw PersistenceCoreError.ioFailure("REM left unavailable dream sections pending: " + gaps.joined(separator: "; "))
@@ -237,7 +215,6 @@ public enum DreamBackgroundWork {
         return result
     }
 
-    // The weekly scheduler owns REM and stages proposals through makeREMProposalStager.
 
     /// Share the weekly stager for canonical pending REM rows; catch-up must not generate another batch.
     /// Stamp approval identity to dedupe retries and keep ApprovalInbox outside the REM module.
@@ -273,7 +250,6 @@ public enum DreamBackgroundWork {
                 ),
                 turn: nil
             )
-            // Only an explicit block refuses staging; staging does not apply the proposal.
             if yolo.state == .explicitlyBlocked {
                 return nil
             }
@@ -318,10 +294,8 @@ public enum DreamBackgroundWork {
                         }),
                     ]),
                 ]),
-                // ApprovalRecord owns displacement rendering from the payload.
                 "payloadPreview": .string(remProposalPreview(row, experiences: experiences)),
             ])
-            // The approval is the one matter the person sees; its owner draws its face.
             return try await inbox.create(body, turn: nil).id
         }
     }
@@ -347,10 +321,8 @@ public enum DreamBackgroundWork {
         }
     }
 
-    /// Keep support beside proposal wording so every REM surface carries the same provenance.
     public static func remProposalPreview(_ row: REMProposalRow, experiences: Int?) -> String {
         let lesson: String
-        // Standing corrections move into GROWTH and must identify themselves before quoting the line.
         if row.support == .standing {
             lesson = "Standing lesson, recalled in nearly every conversation. Approve to keep it in GROWTH "
                 + "and retire the memory:\n“\(row.proposalText)”"
@@ -372,12 +344,11 @@ public enum DreamBackgroundWork {
             alternateRootEmbedder: MockEmbeddingProvider()
         )
         return { @Sendable cutoff in
-            // Feedback shares the runner’s timestamp parsing and volume bounds.
 
             let records = try await memory.listMemory(kind: nil)
             let sorted = records.sorted { $0.createdAt > $1.createdAt }
-            // Her own dreams are hers: a memory that came through someone who still steers stays out of the dream's own-mind material (it is still
-            // recalled with its source, and that person's conversation enters the dream under their name).
+            // The agent's dreams are its own: a memory that came through someone who still steers stays out of the dream's own-mind material (it is still
+            // recalled with its source, and their conversation enters the dream under their name).
             let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, records.map(\.extras))
 
             var tagged: [String] = []
@@ -385,10 +356,8 @@ public enum DreamBackgroundWork {
             for rec in sorted {
                 let text = rec.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if text.isEmpty { continue }
-                // Only absorption after the dream’s high-water mark is new material.
                 // A row whose time cannot be read is not known to be new: it would otherwise be new every night.
                 guard let parsed = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(rec.createdAt), parsed >= cutoff else { continue }
-                // Only what recall could speak: active, recall-eligible, admitted.
                 guard rec.status == "active", MemoryLifecycle.isRecallEligible(rec.lifecycle),
                       !MemoryStorage.metadataFlag(rec.extras, MemoryStorage.pendingAdmissionKey),
                       MemoryDataProvenance.sources(in: rec.extras, trust: trust).isEmpty
@@ -444,7 +413,6 @@ public enum DreamBackgroundWork {
         }
     }
 
-    /// The cycle has no substrate reference; pass receipts to its owner here.
     /// Commit the ledger before tracing so unavailable persistence leaves journal citations owed.
     public static func makeDreamReceiptSink(
         cognitionRuntime: NativeCognitionRuntime
@@ -469,19 +437,18 @@ public enum DreamBackgroundWork {
         }
     }
 
-    /// Apply explicit dream affect only after commit through the disposition owner’s claims, caps and decay.
     public static func makeDreamMoodSink(
         cognitionRuntime: NativeCognitionRuntime
     ) -> DreamDatedMoodSink {
         let runtime = cognitionRuntime
-        return { @Sendable affect, dateKey, id in
+        return { @Sendable affect, dateKey, id, epoch in
             let substrate = await runtime.substrateForIntegration()
             guard await substrate.configurationSnapshot().enabled else { return .skipped("inner life off") }
-            guard await substrate.integrateDreamDisposition(
+            guard try await substrate.integrateDreamDisposition(
                 tone: affect,
                 at: Date(),
                 // Claim residue per committed dream: a second dream on one date is its own.
-                dreamId: "dream:\(dateKey)#\(id.uuidString)"
+                dreamId: "dream:\(dateKey)#\(id.uuidString)", epoch: epoch
             ) else {
                 throw PersistenceCoreError.ioFailure("dream mood \(dateKey) did not persist; its judgment remains owed")
             }

@@ -52,7 +52,9 @@ enum AgentWorkspaceKnowledge {
             let title = row["title"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } ?? url
             let site = URL(string: url)?.host?.replacingOccurrences(of: #"^www\."#, with: "", options: .regularExpression) ?? url
             let snippet = row["snippet"]?.stringValue?.replacingOccurrences(of: #"\s*(…|\.\.\.)?\s*Read more$"#, with: "…", options: .regularExpression)
-            return .init(title: String(title.prefix(200)), content: .object(["site": .string(site), "snippet": snippet.map(JSONValue.string) ?? .null]),
+            var details: [String: JSONValue] = ["site": .string(site), "snippet": snippet.map(JSONValue.string) ?? .null]
+            details["date"] = row["published_date"]
+            return .init(title: String(title.prefix(200)), content: .object(details),
                 actions: [
                 .init(label: "Read this page", action: .open(.record(tool: "read_page", input: ["url": .string(url)], title: String(title.prefix(100))))),
                 .init(label: "Chrome: open it in my tab", action: .perform(tool: "browser.chrome_navigate",

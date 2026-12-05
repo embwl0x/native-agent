@@ -1,14 +1,11 @@
 import Foundation
 import CryptoKit
+// Blueprint: | `BridgeMessage.swift` | Signed device envelope, exact reply correlation and inner HMAC |
 
-// Blueprint: | `BridgeMessage.swift` | `BridgeMessage`: signed device envelope, exact reply correlation and inner HMAC |
-
-// MARK: - Message model (shared wire format for outbox JSON files)
 
 public struct BridgeMessage: Codable, Identifiable, Sendable, Equatable {
     public static let notificationPairingKey = "notificationPairingFingerprint"
 
-    /// The pairing identity shared by signed notifications and their phone replies.
     public static func pairingFingerprint(_ secret: Data?) -> String? {
         guard let secret, !secret.isEmpty else { return nil }
         return SHA256.hash(data: secret).prefix(8).map { String(format: "%02x", $0) }.joined()
@@ -93,7 +90,6 @@ public struct BridgeMessage: Codable, Identifiable, Sendable, Equatable {
         return Data(mac).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Equal-length UTF-8 comparison without short-circuiting on differing bytes.
     public static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
         let aBytes = Array(a.utf8), bBytes = Array(b.utf8)
         guard aBytes.count == bBytes.count else { return false }
@@ -180,65 +176,5 @@ public struct BridgeMessage: Codable, Identifiable, Sendable, Equatable {
               let version = Int(versionText), version >= 0 else { return "pairing_secret_version" }
         // `publishedAt` may be empty when the KVS timestamp has not reached this Mac yet; the hint is still only a request to re-read KVS.
         return nil
-    }
-}
-
-// MARK: - Durable iCloud action transactions
-
-public struct ICloudTransactionRecord: Codable, Identifiable, Sendable {
-    public var id: String
-    public var direction: String
-    public var action: String
-    public var state: String
-    public var createdAt: String
-    public var updatedAt: String
-    public var attempts: Int
-    public var lastError: String?
-    public var response: [String: String]?
-    /// Bind the phone's potentially colliding transaction ID to its exact envelope; nil fields mean unbound.
-    public var msgId: String?
-    /// SHA-256 over the action envelope's canonical body (sorted keys, the `signature` key removed) — the same bytes the inner HMAC covers.
-    public var actionDigest: String?
-
-    public init(
-        id: String,
-        direction: String,
-        action: String,
-        state: String,
-        createdAt: String,
-        updatedAt: String,
-        attempts: Int = 0,
-        lastError: String? = nil,
-        response: [String: String]? = nil,
-        msgId: String? = nil,
-        actionDigest: String? = nil
-    ) {
-        self.id = id
-        self.direction = direction
-        self.action = action
-        self.state = state
-        self.createdAt = createdAt
-        self.updatedAt = updatedAt
-        self.attempts = attempts
-        self.lastError = lastError
-        self.response = response
-        self.msgId = msgId
-        self.actionDigest = actionDigest
-    }
-}
-
-// MARK: - Errors
-
-public enum BridgeError: LocalizedError, Sendable {
-    case containerUnavailable
-    case missingPairingSecret
-
-    public var errorDescription: String? {
-        switch self {
-        case .containerUnavailable:
-            return "iCloud container unavailable. Make sure iCloud Drive is enabled."
-        case .missingPairingSecret:
-            return "iCloud pairing key is missing. Re-pair this device from NativeAgent on the Mac."
-        }
     }
 }

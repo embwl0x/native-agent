@@ -4,7 +4,6 @@ import NativeAgentShared
 import UniformTypeIdentifiers
 // Blueprint: | `ChatView+Thread.swift` | Conversation document, Inbox cards and actions, composer, Latest and shared options sheet |
 
-/// The approvals this conversation asked for, from the synced approvals.
 enum ConversationApprovals {
     /// Approvals may outlive their turn linkage, so unresolved decisions remain reachable in this conversation.
     static func pendingApprovals(sessionId: String?, approvals: [ApprovalRequest]) -> [ApprovalRequest] {
@@ -59,7 +58,6 @@ extension ChatView {
     }
 
     #if DEBUG
-    /// The sample's rows as the Mac would send them: its messages, and with extras a tool run (the agent's words, one ask) before the fourth.
     private var sampleRecords: [ChatMessageRecord] {
         let extras = ProcessInfo.processInfo.arguments.contains("-chatSampleExtras")
         var records: [ChatMessageRecord] = []
@@ -157,7 +155,6 @@ extension ChatView {
         )
     }
 
-    /// The Mac's rows for the conversation on screen, in its order (tool runs and asks included).
     private var transcriptRecords: [ChatMessageRecord] {
         #if DEBUG
         if isChatSample { return sampleRecords }
@@ -166,8 +163,6 @@ extension ChatView {
         return sync.chatTranscripts[session]?.records ?? []
     }
 
-    /// The conversation as the document reads it: the Mac's rows and the phone's own, the streaming reply, every card and ask as its
-    /// matter's Inbox row (asks where they were asked, the decisions still owed after everything), other-room rows, and each row's buttons.
     private var transcriptInput: MobileTranscriptInput {
         let messages = visibleMessages
         let records = transcriptRecords
@@ -178,7 +173,6 @@ extension ChatView {
             messages: messages,
             records: records,
             liveMessageID: live?.id,
-            // The agent's newest movement for this reply: the running tool, or what the agent is writing into a call.
             waitingLine: live.map { store.streamingHint(for: $0) } ?? "",
             approvals: inlineChatApprovals,
             inboxFace: sync.faces["inbox"],
@@ -193,7 +187,6 @@ extension ChatView {
         )
     }
 
-    /// What the document's links, cards and menu do: the same store calls the rows' buttons made.
     private var transcriptActions: MobileTranscriptActions {
         MobileTranscriptActions(
             loadOlder: { Task { await store.loadOlderHistory() } },
@@ -239,7 +232,6 @@ extension ChatView {
                             )
                         }
                     } else {
-                        // The document runs under the composer: the composer's room (and the keyboard's) is its bottom inset.
                         GeometryReader { geometry in
                             MobileTranscriptView(input: input, width: geometry.size.width, bottomInset: geometry.safeAreaInsets.bottom,
                                                  actions: transcriptActions, handle: transcript)
@@ -413,7 +405,6 @@ extension ChatView {
         return ("Here", .here)
     }
 
-    /// Back to the end, and following from there.
     func followEnd() {
         transcript.goToLatest()
     }

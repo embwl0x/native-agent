@@ -1,64 +1,11 @@
 import Foundation
 import CryptoKit
+import Dispatch
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
 import Synchronization
-// Blueprint: | `SessionHistoryReader.swift` | `SessionHistoryReader`, `messagesWithStats`. |
-
-// MARK: - HistoryChatMessage
-
-public struct HistoryChatMessage: Sendable, Codable {
-    public let role: String
-    public let content: String
-    public let timestamp: String
-    public let extras: JSONValue?
-
-    // Memoize only immutable row fields; Codable transports the original four fields without cached state.
-    private let rendering = HistoryRenderingMemo()
-    private enum CodingKeys: String, CodingKey { case role, content, timestamp, extras }
-
-    package func renderedHistory(
-        _ build: () -> SessionHistoryPromptRenderer.Renderable?
-    ) -> SessionHistoryPromptRenderer.Renderable? {
-        rendering.value(build)
-    }
-
-    public init(role: String, content: String, timestamp: String, extras: JSONValue?) {
-        self.role = role
-        self.content = content
-        self.timestamp = timestamp
-        self.extras = extras
-    }
-}
-
-private final class HistoryRenderingMemo: Sendable {
-    private enum State: Sendable {
-        case unread
-        case rendered(SessionHistoryPromptRenderer.Renderable?)
-    }
-    private let state = Mutex<State>(.unread)
-
-    func value(_ build: () -> SessionHistoryPromptRenderer.Renderable?) -> SessionHistoryPromptRenderer.Renderable? {
-        state.withLock { state in
-            if case .rendered(let value) = state { return value }
-            let value = build()
-            state = .rendered(value)
-            return value
-        }
-    }
-}
-
-extension HistoryChatMessage {
-    /// The saved row is the only identity; missing identity remains unavailable.
-    package func historyIdentity() -> String? {
-        if case .object(let record)? = extras,
-           case .string(let id)? = record["id"], !id.isEmpty {
-            return "id\u{1F}\(id)"
-        }
-        return nil
-    }
-}
+// Blueprint: | `SessionHistoryReader.swift` | Checked full, tail, sampled and replay transcript reads with coverage and damage receipts |
 
 public struct SessionHistoryReadStats: Sendable, Equatable {
     public let mode: String
@@ -69,15 +16,12 @@ public struct SessionHistoryReadStats: Sendable, Equatable {
     /// Undecodable rows remain on disk; diagnostics expose them without automatic repair.
     public let malformedRowCount: Int
     public let invalidShapeRowCount: Int
-    /// Identify exact selected bytes without retaining private speech in diagnostics.
     public let damageEvidence: [String]
     public let returnedCount: Int
     public let excludedByRunId: Int
     public let truncated: Bool
     public let decodeCacheHits: Int
     public let decodeCacheMisses: Int
-    /// Prompt replay's steps after the bytes, in nanoseconds: UTF-8 decode and line split, the row memo (its snapshot
-    /// and every per-line lookup or decode), selection without the memo's share, and the memo write-back.
     public let splitNanoseconds: UInt64
     public let rowMemoNanoseconds: UInt64
     public let selectNanoseconds: UInt64
@@ -152,12 +96,9 @@ private struct SessionHistoryLineReadResult: Sendable {
     var invalidEncoding = false
 }
 
-// MARK: - SessionHistoryReader
 
 public actor SessionHistoryReader {
     // Memoize pure transforms by exact UTF-8 input, never file state; every call selects from its supplied read.
-    // One memo serves every conversation: a read adds the lines it used, and only the least recently read lines go
-    // once their bytes pass the cap (about three times every transcript the agent keeps today).
     private struct PromptRowMemo: Sendable {
         var rows: [Data: (row: DecodedRow, read: UInt64)] = [:]
         var bytes = 0
@@ -169,7 +110,6 @@ public actor SessionHistoryReader {
     private static let relevanceSampleMaximumBytes = 96 * 1024
     private static let relevanceSampleWindowCount = 8
 
-    /// Use the history reader's data root when resolving model-window policy.
     package nonisolated let dataRoot: URL
 
     public init(dataRoot: URL = PersistenceCore.defaultDataRoot()) {
@@ -249,10 +189,8 @@ public actor SessionHistoryReader {
                 }
                 text = decoded
             }
-            // Rows end in LF or CRLF (one Character in Swift); nothing else ends a row.
-            lines = text
-                .split(omittingEmptySubsequences: true, whereSeparator: { $0 == "\n" || $0 == "\r\n" })
-                .map(String.init)
+            // Rows end in LF or CRLF; nothing else ends a row.
+            lines = Self.transcriptLines(text, splittingCRLF: true)
             sourceBytes = Int64(data.count)
             bytesRead = Int64(data.count)
             truncatedRead = false
@@ -348,7 +286,6 @@ public actor SessionHistoryReader {
         return tail.map(\.message)
     }
 
-    /// Select history from one transcript read, from the supplied bytes; absence is empty history, invalid IDs fail.
     /// The file read's own duration returns beside its bytes, so a caller can tell it from waiting for this actor.
     public func transcriptBytes(forSessionId id: String) throws -> (bytes: Data?, fileNanoseconds: UInt64) {
         guard let safeId = NativeAgentChatSessionID.normalizedPathComponent(id) else {
@@ -361,7 +298,6 @@ public actor SessionHistoryReader {
         catch CocoaError.fileReadNoSuchFile { return (nil, DispatchTime.now().uptimeNanoseconds &- start) }
     }
 
-    /// Replay reads preserve every retained transcript row.
     public nonisolated func promptMessagesWithStats(
         transcript: Data?
     ) -> SessionHistoryReadResult {
@@ -371,24 +307,9 @@ public actor SessionHistoryReader {
                 stats: SessionHistoryReadStats(mode: "missing")
             )
         }
-        let memoReadStart = DispatchTime.now().uptimeNanoseconds
-        let previousRows = Self.promptRowMemo.withLock { $0.rows }
-        var rowMemoNs = DispatchTime.now().uptimeNanoseconds &- memoReadStart
         var rows: [Data: DecodedRow] = [:]
         var cacheHits = 0
         var cacheMisses = 0
-        func decode(_ line: String) -> DecodedRow {
-            let start = DispatchTime.now().uptimeNanoseconds
-            defer { rowMemoNs &+= DispatchTime.now().uptimeNanoseconds &- start }
-            let key = Data(line.utf8)
-            if let row = rows[key] { return row }
-            let row: DecodedRow
-            if let kept = previousRows[key]?.row { row = kept; cacheHits += 1 }
-            else { row = Self.decodeRow(line); cacheMisses += 1 }
-            rows[key] = row
-            return row
-        }
-        // Split JSONL on byte LF without walking every grapheme; preserve String's CR/CRLF segmentation when CR is present.
         let splitStart = DispatchTime.now().uptimeNanoseconds
         guard let decodedTranscript = String(data: transcript, encoding: .utf8) else {
             return SessionHistoryReadResult(
@@ -400,19 +321,33 @@ public actor SessionHistoryReader {
                 )
             )
         }
-        let lines = decodedTranscript.split(omittingEmptySubsequences: true, whereSeparator: { $0 == "\n" || $0 == "\r\n" })
-            .map(String.init)
+        let utf8 = decodedTranscript.utf8
+        let lines = if utf8.contains(0x0D) {
+            decodedTranscript.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" }).map(String.init)
+        } else {
+            utf8.split(separator: 0x0A).map { String(decoding: $0, as: UTF8.self) }
+        }
         let selectStart = DispatchTime.now().uptimeNanoseconds
-        let memoBeforeSelect = rowMemoNs
-        let prompt = Self.selectionResult(
-            SessionHistoryLineReadResult(lines: lines, sourceBytes: Int64(transcript.count),
-                bytesRead: Int64(transcript.count), truncated: false),
-            mode: "replay_full", decode: decode)
-        // Selection calls the memo per line; its time stays with the memo so the two steps never overlap.
-        let promptRowMemoNs = rowMemoNs
-        let selectNs = (DispatchTime.now().uptimeNanoseconds &- selectStart) &- (promptRowMemoNs &- memoBeforeSelect)
+        var rowMemoNs: UInt64
+        let prompt: SessionHistoryReadResult
+        do {
+            let previousRows = Self.promptRowMemo.withLock { $0.rows }
+            rowMemoNs = DispatchTime.now().uptimeNanoseconds &- selectStart
+            prompt = Self.selectionResult(SessionHistoryLineReadResult(lines: lines, sourceBytes: Int64(transcript.count),
+                bytesRead: Int64(transcript.count), truncated: false), mode: "replay_full") { line in
+                let start = DispatchTime.now().uptimeNanoseconds
+                defer { rowMemoNs &+= DispatchTime.now().uptimeNanoseconds &- start }
+                let key = Data(line.utf8)
+                if let row = rows[key] { return row }
+                let row: DecodedRow
+                if let kept = previousRows[key]?.row { row = kept; cacheHits += 1 }
+                else { row = Self.decodeRow(line); cacheMisses += 1 }
+                rows[key] = row
+                return row
+            }
+        }
+        let selectNs = (DispatchTime.now().uptimeNanoseconds &- selectStart) &- rowMemoNs
         // Late memo updates affect only cache misses; they cannot publish stale transcript state.
-        // A read adds every line it used as the most recent; past the cap the least recently read lines go first.
         let memoWriteStart = DispatchTime.now().uptimeNanoseconds
         Self.promptRowMemo.withLock { memo in
             memo.reads += 1
@@ -435,7 +370,7 @@ public actor SessionHistoryReader {
             damageEvidence: stats.damageEvidence,
             excludedByRunId: stats.excludedByRunId, returnedCount: stats.returnedCount,
             truncated: stats.truncated, decodeCacheHits: cacheHits, decodeCacheMisses: cacheMisses,
-            splitNanoseconds: selectStart &- splitStart, rowMemoNanoseconds: promptRowMemoNs,
+            splitNanoseconds: selectStart &- splitStart, rowMemoNanoseconds: rowMemoNs,
             selectNanoseconds: selectNs, memoWriteNanoseconds: memoWriteNs))
         return measured
     }
@@ -475,14 +410,13 @@ public actor SessionHistoryReader {
         guard ["chat/messages", "chat/archive/messages"].contains(where: {
             parent.path == dataRoot.appendingPathComponent($0).resolvingSymlinksInPath().path
         }) else {
-            // This is the app's own refusal, so it never sends the person to macOS privacy settings.
+            // This is the app's own refusal, so it never sends the user to macOS privacy settings.
             throw NSError(domain: "NativeAgent.ChatHistory", code: 403, userInfo: [
                 NSLocalizedDescriptionKey: "That conversation's file is outside the folders conversations live in. Its data was left unchanged."])
         }
         return path
     }
 
-    /// Extend a complete, unfiltered prefix with complete lines; stats describe the whole selected revision, not just this read's IO.
     package nonisolated static func appendCompleteMessages(
         from data: Data, sourceBytes: Int64, to history: inout SessionHistoryReadResult
     ) throws {
@@ -491,7 +425,7 @@ public actor SessionHistoryReader {
                 mode: "invalid_encoding", sourceBytes: sourceBytes, bytesRead: sourceBytes))
             return
         }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        let lines = transcriptLines(text)
         let previous = history.stats
         let decoded = decodeMessages(from: lines, startingLine: previous.linesRead)
         let malformed = try adding(previous.malformedRowCount, decoded.malformedRowCount)
@@ -605,7 +539,7 @@ public actor SessionHistoryReader {
             return SessionHistoryLineReadResult(lines: [], sourceBytes: Int64(size), bytesRead: Int64(size - offset), truncated: offset > 0,
                 invalidEncoding: true)
         }
-        var lines = text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        var lines = transcriptLines(text)
         if lines.count > minimumLineCount {
             lines = Array(lines.suffix(minimumLineCount))
         }
@@ -617,12 +551,16 @@ public actor SessionHistoryReader {
         )
     }
 
+    private nonisolated static func transcriptLines(_ text: String, splittingCRLF: Bool = false) -> [String] {
+        ContactThread.splitTranscriptLines(text, splittingCRLF: splittingCRLF) { String(decoding: $0, as: UTF8.self) }
+    }
+
     private nonisolated static func allLinesResult(from data: Data) -> SessionHistoryLineReadResult {
         guard let text = String(data: data, encoding: .utf8) else {
             return SessionHistoryLineReadResult(lines: [], sourceBytes: Int64(data.count), bytesRead: Int64(data.count), truncated: false,
                 invalidEncoding: true)
         }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        let lines = transcriptLines(text)
         return SessionHistoryLineReadResult(
             lines: lines,
             sourceBytes: Int64(data.count),
@@ -667,9 +605,7 @@ public actor SessionHistoryReader {
             guard let text = String(data: window[lower..<upper], encoding: .utf8) else {
                 return SessionHistoryLineReadResult(lines: [], sourceBytes: Int64(size), bytesRead: bytesRead, truncated: true, invalidEncoding: true)
             }
-            lines.append(contentsOf: text
-                .split(separator: "\n", omittingEmptySubsequences: true)
-                .map(String.init))
+            lines.append(contentsOf: transcriptLines(text))
         }
         return SessionHistoryLineReadResult(
             lines: lines,
@@ -745,32 +681,4 @@ public actor SessionHistoryReader {
         return (msgs, malformedCount, invalidShapeCount, damageEvidence)
     }
 
-}
-
-public struct ChatTurnCompleted: NotificationCenter.MainActorMessage {
-    public typealias Subject = NSString
-    public let sessionID: String?
-
-    @MainActor public static func post(sessionID: String?) {
-        let message = Self(sessionID: sessionID)
-        if let sessionID {
-            NotificationCenter.default.post(message, subject: sessionID as NSString)
-        } else {
-            NotificationCenter.default.post(message)
-        }
-    }
-}
-
-public struct ChatTranscriptDidChange: NotificationCenter.AsyncMessage {
-    public typealias Subject = NSString
-    public let sessionID: String
-
-    public static func makeMessage(_ note: Notification) -> Self? {
-        guard let sessionID = note.object as? String else { return nil }
-        return Self(sessionID: sessionID)
-    }
-
-    public static func makeNotification(_ message: Self) -> Notification {
-        Notification(name: name, object: message.sessionID)
-    }
 }

@@ -6,7 +6,6 @@ import PersistenceCore
 import SenseCore
 // Blueprint: | `CodexAccountModelCatalog.swift` | `CodexAccountModelCatalog`, `load`, `matchingModels`, `codex.model_catalog:<file path>` |
 
-/// Account-scoped discovery prevents advertising models the signed-in account cannot select.
 public enum CodexAccountModelCatalog {
     public static func providerModels(
         providerID: String,
@@ -241,7 +240,6 @@ public enum CodexAccountModelCatalog {
         }
     }
 
-    /// Retain an unreadable source URL so discovery faults cannot look absent.
     public static func chatGPTOAuthCacheCandidate(
         dataRoot: URL,
         environment: [String: String] = ProcessInfo.processInfo.environment, preview: Bool = false
@@ -266,7 +264,6 @@ public enum CodexAccountModelCatalog {
         })
     }
 
-    /// Unreadable account discovery leaves models and windows unknown; shipped rows cannot stand in for it.
     public static func cacheFault(
         dataRoot: URL,
         environment: [String: String] = ProcessInfo.processInfo.environment, preview: Bool = false

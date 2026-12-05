@@ -52,7 +52,6 @@ public enum MacPersonInput {
 
     /// Unknown person idle cannot prove absence; recent combined input not attributed to the agent requires waiting.
     public static func activeSecondsAgo() -> Double? {
-        // While the person's own chat is up, only Stop hands the Mac back.
         guard !PersonOnlyWindows.isShowing else { return nil }
         if let seconds = idle()?.seconds {
             guard seconds < activeWindow, PersonOnlyWindows.secondsSincePersonInput() > seconds + ownEventTolerance
@@ -88,7 +87,6 @@ public enum MacPersonInput {
     private static let clock = Mutex(State())
     private static let threadExit = DispatchGroup()
 
-    /// Post each transition once on the input thread; only person input, including an armed phone return, may signal person.here.
     public struct PresenceChanged: NotificationCenter.AsyncMessage {
         public typealias Subject = NSObject
         public let here: Bool
@@ -102,7 +100,6 @@ public enum MacPersonInput {
         return clock.withLock { $0.port != nil }
     }
 
-    /// Close admission before retiring resources, then acknowledge the actual input-thread exit.
     public static func shutdown() async {
         let retire: @Sendable () -> Void = clock.withLock { state in
             state.stopping = true
@@ -213,7 +210,6 @@ public enum MacPersonInput {
         return person
     }
 
-    /// Settle away once at the idle deadline and here only on person input; then arm the next exact deadline.
     private static func settle() {
         clock.withLock { $0.settleAgain = false }
         let fact = presence()
@@ -231,7 +227,6 @@ public enum MacPersonInput {
                 NotificationCenter.default.post(PresenceChanged(here: fact.here, idleSeconds: fact.seconds.rounded()))
             }
         }
-        // Away, nothing is due until their own input says here.
         let wait = clock.withLock { $0.away } ? 315_360_000 : awayAfter - min(fact?.seconds ?? idleAtLeast() ?? 0, awayAfter)
         // Use settleSoon’s lock so intervening input is settled next rather than overwritten.
         clock.withLock { state in
@@ -239,7 +234,7 @@ public enum MacPersonInput {
         }
     }
 
-    /// Under `clock`, unseen input is the person’s only when neither pre-tap nor possibly hidden synthetic provenance explains it.
+    /// Under `clock`, unseen input is the user’s only when neither pre-tap nor possibly hidden synthetic provenance explains it.
     private static func markUnseen(now: Double, state: inout State) -> Bool {
         let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0) ?? .null)
         let input = now - idle
@@ -271,7 +266,6 @@ public enum MacPersonInput {
         if seen { settleSoon() }
     }
 
-    /// No tap or unresolved provenance yields no person-idle number; retain whose input was newest.
     public static func idle() -> (seconds: Double?, lastInput: String)? {
         guard listening, CGPreflightListenEventAccess() else { return nil }
         let now = ProcessInfo.processInfo.systemUptime
@@ -323,13 +317,11 @@ public enum MacPersonInput {
         if armed { settleSoon() }
     }
 
-    /// Presence excludes synthetic input; while provenance is unknown, combined idle may prove away but never here.
     public static func presence() -> (here: Bool, seconds: Double)? {
         let seconds = idle()?.seconds ?? idleAtLeast().flatMap { $0 >= awayAfter ? $0 : nil }
         return seconds.map { ($0 < awayAfter, $0) }
     }
 
-    /// Reads cannot invent arrivals or advance timestamps; only the input owner settles transitions.
     public static func presenceChange() -> (here: Bool, since: Date)? {
         guard let fact = presence() else { return nil }
         return clock.withLock { state in
@@ -346,7 +338,6 @@ public enum MacPersonInput {
         return .object(["here": .bool(fact.here), "idle_seconds": .int(Int64(fact.seconds.rounded()))])
     }
 
-    /// Unknown idle must remain absent in window reads.
     public static var idleDetail: [String: JSONValue] {
         guard let idle = idle() else {
             return ["permission": .string("input_monitoring_needed"), "last_input": .string("unknown")]

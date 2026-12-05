@@ -30,7 +30,6 @@ public struct VisionImageCrop {
     public let logicalSize: (width: Double, height: Double)
 }
 
-/// AX-directed crops must preserve global hand coordinates.
 public enum VisionImageCropper {
     public static func crop(
         _ image: CGImage,

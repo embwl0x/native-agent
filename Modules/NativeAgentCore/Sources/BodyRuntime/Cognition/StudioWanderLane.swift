@@ -5,27 +5,20 @@ import PersistenceCore
 import SenseCore
 // Blueprint: | `StudioWanderLane.swift` | The hour's installation, material and Desk projection of its ordinary thought |
 
-/// The person's switch admits opportunities; attention owns their worth and their thoughts.
 public enum StudioWanderLane {
 
-    // MARK: Installation
 
     public enum Installation: Sendable, Equatable {
         case installed
-        /// Distinguish disabled preference from public-build restriction in diagnostics.
         case notInstalled(reason: String)
 
         public var isInstalled: Bool { self == .installed }
     }
 
-    /// Public pre-onboarding builds cannot install this work.
     public static let enabledDefaultsKey = "studioWanderEnabled"
 
-    /// A new agent has the hour from day one; the person can turn it off.
     public static let enabledByDefault = true
 
-    /// Resolve from caller-supplied choices so this module owns no Bundle/environment dependency.
-    /// Absent hour choice takes `enabledByDefault`; the Subconscious master also bounds installation.
     public static func resolveInstallation(
         enabled: Bool?,
         forcedNeutral: Bool,
@@ -61,14 +54,11 @@ public enum StudioWanderLane {
         return ThoughtReading(at: entry.at, outcome: outcome)
     }
 
-    // MARK: The agent's own material
 
-    /// Offer only real material without assignment or ranking; empty material still permits exploration or decline.
     public struct Material: Sendable, Equatable {
         public var invitations: [String]
         /// Recent titles let the agent notice repetition without imposing an automatic avoidance rule.
         public var recentJournalTitles: [String]
-        /// Offer pressing cares with explicit keys so the agent can choose which question continues, without assignment.
         public var cares: [String]
 
         public init(
@@ -81,7 +71,6 @@ public enum StudioWanderLane {
             self.cares = cares
         }
 
-        /// No material still leaves the hour's judgment to the agent.
         public var isEmpty: Bool {
             invitations.isEmpty && cares.isEmpty
         }

@@ -47,8 +47,7 @@ public struct CapabilityLifecycleCommands: Sendable {
     private func runPart(verb: String, input: [String: JSONValue], steer: [String], turn: Turn,
                          invocation: Parts.Invocation) async -> CapabilityCommandOutcome {
         let fullMac = await AppToolExecutor.freshQuietPosture(dataRoot: dataRoot)?.name == AppToolExecutor.fullMacModeName
-        // Agent provenance is never the person’s act; only their own surface can mark it as theirs.
-        let owner = false
+        // Agent provenance is never the user’s act; only their own surface can mark it as theirs.
         let parts = Parts(root: dataRoot)
         let id = input["id"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let preview = input["preview"] == .bool(true)
@@ -72,7 +71,7 @@ public struct CapabilityLifecycleCommands: Sendable {
                 let exactStatus = receipt["status"]?.stringValue == reply.status
                 let detail = receipt["detail"]?.scalarText ?? ""
                 guard exactStatus && reply.said("kept") else {
-                    return CapabilityCommandOutcome(!(exactStatus && reply.said("failed")), detail, receipt)
+                    return CapabilityCommandOutcome(!(exactStatus && (reply.said("failed") || reply.said("refused"))), detail, receipt)
                 }
                 return await decided(CapabilityCommandOutcome(true, detail, receipt.merging(["state_before": before]) { $1 }), input: input, id: id, turn: turn)
             } catch PartError.stagedButFailed(let digest, let committed, let why) {
@@ -116,9 +115,9 @@ public struct CapabilityLifecycleCommands: Sendable {
                 faceSampleInput: input["faceSampleInput"], facePages: [engine.pages, engine.phoneMemoryPages], invocation: invocation)
         case "enable", "restore":
             outcome = await parts.enable(id, version: input["version"]?.scalarText,
-                                         fullMac: fullMac, ownerAuthorized: owner, preview: preview, invocation: invocation)
-        case "disable": outcome = parts.disable(id, reason: input["reason"]?.scalarText, steer: steer, fullMac: fullMac, ownerAuthorized: owner, turn: turn)
-        case "drop": outcome = parts.drop(id, pending: input["pending"] == .bool(true), fullMac: fullMac, ownerAuthorized: owner, preview: preview, turn: turn)
+                                         fullMac: fullMac, ownerAuthorized: false, preview: preview, invocation: invocation)
+        case "disable": outcome = parts.disable(id, reason: input["reason"]?.scalarText, steer: steer, fullMac: fullMac, ownerAuthorized: false, turn: turn)
+        case "drop": outcome = parts.drop(id, pending: input["pending"] == .bool(true), fullMac: fullMac, ownerAuthorized: false, preview: preview, turn: turn)
         default: return CapabilityCommandOutcome(false, "No ability verb is called \(verb).", [:])
         }
         var fields = outcome.fields
@@ -141,15 +140,15 @@ public struct CapabilityLifecycleCommands: Sendable {
                     digest: digest, why: outcome.text,
                     script: try JSONValue.object(shown).serialize(pretty: false), turn: turn)
             } catch {
-                return CapabilityCommandOutcome(false, outcome.text + " The card asking the owner did not file (\(String(describing: error))): tell them.",
+                return CapabilityCommandOutcome(false, outcome.text + " The card asking the user did not file (\(String(describing: error))): tell them.",
                     fields)
             }
             let next: JSONValue = .object(["tool": .string("app"), "input": .object(["page": .string("inbox")])])
-            return CapabilityCommandOutcome(false, outcome.text + " A card asks the owner, on the Mac and their phone.",
+            return CapabilityCommandOutcome(false, outcome.text + " A card asks the user, on the Mac and their phone.",
                     fields.merging(["approval_id": .string(card.id), "approvalId": .string(card.id),
                         "not_run_status": .string("approval_filed"), "next_call": next,
                         "remedy": .object(["kind": .string("wait"), "next_call": next,
-                            "instruction": .string("The owner has a card for it; it is kept if they approve. Don't retry.")])]) { $1 })
+                            "instruction": .string("The user has a card for it; it is kept if they approve. Don't retry.")])]) { $1 })
         }
         guard outcome.ok, fields["changed"] != .bool(false) else {
             return CapabilityCommandOutcome(outcome.ok, outcome.text, fields, toolStatus: .init(message: outcome.text, succeeded: outcome.ok))
@@ -161,13 +160,14 @@ public struct CapabilityLifecycleCommands: Sendable {
     private func decided(_ kept: CapabilityCommandOutcome, input: [String: JSONValue], id: String, turn: Turn) async -> CapabilityCommandOutcome {
         if PeerDataTaint.trustedTurn(turn) { return kept }
         let decided = await BodyDecidedRow.record(turn: turn,
-            requester: kept.fields["state_before"] == .string("draft") ? "keep ability" : "re-enable ability",
+            requester: kept.fields["state_before"] == .string("draft") ? "keep ability"
+                : kept.fields["state_before"] == .string("active") ? "update ability" : "re-enable ability",
             tool: kept.fields["name"]?.scalarText ?? id, sessionID: input["__session_id"]?.scalarText,
             dataRoot: dataRoot, ran: true)
         guard let decided else {
-            return CapabilityCommandOutcome(true, kept.detail + " Your decision did not reach the owner's Inbox: the Inbox did not write.", kept.fields)
+            return CapabilityCommandOutcome(true, kept.detail + " Your decision did not reach the user's Inbox: the Inbox did not write.", kept.fields)
         }
-        return CapabilityCommandOutcome(true, kept.detail + " The owner sees it in their Inbox"
+        return CapabilityCommandOutcome(true, kept.detail + " The user sees it in their Inbox"
             + (decided.decisions > 1 ? ", decision \(decided.decisions) on that row." : "."),
             kept.fields.merging(["decided_row": .string(decided.id), "decisions_on_row": .int(Int64(decided.decisions))]) { $1 },
             toolStatus: kept.toolStatus)

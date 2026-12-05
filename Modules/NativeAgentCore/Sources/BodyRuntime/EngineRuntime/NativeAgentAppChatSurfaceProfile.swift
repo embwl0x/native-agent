@@ -1,7 +1,6 @@
 import Foundation
-// Blueprint: | `NativeAgentAppChatSurfaceProfile.swift` | `NativeAgentAppChatSurfaceProfile` enum |
+// Blueprint: | `NativeAgentAppChatSurfaceProfile.swift` | Production chat surface defaults and approval filing |
 
-/// Share construction policy across production surfaces; SecurityCenter, TrustCenter and the gated dispatcher retain authority.
 public enum NativeAgentAppChatSurfaceProfile: String, CaseIterable, Sendable {
     case mac
     case slack

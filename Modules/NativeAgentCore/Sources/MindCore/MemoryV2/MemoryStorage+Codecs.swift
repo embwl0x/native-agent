@@ -27,11 +27,6 @@ extension MemoryStorage {
         }
     }
 
-    // MARK: - Helpers
-
-    static func contentFingerprint(_ content: String) -> String {
-        SHA256Hex.of(utf8: content)
-    }
 
     public static func contentHash(_ s: String) -> String {
         let normalized = comparisonKey(s, mode: .recall)

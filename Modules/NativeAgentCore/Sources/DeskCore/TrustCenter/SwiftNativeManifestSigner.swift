@@ -4,7 +4,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `SwiftNativeManifestSigner.swift` | `SwiftNativeManifestSigner`, `canonicalBytes`, `existingSigningKey`; Exact signing authority. |
 
-// MARK: - SwiftNativeManifestSigner
 
 public enum ManifestSigningError: Error, LocalizedError {
     case keyUnavailable(String)
@@ -12,7 +11,7 @@ public enum ManifestSigningError: Error, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .keyUnavailable(let m): return """
-            manifest_signing_key_unavailable: \(m). Ask the owner to repair or restore the original 32-byte signing key as a regular 0600 file at \
+            manifest_signing_key_unavailable: \(m). Ask the user to repair or restore the original 32-byte signing key as a regular 0600 file at \
             tools/.manifest_signing_key; never replace an existing signing identity.
             """
         }
@@ -31,7 +30,6 @@ public actor SwiftNativeManifestSigner {
         self.clock = clock
     }
 
-    // MARK: - canonical bytes
 
     /// Canonical compact JSON expected by the signed tool registry. Non-ASCII characters are emitted as `\uXXXX` escapes and keys sort by UTF-8 byte order.
     public static func canonicalBytes(_ manifest: [String: JSONValue]) throws -> Data {
@@ -92,7 +90,6 @@ public actor SwiftNativeManifestSigner {
         }
     }
 
-    // MARK: - key
 
     /// Bootstrap only missing signing authority; exact regular 0600 bytes remain unavailable and byte-preserved when invalid.
     public func loadOrCreateSigningKey() throws -> SymmetricKey {
@@ -113,12 +110,11 @@ public actor SwiftNativeManifestSigner {
             tap: "Finder > Go > Go to Folder > \(keyPath.deletingLastPathComponent().path) > .manifest_signing_key > Get Info",
             code: "manifest_signing_key_unavailable",
             instruction: """
-                Ask the owner to repair or restore the original 32-byte signing key as a regular 0600 file; never replace an existing signing \
+                Ask the user to repair or restore the original 32-byte signing key as a regular 0600 file; never replace an existing signing \
                 identity.
                 """)
     }
 
-    /// Metadata watches share this path; only local backup may carry the signing key.
     public nonisolated var keyPath: URL { dataRoot.appendingPathComponent("tools/.manifest_signing_key") }
 
     /// Read-only proof checks never create signing authority.
@@ -127,7 +123,6 @@ public actor SwiftNativeManifestSigner {
         catch { throw signingKeyFailure(error, effects: .none) }
     }
 
-    // MARK: - sign / verify
 
     public func sign(_ manifest: [String: JSONValue]) throws -> [String: JSONValue] {
         var signed = manifest
@@ -163,7 +158,7 @@ public actor SwiftNativeManifestSigner {
                 effects: .none, owner: keyPath.path,
                 tap: "Finder > Go > Go to Folder > \(keyPath.deletingLastPathComponent().path) > .manifest_signing_key",
                 code: "manifest_signing_key_missing",
-                instruction: "Ask the owner to restore the original 32-byte signing key as a regular 0600 file; verification cannot establish a new identity.")
+                instruction: "Ask the user to restore the original 32-byte signing key as a regular 0600 file; verification cannot establish a new identity.")
         }
         let canonical = try Self.canonicalBytes(manifest)
         let mac = HMAC<SHA256>.authenticationCode(
@@ -181,9 +176,7 @@ public actor SwiftNativeManifestSigner {
         return ([], keyData)
     }
 
-    // MARK: - timestamp
 
-    /// Emits `YYYY-MM-DDTHH:MM:SS[.uuuuuu]+00:00` with six fractional digits only when nonzero.
     public nonisolated static func isoTimestamp(_ date: Date) -> String {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = .gmt

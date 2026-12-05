@@ -6,7 +6,6 @@ import PersistenceCore
 // Blueprint: | `AgentBridgeCompletionRouter.swift` | `AgentBridgeCompletionRouter`, `validatedRoute`, `deliverAnswer` |
 
 extension AgentBridgeCompletionRoute {
-  /// Keep the asking door distinct from the session where the completion turn runs.
   public init(asking row: AgentConversationRecord, turnSessionId: String) {
     let saved = row.replyRoute ?? [:]
     self.init(surface: saved["surface"] ?? row.sourceSurface, sessionId: row.scopeSessionID,
@@ -16,7 +15,6 @@ extension AgentBridgeCompletionRoute {
               requesterUserId: saved["requesterUserId"])
   }
 
-  /// Preserve immutable delivery identity across asynchronous completion; it grants no execution authority.
   public var chatToolReplyRoute: ChatToolSessionContext.ReplyRoute {
     ChatToolSessionContext.ReplyRoute(
       surface: surface,
@@ -209,7 +207,7 @@ public enum AgentBridgeCompletionRouter {
     route: AgentBridgeCompletionRoute,
     client: SwiftNativeChatOrchestrationClient,
     sender: any AgentBridgeCompletionSending,
-    lifecycle: CodexCompletionLifecycle,
+    lifecycle: ReplyCompletionLedger,
     notifyRequestedResult: Bool = true
   ) async -> AgentBridgeCompletionDelivery {
     return await deliver(turn: turn, deliveryId: deliveryId, requestDigest: requestDigest, text: text, attachments: attachments,
@@ -225,7 +223,7 @@ public enum AgentBridgeCompletionRouter {
     attachments: [MultimodalAttachment],
     route: AgentBridgeCompletionRoute,
     sender: any AgentBridgeCompletionSending,
-    lifecycle: CodexCompletionLifecycle,
+    lifecycle: ReplyCompletionLedger,
     notifyRequestedResult: Bool = true,
     askingChatClient: (SwiftNativeChatOrchestrationClient)? = nil
   ) async -> AgentBridgeCompletionDelivery {
@@ -290,9 +288,8 @@ public enum AgentBridgeCompletionRouter {
                                         text: text, attachments: attachments, route: route, sender: sender, lifecycle: lifecycle)
   }
 
-  /// Settle a silent completion without dispatching a reply.
   private static func deliverSilence(surface: String, deliveryId: String, requestDigest: String,
-                                     lifecycle: CodexCompletionLifecycle) async -> AgentBridgeCompletionDelivery {
+                                     lifecycle: ReplyCompletionLedger) async -> AgentBridgeCompletionDelivery {
     let result = AgentBridgeCompletionDelivery(status: "completed", surface: surface, delivery: "silence",
       artifactCount: 0, attempts: 0, reason: nil)
     do {
@@ -303,10 +300,9 @@ public enum AgentBridgeCompletionRouter {
     }
   }
 
-  /// Record the refusal for an invalid delivery route.
   private static func recordInvalidRoute(_ failure: RouteValidationFailure, surface: String, delivery: String,
                                          deliveryId: String, requestDigest: String,
-                                         lifecycle: CodexCompletionLifecycle) async -> AgentBridgeCompletionDelivery {
+                                         lifecycle: ReplyCompletionLedger) async -> AgentBridgeCompletionDelivery {
     let result = AgentBridgeCompletionDelivery(
       status: "failed_pre_dispatch",
       surface: surface.isEmpty ? "unknown" : surface,
@@ -329,15 +325,14 @@ public enum AgentBridgeCompletionRouter {
     }
   }
 
-  /// Retain the local completion and any requested phone notification.
   private static func deliverLocally(response: ChatResponse?, surface: String, delivery: String, deliveryId: String,
                                      requestDigest: String, text: String, attachments: [MultimodalAttachment],
-                                     route: AgentBridgeCompletionRoute, lifecycle: CodexCompletionLifecycle,
+                                     route: AgentBridgeCompletionRoute, lifecycle: ReplyCompletionLedger,
                                      notifyRequestedResult: Bool) async -> AgentBridgeCompletionDelivery {
     if notifyRequestedResult {
       do {
         guard let response,
-              let session = route.turnSessionId ?? response.sessionId else { throw CodexCompletionLifecycle.LifecycleError.responseMissing }
+              let session = route.turnSessionId ?? response.sessionId else { throw ReplyCompletionLedger.LifecycleError.responseMissing }
         try await SwiftNativeChatOrchestrationClient.retainRequestedResult(dataRoot: lifecycle.dataRoot,
           sessionId: session, runId: response.runId, deliveryId: "requested-result:" + deliveryId)
       } catch {
@@ -356,18 +351,17 @@ public enum AgentBridgeCompletionRouter {
     }
   }
 
-  /// Deliver through the originating connector's reply journal.
   private static func deliverThroughRoute(turn: Turn, validatedRoute: Result<AgentBridgeCompletionRoute.Kind, RouteValidationFailure>,
                                            surface: String, deliveryId: String, requestDigest: String, text: String,
                                            attachments: [MultimodalAttachment], route: AgentBridgeCompletionRoute,
-                                           sender: any AgentBridgeCompletionSending, lifecycle: CodexCompletionLifecycle,
+                                           sender: any AgentBridgeCompletionSending, lifecycle: ReplyCompletionLedger,
                                            notifyRequestedResult: Bool,
                                            askingChatClient: SwiftNativeChatOrchestrationClient?) async -> AgentBridgeCompletionDelivery {
     do {
       let admission = try await lifecycle.deliveryAdmission(deliveryId: deliveryId, requestDigest: requestDigest)
       if let letGo = admission.letGo { return letGo }
       guard var response = admission.response else {
-        throw CodexCompletionLifecycle.LifecycleError.responseMissing
+        throw ReplyCompletionLedger.LifecycleError.responseMissing
       }
       response.output = text
       response.attachments = attachments
@@ -390,11 +384,21 @@ public enum AgentBridgeCompletionRouter {
     }
   }
 
-  /// Validate caller artifacts, admit dispatch, and record the resulting verdict.
   private static func deliverCallerArtifacts(surface: String, delivery: String, deliveryId: String, requestDigest: String,
                                               text: String, attachments: [MultimodalAttachment],
                                               route: AgentBridgeCompletionRoute, sender: any AgentBridgeCompletionSending,
-                                              lifecycle: CodexCompletionLifecycle) async -> AgentBridgeCompletionDelivery {
+                                              lifecycle: ReplyCompletionLedger) async -> AgentBridgeCompletionDelivery {
+    func failPreDispatch(reason: String, unavailable: String) async -> AgentBridgeCompletionDelivery {
+      let result = AgentBridgeCompletionDelivery(status: "failed_pre_dispatch", surface: surface, delivery: delivery,
+        artifactCount: 0, attempts: 0, reason: reason)
+      do {
+        try await lifecycle.recordDelivery(result, deliveryId: deliveryId, requestDigest: requestDigest)
+        return result
+      } catch {
+        return lifecycleUnavailable(surface: surface, delivery: delivery, reason: "\(unavailable):\(error.localizedDescription)")
+      }
+    }
+
     let artifacts: [AgentBridgeCompletionArtifact]
     do {
       artifacts = try Self.artifacts(
@@ -403,46 +407,12 @@ public enum AgentBridgeCompletionRouter {
         attachments: attachments
       )
     } catch {
-      let result = AgentBridgeCompletionDelivery(
-        status: "failed_pre_dispatch",
-        surface: surface,
-        delivery: delivery,
-        artifactCount: 0,
-        attempts: 0,
-        reason: "attachment_validation_failed:\(error.localizedDescription)"
-      )
-      do {
-        try await lifecycle.recordDelivery(
-          result, deliveryId: deliveryId, requestDigest: requestDigest
-        )
-        return result
-      } catch {
-        return lifecycleUnavailable(
-          surface: surface, delivery: delivery,
-          reason: "attachment_failure_receipt_unavailable:\(error.localizedDescription)"
-        )
-      }
+      return await failPreDispatch(reason: "attachment_validation_failed:\(error.localizedDescription)",
+                                   unavailable: "attachment_failure_receipt_unavailable")
     }
     guard !artifacts.isEmpty else {
-      let result = AgentBridgeCompletionDelivery(
-        status: "failed_pre_dispatch",
-        surface: surface,
-        delivery: delivery,
-        artifactCount: 0,
-        attempts: 0,
-        reason: "completion_has_no_deliverable_artifacts"
-      )
-      do {
-        try await lifecycle.recordDelivery(
-          result, deliveryId: deliveryId, requestDigest: requestDigest
-        )
-        return result
-      } catch {
-        return lifecycleUnavailable(
-          surface: surface, delivery: delivery,
-          reason: "empty_delivery_receipt_unavailable:\(error.localizedDescription)"
-        )
-      }
+      return await failPreDispatch(reason: "completion_has_no_deliverable_artifacts",
+                                   unavailable: "empty_delivery_receipt_unavailable")
     }
 
     var acceptedCount = 0

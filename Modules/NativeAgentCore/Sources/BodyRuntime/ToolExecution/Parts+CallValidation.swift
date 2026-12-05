@@ -6,15 +6,15 @@ import DeskCore
 // Blueprint: | `Parts+CallValidation.swift` | static call-fit against current declarations |
 
 extension Parts {
-    /// The runner turns a host call into an app action unless the broker owns that primitive. Save uses that same inventory, before any staged write.
     func checkedCallShapes(_ calls: OwnedProgram.Calls, id: String, actions: [String], selfSchema: JSONValue,
         invocation: Invocation, saveRepair: (([String: JSONValue], String) -> SaveRefusal)? = nil) async throws -> JSONValue {
         guard let host = invocation.host else {
-            throw PartError.invalid("Checking calls requires the originating app door. Nothing was saved.")
+            throw ToolFailureError("Checking calls requires the originating app door.", effects: .none,
+                code: "door_unavailable", instruction: "Make this call from its originating app door.", recovery: .correctArguments)
         }
         if let refusal = calls.refusals.first { throw PartError.invalid(refusal + " Nothing was saved.") }
         let declared = Set(try actions.map { try host.canonicalAction($0) })
-        let primitives = ToolHost.primitives.union(OwnedProgramRunner.hostFilePrimitives)
+        let primitives = ToolHost.primitives
         var shapes: [String: JSONValue] = [:]
         func shape(_ action: String) throws -> JSONValue? {
             if let known = shapes[action] { return known }

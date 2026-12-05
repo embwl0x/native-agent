@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import CoreGraphics
 import NativeAgentCore
@@ -6,9 +7,7 @@ import SenseCore
 // Blueprint: | `MacFourVerbs+Observation.swift` | `MacFourVerbs`, `screen`, `observedReply`, `visible`, `appBehindMe` |
 
 extension MacFourVerbs {
-    // MARK: 1 — EYES
 
-    /// An app can be running without supplying a window for an act.
     static func windowlessApp(_ observation: [String: JSONValue]) -> Bool {
         observation["running"] == .bool(true) && observation["windows"] == .int(0)
     }
@@ -36,7 +35,6 @@ extension MacFourVerbs {
             }
             guard result.ok else {
                 if result.error == "app_not_running", let app {
-                    // The menu reader keeps its strict target precondition; through look, a stopped app is an observation of absence.
                     let message = Self.string(Self.object(result.output)["message"]) ?? "\(app) is not running."
                     return MacFourVerbsReply(ok: true, text: message + " Nothing was launched or opened.",
                         detail: ["status": .string("ok"), "app": .string(app), "running": .bool(false)])
@@ -68,16 +66,9 @@ extension MacFourVerbs {
         case .seen(let sighting):
             let contentRoute = MacIntegrationID.owning(appBundleID: sighting.bundleIdentifier ?? "")
                 .flatMap { [MacIntegrationID.mail: "mail.*", MacIntegrationID.messages: "messages.*", MacIntegrationID.notes: "notes.*"][$0] }
-            var lead = "Looking at " + sighting.place + "."
-            if let part, let note = sighting.zoomNote {
-                lead = "Zoomed on \"\(part)\" in " + sighting.place + ". " + note
-            }
-            if app != nil {
-                lead += " I read it where it sits — nothing was brought to the front."
-            }
             return MacFourVerbsReply(
                 ok: true,
-                text: (sighting.detail["native_page"] != nil ? sighting.render : lead + "\n" + sighting.render)
+                text: sighting.render
                     + (contentRoute.map { "\nUse \($0) for content; this is only the on-screen view." } ?? ""),
                 detail: (structured
                     ? sighting.detail.merging(["controls": sighting.controls]) { _, new in new }
@@ -94,8 +85,7 @@ extension MacFourVerbs {
         before: Sighting?,
         afterPart: String? = nil,
         pointerTarget: String? = nil,
-        /// Use the shared press judge so pointer and semantic actions require the same target-owned effect evidence.
-        pressed: ActTarget? = nil,
+        pressed: ActTarget? = nil, surface: MacWindowSurface? = nil,
         turn: Turn, context: MacOperationContext
     ) async -> MacFourVerbsReply {
         switch await sight(part: afterPart, turn: turn, context: context) {
@@ -114,7 +104,7 @@ extension MacFourVerbs {
             var detail = Self.operationDetail(result)
             detail["observed_after"] = .bool(true)
             // The fresh screen is a witness only. Verification comes from the declared effect's AX readback, never a render or pixel delta.
-            // What changed in her reading of the page (controls and text), not pixels: a selection highlight or a scroll can leave it the same.
+            // What changed in the agent's reading of the page (controls and text), not pixels: a selection highlight or a scroll can leave it the same.
             detail["page_read_changed"] = before.map { .bool($0.effectRender != after.effectRender) } ?? .null
             var verdict: MacActClosedLoop.ActClassification?
             if let pointerTarget, let before {
@@ -126,9 +116,10 @@ extension MacFourVerbs {
                     } : nil
                 verdict = MacActClosedLoop.verify(.pointer, pointerOnTarget: inside)
                 detail["pointer_on_target"] = inside.map(JSONValue.bool) ?? .null
-            } else if let pressed, let before, mechanism["verified"] != .bool(true) {
-                verdict = await Self.pressVerdict(pressed, before: before, after: after) {
-                    if case .seen(let again) = await sight(part: afterPart, turn: turn, context: context) { return again.percept }
+            } else if let pressed, let before, mechanism["verified"] != .bool(true), mechanism["hit_window_matched"] == .bool(true) {
+                verdict = await Self.pressVerdict(pressed, before: before, after: after, surface: surface, context: context) {
+                    if case .seen(let again) = await sight(part: afterPart, turn: turn, context: context),
+                       let native = before.window?.nativeWindow, again.pid == before.pid, again.window?.nativeWindow == native { return again.percept }
                     return nil
                 }
             }
@@ -149,9 +140,13 @@ extension MacFourVerbs {
     /// Pointer and AX presses declare the same surface effect, judged from AX. Only target-linked content counts; an unrelated screen delta cannot prove the
     /// press. A target-linked readout also has to read the same again: when it is the only evidence, the screen is looked at once more.
     static func pressVerdict(
-        _ pressed: ActTarget, before: Sighting, after: Sighting, again: () async -> MacLookPercept?
+        _ pressed: ActTarget, before: Sighting, after: Sighting, surface: MacWindowSurface?, context: MacOperationContext, again: () async -> MacLookPercept?
     ) async -> MacActClosedLoop.ActClassification {
-        guard before.pid != nil, before.pid == after.pid,
+        let seen = surface.flatMap { MacWindowSurface($0.window, context: context) }
+        if let transition = surface?.change(context: context, observed: seen) {
+            return MacActClosedLoop.verify(.surface(nil), transition: transition)
+        }
+        guard before.pid != nil, before.pid == after.pid, let native = before.window?.nativeWindow, after.window?.nativeWindow == native,
               let beforePercept = before.percept, let afterPercept = after.percept else {
             return MacActClosedLoop.verify(.surface(nil))
         }
@@ -162,12 +157,14 @@ extension MacFourVerbs {
                                       windowTitle: beforePercept.windowTitle, caps: caps(beforePercept))
         guard let entry = frame.entries[pressed.handle] else { return MacActClosedLoop.verify(.surface(nil)) }
         let diff = MacActClosedLoop.diff(before: frame, after: afterPercept,
-                                         afterWindowTitle: afterPercept.windowTitle, afterCaps: caps(afterPercept))
+            afterWindowTitle: afterPercept.windowTitle, afterCaps: caps(afterPercept),
+            beforeCoversModals: before.coversModals, afterCoversModals: after.coversModals,
+            beforeSheetless: surface?.sheets?.isEmpty, afterSheetless: seen?.sheets?.isEmpty, pressedPath: entry.path)
         func texts(_ percept: MacLookPercept) -> [String: String] {
             Dictionary(percept.readouts.map { (MacLookReadoutRecord.key(handle: $0.handle, path: $0.path), $0.text) }) { first, _ in first }
         }
         var held: [String: String] = [:]
-        if !diff.readoutsChanged.isEmpty,
+        if !diff.modalAppeared, !diff.modalDisappeared, !diff.readoutsChanged.isEmpty,
            !MacActClosedLoop.pressEvidence(diff, before: frame, pressed: entry, settled: { _ in false }).consequence,
            let again = await again() {
             let read = texts(afterPercept)
@@ -178,7 +175,6 @@ extension MacFourVerbs {
         }))
     }
 
-    // MARK: - One sighting
 
     /// Keep one call's render and target bookkeeping together without persisting handles across calls. Windowless looks remain valid observations; acts still
     /// require a window.
@@ -197,15 +193,12 @@ extension MacFourVerbs {
         let bundleIdentifier: String?
         /// The observed pid for `wait`; nil reports no observer rather than guessing a process.
         let pid: Int32?
-        /// Measured front state for anchored looks; cross-app drag uses it to decide whether to raise.
         let isFront: Bool
         let visibleFrame: MacAXFrame?
         /// The anchored window's own frame, or nil; target unions and usable screen area cannot establish its coverage.
         let windowFrame: MacAXFrame?
         let targets: [ActTarget]
         let frameId: String
-        let zoomNote: String?
-        /// Already-redacted canonical handles, used by the workspace to bind selections. Normal prose screen calls do not emit this extra data.
         let controls: JSONValue
         let detail: [String: JSONValue]
         /// Use window kind for map identity so content titles cannot enter its key.
@@ -214,14 +207,13 @@ extension MacFourVerbs {
         var focusPath: [Int]? = nil
         /// Track editability explicitly because the rendered text kind also includes noneditable labels.
         var editableHandles: Set<String> = []
-        /// Keyboard focus may be (or is) a password field. Unknown counts as secure.
         var focusSecure: Bool = true
         /// Other apps' windows over this one, in screen points: a hand landing on one would reach that app, so no physical act ends or passes there.
         var obstructions: [MacAXFrame] = []
-        /// The look this sighting was read from, so a pointer press is judged by the same evidence as an accessibility one.
         var percept: MacLookPercept? = nil
         /// The exact window this sighting read (pid, its own AX window, its document), so a second look can stay inside it.
         var window: MacAXWindowIdentity? = nil
+        var coversModals: Bool { detail["seam"]?.objectValue?["covers_modals"] == .bool(true) }
     }
 
     /// A resolvable thing on the screen. `label` is the DISPLAY text — what the renderer printed — so anything redaction withheld cannot be named.
@@ -236,7 +228,6 @@ extension MacFourVerbs {
         var aliases: [String]
         let kind: String
         let secret: Bool
-        /// Use the ordinal printed by the renderer so selection cannot address another content row.
         let ordinal: Int?
         /// A stable one-based ordinal within this target's visible kind. This is how repeated unnamed controls remain addressable as `button 2` without
         /// pretending that one of them is uniquely named.
@@ -309,7 +300,6 @@ extension MacFourVerbs {
             input = ["action": .string("chat.draft"), "args": .object(["value": .string(text)])]
             executable = true
         } else if let verb, ["click", "navigate", "open"].contains(verb) {
-            // The app resolves page names against its canonical rail catalog.
             input = ["action": .string("page.show"), "args": .object(["page": .string(target)])]
             executable = true
             if ["send", "send button"].contains(target) {
@@ -320,10 +310,9 @@ extension MacFourVerbs {
                 input = ["action": .string("chat.open_card"), "args": .object(["card": .string(card)])]
             }
         }
-        // Self-front looks read the agent's own page and name the person's app behind it so callers can look past the app without guessing.
         let behindApp = verb == nil ? Self.appBehindMe() : nil
         let behind = behindApp.map {
-            "NativeAgent (me) is in front; the person's app behind me is \($0): mac.look {app:\"\($0)\"} reads it, with pixels:true for its picture."
+            "NativeAgent (me) is in front; the user's app behind me is \($0): mac.look {app:\"\($0)\"} reads it, with pixels:true for its picture."
         }
         return MacFourVerbsReply(
             ok: false,
@@ -353,7 +342,6 @@ extension MacFourVerbs {
         return nil
     }
 
-    /// Keep temporal evidence and both drag endpoints in the same fresh sight.
     func reacquireSight(
         for target: String,
         sighting: inout Sighting,

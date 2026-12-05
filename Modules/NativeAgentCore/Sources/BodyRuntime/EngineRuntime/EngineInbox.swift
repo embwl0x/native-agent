@@ -11,7 +11,6 @@ extension InboxItemRecord {
     public var isUnread: Bool { normalizedStatus == "unread" }
 }
 
-/// Share one root’s checked inbox across surfaces through LatestRead; phone snapshots return their own read, and native owners execute card actions.
 @MainActor
 @Observable
 public final class InboxFacade {
@@ -40,7 +39,6 @@ public final class InboxFacade {
         catch { /* The checked reading retains the source's cause in its face. */ }
     }
 
-    /// Mounted inbox surfaces must share one source and revision.
     public nonisolated func observe() async {
         for await _ in await ForPerson.at(dataRoot).changes() {
             guard !Task.isCancelled else { return }
@@ -109,7 +107,7 @@ private actor InboxReadings {
         var result = InboxItemRecord(
             id: row.id, created_at: row.created_at, source: row.source, severity: row.severity,
             title: redact(row.title), summary: redact(row.summary), detail: row.detail.map(redact),
-            relatedWorkshopExecutionId: row.relatedWorkshopExecutionId, related_approval_id: row.related_approval_id,
+            relatedExecutionId: row.relatedExecutionId, related_approval_id: row.related_approval_id,
             related_paths: row.related_paths, related_groups: row.related_groups?.map {
                 .init(id: $0.id, title: redact($0.title), count: $0.count, item_ids: $0.item_ids, source: $0.source)
             }, actions: row.actions.map { .init(id: $0.id, label: redact($0.label), description: $0.description.map(redact)) },

@@ -4,19 +4,14 @@ import PersistenceCore
 // Blueprint: | `AgentJobWorktree.swift` | A repo job's own worktree: the cut, its diff captured as the agent's deliverable, the agent's apply and discard |
 
 extension AgentJob {
-    /// A repo job's own checkout: a worktree on its own branch, cut from the agent's repository's HEAD. It is the organ's folder; the agent's checkout never
-    /// is.
     public struct Worktree: Codable, Sendable, Equatable {
         public var path: String
         public var branch: String
-        /// The commit it was cut from; the diff is against it.
         public var base: String
-        /// Set when the finished work was captured: the branch tip, the files changed against base, and the patch the stem made of them.
         public var head: String?
         public var files: [String]?
         public var patch: String?
         public var patchBytes: Int?
-        /// The agent's merge commit, once agent.apply merged the branch.
         public var applied: String?
         public var discarded: Bool?
     }
@@ -46,7 +41,6 @@ extension AgentJobs {
         }
     }
 
-    // MARK: The cut
 
     /// Cut the repo job's worktree before its door runs. A refusal leaves nothing of the job behind.
     static func cut(_ id: String, repo: String, dataRoot: URL) async -> Result<AgentJob.Worktree, JobRefusal> {
@@ -69,7 +63,6 @@ extension AgentJobs {
         }
     }
 
-    /// Undo a cut no organ ever worked in. Its own sentence says what is left.
     static func uncut(_ id: String, repo: String, dataRoot: URL) async -> String {
         switch await BuilderWorktreeAllocator.shared.discard(identity: id, repo: repo, configRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot)) {
         case .discarded(_, _, let note): return "Its worktree and branch were removed." + (note.map { " " + $0 } ?? "")
@@ -77,11 +70,7 @@ extension AgentJobs {
         }
     }
 
-    // MARK: The diff
 
-    /// What the organ made in its worktree, as one patch against base: its own commits as it wrote them, plus what it left uncommitted, which the stem commits
-    /// on the job branch. The last commit carries `Assisted-by: <contact>:<model it reported>` unless it already has an Assisted-by trailer. Only the job's
-    /// worktree and branch are written; the patch registers in Make as the agent's.
     static func capture(_ job: AgentJob, _ worktree: AgentJob.Worktree, dataRoot: URL, register: AgentJobRegistrar) async
         -> (worktree: AgentJob.Worktree, deliverable: AgentJob.Deliverable?) {
         let folder = worktree.path
@@ -140,13 +129,11 @@ extension AgentJobs {
             }
             captured.patch = patch.path
             captured.patchBytes = bytes
-            // The job keeps its patch where its record points; Make holds the agent's copy.
             let made = try register(patch, job.provenance)
             return (captured, .init(path: patch.path, ref: made.ref, version: made.version))
         } catch { return (captured, .init(path: patch.path, refusal: error.localizedDescription)) }
     }
 
-    /// The diff as the agent reads it: branch, base, the files and the patch's size and Make ref, and the agent's two hands on it.
     static func diffView(_ job: AgentJob) -> JSONValue? {
         guard let worktree = job.worktree else { return nil }
         var fields: [String: JSONValue] = ["worktree": .string(worktree.path), "branch": .string(worktree.branch), "base": .string(worktree.base)]
@@ -180,7 +167,6 @@ extension AgentJobs {
         return .object(fields)
     }
 
-    // MARK: The agent's hands
 
     /// Merge the captured branch through the agent's gated Git call. Its result owns the outcome; a stopped merge remains for forward repair.
     public static func apply(_ id: String, dataRoot: URL, git hands: AgentJobGit) async -> JSONValue {

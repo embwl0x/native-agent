@@ -4,7 +4,6 @@ import PersistenceCore
 import SenseCore
 // Blueprint: | `MacScreenPageCompiler.swift` | Structural AX reading order, scoped alias folding, whole sentences, secret redaction and exact related actions; one `PageCompilation` holds a compile's indexes and output across its stages |
 
-/// The walk and look frame own identity; this compiler owns reading order and representation, never input.
 public enum MacScreenPageCompiler {
     static func ownName(_ attributes: MacAXAttributes, text: String?) -> String? {
         guard let text, !text.allSatisfy({ $0.isWhitespace || "•◦‣⁃".contains($0) }),
@@ -23,7 +22,6 @@ public enum MacScreenPageCompiler {
 
     public struct Compilation: Sendable {
         public let page: NativePage
-        /// Source paths support native zoom without another rendered text channel.
         public let blocks: JSONValue
     }
 
@@ -46,8 +44,6 @@ public enum MacScreenPageCompiler {
         }
     }
 
-    /// One page compile's working state: the reading indexes, the controls still standing, and the lines and things written so far. Its stages
-    /// run in order; it lives for one call.
     private final class PageCompilation {
         let snapshot: MacAXTreeSnapshot
         let percept: MacLookPercept
@@ -71,6 +67,7 @@ public enum MacScreenPageCompiler {
         var lines: [String] = []
         var blocks: [JSONValue] = []
         var headingLines: Set<Int> = []
+        var unnamedSectionPaths: [Int: [Int]] = [:]
         var appName = ""
         var windowTitle: String?
         var shellStarted = false
@@ -109,7 +106,6 @@ public enum MacScreenPageCompiler {
             var words: [[Int]: (title: String?, value: String?)] = [:]
             for (node, json) in zip(snapshot.nodes, redactedNodes) {
                 guard case .object(let fields) = json else { continue }
-                // Do not guess away words.
                 words[node.path] = (display(fields["title"]), display(fields["value"]))
             }
             let byPath = Dictionary(ordered.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
@@ -225,7 +221,6 @@ public enum MacScreenPageCompiler {
                 if parts.count > 1, same(label, parts.first), let text = runText(runs) { return text }
                 return TextNormalization.collapseWhitespace(label)
             }
-            // Use authoritative AX meanings only for unnamed window buttons; preserve observed labels.
             if let subrole = node.attributes.subrole,
                ["AXCloseButton", "AXMinimizeButton", "AXZoomButton"].contains(subrole) {
                 return MacScreenRender.kindName(role: String(subrole.dropLast("Button".count)))
@@ -239,12 +234,10 @@ public enum MacScreenPageCompiler {
             if !parts.isEmpty {
                 return parts.joined(separator: " ")
             }
-            // Levels and aggregate titles containing child controls are not heading names.
             guard !descendants(node).contains(where: { controls[$0.path] != nil }),
                   let title = words[node.path]?.title, readable(title) else { return nil }
             return TextNormalization.collapseWhitespace(title)
         }
-        // Containment and AX names establish rows without app-specific guesses; unnamed inputs and enabled icon buttons remain usable.
         func unnamedName(_ node: MacAXNode) -> String? {
             if let kind = unnamedInputKind(node.attributes.role) { return kind }
             guard labelOwners.contains(node.attributes.role), controls[node.path]?.enabled == true,
@@ -274,7 +267,6 @@ public enum MacScreenPageCompiler {
                 ?? editors.compactMap { words[$0.path]?.value?.components(separatedBy: .newlines).first(where: readable) }.first
             if titleNamesEditor, let title = sectionText(words[area.path]?.title),
                contentTitle.map({ names(title, owner: $0) }) == true {
-                // A title that names its document heading is already meaningful.
                 return title
             }
             if let contentTitle {
@@ -341,7 +333,6 @@ public enum MacScreenPageCompiler {
             if node.attributes.role == "AXLink" { name = name.trimmingCharacters(in: CharacterSet(charactersIn: ",")) }
             guard !states.isEmpty else { return name }
             for state in states {
-                // Strip only AX-published statuses at word boundaries, including multiple leading or trailing states.
                 let pattern = "(?i)(?<![\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: state) + "(?![\\p{L}\\p{N}])"
                 name = name.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
             }
@@ -381,7 +372,6 @@ public enum MacScreenPageCompiler {
                     details.append(label + (action.enabled == false ? ": disabled" : ": enabled state unavailable"))
                     continue
                 }
-                // AX supplies verb words; execution retains exact frame and handle binding rather than looking text up again.
                 let verb = TextNormalization.collapseWhitespace(label)
                 let activation = child.attributes.actions.contains("AXPress") ? "press"
                     : child.attributes.actions.contains("AXOpen") ? "open" : nil
@@ -405,7 +395,6 @@ public enum MacScreenPageCompiler {
             MacScreenPageCompiler.sectionName(node.attributes, name: ownName(node))
                 ?? (itemSections.contains(node.path) ? ownName(node) ?? "Items" : nil)
         }
-        /// Head the page with the app, window and menus, and index each node's ancestry.
         func openPage() {
             // Renderer documents own their reading order and budget; shell controls must not crowd out the first paragraph.
             let readingOrder = webAreas.isEmpty ? ordered : ordered.filter(inPage) + ordered.filter { !inPage($0) }
@@ -415,7 +404,6 @@ public enum MacScreenPageCompiler {
             self.appName = appName
             self.windowTitle = windowTitle
             append(appName + (windowTitle.map { " · " + $0 } ?? "") + (isFront ? " · FRONT" : " · not front"), at: [])
-            // Retain menu titles so paths need no extra read.
             if let menuReading {
                 if let unavailable = menuReading.unavailable {
                     append("Menus unavailable: " + unavailable, at: [])
@@ -435,9 +423,7 @@ public enum MacScreenPageCompiler {
             }, uniquingKeysWith: { first, _ in first })
             self.ancestorsByPath = ancestorsByPath
         }
-        /// Give each checkable input the caption its own label container or toolbar sibling carries.
         func ownCaptions() throws {
-            // Control membership is fixed throughout caption ownership; scope readings can be shared within this pass.
             var captionRuns: [[Int]: [MacAXNode]] = [:]
             var checkableCounts: [[Int]: Int] = [:]
             for node in ordered where checkableRoles.contains(node.attributes.role) && controls[node.path] != nil {
@@ -487,7 +473,6 @@ public enum MacScreenPageCompiler {
                 }
             }
         }
-        /// Decide whether each editor's structured children carry its whole value or its aggregate must be served.
         func classifyEditors() {
             for node in ordered where ["AXTextArea", "AXDocument"].contains(node.attributes.role) {
                 let children = descendants(node)
@@ -513,7 +498,6 @@ public enum MacScreenPageCompiler {
                 }
             }
         }
-        /// Fold presentation descendants, badges and wrappers into the control they repeat; drop controls with no name.
         func foldControls() throws {
             for node in ordered where controls[node.path] != nil {
                 let a = node.attributes
@@ -580,10 +564,8 @@ public enum MacScreenPageCompiler {
                 controls.removeValue(forKey: node.path)
             }
         }
-        /// Find groups that are one row: a single primary action whose identity names its related actions.
         func findCompositeRows() throws {
             for group in ordered.reversed() where group.attributes.role == "AXGroup" {
-                // An actionable group owns its own address, not just its children.
                 if controls[group.path] != nil { continue }
                 let children = descendants(group)
                 if children.contains(where: { compositeRows[$0.path] != nil }) { continue }
@@ -645,7 +627,6 @@ public enum MacScreenPageCompiler {
                 }
             }
         }
-        /// Name every remaining control, then fold contained activations of one label into their owner.
         func nameControls() throws {
             for node in ordered where controls[node.path] != nil {
                 if let label = try controlLabel(node) { controlNames[node.path] = label }
@@ -663,7 +644,6 @@ public enum MacScreenPageCompiler {
                 controls.removeValue(forKey: node.path)
             }
         }
-        /// Title each web document and caption the editors inside it.
         func titleDocuments() throws {
             let documentTitles = try Dictionary(webAreas.enumerated().map { ($0.element.path, try documentName($0.element, number: $0.offset + 1)) },
                 uniquingKeysWith: { first, _ in first })
@@ -682,7 +662,6 @@ public enum MacScreenPageCompiler {
                 }
             }
         }
-        /// Find item sections and the card headings that own their preceding badges.
         func prepareSections() throws {
             let rowParents = Dictionary(grouping: compositeRows.keys) { Array($0.dropLast()) }
             let itemSections = Set(rowParents.filter { $0.value.count > 1 }.map(\.key))
@@ -700,7 +679,6 @@ public enum MacScreenPageCompiler {
                 }
             }
         }
-        /// Write the page in reading order: each node becomes its heading, row, sentence or nothing.
         func renderReadingOrder() throws {
             for node in readingOrder {
                 guard !node.path.isEmpty, !consumed.contains(node.path) else { continue }
@@ -713,9 +691,7 @@ public enum MacScreenPageCompiler {
                 try renderText(node, a: a, own: own, subtree: subtree)
             }
         }
-        /// Live regions, card headings, editors, the window-controls split, documents, sections and composite rows. True when the node is written.
         func renderStructure(_ node: MacAXNode, a: MacAXAttributes, own: (title: String?, value: String?)?) throws -> Bool {
-            // Live regions are text; drop only empty or duplicate wrappers while preserving visible descendants.
             if a.liveRegion {
                 if let text = own?.value ?? own?.title, readable(text) {
                     let leaves = descendants(node).filter { child in
@@ -749,6 +725,7 @@ public enum MacScreenPageCompiler {
             }
             if let summary = a.listSummary { append(summary, at: node.path) }
             if let section = sectionName(node), controls[node.path] == nil {
+                if ownName(node) == nil { unnamedSectionPaths[lines.count] = node.path }
                 append("\n## " + section, at: node.path, heading: true)
                 return true
             }
@@ -763,7 +740,6 @@ public enum MacScreenPageCompiler {
             }
             return false
         }
-        /// An editor whose children do not carry its whole value: serve the aggregate once, with its controls in place and its links inline.
         func renderAggregateDocument(_ node: MacAXNode, own: (title: String?, value: String?)?) throws {
             // Partial or different child readings cannot replace the complete aggregate without a visible boundary.
             if controls[node.path] != nil {
@@ -775,7 +751,6 @@ public enum MacScreenPageCompiler {
             var inlineLinks: [(node: MacAXNode, range: Range<String.Index>)] = []
             var unplaced: [MacAXNode] = []
             func appendAggregate(until end: String.Index) throws {
-                // Without inline links, preserve the aggregate reading; link handles belong at line ends.
                 if inlineLinks.isEmpty {
                     let text = String(body[cursor..<end]).trimmingCharacters(in: .newlines)
                     if !text.isEmpty { append(text, at: node.path) }
@@ -841,7 +816,6 @@ public enum MacScreenPageCompiler {
                 at: node.path)
             consumed.formUnion(descendants(node).map(\.path))
         }
-        /// Linked paragraphs, control rows, joined runs, headings and status wrappers. True when the node is written.
         func renderRows(_ node: MacAXNode, a: MacAXAttributes, subtree: ArraySlice<MacAXNode>) throws -> Bool {
             if ["AXGroup", "AXParagraph", "AXStaticText"].contains(a.role), controls[node.path] == nil,
                !subtree.contains(where: { !["AXGroup", "AXStaticText", "AXLink"].contains($0.attributes.role) }),
@@ -881,7 +855,6 @@ public enum MacScreenPageCompiler {
             }
             if controls[node.path] != nil {
                 consumed.formUnion(captionPaths[node.path] ?? [])
-                // Fold repeated composite names into one row while retaining independently named child actions and their original handles.
                 let composite = labelOwners.contains(a.role)
                 let children = try composite ? descendants(node).filter {
                     try controls[$0.path] != nil && !ancestors($0.path).prefix(while: { $0.path != node.path })
@@ -893,7 +866,6 @@ public enum MacScreenPageCompiler {
                 var row = try controlRow(node, extraDetails: Array(NSOrderedSet(array: states).array.compactMap { $0 as? String }))
                 for child in children {
                     consumed.insert(child.path)
-                    // Print the item identity once while retaining every underlying action in the row and native index.
                     let repeatsOwner = try same(controlLabel(child), controlLabel(node))
                     let inlineName = repeatsOwner ? "" : nil
                     row += " · " + (try controlRow(child, inlineName: inlineName))
@@ -941,7 +913,6 @@ public enum MacScreenPageCompiler {
                         if let text = words[child.path]?.value ?? words[child.path]?.title,
                            same(text, heading) || same(parts.joined(separator: " "), heading) { consumed.insert(child.path) }
                     }
-                    // Headings own every run used to name them, including aggregate aliases.
                     consumed.formUnion(try staticRuns(node).map(\.path))
                 }
                 return true
@@ -962,7 +933,6 @@ public enum MacScreenPageCompiler {
             }
             return false
         }
-        /// A node's own text, unless a control, a caption, the window title or its own subtree already reads it.
         func renderText(_ node: MacAXNode, a: MacAXAttributes, own: (title: String?, value: String?)?, subtree: ArraySlice<MacAXNode>) throws {
             // Repeated landmark labels do not make layout wrappers into rows; their content remains readable below.
             if a.role == "AXGroup", controls[node.path] == nil, own?.value == nil { return }
@@ -982,31 +952,37 @@ public enum MacScreenPageCompiler {
                 && (same(text, descendantWords.joined(separator: " ")) || same(text, descendantWords.joined()))
             if aggregate {
                 if subtree.contains(where: { controls[$0.path] != nil || $0.attributes.role == "AXWebArea" }) { return }
-                // Keep complete paragraphs and styled runs together rather than repeating a leaf-text dump.
                 consumed.formUnion(subtree.map(\.path))
             }
             let listItem = try a.role == "AXListItem" || ancestors(node.path).contains { $0.attributes.role == "AXListItem" }
             append((listItem ? "- " : "") + text, at: node.path)
         }
-        /// State frame ownership once, then drop only empty generated sections.
         func finish() throws -> Compilation {
-            // State frame ownership once so every handle has an unambiguous source.
             lines[0] += "\n" + actLine(frameID: frameID)
             blocks[0] = .object(["text": .string(lines[0]), "path": .array([])])
             if snapshot.truncated {
                 append("raw view · accessibility · The source tree is incomplete: " + snapshot.truncationReasons.joined(separator: ", "), at: [])
             }
-            // Drop only empty generated sections; preserve specific headings and all app-authored document headings.
             func generated(_ line: String) -> Bool {
                 let trimmed = line.drop(while: { $0.isWhitespace })
                 return trimmed.hasPrefix("## ") && !trimmed.hasPrefix("### ")
             }
-            let retained = lines.indices.filter { index in
+            let survivingIndices = lines.indices.filter { index in
                 guard headingLines.contains(index), generated(lines[index]) else { return true }
                 guard let next = lines.indices.dropFirst(index + 1).first(where: {
                     !lines[$0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 }) else { return false }
                 return !(headingLines.contains(next) && generated(lines[next]))
+            }
+            var lastHeading: Int?
+            let retained = survivingIndices.filter { index in
+                guard headingLines.contains(index) else { return true }
+                if let previous = lastHeading, let ancestor = unnamedSectionPaths[previous], let path = unnamedSectionPaths[index],
+                   lines[previous] == lines[index], path.count > ancestor.count, path.starts(with: ancestor) {
+                    return false
+                }
+                lastHeading = index
+                return true
             }
             return Compilation(page: NativePage(corner: corner,
                 address: try JSONValue.object(["app": .string(bundle), "__sense_screen_frame": .string(frameID)]).serialize(pretty: false),
@@ -1021,7 +997,6 @@ public enum MacScreenPageCompiler {
             + " A verb printed with its own [handle] acts through that handle: press, or the verb in parentheses."
     }
 
-    /// Unlabeled fields still need a usable natural address.
     private static func unnamedInputKind(_ role: String) -> String? {
         switch role {
         case "AXTextField", "AXTextArea": "text field"

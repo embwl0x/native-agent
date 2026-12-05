@@ -38,7 +38,6 @@ final class ChatTranscriptLineCountCache: Sendable {
         return counted
     }
 
-    /// A locked writer's authoritative count may publish directly without rereading the file.
     @discardableResult
     func record(count: Int, at path: URL) -> Int {
         let key = path.path

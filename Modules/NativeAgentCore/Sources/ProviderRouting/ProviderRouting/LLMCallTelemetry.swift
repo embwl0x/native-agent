@@ -8,8 +8,6 @@ import SenseCore
 import os
 // Blueprint: | `LLMCallTelemetry.swift` | `LLMCallTraceRecorder`, `spent`: one receipt per request; partial output settles |
 
-// Calls carry their identity into TurnTrace; standalone calls use the shared feed. Recording faults cannot change provider results; preview privacy follows
-// TurnTraceRedactor.
 public final class LLMCallTraceRecorder: Sendable {
     public struct SessionUsageDidChange: NotificationCenter.MainActorMessage {
         public typealias Subject = NSString
@@ -28,20 +26,17 @@ public final class LLMCallTraceRecorder: Sendable {
     /// One upstream request claims its first receipt, preventing adapter and router failure rows from double-counting; a reconnect is a
     /// new upstream request and opens it again.
     @TaskLocal public static var requestRecorded: Tally<Receipt>?
-    /// The turn's tally counts only its own bound model rounds.
     public struct Spend: Sendable {
         public var knownTokens = 0
         public var complete = true
         public var total: Int? { complete ? knownTokens : nil }
         public init() {}
     }
-    @TaskLocal public static var spent: Tally<Spend>?
+    enum SpendPart: LLMCallPart { static let unset: Tally<Spend>? = nil }
 
     public struct Receipt: Sendable {
         public var recorded = false
-        /// Capture request size before send.
         public var requestBytes: Int?
-        /// Hashes of the cache scope and the request's first 2k and 8k bytes: whether two calls could share a cached prefix.
         public var requestFront: String? {
             guard let cacheScopeFingerprint, let requestPrefixFingerprint else { return nil }
             return "\(cacheScopeFingerprint):\(requestPrefixFingerprint)"
@@ -68,7 +63,6 @@ public final class LLMCallTraceRecorder: Sendable {
         self.dataRootOverride = dataRootOverride
     }
 
-    /// Diagnostics from this adapter belong to the held call's selected body.
     func diagnosticDataRoot(call: LLMCall) -> URL {
         call.traceDataRoot ?? dataRootOverride ?? PersistenceCore.defaultDataRoot()
     }
@@ -171,6 +165,7 @@ public final class LLMCallTraceRecorder: Sendable {
     public func record(
         call: LLMCall,
         requestBody: Data? = nil,
+        replayCharacters: Int = 0,
         provider: String,
         model: String,
         streaming: Bool,
@@ -178,7 +173,6 @@ public final class LLMCallTraceRecorder: Sendable {
         ttftMs: Int?,
         durationMs: Int,
         status: String = "ok",
-        /// Only an actual ID rewrite sets substitutedFrom, keeping model substitutions visible.
         substitutedFrom: String? = nil,
         /// Read cache markers from the outgoing body in render order; receipts retain positions and TTLs, never prompt bytes.
         cacheMarkers: [LLMCacheMarker]? = nil,
@@ -194,7 +188,7 @@ public final class LLMCallTraceRecorder: Sendable {
         let measuredInput = usage?.logicalInputTokens()
         let measuredOutput = usage?.outputTokens
         let usageComplete = measuredInput != nil && measuredOutput != nil
-        if let spent = Self.spent {
+        if let spent = call.spent {
             accountingOverflow = spent.withLock { total in
                 guard let input = measuredInput, let output = measuredOutput, output >= 0 else {
                     total.complete = false
@@ -217,7 +211,6 @@ public final class LLMCallTraceRecorder: Sendable {
             default: return routedSurface
             }
         }()
-        // Bound calls join the turn's trace; background calls retain an unknown turn id.
         let turnId = call.turn?.id ?? "unknown"
         let recordedAt = Date()
         let recordedAtISO = ISO8601DateFormatter().string(from: recordedAt)
@@ -237,8 +230,8 @@ public final class LLMCallTraceRecorder: Sendable {
         payload["tokenAccounting"] = .string(usageComplete && !accountingOverflow ? "complete" : "unavailable")
         if let bytes = Self.requestRecorded?.withLock({ $0.requestBytes }) { payload["requestBytes"] = .int(Int64(bytes)) }
         if let front = Self.requestRecorded?.withLock({ $0.requestFront }) { payload["requestFront"] = .string(front) }
-        if let characters = Self.requestRecorded?.withLock({ $0.requestCharacters }) { payload["requestCharacters"] = .int(Int64(characters)) }
-        // Only streamMessages calls carry a delivery kind.
+        let requestCharacters = Self.requestRecorded?.withLock { $0.requestCharacters.map { $0 + replayCharacters } }
+        if let requestCharacters { payload["requestCharacters"] = .int(Int64(requestCharacters)) }
         if let streamKind = LLMMessagesStreamKind.current {
             payload["streamKind"] = .string(streamKind.rawValue)
         }
@@ -256,7 +249,6 @@ public final class LLMCallTraceRecorder: Sendable {
             payload["cacheMarkerCount"] = .int(Int64(cacheMarkers.count))
             payload["cacheMarkers"] = .array(cacheMarkers.map(\.json))
         }
-        // Secondary calls carry their own unmeasured request binding.
         if !call.requestShapeUnmeasured,
            let weight = call.prefixMeasurement?.toolWeight {
             payload["tools.floorSchemaBytes"] = .int(Int64(weight.floorBytes))
@@ -299,7 +291,7 @@ public final class LLMCallTraceRecorder: Sendable {
             guard status == "ok",
                   !call.requestShapeUnmeasured,
                   let request = Self.requestRecorded?.withLock({ $0 }),
-                  let requestCharacters = request.requestCharacters,
+                  let requestCharacters,
                   let requestPlan = request.requestPlan,
                   let usage,
                   let logicalInputTokens = usage.logicalInputTokens(),
@@ -393,4 +385,11 @@ public final class LLMCallTraceRecorder: Sendable {
         }
     }
 
+}
+
+extension LLMCall {
+    public var spent: LLMCallTraceRecorder.Tally<LLMCallTraceRecorder.Spend>? {
+        get { self[LLMCallTraceRecorder.SpendPart.self] }
+        set { self[LLMCallTraceRecorder.SpendPart.self] = newValue }
+    }
 }

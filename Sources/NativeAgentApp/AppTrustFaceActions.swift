@@ -11,7 +11,6 @@ import UniformTypeIdentifiers
 // Blueprint: | `AppTrustFaceActions.swift` | Mac hosts for Trust, Settings, contact and capability face actions |
 
 extension AppQuietToolHost {
-    /// Run Trust and Settings Mac verbs after the door judges authority; nil names another owner's verb.
     func runTrustSettingsUpkeep(verb: String, input: [String: JSONValue]) async -> (ok: Bool, detail: String, fields: [String: JSONValue])? {
         if let face, let result = await face.upkeep(verb: verb) { return result }
         if let settings = AppQuietSettingsHost.settingsMacVerb(verb) { return settings }
@@ -75,9 +74,6 @@ extension AppQuietToolHost {
         return .success(gate)
     }
 
-    /// Trust's ask, and the agent's ask on the person's word, walk the grants on the permission card: an open card already holding them goes
-    /// on (Continue), else one card is filed in the open conversation and answered as the person's Allow. The card carries the walk, so
-    /// coming back to the window goes on and the card says what is on now.
     func askGrants(_ targets: [String]) async throws -> (ok: Bool, detail: String, fields: [String: JSONValue]) {
         let dataRoot = appModel.engine.dataRoot
         var card: (id: String, sessionID: String)?
@@ -114,7 +110,6 @@ extension AppQuietToolHost {
             ["interaction_id": .string(card.id), "state": .string(after.state.name)])
     }
 
-    /// The person chooses the app and confirms the deletion of its recorded history.
     private func excludeApp() async throws -> (ok: Bool, detail: String, fields: [String: JSONValue]) {
         let panel = NSOpenPanel()
         panel.title = "Choose an app to exclude"
@@ -146,7 +141,6 @@ extension AppQuietToolHost {
 }
 
 extension AppQuietToolHost: AgentContactsFaceHost {
-    /// Start a contact's prompt in a new conversation; a refused send retains its cause.
     func askInNewChat(_ words: String) async throws -> String {
         if let face {
             guard case .accepted(let session, _, _) = try await face.act(.createConversation) else {

@@ -1,7 +1,6 @@
-import Dispatch
+import Darwin
 import Foundation
 import CoreFoundation
-import Synchronization
 import NativeAgentCore
 import PersistenceCore
 import DeskCore
@@ -10,75 +9,9 @@ import CoreGraphics
 import AppKit
 import Carbon
 import NativeAgentShared
-// Blueprint: | `SystemMacAXActSource.swift` | Dedicated AX thread and run loop; CF-equal identity, scoped gaps and target-pid Write/driver gates |
-/// AX IPC and observer delivery share one serial thread, independently of the app's windows.
-/// Synchronous clients enter only from non-main execution; async surface entries must suspend their actor before calling.
-enum MacAXExecutionLane {
-    /// The lane thread's run loop, published once; CFRunLoop perform/wake calls are thread-safe.
-    private static let lane: HeldHandle<CFRunLoop> = {
-        let ready = DispatchSemaphore(value: 0)
-        let published = Mutex<HeldHandle<CFRunLoop>?>(nil)
-        let thread = Thread {
-            published.withLock { $0 = HeldHandle(CFRunLoopGetCurrent()!) }
-            // A port keeps the run loop alive even with no AX observers installed.
-            let port = Port()
-            RunLoop.current.add(port, forMode: .default)
-            ready.signal()
-            withExtendedLifetime(port) { CFRunLoopRun() }
-        }
-        thread.name = "com.nativeagent.mac-ax"
-        thread.qualityOfService = .userInitiated
-        thread.start()
-        // The thread publishes its loop before signaling.
-        ready.wait()
-        return published.withLock { $0! }
-    }()
+import Synchronization
+// Blueprint: | `SystemMacAXActSource.swift` | Scoped AX mutation handles, checked target resolution and native effect gates |
 
-    /// One crossing of the lane: the borrowed closure in, the result out. The block clears the closure before it signals, so nothing
-    /// holds the borrowed closure once the caller resumes, however long the run loop keeps the block itself.
-    // CFRunLoopPerformBlock carries a borrowed synchronous closure and its unconstrained result until the semaphore signals.
-    private final class Crossing<T>: @unchecked Sendable {
-        var work: (() -> T)?
-        var value: T?
-    }
-
-    static func sync<T>(_ body: () -> T) -> T {
-        let loop = lane.value
-        if CFEqual(CFRunLoopGetCurrent(), loop) { return body() }
-        return withoutActuallyEscaping(body) { operation in
-            let completed = DispatchSemaphore(value: 0)
-            let crossing = Crossing<T>()
-            crossing.work = operation
-            CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) {
-                autoreleasepool { crossing.value = crossing.work?() }
-                crossing.work = nil
-                completed.signal()
-            }
-            CFRunLoopWakeUp(loop)
-            completed.wait()
-            return crossing.value!
-        }
-    }
-
-    /// Enqueue even on the lane so a burst of observer callbacks coalesces before its next tree read.
-    static func async(_ body: @escaping @Sendable () -> Void) {
-        let loop = lane.value
-        CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) { autoreleasepool(invoking: body) }
-        CFRunLoopWakeUp(loop)
-    }
-}
-package enum MacNativeActionFailure: Error, LocalizedError {
-    case driver(String), selfTarget, renderer(String), evidence(String), appPermission(MacAppActRefusal)
-    package var errorDescription: String? {
-        switch self {
-        case .driver(let detail): detail
-        case .selfTarget: "NativeAgent does not act on its own app through Accessibility."
-        case .renderer(let detail): detail
-        case .evidence(let detail): detail
-        case .appPermission(let refusal): refusal.message
-        }
-    }
-}
 /// Keep mutation handles scoped to dispatch or its retained sight, separately from the read owner.
 public final class SystemMacAXActSource: MacAXActSource {
     struct State {
@@ -119,7 +52,6 @@ public final class SystemMacAXActSource: MacAXActSource {
         }
     }
     private func resolveMenuOnExecutionLane(path: [Int], pid: Int32, titlePath: [String]?, context: MacOperationContext) -> MacAXPidResolution {
-        // Person-only UI cannot supply an AX action target.
         guard !PersonOnlyWindows.isOwnProcess(pid) else { return .appGone }
         guard NSRunningApplication(processIdentifier: pid) != nil else { return .appGone }
         let appElement = AXUIElementCreateApplication(pid)
@@ -127,7 +59,6 @@ public final class SystemMacAXActSource: MacAXActSource {
         return resolveDescendant(path: path, from: current, titlePath: titlePath, context: context)
     }
     private func resolveOnExecutionLane(path: [Int], pid: Int32, context: MacOperationContext) -> MacAXPidResolution {
-        // Her body and window share the person-only boundary.
         guard !PersonOnlyWindows.isOwnProcess(pid) else { return .appGone }
         // Probe process existence directly: AX can construct dead-pid references whose failed reads cannot establish window absence.
         guard NSRunningApplication(processIdentifier: pid) != nil else { return .appGone }
@@ -147,6 +78,7 @@ public final class SystemMacAXActSource: MacAXActSource {
             let pid = window.identity.pid
             guard !PersonOnlyWindows.isOwnProcess(pid), let target = element(window.handle) else { return nil }
             guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return false }
+            if window.identity.closed == true { return false }
             let appElement = AXUIElementCreateApplication(pid)
             // Require a successful typed AXWindows read because an empty-on-error helper cannot prove absence.
             guard let raw = MacAXAttributeRead.copyRaw(appElement, kAXWindowsAttribute, context: context),
@@ -160,20 +92,13 @@ public final class SystemMacAXActSource: MacAXActSource {
                 main: MacAXAttributeRead.copyElement(appElement, kAXMainWindowAttribute, context: context),
                 equal: { CFEqual($0, $1) }
             )
-            return windows.contains { CFEqual($0, target) }
+            return windows.contains { CFEqual($0, target) } ? true : nil
         }
     }
     private func windowsOnExecutionLane(pid: Int32, context: MacOperationContext) throws -> [MacAXWindowRef] {
-        // Apply the same self-process fence as path resolution.
         guard !PersonOnlyWindows.isOwnProcess(pid) else { return [] }
         guard NSRunningApplication(processIdentifier: pid) != nil else { return [] }
-        let appElement = AXUIElementCreateApplication(pid)
-        let windows = MacAXWindowInventory.union(
-            listed: MacAXAttributeRead.copyElementArray(appElement, kAXWindowsAttribute, context: context),
-            focused: MacAXAttributeRead.copyElement(appElement, kAXFocusedWindowAttribute, context: context),
-            main: MacAXAttributeRead.copyElement(appElement, kAXMainWindowAttribute, context: context),
-            equal: { CFEqual($0, $1) }
-        )
+        let windows = MacAXWindowInventory.read(pid: pid, context: context)
         return try windows.enumerated().map { index, window in
             MacAXWindowRef(
                 handle: mint(window),
@@ -189,7 +114,6 @@ public final class SystemMacAXActSource: MacAXActSource {
     }
     /// Focus and inventory must mint the same composite identity so callers compare complete window evidence rather than titles.
     private func focusedWindowOnExecutionLane(pid: Int32, context: MacOperationContext) throws -> MacAXWindowRef? {
-        // Apply the same self-process fence as path resolution.
         guard !PersonOnlyWindows.isOwnProcess(pid) else { return nil }
         guard NSRunningApplication(processIdentifier: pid) != nil else { return nil }
         let appElement = AXUIElementCreateApplication(pid)
@@ -212,7 +136,6 @@ public final class SystemMacAXActSource: MacAXActSource {
     }
     public func uniqueTarget(role: String, label: String, labelSource: String, inWindow window: MacAXWindowRef,
         context: MacOperationContext) throws -> MacAXActTarget? {
-        // Read-only search uses ranged fetches and the caller's read deadline across the whole app.
         return try MacAccessibilityReader.withReadBudget(context: context) { context in
             guard !PersonOnlyWindows.isOwnProcess(window.identity.pid),
                   NSRunningApplication(processIdentifier: window.identity.pid) != nil,
@@ -252,7 +175,6 @@ public final class SystemMacAXActSource: MacAXActSource {
                         if labelSource == "title" {
                             currentLabel = MacAXAttributeRead.copyLabel(current, role: currentRole, context: context).identity
                         } else if labelSource == "descendant_text" {
-                            // Child captions name only controls without their own names, matching perception.
                             let names = MacAXAttributeRead.copyLabel(current, role: currentRole, context: context)
                             let own = names.identity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                             if !names.unreadable, own.isEmpty { currentLabel = try descendantText(current) }
@@ -283,7 +205,6 @@ public final class SystemMacAXActSource: MacAXActSource {
     }
     private func resolveOnExecutionLane(path: [Int], inWindow window: MacAXWindowRef, readEnabled: Bool,
                                         context: MacOperationContext) -> MacAXPidResolution {
-        // A retained handle cannot bypass the person-only boundary.
         guard !PersonOnlyWindows.isOwnProcess(window.identity.pid) else { return .appGone }
         guard NSRunningApplication(processIdentifier: window.identity.pid) != nil else { return .appGone }
         // Retain the identity-matched window root; substituting focused or first windows would redirect the act.
@@ -331,7 +252,6 @@ public final class SystemMacAXActSource: MacAXActSource {
         if status == .success, action == kAXRaiseAction { MacBodyNerve.shared.windowRaised(pid: pid) }
         return status
     }
-    /// Exact-element clients share mutation ownership and driver authority, retaining the real AX status.
     package func performNative(_ element: AXUIElement, action: String, turn: Turn, context: MacOperationContext) -> Result<AXError, MacNativeActionFailure> {
         MacAXExecutionLane.sync {
             var pid: pid_t = 0
@@ -478,7 +398,6 @@ public final class SystemMacAXActSource: MacAXActSource {
                   let targetElement = element(target.handle) else { return false }
             func isDescendant(_ child: AXUIElement, of ancestor: AXUIElement) -> Bool {
                 var node = child
-                // Match isFocusedElement's five-node bound, including the starting node.
                 for _ in 1..<5 {
                     guard let parent = MacAXAttributeRead.copyElement(node, kAXParentAttribute, context: context) else { return false }
                     if CFEqual(parent, ancestor) { return true }
@@ -600,7 +519,6 @@ public final class SystemMacAXActSource: MacAXActSource {
         guard let element = element(target.handle) else { return nil }
         return describe(element, reusing: target.handle, readEnabled: target.enabled != nil, context: context)
     }
-    // MARK: raw AX reads used to describe the target (nil-tolerant)
     private func describe(_ element: AXUIElement, reusing handle: Int? = nil, readEnabled: Bool = true,
                           context: MacOperationContext) -> MacAXActTarget? {
         do { return try MacAXAttributeRead.checked(context: context) { context in
@@ -627,7 +545,6 @@ public final class SystemMacAXActSource: MacAXActSource {
         return MacAXAttributeRead.collectingAttributeGaps(context: context) { _, context in MacAXActTarget(
             handle: handle ?? mint(element),
             role: role,
-            // Share perception’s caption-name rule so separately labeled fields do not falsely drift.
             title: MacAXAttributeRead.copyLabel(element, role: role, context: context).identity,
             value: MacAXAttributeRead.copyRaw(element, kAXValueAttribute, context: context).flatMap {
                 // Preserve complete AXValue, including empty editors, even when display projection omits it.

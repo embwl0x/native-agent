@@ -3,7 +3,6 @@ import NativeAgentShared
 import UIKit
 // Blueprint: | `AliveCards.swift` | Native card surfaces, sections, pairing-row insets and footnotes |
 
-// MARK: - Cards
 
 extension View {
     /// Content cards use fill, never glass; the room haze supplies their translucency.
@@ -54,7 +53,6 @@ struct AliveCard<Content: View>: View {
 }
 
 extension View {
-    /// Rows inherit the card's inset and must not add chrome.
     func aliveRow() -> some View { modifier(AliveRowInset()) }
 }
 

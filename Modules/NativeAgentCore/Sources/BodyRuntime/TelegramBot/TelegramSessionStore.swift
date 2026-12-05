@@ -5,7 +5,7 @@ import PersistenceCore
 import DeskCore
 import SenseCore
 
-// Blueprint: | `TelegramSessionStore.swift` | `TelegramSessionStore`: locked mint/adoption; shared anchor selects owner DM |
+// Blueprint: | `TelegramSessionStore.swift` | `TelegramSessionStore`: locked mint/adoption; shared anchor selects the user's DM |
 
 public struct TelegramSessionStatus: Sendable, Equatable {
     public let chatId: Int
@@ -98,10 +98,10 @@ public struct TelegramSessionStore: Sendable {
         let activityAt = Date()
         let chatKey = Self.chatKey(destination)
         if try isOwnerDestination(destination) {
-            // The map records the session used for delivery recovery; only the shared anchor selects the owner's ordinary direct conversation.
+            // The map records the session used for delivery recovery; only the shared anchor selects the user's ordinary direct conversation.
             let resolved = try await patchChatMap(chatKey: chatKey) { entry -> (id: String, resolution: SessionIdentityTrace.Resolution) in
                 let initialSession: String?
-                // Retain an uncertain anchor's thread only while it may still belong to the person's conversation.
+                // Retain an uncertain anchor's thread only while it may still belong to the user's conversation.
                 if case .string(let id)? = entry["activeSessionId"],
                    ConversationAnchor.mayAnchor(id, dataRoot: dataRoot) { initialSession = id }
                 else { initialSession = nil }
@@ -162,7 +162,6 @@ public struct TelegramSessionStore: Sendable {
     }
 
     public func startNewSession(destination: TelegramDestination) async throws -> String {
-        // Resolve ownership before any transcript or binding write.
         _ = try isOwnerDestination(destination)
         let activityAt = Date()
         let sessionId = UUID().uuidString
@@ -173,19 +172,16 @@ public struct TelegramSessionStore: Sendable {
                 entry["updatedAt"] = .string(NativeTimestampFormat.fractionalZulu(Date()))
             }
         }
-        // A new session becomes the shared anchor while the previous conversation remains reachable.
         try await publishAnchor(sessionId: sessionId, destination: destination, activityAt: activityAt)
         emitIdentityTrace(sessionId: sessionId, destination: destination, resolvedBy: .minted)
         return sessionId
     }
 
-    // MARK: - Anchor + identity instrumentation
-    // The owner's DM consumes the shared anchor. Explicit session selection publishes it; groups and other people's conversations cannot move it.
+    // The user's DM consumes the shared anchor. Explicit session selection publishes it; groups and other people's conversations cannot move it.
 
     private func publishAnchor(sessionId: String, destination: TelegramDestination, activityAt: Date) async throws {
-        // Only the authenticated owner's private chat may move the anchor.
+        // Only the authenticated user's private chat may move the anchor.
         guard try isOwnerDestination(destination) else { return }
-        // Resolve the owner's anchor before admitting a message into its turn.
         let outcome = try await ConversationAnchor.publish(
             sessionId: sessionId,
             source: Self.anchorSource,
@@ -488,7 +484,6 @@ public struct TelegramSessionStore: Sendable {
         "telegram:\(chatId)"
     }
 
-    /// Source keys are `telegram:<chatId>` or `telegram:<chatId>:<threadId>` for forum topics.
     public static func sourceKey(_ destination: TelegramDestination) -> String {
         guard let threadId = destination.threadId else {
             return sourceKey(destination.chatId)

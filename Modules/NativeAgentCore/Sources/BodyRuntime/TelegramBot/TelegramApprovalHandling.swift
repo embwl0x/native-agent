@@ -4,10 +4,9 @@ import PersistenceCore
 
 // Blueprint: | `TelegramApprovalHandling.swift` | `TelegramApprovalHandling`: a card's button or a slash decision names one action of its matter's Inbox row |
 
-/// The person's answer to a card on Telegram: one action of its matter's Inbox row. A button names only the action; its matter is the one its
+/// The user's answer to a card on Telegram: one action of its matter's Inbox row. A button names only the action; its matter is the one its
 /// message was sent for. A slash command (`/approve <id>`, `/deny <id>`) names the matter and the row's approve or reject.
 public struct TelegramApprovalCommand: Sendable, Equatable {
-    /// The matter a slash command names; nil for a button.
     public let matter: String?
     public let action: String
 
@@ -42,12 +41,9 @@ public struct TelegramApprovalCommand: Sendable, Equatable {
 public protocol TelegramApprovalHandling: Sendable {
     func startApprovalDelivery() async
     func stopApprovalDelivery() async
-    /// The person's answer to a card, from an allowlisted sender: a button on the card's message (`messageId`), or a slash command naming
-    /// its matter. It runs that matter's Inbox row action through the person's Telegram door, or says why it did not.
     func act(_ command: TelegramApprovalCommand, chatId: Int, messageId: Int?, fromUserId: Int?) async -> TelegramApprovalResolution
 }
 
-/// Telegram acknowledges the answer in the act's own words; the card's owner reports its result.
 public struct TelegramApprovalResolution: Sendable, Equatable {
     public let acknowledgement: String
     /// True when the card's row offers nothing more on Telegram, so its buttons are done; nil when the row could not be read.

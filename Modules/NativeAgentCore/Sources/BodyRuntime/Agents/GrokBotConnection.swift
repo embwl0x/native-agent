@@ -4,13 +4,10 @@ import MindCore
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
+import SenseCore
 // Blueprint: | `GrokBotConnection.swift` | `Resources/abilities/grok-bot-setup.js`, `Parts.call`; Uncertain setup never authorizes resend. |
 
-/// The compiled part of a Grok Bot contact: its record, its Keychain entry, the clipboard's native take into Keychain and the webhook send. How
-/// the agent works Grok Bot's window (setup's message and steps, disconnect's cleanup request) is the agent's own ability, `grok-bot-setup`, which
-/// the agent revises when Grok Bot changes; connect and disconnect answer `needs_agent_steps` with its words.
 public enum GrokBotConnection {
-    /// A connect that did not finish names the one next call: the same connect, which answers at once with the setup message and its next step.
     public static func perform(turn: Turn, plan: [String: JSONValue], dataRoot: URL, surface: String, parts: Parts.Invocation) async -> JSONValue {
         let answer = await attempt(turn: turn, plan: plan, dataRoot: dataRoot, surface: surface, parts: parts)
         guard case .object(var fields) = answer, case .string(let state)? = fields["status"],
@@ -44,7 +41,6 @@ public enum GrokBotConnection {
                 guard openApp() else {
                     return result("unavailable", "Grok Bot's Mac app is not installed, and its routine answers through it. Nothing was sent.")
                 }
-                // Keep the asking door from the durable conversation row.
                 let asked = turn.replyRoute
                 let route = AgentBridgeCompletionRoute(surface: asked?.surface ?? surface, sessionId: askedIn,
                     destinationId: asked?.destinationId, threadId: asked?.threadId, sourceKey: asked?.sourceKey,
@@ -52,9 +48,8 @@ public enum GrokBotConnection {
                 return try await GrokBotRoute.send(peer: contact, text: text, askedIn: askedIn, route: route,
                     messageID: id, dataRoot: dataRoot,
                     credential: GrokLinkCredential.read(peer: contact.id),
-                    quiet: turn.personInitiatedSend?.admitted == true)
+                    quiet: turn.userInitiatedSend?.admitted == true)
             case .string("grok_disconnect"):
-                // The local part settles first: keys are already revoked, and the contact goes whatever the words say.
                 _ = try store.remove(peerID)
                 guard let conversation = contact.grokConversation else {
                     return result("disconnected", "Local keys revoked and contact removed. Setup never sent its message, so no routine waits in Grok Bot.")
@@ -75,8 +70,6 @@ public enum GrokBotConnection {
                     return result("set up", "Grok Bot is connected: its routine's webhook is in Keychain. Send one message to verify an actual reply.")
                 }
                 guard let command = contact.approvedExecutablePath else { throw GrokLinkCredential.Failure.invalid }
-                // Setup drives nothing here. The agent does what a person would, in the words of the agent's own ability; old webhook values and any
-                // submission record from earlier builds are cleared, so neither can leave this contact waiting.
                 let conversation = chat(for: contact, dataRoot: dataRoot)
                 let input: [String: JSONValue] = ["operation": .string("connect"), "contact": .string(peerID), "chat": .string(conversation),
                     "routine": .string(routine), "instruction": .string(GrokBotRoute.instruction(peer: peerID, command: command))]
@@ -122,7 +115,6 @@ public enum GrokBotConnection {
         .object(["status": .string(state), "detail": .string(detail), "completed": .bool(false), "automatic_resend": .bool(false)])
     }
 
-    /// The ability's answer: the one message to type into Grok Bot's chat, the steps around it, and a line on what is left.
     private struct SetupWords: Codable, Sendable {
         let message: String
         let steps: [String]
@@ -156,7 +148,6 @@ public enum GrokBotConnection {
         return true
     }
 
-    /// The chat setup talks in: the one saved for the contact, else the recipe's main chat.
     private static func chat(for contact: AgentPeerContact, dataRoot: URL) -> String {
         contact.grokConversation ?? contact.conversationLabel ?? (try? AgentRecipeStore.grokRoutine(dataRoot: dataRoot).mainChat) ?? "Grok Bot"
     }
@@ -170,7 +161,6 @@ extension GrokBotConnection {
         }
     }
 
-    /// The person's secure field: one paste with both the webhook address and key (`GrokLinkCredential.pasted` names the accepted forms).
     public static func saveSecureCredentials(peer: String, paste: String, dataRoot: URL) throws -> Bool {
         try takePaste(peer: peer, text: paste, dataRoot: dataRoot, oneAtATime: false)?.complete == true
     }
@@ -201,7 +191,7 @@ extension GrokBotConnection {
         return (updated.grokSetup == "set up", took)
     }
 
-    /// `agent.grok_paste` from the agent. The agent's own hands cannot reach the person-only secure window (its act on NativeAgent's own windows runs
+    /// `agent.grok_paste` from the agent. The agent's own hands cannot reach the user-only secure window (its act on NativeAgent's own windows runs
     /// in process and never posts into a protected window), so the app makes the one paste that field allows the agent: the clipboard's text, read
     /// natively, straight into the secure field's sink and Keychain, never into a call, result, log or the model. The clipboard is then cleared unless
     /// something newer was copied. It drives nothing and waits on nothing; a paste it cannot take throws `grok_paste_not_taken`.

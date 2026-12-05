@@ -12,19 +12,43 @@ extension MacSyncEngine {
             var previous: [Experience]?
             for await _ in await ExperienceStore.at(sync.dataRoot).changes() {
                 guard !Task.isCancelled, generation == snapshotLifecycleGeneration, isActive else { return }
+                let scope: SnapshotWriteScope
                 do {
                     let current = try await ExperienceStore.at(sync.dataRoot).projection().map(\.mobile)
                     guard current != previous else { continue }
+                    scope = previous.map { Self.onlyConversationWorkChanged(from: $0, to: current) ? .workActivity : .standard } ?? .standard
                     previous = current
-                } catch { previous = nil }
+                } catch {
+                    previous = nil
+                    scope = .standard
+                }
                 guard !Task.isCancelled, generation == snapshotLifecycleGeneration, isActive else { return }
-                await writeSnapshots()
+                await writeSnapshots(scope: scope)
             }
         }
     }
 
+    private nonisolated static func isPureConversationTurn(_ experience: Experience) -> Bool {
+        experience.kind == .heard
+            && experience.owes.count == 1
+            && experience.owes["answer"]?.to.hasPrefix("conversation:") == true
+            && experience.addressedTo.allSatisfy { $0.hasPrefix("conversation:") }
+    }
+
+    private nonisolated static func onlyConversationWorkChanged(from previous: [Experience], to current: [Experience]) -> Bool {
+        let before = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let after = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        for (id, row) in after where before[id] != row {
+            if !isPureConversationTurn(row) { return false }
+            if let prior = before[id], !isPureConversationTurn(prior) { return false }
+        }
+        for (id, row) in before where after[id] == nil {
+            if !isPureConversationTurn(row) { return false }
+        }
+        return true
+    }
+
     nonisolated static func activity(_ experience: Experience) -> MobileWorkActivity? {
-        // Only the person's conversations reach their phone; worker answers belong to the requesting caller.
         guard experience.kind == .heard, let answer = experience.owes["answer"], answer.to.hasPrefix("conversation:"),
               let started = NativeTimestampFormat.parseOptionalISO8601FractionalFirst(experience.at) else { return nil }
         let state: MobileWorkActivity.State
@@ -91,7 +115,6 @@ extension MacSyncEngine {
                     return $0.id < $1.id
                 }.prefix(64))
             }
-            // A failed read has a reason, not a synthetic activity with invented source dates.
             guard let pairing = try await sync.storage.perform({ try PairingSecret.existingSecretBase64() }) else { return }
             let configuration = await sync.apns.workActivityConfiguration(dataRoot: sync.dataRoot)
             var snapshot = MobileWorkActivitySnapshot(activities: rows,

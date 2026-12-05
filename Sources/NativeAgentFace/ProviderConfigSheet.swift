@@ -48,11 +48,13 @@ private struct ProviderConfigEditor: View {
     private var modes: ProviderAuthModePicker {
         .init(advertisedModes: baseline.auth_modes, savedMode: baseline.auth_mode)
     }
-    private var seedMode: String {
-        modes.selectedMode
+    private var fixedOAuthMode: String? {
+        guard entryIssue == nil, baseline.auth_status.state != "unavailable", modes.supportedModes == ["oauth"],
+              baseline.auth_mode == nil || modes.canSave else { return nil }
+        return modes.supportedModes.first
     }
     private var modeField: PartFace.FormField {
-        .init(id: "authMode", label: "How to sign in", kind: "choice", value: .string(seedMode), required: true,
+        .init(id: "authMode", label: "How to sign in", kind: "choice", value: .string(modes.selectedMode), required: true,
             options: modes.supportedModes.map { .init(id: $0, label: $0 == "api_key" ? "A key" : "A sign-in") })
     }
     private var displayedMode: String? {
@@ -60,6 +62,7 @@ private struct ProviderConfigEditor: View {
         return session.formValues(block, section: "face:" + key)["authMode"]?.stringValue
     }
     private var fields: [PartFace.FormField] {
+        if fixedOAuthMode != nil { return [] }
         var fields = [modeField]
         if displayedMode == "api_key" {
             fields.append(.init(id: "key", label: "Key", kind: "secret", placeholder: "Leave empty to keep the saved key"))
@@ -102,13 +105,25 @@ private struct ProviderConfigEditor: View {
         return nil
     }
     private var form: PartFace.Block {
-        .init(kind: "form", key: key, fields: fields, submit: [
-            .init(id: "save", label: "Save", role: .primary, call: .init("provider.save"), unavailable: entryIssue),
+        let save: [PartFace.Action] = fixedOAuthMode == nil
+            ? [.init(id: "save", label: "Save", role: .primary, call: .init("provider.save"), unavailable: entryIssue)] : []
+        return .init(kind: "form", key: key, fields: fields, submit: save + [
             .init(id: "test", label: provider.provider_id == "anthropic" ? "Test API key" : "Test connection",
                   call: .init("provider.test"), unavailable: entryIssue),
             .init(id: "remove", label: "Remove sign-in", role: .destructive, call: .init("provider.remove")),
             .init(id: "read", label: "Read account again", call: .init("provider.read"))
         ], protected: true, receiver: FaceSecretReceiver.saveProviderConnection.name, doors: ["mac"])
+    }
+    private var keyInstructions: String? {
+        guard modes.supportedModes.contains("api_key") else { return nil }
+        let storage = "Save keeps the key on this Mac. Only Test checks it with the provider."
+        if provider.provider_id == "amazon_bedrock" {
+            return "Use a long-term key from Amazon Bedrock console > API keys. " + storage
+        }
+        if provider.provider_id == "google" {
+            return "Use a Gemini API key from Google AI Studio > API keys. " + storage
+        }
+        return storage
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -116,7 +131,7 @@ private struct ProviderConfigEditor: View {
             ScrollView {
                 FaceProtectedForm(face: PartFace(sections: [
                     .init(id: "provider.status", rows: [.init(id: "provider.status", title: "Saved sign-in", detail: provider.auth_status.detail)]),
-                    .init(id: key, footer: "Save keeps the key on this Mac. Only Test checks it with the provider.", rows: [], block: form)
+                    .init(id: key, footer: keyInstructions, rows: [], block: form)
                 ]), receiver: .saveProviderConnection, session: session, validationFree: ["read", "remove"], close: onDone, perform: perform)
                 if ["anthropic", "anthropic_oauth_direct"].contains(provider.provider_id) {
                     VStack(alignment: .leading, spacing: 8) {
@@ -247,7 +262,7 @@ private struct ProviderConfigEditor: View {
                 }
                 return outcome
             }
-            guard case .string(let mode)? = submission.values?["authMode"] else {
+            guard let mode = fixedOAuthMode ?? submission.values?["authMode"]?.stringValue else {
                 throw WireFailure(code: "provider_mode_required", message: "Choose a sign-in method.", cause: nil, effects: .none)
             }
             let secret = mode == "api_key" ? input.secrets["key"] : nil

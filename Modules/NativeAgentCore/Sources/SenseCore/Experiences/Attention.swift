@@ -4,74 +4,9 @@ import GRDB
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `Attention.swift` | Committed happening intake and settled thoughts carry birth steering in the one record |
+// Blueprint: | `Attention.swift` | Intake, posting and settlement of happenings, batches and thoughts |
 
-/// What takes a written happening into the agent's attention: the cognition runtime, installed at launch. A happening written before it is installed
-/// waits in the record and is taken when it opens.
-public protocol AttentionIntake: Sendable {
-    /// A committed happening is offered to attention, including a checked return that is still owed.
-    func took(_ experience: Experience) async
-    /// A message or a return was admitted to one of the agent's conversations.
-    func arrived() async
-}
-
-extension ExperienceStore {
-    package func committedHappenings(matching waits: [(kind: Happening.Kind, subject: String, since: String)]) throws -> [Experience] {
-        guard let earliest = waits.map({ $0.since }).min() else { return [] }
-        let selectors = try JSONValue.array(waits.map {
-            .object(["kind": .string($0.kind.rawValue), "subject": .string($0.subject), "since": .string($0.since)])
-        }).serialize(pretty: false)
-        let ids = try database().read { db in
-            try String.fetchAll(db, sql: """
-                SELECT e.id FROM experience e
-                WHERE e.kind = 'happening' AND e.at > ? AND EXISTS (
-                    SELECT 1 FROM json_each(?) AS wait
-                    WHERE json_extract(e.born, '$.happening.kind') = json_extract(wait.value, '$.kind')
-                      AND json_extract(e.born, '$.happening.subject') = json_extract(wait.value, '$.subject')
-                      AND e.at > json_extract(wait.value, '$.since')
-                ) ORDER BY e.at, e.rowid
-                """, arguments: [earliest, selectors])
-        }
-        return try ids.map { id in
-            guard let row = try experience(id) else { throw Attention.RecordError.missingHappening(id) }
-            return row
-        }
-    }
-
-    fileprivate func beginCausalMoment(_ born: Experience, prefix: String, result: String, baseline: String?) throws -> Bool {
-        let previous = try recordedExperiences(idPrefix: prefix, kind: .happening, limit: 1)
-        if let unread = previous.unreadable.first { throw unread.cause }
-        let last = previous.items.first?.evidence.first { $0.source == "causal-result" }?.id
-        guard result != (last ?? baseline) else { return false }
-        return try begin(born, durable: true)
-    }
-
-    package func consumeCausalMoment(_ moment: Experience, thought: String) throws -> Bool {
-        try Task.checkCancellation()
-        guard let route = moment.happening?.destination,
-              let live = try experience(moment.id), live.owes[route]?.phase == .owed else { return false }
-        try append([.obligation(key: route, phase: .accepted, evidence: .init(source: "thought", id: thought))],
-                   to: live.id, durable: true)
-        return true
-    }
-
-    /// Only committed weighing of this watch on this subject consumes its first-news floor.
-    public func weighed(watch: String, subject: String) throws -> Bool {
-        try database().read { db in
-            guard let found = try Bool.fetchOne(db, sql: """
-                SELECT EXISTS (SELECT 1 FROM detail d JOIN experience e ON e.id = d.subject
-                    WHERE d.source = ? AND d.kind = ? AND json_extract(e.born, '$.happening.subject') = ?
-                      AND json_extract(e.born, '$.happening.watch') = ?)
-                """, arguments: [Attention.detailSource, Attention.weighKind, subject, watch]) else { throw CocoaError(.coderReadCorrupt) }
-            return found
-        }
-    }
-}
-
-/// One intake. Every change the agent's attention takes in is a `Happening` posted here: it is written once under its key, then owed ones open a thought
-/// and the rest are weighed. The record is the truth of what happened, what was weighed and what each thought attended.
 public enum Attention {
-    /// The agent's own mind stream: one conversation of thoughts, never replayed as history.
     public static let stream = Happening.stream
     public static let streamTitle = "Thoughts"
     /// The record's detail source for what attention noticed: `attention.weigh`, `attention.ignite`, `attention.restore`, `attention.wake`,
@@ -80,7 +15,6 @@ public enum Attention {
     public static let weighKind = "attention.weigh", igniteKind = "attention.ignite", restoreKind = "attention.restore",
         wakeKind = "attention.wake", nightKind = "attention.night"
     public static let batchKind = "attention.batch", batchEndKind = "attention.batch.terminal"
-    /// What attention reads back: the record's own horizon for details.
     public static let horizon = ExperienceStore.detailHorizon
     public static let thoughtRecordLimit = 4_096
     private static let intake = Mutex<(any AttentionIntake)?>(nil)
@@ -91,7 +25,6 @@ public enum Attention {
     public static func install(_ taker: (any AttentionIntake)?) { intake.withLock { $0 = taker } }
     static var installed: (any AttentionIntake)? { intake.withLock { $0 } }
 
-    /// Hand attention only the committed happening. A repeat writes and hands nothing; a failed record owes repair.
     @discardableResult
     public static func post(_ happening: Happening, dataRoot: URL) -> Task<Void, Never> {
         pendingPosts.launch {
@@ -108,6 +41,10 @@ public enum Attention {
         try await commit(happening, dataRoot: dataRoot, checked: true)
     }
 
+    package static func postMoment(_ happening: Happening, dataRoot: URL) async throws {
+        try await commit(happening, dataRoot: dataRoot, checked: false, moment: true)
+    }
+
     package static func postCausalMoment(_ happening: Happening, prefix: String, result: String, baseline: String?,
                                          source: String?, dataRoot: URL) -> Task<Void, Never> {
         pendingPosts.launch {
@@ -115,10 +52,11 @@ public enum Attention {
         }
     }
 
-    @concurrent private static func commit(_ happening: Happening, dataRoot: URL, checked: Bool,
+    @concurrent private static func commit(_ happening: Happening, dataRoot: URL, checked: Bool, moment: Bool = false,
                                            causal: (prefix: String, result: String, baseline: String?, source: String?)? = nil) async throws {
         let store = ExperienceStore.at(dataRoot)
         let operation = "attention.post:" + happening.id
+        let durable = checked || moment
         let born = Experience(id: happening.id, kind: .happening, cause: [happening.door] + (causal?.source.map { [$0] } ?? []),
             evidence: causal.map { [.init(source: "causal-result", id: $0.result)] } ?? [], addressedTo: [happening.destination],
             owes: happening.owed ? [happening.destination: .init(to: happening.destination)] : [:], happening: happening,
@@ -129,13 +67,18 @@ public enum Attention {
                 inserted = try await store.beginCausalMoment(born, prefix: "happening:" + causal.prefix, result: causal.result,
                                                              baseline: causal.baseline)
             } else {
-                inserted = try await store.begin(born, durable: checked)
+                inserted = try await store.begin(born, durable: durable)
             }
-            guard inserted || checked else { return }
+            let owedPost: Bool
+            if !inserted && moment {
+                owedPost = try await RepairOwed.openDebt(store, operation: operation, owner: happening.id) != nil
+            } else {
+                owedPost = false
+            }
+            guard inserted || checked || owedPost else { return }
             guard let saved = try await store.experience(happening.id), let committed = saved.happening else {
                 throw RecordError.missingHappening(happening.id)
             }
-            // The store checks the once key, destination and authority. A checked return also proves what it carried.
             if checked {
                 guard committed.shows?.count != Happening.showsLimit || committed.showsDigest != nil else {
                     throw RecordError.missingReturnDigest(happening.id)
@@ -144,7 +87,8 @@ public enum Attention {
                     throw ExperienceStore.LawError.reused(happening.id)
                 }
             }
-            if inserted || saved.owes[committed.destination]?.phase.isSettled == false {
+            let settled = saved.owes[committed.destination]?.phase.isSettled
+            if inserted || settled == false || (owedPost && settled != true) {
                 await installed?.took(saved)
             }
         } catch {
@@ -154,26 +98,22 @@ public enum Attention {
                 lever: "Repair the experience record, then have this happening's source publish its unresolved input.").value
             throw error
         }
-        if checked {
+        if durable {
             try await RepairOwed.settleChecked(dataRoot, operation: operation, owner: happening.id,
                 evidence: .init(source: "experiences/experiences.sqlite", id: happening.id))
         }
     }
 
-    /// A door admitted a message or a return: attention wakes from sleep for it.
     public static func arrived() {
         guard let taker = installed else { return }
         Task.detached { await taker.arrived() }
     }
 
-    // MARK: - The record attention reads
 
-    /// Happenings still owed: to the agent (its stream) and to conversations (returns not yet delivered).
     public static func owed(dataRoot: URL) async throws -> [Experience] {
         try await ExperienceStore.at(dataRoot).open(kind: .happening).filter { $0.happening?.owed == true }
     }
 
-    /// A happening attended: its obligation is accepted, with the thought (or the conversation turn) that took it as evidence.
     public static func settle(_ happenings: [Experience], by evidence: Experience.Ref, dataRoot: URL) async {
         for experience in happenings {
             guard let destination = experience.happening?.destination, experience.owes[destination] != nil else { continue }
@@ -267,12 +207,10 @@ public enum Attention {
         try await ExperienceStore.at(dataRoot).unweighedHappenings()
     }
 
-    /// Whether this happening was already weighed.
     public static func weighed(_ id: String, dataRoot: URL) async throws -> Bool {
         !(try await ExperienceStore.at(dataRoot).details(.init(sources: [detailSource], subjects: [id], kinds: [weighKind], limit: 1))).isEmpty
     }
 
-    /// Let owed happenings go: what they waited on can no longer come (a job's return superseded by its newer outcome).
     public static func letGo(_ happenings: [Experience], reason: ObligationPhase.LetGo, dataRoot: URL) async {
         for experience in happenings {
             guard let destination = experience.happening?.destination, experience.owes[destination] != nil else { continue }
@@ -317,7 +255,6 @@ public enum Attention {
         let node: String
     }
 
-    /// Explicit provenance carried by a thought's drive.
     public struct EarlierDrive: Codable, Sendable {
         public var happenings: [String]
         public var fromBeforeRecord: Bool
@@ -360,7 +297,6 @@ public enum Attention {
         }
         for detail in rows {
             if let boundary, detail.seq <= boundary.seq { continue }
-            // Ignitions and returns name the node as their subject; other nodes' rows cannot affect this one.
             if detail.kind != weighKind, detail.subject != node { continue }
             if detail.kind == weighKind {
                 let landing: LandingNode
@@ -415,12 +351,10 @@ public enum Attention {
         return read.experiences
     }
 
-    /// Write one detail of what attention noticed; the caller owns an unsuccessful recording.
     public static func note(_ kind: String, subject: String, row: Data, once: String? = nil, dataRoot: URL) async throws {
         try await ExperienceStore.at(dataRoot).note([.init(source: detailSource, at: Date(), subject: subject, kind: kind, row: row, once: once)])
     }
 
-    /// Write a settled thought once.
     public static func record(thought: Thought, id: String, status: String, cause: [String], dataRoot: URL, steeredBy: [String]) async {
         let experience = Experience(id: id, kind: .thought, cause: cause, evidence: thought.run.map { [.init(source: "turn", id: $0)] } ?? [],
             outcome: .init(domain: "attention", status: status, effects: status == "hit" ? .occurred : Experience.Effects.none),

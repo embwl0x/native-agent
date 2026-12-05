@@ -284,7 +284,6 @@ extension ChatStore {
             return
         }
         if kind == "writing" {
-            // The agent's movement while a call's input streams is the bubble's live line until its words arrive.
             let line = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { return }
             let bubble = existingBubble ?? {
@@ -336,7 +335,7 @@ extension ChatStore {
     }
 
     func receiveICloudRejection(_ rejection: ICloudBridgeRejectedMessage) {
-        // An unverified reply proves nothing about execution: the bridge retries it when pairing changes, never the person's banner.
+        // An unverified reply proves nothing about execution: the bridge retries it when pairing changes, never the user's banner.
         if rejection.reason.contains("signature") { return }
         guard !pendingICloudPlaceholders.isEmpty else {
             errorBanner = rejection.userMessage
@@ -414,7 +413,6 @@ extension ChatStore {
             messages[idx] = bubble
             noteEvidencedActivity(correlationID: correlationID,
                                   activity: activity ?? ToolActivityPresentation.progress(clean))
-            // The live line is the newest movement: this tool now, a later writing line after it.
             streamingHintsByMessageId[placeholderId] = activity ?? ToolActivityPresentation.title(clean)
         } else {
             // Age the waiting line from evidenced Mac activity rather than inferring activity from the local clock.
@@ -455,7 +453,6 @@ extension ChatStore {
             return hint
         }
         if showsReplyWaitHint {
-            // Without evidenced activity, report only what this phone knows.
             return ChatWaitStatusPresentation.unacknowledged
         }
         return "Typing"

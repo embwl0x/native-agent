@@ -6,11 +6,13 @@ import OSLog
 // Blueprint: | `DeskPagePresentation.swift` | Desk page snapshots, measured activity, parking and next state deadline; stuck-reason and chat-draft words |
 public struct DeskPageSnapshot: Sendable {
     public let id = UUID()
-    public var board: DeskBoardRead?
+    public var board: DeskBoardRead? {
+        didSet { boardItems = board?.deskState?.board.items ?? [] }
+    }
     public var loaded: Bool { board != nil }
     public var items: [DeskItem] { board?.items ?? [] }
     /// The agent’s queue resolves by id without becoming a row on the user’s board.
-    public var boardItems: [DeskItem] { board?.deskState?.board.items ?? [] }
+    public private(set) var boardItems: [DeskItem] = []
     public var deskUnavailable: String? { board?.deskError }
     public var generatedTs: String? { board?.deskState?.generatedTs }
     public var agentJobs: DeskLaneState<AgentJob> { board?.agentJobs ?? .rows([]) }
@@ -30,16 +32,15 @@ public struct DeskPageSnapshot: Sendable {
     public static let empty = DeskPageSnapshot()
     public init() {}
 
-    public init(read: DeskBoardRead) {
+    public init(read: DeskBoardRead, boardItems: [DeskItem]? = nil) {
         board = read
+        self.boardItems = boardItems ?? read.deskState?.board.items ?? []
     }
 }
 
-/// Project the hour's latest thought without creating a Desk task; the person's off switch keeps it absent.
 public enum DeskWanderHourPresentation {
     public enum State: Sendable, Equatable {
         case absent
-        /// The recorded thought's outcome, without judging an encounter or a journal entry.
         case line(text: String, symbol: String, at: String? = nil)
     }
 
@@ -57,7 +58,6 @@ public enum DeskWanderHourPresentation {
 }
 
 public enum DeskPageContent {
-    /// Activity, top-level parking and the next state change measured from one board revision.
     public typealias Content = (activity: DeskLiveActivityPresentation.State, parked: Set<String>, deadline: Date?)
 
     public static func active(_ items: [DeskItem]) -> [DeskItem] {

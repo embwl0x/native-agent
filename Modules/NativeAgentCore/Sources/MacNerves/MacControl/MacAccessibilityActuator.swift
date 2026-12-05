@@ -8,7 +8,6 @@ import AppKit
 import Carbon
 import NativeAgentShared
 // Blueprint: | `MacAccessibilityActuator.swift` | Requested AX mutation only; unsupported outcomes stop without substitution |
-/// Choose the requested AX value write or advertised action before emission. Unsupported operations stop; physical gestures require their own explicit request.
 public enum MacAccessibilityActuator {
     public static let pathNotFoundError = "ax_path_not_found"
     public static let defaultAction = "AXPress"
@@ -24,7 +23,6 @@ public enum MacAccessibilityActuator {
         public let error: String?
     }
 
-    /// Preserve the caller's live drift check on its resolved target.
     public nonisolated(nonsending) static func act(
         source: any MacAXActSource,
         target: MacAXActTarget,

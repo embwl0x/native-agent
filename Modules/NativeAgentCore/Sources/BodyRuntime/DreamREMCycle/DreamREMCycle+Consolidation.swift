@@ -1,19 +1,17 @@
 import Foundation
+import MindCore
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
+// Blueprint: | `DreamREMCycle+Consolidation.swift` | Validate REM support and generate checked proposals |
 
-// Blueprint: | `DreamREMCycle+Consolidation.swift` | `REMConsolidator`. |
 
 /// Bind verbatim support to its dream entry and source evidence so approval can inspect actual writing rather than a paraphrased claim.
 public struct REMSupportingPassage: Sendable, Codable, Equatable {
-    /// Distinguish the dream's date from when its source material happened.
     public var dreamDate: String
-    /// Reject quotes absent from their named entry before constructing support.
     public var quote: String
     /// Unestablished lived dates remain unavailable rather than supporting recurrence.
     public var livedDates: [String]
-    /// Group claim-bound citations by exchange only when known.
     public var sourceRefs: [String]
     /// Only the claim-bound writer can attest support; unrelated citations cannot.
     public var claimBound: Bool
@@ -36,9 +34,7 @@ public struct REMSupportingPassage: Sendable, Codable, Equatable {
 /// Repeated dreams of one occasion are dwelling, never recurrence or noise.
 public enum REMSupportKind: String, Sendable, Codable, Equatable {
     case recurring
-    /// Keep repeated dreams of one occasion labelled without counting them as a pattern.
     case dweltOn = "dwelt_on"
-    /// Absent provenance leaves recurrence unknown rather than supported.
     case provenanceUnavailable = "provenance_unavailable"
     /// Correction graduation cites its canonical memory so approval can graduate the actual retained source.
     case standing
@@ -47,7 +43,6 @@ public enum REMSupportKind: String, Sendable, Codable, Equatable {
 extension REMConsolidator {
     private typealias SupportEvidence = [String: [(content: String, claims: [(quote: String, shownQuote: String, sourceRefs: [String])])]]
 
-    /// Decode failures keep the weekly pass owed for retry.
     struct Distillation: Sendable {
         var proposals: [REMProposalRow] = []
         var boundProposals = 0
@@ -87,7 +82,6 @@ extension REMConsolidator {
         let proposalText: String
         let evidenceDates: [String]
         let confidence: Double
-        /// A proposal without a supplied passage has no verifiable support.
         let supportingPassages: [LLMPassageDTO]?
         let whatChanged: String?
         let replaced: REMReplacement?
@@ -117,35 +111,45 @@ extension REMConsolidator {
     }
 
     func consolidate(
-        entries: [DreamEntry],
+        entries readableDreams: [ReadableDream],
         growthBody: String,
         identities: [String: String],
+        reflectionMaterial: [String: CognitiveReflectionCause],
         tombStore: REMTombstoneStore,
         system: String? = nil,
         model: String? = nil,
         surface: String,
         systemGrowthBody: String? = nil
     ) async throws -> Distillation {
+        let entries = readableDreams.map(\.entry)
         let entryDateSet = Set(entries.map { $0.date })
         let redactedEntries = entries.map { entry in
             DreamEntry(date: entry.date, filename: entry.filename.map(DreamPart.redact),
                 content: entry.content.map(DreamPart.redact), size: entry.size, modifiedAt: entry.modifiedAt)
         }
         var evidence: SupportEvidence = [:]
-        for (entry, shown) in zip(entries, redactedEntries) {
+        var excerptRefs = Set<String>()
+        for ((entry, sections), shown) in zip(readableDreams, redactedEntries) {
             guard let content = entry.content, let shownContent = shown.content else { continue }
-            let sections = DreamEntryProvenance.readClaims(in: content, as: DreamEntryProvenance.self)
             // Refuse damaged-section bypasses rather than turning unreadable evidence into fewer claims.
             if let gap = sections.compactMap(\.unavailable).first {
                 throw PersistenceCoreError.ioFailure("dream_diary/\(entry.filename ?? entry.date): \(gap)")
             }
-            let originals = sections.flatMap(\.claims)
-            let shownClaims = DreamEntryProvenance.readClaims(in: shownContent, as: DreamEntryProvenance.self).flatMap(\.claims)
+            let originals = sections.flatMap { section in
+                let admitsExcerpts = DreamEntryProvenance.peerIds(in: section.content)?.isEmpty == true
+                return section.claims.map { (claim: $0.provenance, admitsExcerpts: admitsExcerpts) }
+            }
+            let shownClaims = shownContent.utf8.elementsEqual(content.utf8)
+                ? originals.map(\.claim)
+                : DreamEntryProvenance.readClaims(in: shownContent).flatMap { $0.claims.map(\.provenance) }
             guard originals.count == shownClaims.count else { continue }
-            let claims = zip(originals, shownClaims).map { claim, visible in
-                (quote: DreamEntryProvenance.plain(claim.quote),
-                 shownQuote: DreamEntryProvenance.plain(visible.quote),
-                 sourceRefs: claim.sourceRefs.filter { DreamPart.redact($0) == $0 })
+            let claims = zip(originals, shownClaims).map { original, visible in
+                let refs = original.claim.sourceRefs.filter { DreamPart.redact($0) == $0 }
+                if original.admitsExcerpts {
+                    excerptRefs.formUnion(refs.filter { visible.sourceRefs.contains($0) })
+                }
+                return (quote: DreamEntryProvenance.plain(original.claim.quote),
+                        shownQuote: DreamEntryProvenance.plain(visible.quote), sourceRefs: refs)
             }
             evidence[entry.date, default: []].append((DreamEntryProvenance.plain(shownContent), claims))
         }
@@ -153,8 +157,8 @@ extension REMConsolidator {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let entriesJSON = String(decoding: try encoder.encode(redactedEntries), as: UTF8.self)
+        let excerpts = try Self.primaryExcerpts(refs: excerptRefs, material: reflectionMaterial, encoder: encoder)
 
-        // Reuse exact live GROWTH only when it matches the target.
         let material = evidence
         let sourcePairs = Array(zip(entries, redactedEntries))
         let llm = self.llm
@@ -164,7 +168,7 @@ extension REMConsolidator {
             "proposalCap": String(REMConstants._REM_MAX_PROPOSALS),
         ]
         if system == nil || systemGrowthBody != growthBody { partEvidence["growth"] = DreamPart.redact(growthBody) }
-        let part = DreamPart(mode: .rem, evidence: partEvidence, required: ["growth", "dates"], remEntries: entriesJSON) { prompt in
+        let part = DreamPart(mode: .rem, evidence: partEvidence, required: ["growth", "dates"], remEntries: entriesJSON + excerpts) { prompt in
             let reply = try await Self.readREMReply(llm: llm, prompt: prompt, system: system, model: model, surface: surface)
             var distilled = Self.bindProposals(reply.proposals, entries: sourcePairs, dates: entryDateSet,
                 evidence: material, growthBody: growthBody, identities: identities)
@@ -198,6 +202,22 @@ extension REMConsolidator {
             throw DreamREMCycleError.underlying("The dream cycle returned a reading for the wrong mode.")
         }
         return reading
+    }
+
+    private static func primaryExcerpts(refs: Set<String>, material: [String: CognitiveReflectionCause], encoder: JSONEncoder) throws -> String {
+        let heading = "\n\nPrimary excerpts cited by the diary claims (context for judgment only). Copy supporting passages from the dated diary claims."
+        var block = heading
+        for ref in refs.sorted() {
+            let remaining = 4_096 - block.utf8.count
+            guard ref.utf8.count < remaining, !ref.hasPrefix("dream_diary/"), let cause = material[ref] else { continue }
+            let text = DreamPart.redact(cause.text)
+            guard !text.isEmpty, text != "[REDACTED]" else { continue }
+            let excerpt = String(text.unicodeScalars.prefix(320))
+            let row = try encoder.encode(["ref": ref, "excerpt": excerpt])
+            guard row.count + 1 <= remaining else { continue }
+            block += "\n" + String(decoding: row, as: UTF8.self)
+        }
+        return block == heading ? "" : block
     }
 
     private static func readREMReply(llm: any LLMClient, prompt: String, system: String?, model: String?, surface: String) async throws -> LLMProposalReply {
@@ -285,7 +305,6 @@ extension REMConsolidator {
             passages.append(REMSupportingPassage(
                 dreamDate: passage.dreamDate,
                 quote: quote,
-                // Use the source's own lived-date tail rather than guessing from an identifier.
                 livedDates: Array(Set(refs.compactMap { ref in
                     ref.split(separator: "@").last.map(String.init).flatMap { Self.isValidDate($0) ? $0 : nil }
                 })).sorted(),
@@ -329,7 +348,6 @@ extension REMConsolidator {
                 diagnostics.parseErrors.append("proposal text exceeds \(REMConstants._REM_PROPOSAL_TEXT_CAP) characters")
                 continue
             }
-            // Empty normalized text cannot stage a blank approval card.
             guard !normalized.isEmpty else {
                 diagnostics.parseErrors.append(
                     "proposal text empty after normalize (raw: \(String(redacted.prefix(80))))"
@@ -361,12 +379,10 @@ extension REMConsolidator {
         guard REMProposalStore.normalizedTargetDoc(targetDoc) == "GROWTH.md" else { return "" }
         let text = raw.replacingOccurrences(of: "\r\n", with: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        // Validate shape without extracting or rewriting meaning.
         guard text.range(of: #"(?m)^ {0,3}#{1,6}(?:[ \t]|$)"#, options: .regularExpression) == nil else { return "" }
         return text
     }
 
-    /// Cut at a sentence or word boundary; empty changed text remains absent.
     nonisolated static func normalizedWhatChanged(_ raw: String?) -> String? {
         let text = (raw ?? "").replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)

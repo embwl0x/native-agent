@@ -13,8 +13,8 @@ extension AppActions {
     static func studioGroup() -> [AppAction] {
         [
         AppAction("make.add", "make", """
-            Add a file (path), or words I already hold (content with a file name such as board.html), to Make as a new version of ref (a new \
-            ref when left out); returns the ref
+            Add a file (path) or words I already hold (content) to Make. For content with an existing ref, omit name to keep its file type. \
+            For a new piece with content, supply name with its type, such as board.html. Returns the ref
             """,
                   [.optional("path"), .optional("content"), .optional("name"), .optional("ref"), .optional("prompt"), .optional("model")], warn: """
                       A whiteboard is name.board, the whole document each version: {board:1,elements:[{id,type,…}]}; shape x,y,w,h,text,color,\
@@ -38,19 +38,17 @@ extension AppActions {
                   tool: "table_change", input: verb("cross"), versionExempt: true),
         AppAction("table.remove", "desk", "Remove an element and its arrows from the table", [.required("id")],
                   tool: "table_change", input: verb("remove"), versionExempt: true),
+        AppAction("make.remove", "make", "Remove a Make piece, every version of it, to the Trash", [.required("ref")], subject: ["ref"],
+                  tool: "make_studio", input: verb("remove"), versionExempt: true),
         AppAction("make.read", "make", "A Make ref's versions: n, path, prompt, created (newest ref when left out). Read page:make for the paged shelf.",
                   [.optional("ref")],tool: "make_studio", input: verb("read"), read: true),
         AppAction("studio.intake.read", "personality", """
             Read neutral consult or corrected complete-history facts for unanswered-work intake; carry snapshot through every page
             """,
                   [.required("kind", .options("history", "consults")), .optional("offset", .number), .optional("snapshot")], capabilities: [.appDataRead], tool: "studio_intake_read", read: true),
-        // The reply face carries attachments to every delivery door.
-        AppAction("reply.attach", "chat", """
-            Attach an image to the reply you are writing now; it goes with your answer wherever this conversation is answered (the Mac chat, Telegram)
-            """,
-                  [.required("path")], warn: """
-                      One image per call, by its own path: jpg, png, gif, webp, bmp or heic, inside your Trust workspace unless this Mac is in Full Mac.
-                      """,
+        AppAction("reply.attach", "chat", "Attach an image to this reply by image ID or file path",
+                  [.optional("image"), .optional("path")],
+                  warn: "Use one image ID from this turn or one file path inside the Trust workspace unless in Full Mac.",
                   tool: "read_file", read: true),
         AppAction("sense.make", "chat", """
             Learn to read a Mac app, live Chrome site, or foreign file format (including binary) from captured material. Plain text uses files.read; a web \

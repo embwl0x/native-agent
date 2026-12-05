@@ -5,9 +5,7 @@ import NativeAgentCore
 /// Trace correlation only. Decisions and writes read the explicit Turn instead.
 public enum TurnTraceContext {
     @TaskLocal public static var turnId: String?
-    /// Native work keeps its receipts but is not a choice made by the mind.
     @TaskLocal public static var automaticOrigin: String?
-    /// Optional request-scoped bus; context emitters otherwise use `.shared`.
     @TaskLocal public static var bus: TurnTraceBus?
 
     /// The reply route's conversation and thread, bound beside turnId so every event captures them before detached persistence. Nil without a return route.

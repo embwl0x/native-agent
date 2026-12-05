@@ -9,9 +9,6 @@ import SenseCore
 import DeskCore
 // Blueprint: | `ChatHistoryIndex.swift` | Content hashes deduplicate reads; SQLite owns cold rows and receipts. |
 
-/// Content hashes prevent reparsing transcript lines copied, archived or rewritten; append-only files read only new bytes. Writes and launch absorb changes so
-/// reads need not replay history. The index is derived and rebuildable; SQLite owns cold rows, receipts and manifests, and readers materialize only the
-/// requested transcript. Storage failures remain visible. SQLite/WAL/SHM stay outside backup/export/phone sync; PrivacyMap: chat.
 public final class ChatHistoryIndex: Sendable {
     /// Bump projection semantics only for row, redaction or provenance changes; unrelated builds must retain valid rows.
     static let projector = "history-projection-3"
@@ -44,11 +41,14 @@ public final class ChatHistoryIndex: Sendable {
             pending.worker = nil
             return nil
         }) {
-            do { _ = try lines(at: file, current: true) }
+            do { try ensureAbsorbed(at: file, current: true) }
             catch is CancellationError { }
             catch { noteStoreError(error) }
         }
+        NotificationCenter.default.post(Absorbed())
     }
+
+    struct Absorbed: BodySignal {}
 
     static func joinPendingAbsorptions() async {
         for index in registry.withLock({ Array($0.values) }) {
@@ -58,7 +58,6 @@ public final class ChatHistoryIndex: Sendable {
         }
     }
 
-    /// Launch absorbs only changed transcripts after initial indexing.
     public func absorbAll() async -> (files: Int, parsed: Int, seconds: Double) {
         let started = Date()
         let listed: [(String, URL)]
@@ -72,10 +71,9 @@ public final class ChatHistoryIndex: Sendable {
         let before = parsedCount()
         do {
             try pruneMissingFiles()
-            // One utility task leaves cores available to interaction. Projection batches check cancellation; each transcript yields to other work.
             for (_, file) in listed {
                 try Task.checkCancellation()
-                do { _ = try lines(at: file, current: true) }
+                do { try ensureAbsorbed(at: file, current: true) }
                 catch is CancellationError { throw CancellationError() }
                 catch { noteStoreError(error) }
                 await Task.yield()
@@ -92,19 +90,12 @@ public final class ChatHistoryIndex: Sendable {
         return (listed.count, parsed, seconds)
     }
 
-    // MARK: - Reading
 
     /// Rhythm reads only timestamps and doors from the canonical index, never words. Content-addressed copies and repeated message ids contribute one
     /// observation.
     public func ownerActivity(since: Date, until: Date, telegramOwnerUserId: Int64?) throws -> [(at: Date, door: String)] {
-        let path = dataRoot.appendingPathComponent("chat/index/history.sqlite")
-        guard FileManager.default.fileExists(atPath: path.path) else { return [] }
         let owner = telegramOwnerUserId.map(String.init)
-        // Do not initialize, migrate, or absorb history for this read.
-        var configuration = Configuration()
-        configuration.readonly = true
-        let database = try DatabaseQueue(path: path.path, configuration: configuration)
-        return try database.read { db in
+        return try readExisting { db in
             var seen: Set<String> = []
             return try Row.fetchAll(db, sql: """
                 SELECT instant, route, COALESCE(message_id, identity, hex(hash)) AS id
@@ -118,7 +109,17 @@ public final class ChatHistoryIndex: Sendable {
                     guard seen.insert(door + ":" + id).inserted else { return nil }
                     return (at: Date(timeIntervalSince1970: instant), door: door)
                 }
-        }
+        } ?? []
+    }
+
+    /// Do not initialize, migrate, or absorb history for these reads.
+    func readExisting<T>(_ read: (Database) throws -> T) throws -> T? {
+        let path = dataRoot.appendingPathComponent("chat/index/history.sqlite")
+        guard FileManager.default.fileExists(atPath: path.path) else { return nil }
+        var configuration = Configuration()
+        configuration.readonly = true
+        let database = try DatabaseQueue(path: path.path, configuration: configuration)
+        return try database.read(read)
     }
 
     /// Preserve transcript file order; unavailable UTF-8 must throw instead of fabricating history.
@@ -126,29 +127,43 @@ public final class ChatHistoryIndex: Sendable {
         try absorption.withLock { _ in try materialize(absorbLines(at: file, current: true), receipts: receipts) }
     }
 
-    private func lines(at file: URL, current: Bool = true) throws -> [Data] {
-        try absorption.withLock { _ in try absorbLines(at: file, current: current) }
+    private func ensureAbsorbed(at file: URL, current: Bool = true) throws {
+        try absorption.withLock { _ in
+            let path = key(file)
+            let info = try statReadable(file)
+            if try isCurrent(path, stamp: Stamp(info), current: current) { return }
+            _ = try absorbLines(at: file, path: path, info: info, current: current)
+        }
+    }
+
+    private func statReadable(_ file: URL) throws -> stat {
+        var info = stat()
+        guard unsafe stat(file.path, &info) == 0 else { throw CocoaError(.fileReadNoSuchFile) }
+        // The index never answers for a transcript its reader may not open.
+        guard access(file.path, R_OK) == 0 else { throw CocoaError(.fileReadNoPermission) }
+        return info
     }
 
     private func absorbLines(at file: URL, current: Bool) throws -> [Data] {
         let path = key(file)
-        var info = stat()
-        func check() throws {
-            guard unsafe stat(file.path, &info) == 0 else { throw CocoaError(.fileReadNoSuchFile) }
-            // The index never answers for a transcript its reader may not open.
-            guard access(file.path, R_OK) == 0 else { throw CocoaError(.fileReadNoPermission) }
-        }
-        try check()
-        let previous = try manifest(path)
-        let older = try current && previous.map { try known($0.lines, current: true).count != Set($0.lines).count } == true
-        if let previous, previous.stamp == Stamp(info), !older { return previous.lines }
-        let handle = try FileHandle(forReadingFrom: file)
-        defer { try? handle.close() }
-        guard unsafe fstat(handle.fileDescriptor, &info) == 0 else { throw CocoaError(.fileReadUnknown) }
-        return try absorb(handle, path: path, stamp: Stamp(info), previous: older ? nil : previous, current: current)
+        let info = try statReadable(file)
+        return try absorbLines(at: file, path: path, info: info, current: current)
     }
 
-    // MARK: - Absorbing
+    private func absorbLines(at file: URL, path: String, info: stat, current: Bool) throws -> [Data] {
+        let stamp = Stamp(info)
+        let checked = try manifestWithCurrent(path, stamp: stamp, current: current)
+        if let previous = checked.manifest, checked.isCurrent { return previous.lines }
+        let previous = checked.manifest
+        let older = try current && previous.map { try known($0.lines, current: true).count != Set($0.lines).count } == true
+        if let previous, previous.stamp == stamp, !older { return previous.lines }
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var openedInfo = info
+        guard unsafe fstat(handle.fileDescriptor, &openedInfo) == 0 else { throw CocoaError(.fileReadUnknown) }
+        return try absorb(handle, path: path, stamp: Stamp(openedInfo), previous: older ? nil : previous, current: current)
+    }
+
 
     private func absorb(_ handle: FileHandle, path: String, stamp: Stamp, previous: Manifest?, current: Bool) throws -> [Data] {
         // Writers append or replace atomically (a new inode), so the same inode at no smaller size only grew past what was absorbed.
@@ -161,31 +176,39 @@ public final class ChatHistoryIndex: Sendable {
         var terminated = lines.count
         var absorbed = start
         var unseen: [(hash: Data, bytes: Data)] = []
-        var cursor = data.startIndex
+        var cursor = 0
+        let count = data.count
+        let baseIndex = data.startIndex
         func take(_ bytes: Data) {
             let hash = Data(SHA256.hash(data: bytes).prefix(16))
             lines.append(hash)
             unseen.append((hash, bytes))
         }
         // Lines split as Swift strings split them: CR LF is one character, not a break.
-        var search = cursor
-        while let newline = data[search...].firstIndex(of: 0x0A) {
-            search = data.index(after: newline)
-            if newline > cursor, data[data.index(before: newline)] == 0x0D { continue }
-            if newline > cursor { take(data[cursor..<newline]); terminated += 1 }
-            cursor = search
-            absorbed = start + data.distance(from: data.startIndex, to: cursor)
+        unsafe data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = unsafe raw.baseAddress, count > 0 else { return }
+            var search = 0
+            while search < count,
+                  let found = unsafe memchr(base.advanced(by: search), 0x0A, count - search) {
+                let newline = unsafe base.distance(to: UnsafeRawPointer(found))
+                search = newline + 1
+                if newline > cursor, unsafe raw[newline - 1] == 0x0D { continue }
+                if newline > cursor {
+                    take(data[(baseIndex + cursor)..<(baseIndex + newline)])
+                    terminated += 1
+                }
+                cursor = search
+                absorbed = start + cursor
+            }
         }
         // An unfinished last line is read as it stands and read again once it grows.
-        if cursor < data.endIndex { take(data[cursor...]) }
+        if cursor < count { take(data[(baseIndex + cursor)...]) }
 
         var known = try known(unseen.map(\.hash), current: current)
         unseen.removeAll { known.contains($0.hash) }
         for batch in stride(from: 0, to: unseen.count, by: 64) {
             var projected: [Data: ChatHistorySearchRow] = [:]
             var receipts: [Data: Receipt] = [:]
-            // One checked catalog belongs to this batch, including lookup misses.
-            // Persisted rows have no live turn; none is invented for projection.
             let catalog = try AppActions.policyCatalog(dataRoot: dataRoot, turn: nil)
             TurnTraceBus.fireFromContext(kind: "history.projection.catalog", payload: .object([
                 "bindings": .int(Int64(catalog.count)),
@@ -245,7 +268,6 @@ public final class ChatHistoryIndex: Sendable {
         }
     }
 
-    // MARK: - State
 
     struct Stamp: Equatable {
         var inode: UInt64
@@ -322,11 +344,55 @@ public final class ChatHistoryIndex: Sendable {
         return tail
     }
 
-    private func manifest(_ path: String) throws -> Manifest? {
+    private func isCurrent(_ path: String, stamp: Stamp, current: Bool) throws -> Bool {
         try openDatabase().read { db in
-            guard let file = try Row.fetchOne(db, sql: "SELECT * FROM file WHERE path = ?", arguments: [path]) else { return nil }
-            return Self.manifest(file)
+            guard let row = try Row.fetchOne(
+                db,
+                sql: """
+                    SELECT inode, size, modified, absorbed, terminated, length(lines) AS lines_len
+                    FROM file WHERE path = ?
+                    """,
+                arguments: [path]
+            ) else { return false }
+            let size: Int = row["size"], absorbed: Int = row["absorbed"], terminated: Int = row["terminated"]
+            let linesLength: Int = row["lines_len"]
+            guard linesLength % 16 == 0, 0 <= absorbed, absorbed <= size,
+                  0 <= terminated, terminated <= linesLength / 16 else { return false }
+            let stored = Stamp(inode: UInt64(bitPattern: row["inode"]), size: size, modified: row["modified"])
+            guard stored == stamp else { return false }
+            return try Self.isHeldCurrent(db, path: path, linesLength: linesLength, current: current)
         }
+    }
+
+    private func manifestWithCurrent(_ path: String, stamp: Stamp, current: Bool) throws -> (manifest: Manifest?, isCurrent: Bool) {
+        try openDatabase().read { db in
+            guard let file = try Row.fetchOne(db, sql: "SELECT * FROM file WHERE path = ?", arguments: [path]),
+                  let manifest = Self.manifest(file) else { return (nil, false) }
+            guard manifest.stamp == stamp else { return (manifest, false) }
+            let currentOK = try Self.isHeldCurrent(db, path: path, linesLength: manifest.lines.count * 16, current: current)
+            return (manifest, currentOK)
+        }
+    }
+
+    private static func isHeldCurrent(_ db: Database, path: String, linesLength: Int, current: Bool) throws -> Bool {
+        guard current else { return true }
+        return try Bool.fetchOne(
+            db,
+            sql: """
+                SELECT (
+                    (? = 0 OR EXISTS (SELECT 1 FROM held WHERE path = ?))
+                    AND NOT EXISTS (
+                        SELECT 1 FROM held h
+                        LEFT JOIN line l ON l.hash = h.hash
+                        LEFT JOIN receipt r ON r.hash = h.hash
+                        WHERE h.path = ?
+                          AND (l.hash IS NULL OR l.projector != ?
+                               OR (lower(coalesce(l.role, '')) = 'tool' AND r.hash IS NULL))
+                    )
+                )
+                """,
+            arguments: [linesLength, path, path, Self.projector]
+        ) ?? false
     }
 
     private static func manifest(_ file: Row) -> Manifest? {
@@ -338,7 +404,6 @@ public final class ChatHistoryIndex: Sendable {
                         absorbed: absorbed, terminated: terminated, lines: lines)
     }
 
-    /// Only hashes cross this read; receipt payloads stay in SQLite until requested.
     private func known(_ hashes: [Data], current: Bool) throws -> Set<Data> {
         try openDatabase().read { db in
             var found: Set<Data> = []
@@ -361,7 +426,6 @@ public final class ChatHistoryIndex: Sendable {
         parsed.withLock { $0 }
     }
 
-    // MARK: - Durable owner
 
     private func store(path: String, manifest: Manifest?, projected new: [Data: ChatHistorySearchRow],
                        receipts newReceipts: [Data: Receipt]) throws {
@@ -412,7 +476,6 @@ public final class ChatHistoryIndex: Sendable {
         OrganPulse.record("history_index", .failed, note: "not durable: \(error.localizedDescription)")
     }
 
-    /// Keep transcript payloads out of the durable store owner.
     private func openDatabase() throws -> DatabaseQueue {
         try database.withLock { cached in
             if let cached { return cached }
@@ -429,7 +492,7 @@ public final class ChatHistoryIndex: Sendable {
         configuration.busyMode = .timeout(2)
         configuration.prepareDatabase { db in
             try db.execute(sql: "PRAGMA journal_mode = WAL")
-            try db.execute(sql: "PRAGMA synchronous = NORMAL")
+            try db.execute(sql: "PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY")
         }
         let database = try DatabaseQueue(path: url.path, configuration: configuration)
         try database.write { db in

@@ -12,13 +12,11 @@ public enum SlackCredentials {
     private static let service = "com.nativeagent.connector.slack.v1"
     public static let referenceField = "credential_keychain_ref"
     public static let generationField = "credential_generation"
-    /// Plaintext credential fields forbidden in committed metadata.
     public static let fileKeys: [Token: [String]] = [
         .bot: ["access_token", "oauth_token", "token", "bot_token"],
         .app: ["socket_mode_app_token", "app_token", "slack_app_token"],
     ]
 
-    /// Two data roots on one Mac never share grants.
     private static func rootAccount(dataRoot: URL) -> String {
         let path = dataRoot.standardizedFileURL.resolvingSymlinksInPath().path
         return SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -62,7 +60,6 @@ public enum SlackCredentials {
     public static func delete(dataRoot: URL) throws {
         try CredentialFileLock.withLock(TransportAllowlist.slackMetadataPath(dataRoot: dataRoot)) {
             guard !FileManager.default.fileExists(atPath: saveIntent(dataRoot: dataRoot).path) else { throw Failure.unavailable }
-            // Disconnect must revoke every readable credential namespace.
             for token in Token.allCases {
                 try DeviceSecretKeychain.delete(service: service,
                     account: rootAccount(dataRoot: dataRoot) + ":" + token.rawValue)

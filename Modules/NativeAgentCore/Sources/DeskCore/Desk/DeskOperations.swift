@@ -3,7 +3,6 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `DeskOperations.swift` | `DeskOpBody`: complete ops and explicit clears; `updateTitle` commits refs atomically |
 
-// MARK: - Ops (DeskOp) — one event each; compact() folds into DeskState
 
 /// Persisted operations must decode completely before replay so no mutation disappears.
 public enum DeskOpBody: Sendable, Equatable {
@@ -33,7 +32,6 @@ public enum DeskOpBody: Sendable, Equatable {
     case completeWorkAttempt(attemptId: String, receipt: String, disposition: DeskWorkDisposition? = nil, artifactRefs: [String] = [])
     case handOffWorkReceipt(reservationId: String)
     case workLog(receipt: String)
-    // Replace complete fields so each operation owns the full replay truth.
     case setBlockedOn(handles: [String])
     case setDeferUntil(until: String?)     // nil / "" CLEARS the parked date
     case setContinuation(record: DeskContinuation)

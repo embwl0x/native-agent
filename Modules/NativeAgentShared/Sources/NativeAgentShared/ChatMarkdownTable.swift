@@ -111,7 +111,6 @@ public enum ChatMarkdownTableParser {
         return out
     }
 
-    /// Return nil unless the row proves valid column separators and alignment.
     private static func separatorAligns(_ line: String) -> [ChatMarkdownTable.Align]? {
         guard line.contains("-"), line.contains("|") else { return nil }
         let parts = cells(line)

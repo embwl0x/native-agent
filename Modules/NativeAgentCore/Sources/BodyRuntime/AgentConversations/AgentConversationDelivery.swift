@@ -14,7 +14,6 @@ extension AgentConversationRecord {
     public var awaitsReply: Bool { expectsReply != false }
 }
 
-/// Delivery consumes owner evidence; an owed answer stays waiting through silence.
 public enum AgentConversationDelivery: String, Sendable {
     case sending, waiting, delivered, read, answered, failed, notDelivered
     /// An explicit observation can report an unanswered exchange without proving non-delivery.
@@ -25,11 +24,22 @@ public enum AgentConversationDelivery: String, Sendable {
         if row.sendFailed { return .failed }
         if row.sendStatus == "held" { return .waiting }
         if case .object(let receipt)? = row.receipt, receipt["sent"] == .bool(false) { return .notDelivered }
-        if row.phase == "ready", row.exchanges?.last(where: { $0.id == row.operationID })?.reply != nil { return .answered }
-        switch row.phase {
-        case "waiting": return .waiting
-        default: return accepted(row) ? .delivered : .waiting
+        if let exchange = row.exchanges?.last(where: { $0.id == row.operationID }) {
+            if row.phase == "ready", exchange.reply != nil { return .answered }
+            if deliveredAt(exchange, in: row) != nil || exchange.recipientEvidence != nil { return .delivered }
         }
+        return .waiting
+    }
+
+    static func deliveredAt(_ exchange: AgentConversationExchange, in row: AgentConversationRecord) -> String? {
+        if let at = exchange.deliveredAt {
+            return ISO8601DateFormatter().string(from: at)
+        }
+        guard exchange.status == "delivered", let at = exchange.settledAt,
+              let acceptance = row.settledObligations?[exchange.id]?["accept"], acceptance.phase == .accepted,
+              acceptance.evidence == .init(source: "agents/conversations", id: row.id) else { return nil }
+        if exchange.id == row.operationID, let saved = row.sendEvidence["delivered_at"]?.nonblankString { return saved }
+        return ISO8601DateFormatter().string(from: at)
     }
 
     package static func answersLive(peer: AgentPeerContact?) -> Bool {
@@ -54,7 +64,6 @@ public enum AgentConversationDelivery: String, Sendable {
 
 }
 
-/// The conversation operation's modes and dependencies, handed to its dispatch callback.
 public struct AgentConversationContext: Sendable {
     public var isInternalRead = false
     public var returnsHistory = true

@@ -120,7 +120,6 @@ extension AppToolExecutor {
         var seen = Set<String>()
         var forms: [String: String] = [:]
         for id in Set(AppActions.bornKnowing).union(done).sorted() {
-            // `x` and `authored.x` are one ability: it enters once, as the action the agent calls.
             guard let action = AppActions.action(id, in: inventory), seen.insert(action.id).inserted else { continue }
             do {
                 forms[action.id] = try action.arguments.projection(action).form.get()
@@ -140,40 +139,40 @@ extension AppToolExecutor {
         let snapshotDefault = "Optional; defaults to this tab's last-read page."
 
         let door: [LLMToolSchema] = !includeDoor ? [] : [
-            // Pages and actions travel in results to bound prompt mass; only the agent's hand (`Hand`, what the agent has done) enters the door description.
             LLMToolSchema(
                 name: "app",
                 toolClass: .read, capabilities: [.appDataWrite, .safeRead, .toolCall],
                 description: """
-                    NativeAgent itself, worked in process: your home, its pages, settings and buttons, and everything you can do. Nothing comes forward on the \
-                    owner's screen unless an action says screen. {} is your home first, where you left off (open agent windows, work in progress, what waits \
+                    NativeAgent itself, worked in process: my home, its pages, settings and buttons, and everything the agent can do. Nothing comes forward on the \
+                    user's screen unless an action says screen. {} is my home first, where the agent left off (open agent windows, work in progress, what waits \
                     and what arrived, each with a name like desk.4, mail or an agent's name), then a line per page and the action ids that work on every \
                     page. item alone opens a name or ref from home or one of its rooms; its text or fields go in args. page (+item) reads one: what it shows, \
-                    its settings, its version, and its actions as id(args) label; the owner's ones say why and where they do them. action + args does one; \
+                    its settings, its version, and its actions as id(args) label; the user's ones say why and where they do them. action + args does one; \
                     the receipt says what changed and what else the app did. preview:true performs no proposed effects: native preflight reports checks, \
                     would_card and approver; authored previews admit the ability and run reads that leave no usage or read marks. Writes stay previewed. Resume preview only inspects stopped work; script \
                     previews describe only calls reached. expected_version refuses if the page changed since that read. find takes words (\"disconnect \
                     telegram\") and returns matching pages and actions, one line each as id(args) label; an action id named in the words (\"mail.search\") \
-                    returns its args_schema and example. script runs a JavaScript function body that finishes a task in one call; app.* calls return \
+                    returns its args_schema and example. Before answering about my own pages, parts or permissions, read home or use find, which also \
+                    shows what an action returns. A read costs nothing: run it rather than offer it. script runs a JavaScript function body that finishes a task in one call; app.* calls return \
                     synchronously and top-level await is not supported: app.<page>.<action>(args) for any action, as app.inbox.archive({ids, reason}), plus \
                     app.read(page, item) (a home item opens only outside a script), app.find(words) and app.log(text); return what you want back. Each call \
                     passes the turn's gates and gets its own ledger row. A call needing approval waits for the card: approved returns its real result. A call \
                     that fails or is declined throws AppError (reason, receipt), which code can catch and continue. A shell or bash command that ran has \
                     answered: exit_code, stdout, stderr and timed_out come back as data whatever the exit code; it throws only when the command didn't run. \
-                    card.request waits and returns the person's answer. Full Mac writes need no approval card. Owner-only or blocked calls still stop at that \
+                    card.request waits and returns the user's answer. Full Mac writes need no approval card. User-only or blocked calls still stop at that \
                     line; earlier calls stay done.\u{20}
                     """
                     + "Permitted reads need no permission: do them. mac.go opens apps, files and folders; content readers only read. "
                     + """
                         One action uses app {action:\"files.read\",args:{path:\"README.md\"}}. Put its arguments inside args; page selects a reader, not an \
                         action id. find always discovers actions, including with page:\"home\"; use work.context {query} or chat.search {query} for saved \
-                        work and history. These are yours to call straight, in the form this build takes them, * marking a required argument; \
+                        work and history. These are the actions to call straight, in the form this build takes them, * marking a required argument; \
                         find is for anything not here:\u{20}
                         """ + hand.joined(separator: "; ") + ".",
                 parametersJSON: ToolSchema.params(
                     properties: [
                         ("page", ToolSchema.strSchema("""
-                            A page id from {}, such as inbox, chat or providers. A person's message that begins \"About <page> (page:…):\" was \
+                            A page id from {}, such as inbox, chat or providers. A user's message that begins \"About <page> (page:…):\" was \
                             sent from that page, about it.
                             """)),
                         ("item", ToolSchema.strSchema("""
@@ -192,30 +191,36 @@ extension AppToolExecutor {
                                          ("description", .string("""
                                              Many calls in one, in order: each {action, args}, {page[, item]} or {item}, so several pages or items are one \
                                              call, and a whole deed you already know is one call. Each reports itself with its own receipt. Nothing is built \
-                                             on a surprise, and nothing the person asked for waits on a step they did not: a step the gate refuses or files on \
+                                             on a surprise, and nothing the user asked for waits on a step they did not: a step the gate refuses or files on \
                                              a card is reported in its place and the steps after it still run, while after a step that fails, waits in place \
-                                             on the person, or does not come back as you said, later changes do not run and later reads still do; the result \
+                                             on the user, or does not come back as you said, later changes do not run and later reads still do; the result \
                                              names that step, what was there, and what did not run. A step may \
                                              add expect, what must come back, as a shape laid over its result: text is met by containing it, a number or \
                                              true/false by equality, null by nothing being there (missing, null or empty), {exactly: v} by the whole value, {not: shape} by the shape \
-                                             not being met; a bare string is looked for in what came back, never in your own arguments. An argument value \
-                                             {found: "2.rows.0.id"} takes that value from step 2's result (steps count from 1; or name a step with as: "list" \
+                                             not being met. "non-empty" means any present value and "any" means anything. Another bare string is looked for in what \
+                                             came back, never in your own arguments. Omit expect when you have no result to check. An argument value, \
+                                             or a step's page, item, find or expected_version, can use {found: "2.rows.0.id"} to take that value from step 2's result \
+                                             (steps count from 1; or name a step with as: "list" \
                                              and write list.rows.0.id); a value that is not there stops the deed at that step. {only: "2.rows.id"} is found that \
                                              stops unless a list on its path holds exactly one; expect {count: N} is a list's length when the result has no count of its own. cleanup: true marks a step that \
-                                             puts back what the deed moved; it can run past a stopped deed step, not after the person stops the turn. \
+                                             puts back what the deed moved; it can run past a stopped deed step, not after the user stops the turn. \
                                              preview and expected_version beside it apply to each, a write's new version passing to the next on its page. \
                                              then_say beside it carries your closing words. To compute \
                                              on a result or glue text, use script.
                                              """))])),
                         ("expect", ToolSchema.obj([
-                            ("description", .string("With action and then_say: the expected result shape, as for a step in actions.")),
+                            ("description", .string("""
+                                Required with action and then_say: the expected result shape, as for a step in actions. "non-empty" means any present value and "any" means anything.
+                                """)),
                             ("anyOf", .array(["object", "string", "number", "boolean", "null"].map { .object(["type": .string($0)]) }
                                 + [.object(["type": .string("array"), "items": .object([:])])])),
                         ])),
                         ("then_say", ToolSchema.strSchema("""
                             When the result only needs reporting, give the action an expect and put your answer here, with {slots} filled from the \
-                            result using with (step 1). For actions, give each step its own expect. If the expectations hold and the deed can close, \
-                            the turn finishes in one pass. Leave the answer open when you need to interpret the result.
+                            result using with (step 1). In a batch, a read may omit expect when a later completed step uses its result in an argument \
+                            or address through found or only. Give every other step its own expect. If the expectations hold and the deed can close, \
+                            the turn finishes in one pass. Words on a read stand only when with carries what it read. Leave the answer open when you need \
+                            to interpret the result.
                             """)),
                         ("with", DoorFieldDescriptor.openObject("with", reason: "The selected action owns its fields.",
                             description: """
@@ -231,13 +236,13 @@ extension AppToolExecutor {
                             so a page changed and changed back has its old version again.
                             """)),
                         ("because", ToolSchema.strSchema("""
-                            With action: for setting.set in a turn the person did not start, the request it answers, quoted (three words or more) from \
-                            a person or trusted agent in this conversation. In a turn the person started nothing is needed: what they asked decides \
+                            With action: for setting.set in a turn the user did not start, the request it answers, quoted (three words or more) from \
+                            a person or trusted agent in this conversation. In a turn the user started nothing is needed: what they asked decides \
                             every change that is theirs (a lever, a widening, an owner_only setting), with no card; in any other turn those ask them.
                             """)),
                         ("find", ToolSchema.strSchema("""
                             What you want done, in words. Discovers actions on every page, including home, one line each as id(args) label, with the best \
-                            match's example. Name an action's id in the words for its args_schema and example. Each action found may carry gave_back: the \
+                            match's example. result_schema shows what an action returns. Name its id for its args_schema and example. Actions may carry gave_back: the \
                             shapes its results had the last times you called it, keyed by the arguments you gave (keys and types only, merged over from_calls \
                             calls: key? was not always there, a|b is a type that varied). Search history explicitly with \
                             work.context or chat.search.
@@ -260,7 +265,7 @@ extension AppToolExecutor {
                 toolClass: .send, capabilities: [.externalSend, .toolCall],
                 description: """
                     Reply to an exact opened human conversation's saved destination; the chat read binds its conversation/latest message. Creates no user \
-                    turn or foreground-chat change. Answer your active conversation normally. Never automatically resend uncertain delivery.
+                    turn or foreground-chat change. Answer the active conversation normally. Never automatically resend uncertain delivery.
                     """,
                 parametersJSON: ToolSchema.params(properties: [
                     ("conversation_session_id", ToolSchema.strSchema("Exact conversation id from app {page:\"chat\", item}.")),
@@ -271,7 +276,7 @@ extension AppToolExecutor {
             LLMToolSchema(
                 name: "browser.status",
                 toolClass: .read,
-                description: "Return visible NativeAgent Browser status and recent browser run receipts.",
+                description: "Whether my own built-in browser (the NativeAgent Browser window, not Chrome) is open, what page it shows, and its recent runs.",
                 parametersJSON: ToolSchema.params(properties: [], required: [])
             ),
             LLMToolSchema(
@@ -327,15 +332,15 @@ extension AppToolExecutor {
                 name: "browser.chrome_status",
                 toolClass: .read,
                 description: """
-                    Whether the Chrome extension is connected and which tabs are yours in the NativeAgent group. released lists the last eight tabs that \
-                    stopped being yours in this app run, with their reason, time and URL.
+                    Whether the user's Chrome is connected through its extension and which Chrome tabs are mine in the NativeAgent group. released lists the last eight tabs that \
+                    stopped being mine in this app run, with their reason, time and URL.
                     """,
                 parametersJSON: ToolSchema.params(properties: [], required: [])
             ),
             LLMToolSchema(
                 name: "browser.chrome_reload_extension",
                 toolClass: .write, capabilities: [.safeRead, .toolCall],
-                description: "Reload the connected Chrome extension quietly. Your NativeAgent group tabs stay open. Returns the reconnect receipt or failure.",
+                description: "Quietly reload the extension that controls my Chrome tabs. The NativeAgent group tabs stay open. Returns the reconnect receipt or failure.",
                 parametersJSON: ToolSchema.params(properties: [("dry_run", ToolSchema.boolSchema(
                     "Describe current connection without reloading the extension."))], required: [])
             ),
@@ -343,7 +348,7 @@ extension AppToolExecutor {
                 name: "browser.chrome_setup",
                 toolClass: .write, capabilities: [.axInjection, .outsideAppDataWrite, .toolCall],
                 description: """
-                    Set up Chrome with your Mac controls and verify the extension connected. Opens Chrome in front, turns on Developer mode and loads the \
+                    Set up the extension for Chrome tab control and verify it connects. Opens Chrome in front, turns on Developer mode and loads the \
                     bundled extension. Existing Trust and macOS grants apply.
                     """,
                 parametersJSON: ToolSchema.params(properties: [("dry_run", ToolSchema.boolSchema(
@@ -353,10 +358,10 @@ extension AppToolExecutor {
                 name: "browser.chrome_close_tab",
                 toolClass: .write, capabilities: [.appDataWrite, .toolCall],
                 description: """
-                    Explicitly close one of your NativeAgent group tabs. Omit tab_id for this conversation's tab. The person's tabs cannot be closed.
+                    Close a Chrome tab I opened (mine, in the NativeAgent group). Omit tab_id for this conversation's tab. The user's own tabs cannot be closed.
                     """,
                 parametersJSON: ToolSchema.params(properties: [
-                    ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of your NativeAgent group tabs."))),
+                    ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of the NativeAgent group tabs."))),
                     ("expected_user_sequence", ToolSchema.nullable(ToolSchema.intSchema(
                         "Optional observed user sequence; omit to use the current page's sequence."))),
                 ], required: [])
@@ -365,33 +370,34 @@ extension AppToolExecutor {
                 name: "browser.chrome_look",
                 toolClass: .read,
                 description: """
-                    Look at one of your NativeAgent group tabs: the picture Chrome renders of it now, without activating or moving it. Internal pages return \
+                    Look at the current picture of my Chrome tab without activating or moving it. Internal pages return \
                     one line with their title, URL and no-reader reason (read_mode none), without a picture attempt. Omit tab_id for this conversation's tab. \
-                    The person's tabs cannot be looked at.
+                    The user's tabs cannot be looked at.
                     """,
                 parametersJSON: ToolSchema.params(properties: [
-                    ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of your NativeAgent group tabs."))),
+                    ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of the NativeAgent group tabs."))),
                 ], required: [])
             ),
             LLMToolSchema(
                 name: "browser.chrome_navigate",
                 toolClass: .read, capabilities: [.networkRead, .toolCall],
                 description: """
-                    Open/read a URL in this conversation's last tab if it is still in the NativeAgent group; otherwise open a new tab there. The owner's tabs \
-                    are never used. Chrome's exact document and landed URL identify arrival, including internal pages and PDFs. Returns main content \
+                    Open a URL in my Chrome tab or in a new background Chrome tab with new_tab:true. By default, reuses this conversation's last tab \
+                    if it is still in the NativeAgent group or opens one there. The user's tabs are never used. Chrome's exact document and landed URL \
+                    identify arrival, including internal pages and PDFs. Returns main content \
                     as numbered rows, or the displayed picture with a no-DOM note for PDFs/pages without DOM access; PDF text remains unavailable \
                     from this picture reader. Internal pages return one title/URL/no-reader line with read_mode none. Unsupported schemes such as \
                     javascript: and data: refuse \
-                    before any tab changes. new_tab:true opens another inactive tab in your group, leaving the person's focus alone; omit tab_id. Reads \
+                    before any tab changes. new_tab:true opens another inactive tab in the NativeAgent group, leaving the user's focus alone; omit tab_id. Reads \
                     wait for readable main content. Stop cancels the wait. url back/forward moves through this tab's history. \
                     fields + submit fills/sends a form in this call.
                     """,
                 parametersJSON: ToolSchema.params(
                     properties: [
-                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of your NativeAgent group tabs."))),
+                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of the NativeAgent group tabs."))),
                         ("expected_user_sequence", ToolSchema.nullable(ToolSchema.intSchema("Optional; omit."))),
                         ("url", ToolSchema.strSchema("HTTP(S) destination, or back / forward to go through this tab's history like the Back button.")),
-                        ("new_tab", ToolSchema.boolSchema("Open another background tab in your NativeAgent group. Omit tab_id; requires a destination URL.")),
+                        ("new_tab", ToolSchema.boolSchema("Open another background tab in the NativeAgent group. Omit tab_id; requires a destination URL.")),
                         ("find", ToolSchema.strSchema("Start the returned read at the first element containing this text, ignoring case.")),
                         ("fields", fieldsSchema),
                         ("submit", submitSchema),
@@ -405,7 +411,7 @@ extension AppToolExecutor {
                 name: "browser.chrome_snapshot",
                 toolClass: .read,
                 description: """
-                    Read when main content arrives; Stop cancels the wait. Read in order, including inline links. \
+                    Read my Chrome tab when its main content arrives. Stop cancels the wait. Read in order, including inline links. \
                     Main content precedes sidebars; every frame's content precedes overlays. Pagination supplies has_more and next; partial names an unread \
                     part and its cause. Consent is never dismissed. Images/charts are named in place with size; \
                     chrome.look shows the picture. Internal pages \
@@ -416,7 +422,7 @@ extension AppToolExecutor {
                     """,
                 parametersJSON: ToolSchema.params(
                     properties: [
-                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of your NativeAgent group tabs."))),
+                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of the NativeAgent group tabs."))),
                         ("expected_user_sequence", ToolSchema.nullable(ToolSchema.intSchema("Optional user-sequence proof from the Chrome reader."))),
                         ("max_nodes", ToolSchema.intSchema("Maximum rows, 1 through 2000; default 400.")),
                         ("max_text_chars", ToolSchema.intSchema(
@@ -438,12 +444,12 @@ extension AppToolExecutor {
                 name: "browser.chrome_click",
                 toolClass: .write, capabilities: [.browserInteraction, .toolCall],
                 description: """
-                    Click one row of the current Chrome page with node_id: a row number as a string (\"73\") or its label (\"Sign in\"). Waits for any \
+                    Click one row in my Chrome tab with node_id: a row number as a string (\"73\") or its label (\"Sign in\"). Waits for any \
                     navigation it starts and returns the fresh page; no snapshot call needed.
                     """,
                 parametersJSON: ToolSchema.params(
                     properties: [
-                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of your NativeAgent group tabs."))),
+                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of the NativeAgent group tabs."))),
                         ("expected_user_sequence", ToolSchema.nullable(ToolSchema.intSchema("Optional; omit."))),
                         ("snapshot_id", ToolSchema.strSchema(snapshotDefault)),
                         ("node_id", ToolSchema.strSchema("Row number from the page, or the row's label.")),
@@ -455,11 +461,11 @@ extension AppToolExecutor {
                 name: "browser.chrome_media",
                 toolClass: .write, capabilities: [.safeRead, .toolCall],
                 description: """
-                    Play, pause or seek the first audio/video in your Chrome tab, and only that player. Reports paused state, current time and whether the \
+                    Play, pause or seek the first audio/video in my Chrome tab, and only that player. Reports paused state, current time and whether the \
                     player confirmed it: playback advancing, the pause holding, the seek landing.Resume uses play; stop-playing uses pause.
                     """,
                 parametersJSON: ToolSchema.params(properties: [
-                    ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of your NativeAgent group tabs."))),
+                    ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of the NativeAgent group tabs."))),
                     ("expected_user_sequence", ToolSchema.nullable(ToolSchema.intSchema(
                         "Optional observed user sequence; omit to use the current tab's sequence."))),
                     ("operation", ToolSchema.enumStringSchema(["play", "pause", "seek"], "Media operation.")),
@@ -471,12 +477,12 @@ extension AppToolExecutor {
                 name: "browser.chrome_scroll",
                 toolClass: .read,
                 description: """
-                    Move a Chrome page or scrollable row by delta_y pixels. Returns newly visible rows, distance moved and remaining below; explicitly \
+                    Scroll my Chrome tab or a scrollable row by delta_y pixels. Returns newly visible rows, distance moved and remaining below; explicitly \
                     reports no movement.
                     """,
                 parametersJSON: ToolSchema.params(
                     properties: [
-                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of your NativeAgent group tabs."))),
+                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of the NativeAgent group tabs."))),
                         ("expected_user_sequence", ToolSchema.nullable(ToolSchema.intSchema("Optional; omit."))),
                         ("snapshot_id", ToolSchema.strSchema("""
                             Snapshot id when targeting a node. For page scrolling omit both optional IDs or supply both as empty strings.
@@ -492,13 +498,13 @@ extension AppToolExecutor {
                 name: "browser.chrome_fill",
                 toolClass: .write, capabilities: [.browserInteraction, .toolCall],
                 description: """
-                    Fill the current Chrome form: fields {label or row: value} sets text boxes/selects/checkboxes in page order, then submit clicks a button \
+                    Fill a form in my Chrome tab: fields {label or row: value} sets text boxes/selects/checkboxes in page order, then submit clicks a button \
                     (true presses Enter). Finds all fields before typing. For one row use node_id + value. Returns filled fields and, on success, a fresh \
                     page. A stale or failed attempt stops without retry; read the tab again before continuing and do not repeat fields already sent.
                     """,
                 parametersJSON: ToolSchema.params(
                     properties: [
-                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of your NativeAgent group tabs."))),
+                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of the NativeAgent group tabs."))),
                         ("expected_user_sequence", ToolSchema.nullable(ToolSchema.intSchema("Optional; omit."))),
                         ("fields", fieldsSchema),
                         ("submit", submitSchema),
@@ -513,13 +519,13 @@ extension AppToolExecutor {
                 name: "browser.chrome_type",
                 toolClass: .write, capabilities: [.browserInteraction, .toolCall],
                 description: """
-                    Append text to a sequential text-editing row (number or label) through Chrome's trusted input, up to 20 s. Returns acknowledged input \
-                    progress, the actual field readback and the fresh page. Assess changed-by-page text before continuing; never automatically replay \
+                    Append text to a sequential text-editing row (number or label) in my Chrome tab through Chrome's trusted input, up to 20 s. Returns \
+                    acknowledged input progress, the actual field readback and the fresh page. Assess changed-by-page text before continuing; never automatically replay \
                     uncertain input. Atomic date/time/color/range/file controls use fill.
                     """,
                 parametersJSON: ToolSchema.params(
                     properties: [
-                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of your NativeAgent group tabs."))),
+                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of the NativeAgent group tabs."))),
                         ("expected_user_sequence", ToolSchema.nullable(ToolSchema.intSchema("Optional; omit."))),
                         ("snapshot_id", ToolSchema.strSchema(snapshotDefault)),
                         ("node_id", ToolSchema.strSchema("Editable row: its number or label.")),
@@ -532,10 +538,10 @@ extension AppToolExecutor {
             LLMToolSchema(
                 name: "browser.chrome_select",
                 toolClass: .write, capabilities: [.browserInteraction, .toolCall],
-                description: "Choose options in a select row by value or label (shown as label=value, * selected). Returns the fresh page.",
+                description: "Choose options in a select row in my Chrome tab by value or label (shown as label=value, * selected). Returns the fresh page.",
                 parametersJSON: ToolSchema.params(
                     properties: [
-                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of your NativeAgent group tabs."))),
+                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of the NativeAgent group tabs."))),
                         ("expected_user_sequence", ToolSchema.nullable(ToolSchema.intSchema("Optional; omit."))),
                         ("snapshot_id", ToolSchema.strSchema(snapshotDefault)),
                         ("node_id", ToolSchema.strSchema("Select row: its number or label.")),
@@ -549,12 +555,12 @@ extension AppToolExecutor {
                 name: "browser.chrome_keypress",
                 toolClass: .write, capabilities: [.browserInteraction, .toolCall],
                 description: """
-                    Press a key or chord in a row (number or label): Enter, Tab, Escape, arrows, a single character like j or /. To move down the page use \
+                    Press a key or chord in a row (number or label) in my Chrome tab: Enter, Tab, Escape, arrows, a single character like j or /. To move down the page use \
                     browser.chrome_scroll; to go back, browser.chrome_navigate{url:\"back\"}. Verified by what changed; returns the fresh page.
                     """,
                 parametersJSON: ToolSchema.params(
                     properties: [
-                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of your NativeAgent group tabs."))),
+                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of the NativeAgent group tabs."))),
                         ("expected_user_sequence", ToolSchema.nullable(ToolSchema.intSchema("Optional; omit."))),
                         ("snapshot_id", ToolSchema.strSchema(snapshotDefault)),
                         ("node_id", ToolSchema.strSchema("Row to press in: its number or label.")),
@@ -569,10 +575,10 @@ extension AppToolExecutor {
             LLMToolSchema(
                 name: "browser.chrome_set_checked",
                 toolClass: .write, capabilities: [.browserInteraction, .toolCall],
-                description: "Set a checkbox, radio or switch row on or off (idempotent). Returns the fresh page.",
+                description: "Set a checkbox, radio or switch row in my Chrome tab on or off (idempotent). Returns the fresh page.",
                 parametersJSON: ToolSchema.params(
                     properties: [
-                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of your NativeAgent group tabs."))),
+                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of the NativeAgent group tabs."))),
                         ("expected_user_sequence", ToolSchema.nullable(ToolSchema.intSchema("Optional; omit."))),
                         ("snapshot_id", ToolSchema.strSchema(snapshotDefault)),
                         ("node_id", ToolSchema.strSchema("Checkable row: its number or label.")),
@@ -584,10 +590,10 @@ extension AppToolExecutor {
             LLMToolSchema(
                 name: "browser.chrome_double_click",
                 toolClass: .write, capabilities: [.browserInteraction, .toolCall],
-                description: "Double-click a row (number or label). Verified by what changed; returns the fresh page.",
+                description: "Double-click a row (number or label) in my Chrome tab. Verified by what changed; returns the fresh page.",
                 parametersJSON: ToolSchema.params(
                     properties: [
-                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of your NativeAgent group tabs."))),
+                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of the NativeAgent group tabs."))),
                         ("expected_user_sequence", ToolSchema.nullable(ToolSchema.intSchema("Optional; omit."))),
                         ("snapshot_id", ToolSchema.strSchema(snapshotDefault)),
                         ("node_id", ToolSchema.strSchema("Row: its number or label.")),
@@ -599,13 +605,13 @@ extension AppToolExecutor {
                 name: "browser.chrome_drag",
                 toolClass: .write,
                 description: """
-                    Drag a drag-advertising node onto a drop-advertising node in one exact fresh Chrome snapshot/frame. Uses synthetic HTML events and page \
+                    Drag a drag-advertising node onto a drop-advertising node in one exact fresh snapshot/frame of my Chrome tab. Uses synthetic HTML events and page \
                     DataTransfer handlers without activating the tab. Target must accept dragover. dropDispatched does not prove success; check returned \
                     page. No OS/file dragging or pointer-only canvas gestures. Never automatically retry unknown outcomes.
                     """,
                 parametersJSON: ToolSchema.params(
                     properties: [
-                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of your NativeAgent group tabs."))),
+                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of the NativeAgent group tabs."))),
                         ("expected_user_sequence", ToolSchema.nullable(ToolSchema.intSchema("Optional; omit."))),
                         ("snapshot_id", ToolSchema.strSchema("Fresh snapshot containing both endpoints.")),
                         ("node_id", ToolSchema.strSchema("Source row number or label advertising drag.")),
@@ -618,12 +624,12 @@ extension AppToolExecutor {
                 name: "browser.chrome_wait",
                 toolClass: .read,
                 description: """
-                    Wait up to 10 s for the tab to settle or a row to become visible/hidden/enabled/disabled. Returns the page as it reads when the wait \
+                    Wait up to 10 s for my Chrome tab to settle or a row to become visible/hidden/enabled/disabled. Returns the page as it reads when the wait \
                     ends. Rarely needed: acts already wait for navigation.
                     """,
                 parametersJSON: ToolSchema.params(
                     properties: [
-                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of your NativeAgent group tabs."))),
+                        ("tab_id", ToolSchema.nullable(ToolSchema.intSchema("Omit for this chat's tab, or name one of the NativeAgent group tabs."))),
                         ("expected_user_sequence", ToolSchema.nullable(ToolSchema.intSchema("Optional; omit."))),
                         ("condition", ToolSchema.enumStringSchema(["element_state", "navigation_settled"], "Wait condition.")),
                         ("snapshot_id", ToolSchema.strSchema("Exact current snapshot id for element_state.")),

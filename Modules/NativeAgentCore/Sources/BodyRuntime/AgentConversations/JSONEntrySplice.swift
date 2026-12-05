@@ -2,7 +2,6 @@ import Foundation
 import NativeAgentShared
 // Blueprint: | `JSONEntrySplice.swift` |  |
 
-/// Validate the whole object before splicing; foreign bytes must survive and ambiguous settings must be refused.
 enum JSONEntrySplice {
 
     /// Nested edits share the byte scanner so ancestors and siblings are never re-encoded.
@@ -70,7 +69,6 @@ enum JSONEntrySplice {
         let original = [UInt8](data)
         let root = try JSONByteScanner.members(bytes, from: try objectStart(bytes))
         guard let container = try unique(root.members, named: containerKey, called: "section") else {
-            // Add an absent container as one member without touching existing members.
             let indent = indentation(bytes, memberStart: root.members.first?.start)
             let member = originalMember ?? (quoted(name) + ": " + reindented(entryJSON, by: indent + indent))
             let body = "\"\(containerKey)\": {\n\(indent)\(indent)" + member + "\n\(indent)}"
@@ -174,7 +172,6 @@ enum JSONEntrySplice {
         return output == data ? nil : (output, false, !ranges.isEmpty)
     }
 
-    // MARK: Scanning
 
     /// Mask JSONC trivia with spaces, keeping every byte offset into the original. Foundation validates the entire document, including nested values and EOF.
     static func validatedBytes(_ data: Data, comments: Bool, trailingCommas: Bool = true,
@@ -241,7 +238,6 @@ enum JSONEntrySplice {
         return index
     }
 
-    // MARK: Splicing
 
     private static func splice(_ bytes: [UInt8], range: Range<Int>, with text: String) -> Data {
         var output = Data(bytes[bytes.startIndex..<range.lowerBound])
@@ -256,11 +252,9 @@ enum JSONEntrySplice {
             return member.start..<member.end
         }
         if position > 0 {
-            // Include the preceding separator and this row’s whitespace in the removed range.
             return scan.members[position - 1].end..<member.end
         }
         if scan.members.count > 1 {
-            // The first member owns the separator before the next member.
             return member.start..<scan.members[1].start
         }
         var end = member.end
@@ -278,7 +272,6 @@ enum JSONEntrySplice {
         return splice(bytes, range: (scan.open + 1)..<(scan.open + 1), with: text)
     }
 
-    /// Match existing indentation; empty or single-line objects use two spaces.
     private static func indentation(_ bytes: [UInt8], memberStart: Int?) -> String {
         guard let memberStart else { return "  " }
         var index = memberStart - 1
@@ -290,7 +283,6 @@ enum JSONEntrySplice {
         return String(decoding: run.reversed(), as: UTF8.self)
     }
 
-    /// Shift authored two-space indentation to the insertion depth.
     private static func reindented(_ text: String, by indent: String) -> String {
         text.split(separator: "\n", omittingEmptySubsequences: false)
             .enumerated()
@@ -298,7 +290,7 @@ enum JSONEntrySplice {
             .joined(separator: "\n")
     }
 
-    /// Keep slashes readable because the person reads paths directly in this file.
+    /// Keep slashes readable because the user reads paths directly in this file.
     static func quoted(_ text: String) -> String {
         guard let data = try? JSONSerialization.data(
                 withJSONObject: text, options: [.fragmentsAllowed, .withoutEscapingSlashes]),

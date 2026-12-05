@@ -8,14 +8,12 @@ import NativeAgentCore
 /// The mind's judges beat through here. Judges re-judge their organs on every source edge, so the same decision recurs; `OrganPulse.record` keeps the one
 /// news law for every organ: an unchanged outcome, note, yield and cadence writes nothing within the hour; live beats still show a stuck organ's run of holds.
 public enum OrganJudge {
-    /// Notes are the organ's own short words; a longer why is cut here so every beat stays a line.
     static let noteLimit = 200
 
     public static func beat(_ organ: String, _ outcome: OrganPulse.Outcome, note: String, yield: Int? = nil, cadence: TimeInterval? = nil) {
         OrganPulse.record(organ, outcome, note: String(note.prefix(noteLimit)), yield: yield, cadence: cadence)
     }
 
-    /// A switched-off organ is held with the off prefix and no cadence: it is never overdue and never felt.
     public static func beatOff(_ organ: String, because reason: String) {
         beat(organ, .held, note: OrganPulse.offPrefix + reason)
     }
@@ -57,7 +55,6 @@ extension MindClockVerb {
 }
 
 extension NativeCognitionRuntime {
-    /// The cognition loops' interval: maintenance, replay and reflection each tick daily, so each beats at least that often.
     public static let substrateClockCadence: TimeInterval = 24 * 60 * 60
 
     /// The residual clock's automatic decision for one owner. A hold that only waits for its own time re-arms the clock and is no beat; an asked run

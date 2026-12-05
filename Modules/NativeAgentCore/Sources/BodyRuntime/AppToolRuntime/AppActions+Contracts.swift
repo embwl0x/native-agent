@@ -10,7 +10,6 @@ import NativeAgentShared
 // Blueprint: | `AppActions+Contracts.swift` | Argument shapes, dependency flags and canonical live contracts |
 
 extension AppActions {
-    /// Authored actions derive flags from canonical dependencies or their own schema; conditional reads remain changing dependencies.
     public static func authored(dataRoot: URL = PersistenceCore.defaultDataRoot(), turn: Turn?) throws -> [AppAction] {
         try checkedInventory(dataRoot: dataRoot, turn: turn).authored
     }
@@ -73,10 +72,8 @@ extension AppActions {
             let authoredIrreversible = nodes.contains {
                 !Set($0.tool.permissions).isDisjoint(with: ["shell", "arbitrary_file_write"])
             }
-            // A part's effect is the strongest reach declared by its calls or permissions.
             let reach = (dependencies.map { $0?.reaches ?? .write }
                 + nodes.flatMap { $0.tool.permissions }.map(PermissionLaw.permissionClass)).max() ?? .read
-            // User reach includes non-read dependencies outside the core and permissions beyond agent-owned data/model.
             let reachesPerson = dependencies.contains { dependency in
                 guard let dependency else { return true }
                 if dependency.read { return false }
@@ -105,7 +102,6 @@ extension AppActions {
                              irreversible: cyclic || dependenciesIrreversible || authoredIrreversible || answered?["irreversible"] == .bool(true),
                              toolClass: toolClass, reach: reachesPerson ? .person : .agent,
                              capabilities: capabilities, screen: dependenciesScreen || answered?["screen"] == .bool(true),
-                             // A verb a part answers says only its own words; an ability's line names its resolved class and primitives.
                              warn: answered.map { $0["warn"]?.stringValue ?? "" }
                                 ?? "Resolved class: \(toolClass); reach: \(reachesPerson ? "person" : "agent") (includes action dependencies). "
                                 + "Declared primitives: "
@@ -121,12 +117,32 @@ extension AppActions {
         return selected.sorted().compactMap { classified[$0] }
     }
 
-    /// Domain fields refine the app door's shared envelope.
-    static let resultEnvelope: JSONValue = .object(["type": .string("object"), "properties": .object([
-        "read_only": .object(["type": .string("boolean")]), "irreversible": .object(["type": .string("boolean")]),
-        "effect": .object(["type": .string("string")]), "execution": .object(["type": .string("string")]),
-        "argument_form": .object(["type": .string("string")]), "understood": .object(["type": .string("string")])
-    ]), "required": .array(["read_only", "irreversible", "effect", "execution"].map(JSONValue.string))])
+    static let resultEnvelope = resultReceipt([:])
+
+    static func resultObject(_ properties: [String: JSONValue]) -> JSONValue {
+        .object(["type": .string("object"), "properties": .object(properties)])
+    }
+
+    static func resultArray(_ items: JSONValue) -> JSONValue {
+        .object(["type": .string("array"), "items": items])
+    }
+
+    static func resultReceipt(_ fields: [String: JSONValue]) -> JSONValue {
+        let properties: [String: JSONValue] = [
+            "read_only": ToolSchema.boolSchema(), "irreversible": ToolSchema.boolSchema(),
+            "effect": ToolSchema.strSchema(), "execution": ToolSchema.strSchema(),
+            "argument_form": ToolSchema.strSchema(), "understood": ToolSchema.strSchema(),
+            "world": .object(["type": .string("string"), "enum": .array(["observed", "mismatch", "unknown", "settling"].map(JSONValue.string))]),
+            "world_evidence": .object(["type": .string("object")]), "left_behind": .object(["type": .string("array")]),
+        ]
+        return .object(["type": .string("object"), "properties": .object(properties.merging(fields) { _, field in field }),
+            "required": .array(["read_only", "irreversible", "effect", "execution"].map(JSONValue.string))])
+    }
+
+    static func nestedResultReceipt(_ result: JSONValue) -> JSONValue {
+        resultReceipt(["action": ToolSchema.strSchema(), "status": ToolSchema.strSchema(),
+            "effects": ToolSchema.strSchema(), "result": result])
+    }
 
     static var personaReadResultSchema: JSONValue {
         var schema: [String: JSONValue] = if case .object(let fields) = resultEnvelope { fields } else { [:] }
@@ -143,6 +159,17 @@ extension AppActions {
         var properties = schema["properties"]?.objectValue ?? [:]
         properties["ok"] = .object(["type": .string("boolean")])
         properties["trash_path"] = .object(["type": .array([.string("string"), .string("null")])])
+        schema["properties"] = .object(properties)
+        return .object(schema)
+    }
+
+    static var shellResultSchema: JSONValue {
+        var schema = resultEnvelope.objectValue ?? [:]
+        var properties = schema["properties"]?.objectValue ?? [:]
+        properties["_truncated"] = .object([
+            "type": .string("boolean"),
+            "description": .string("true when stdout or stderr was cut; the head and tail are kept around a marker")
+        ])
         schema["properties"] = .object(properties)
         return .object(schema)
     }
@@ -164,7 +191,6 @@ extension AppActions {
             }
             else if arrays.contains(key), case .array(let fields) = child { result[key] = .array(fields.map(contractSchema)) }
         }
-        // An unconstrained scalar already accepts the enum variant of the same type.
         if case .array(let variants)? = result["anyOf"], variants.contains(.object(["type": .string("string")])),
            variants.allSatisfy({ if case .object(let fields) = $0 { fields["type"] == .string("string") } else { false } }) {
             result.removeValue(forKey: "anyOf"); result["type"] = .string("string")

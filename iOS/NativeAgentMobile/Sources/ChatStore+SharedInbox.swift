@@ -1,5 +1,6 @@
 import Foundation
 import NativeAgentShared
+// Blueprint: | `ChatStore+SharedInbox.swift` | Shared attachment handoff into the persistent chat queue |
 
 extension ChatStore {
     /// Persist the queue before deleting the share handoff; receipts cover a crash between checkpoint and deletion.

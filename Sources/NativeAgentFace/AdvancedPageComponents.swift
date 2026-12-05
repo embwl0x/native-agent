@@ -2,7 +2,6 @@ import Foundation
 import SwiftUI
 // Blueprint: | `AdvancedPageComponents.swift` | Inline page-read status and checked display words for item status |
 
-/// Keep cached content mounted while the page read reports its status.
 struct PageReadStatus: View {
     var text: String?
 
@@ -21,7 +20,6 @@ struct PageReadStatus: View {
 }
 
 enum AdvancedStatusWords {
-    /// Translate storage slugs into readable labels.
     static func label(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if let known = known[trimmed.lowercased()] { return known }

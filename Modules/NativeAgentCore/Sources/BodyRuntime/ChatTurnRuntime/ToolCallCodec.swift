@@ -7,10 +7,9 @@ import ProviderRouting
 
 // Blueprint: | `ToolCallCodec.swift` | `ToolCallCodec`; Offered wire grammar; dispatch stays with the loop |
 
-/// The codec owns wire encoding only; the loop owns budgets, refusals, dispatch and recovery.
 enum ToolCallCodec: Sendable, Equatable {
-    /// Native tool events alone supply executable calls; prose never does.
     case native
+    case nativeAnthropic
     /// Text-only transports forward no tool schemas or executable events; capability admission still records their offered contract.
     case none
     /// The marker protocol carries catalog prose in the system prompt and returns one user result message per round.
@@ -19,7 +18,7 @@ enum ToolCallCodec: Sendable, Equatable {
     /// Resolve from the serving provider's declared capability; unknown capability fails admission rather than guessing native tools.
     static func forProvider(_ providerID: String) throws -> ToolCallCodec {
         switch try ProviderToolCapability.checkedWire(providerID: providerID) {
-        case .native: return .native
+        case .native: return providerID == "anthropic" ? .nativeAnthropic : .native
         case .textMarkers: return .textMarkers
         case .unsupported: return .none
         }
@@ -27,7 +26,7 @@ enum ToolCallCodec: Sendable, Equatable {
 
     func requestTools(_ schemas: [LLMToolSchema]) -> [LLMToolSchema]? {
         switch self {
-        case .native, .none: schemas.isEmpty ? nil : schemas
+        case .native, .nativeAnthropic, .none: schemas.isEmpty ? nil : schemas
         case .textMarkers: nil
         }
     }
@@ -39,6 +38,19 @@ enum ToolCallCodec: Sendable, Equatable {
             .toolUse(id: id, name: call.name, inputJSON: try JSONValue.object(call.input).serializedData(pretty: false))
         } : []
         return LLMMessage(role: .assistant, content: prose + uses)
+    }
+
+    func replayedCall(id: String, name: String, input: [String: JSONValue]) throws -> LLMMessage {
+        let input = Self.modelInput(input)
+        guard self == .textMarkers else {
+            return try Self.assistantMessage(prose: [], calls: [ParsedToolCall(id: id, name: name, input: input)], pairedIDs: [id], markerCodec: nil)
+        }
+        let body = try JSONValue.object(input).serialize(pretty: false).replacingOccurrences(of: "</", with: #"<\/"#)
+        return .assistantText("""
+            <function_calls>
+            <tool_use id="\(id)" name="\(name)">\(body)</tool_use>
+            </function_calls>
+            """)
     }
 
     /// Marker results share one closed carrier; pixels follow it in their original order.
@@ -78,9 +90,8 @@ enum ToolCallCodec: Sendable, Equatable {
         }
     }
 
-    /// Withhold possible call markers across chunks so partial encoding cannot reach the surface; release safe preceding prose.
-    func releasableProse(holding pending: inout String) -> String {
-        // Keep a split citation in the same pending buffer as split tool text.
+    func releasableProse(holding pending: inout String, lineHasProse: inout Bool) -> String {
+        if ToolCallParser.opensAtProtocolMarker(pending) { return "" }
         var citationTail = ""
         if let start = pending.range(of: "\u{E200}", options: .backwards),
            pending.range(of: "\u{E201}", range: start.upperBound..<pending.endIndex) == nil {
@@ -89,28 +100,36 @@ enum ToolCallCodec: Sendable, Equatable {
         }
         defer { pending += citationTail }
         pending = ChatRichContentParser.visibleText(pending)
-        // Text already held from a marker releases nothing. Searching all of it again on every chunk made a long call cost its length squared.
-        if ToolCallParser.opensAtProtocolMarker(pending) { return "" }
+        func release(_ safe: String) -> String {
+            let prose = ToolCallParser.stripProtocolDebris(safe, lineHasProse: lineHasProse)
+            let tail = safe.lastIndex(where: \.isNewline)
+            if let tail {
+                lineHasProse = safe[safe.index(after: tail)...].contains { !$0.isWhitespace }
+            } else if !lineHasProse {
+                lineHasProse = safe.contains { !$0.isWhitespace }
+            }
+            return prose
+        }
         let heldStarts = [ToolCallParser.earliestPotentialProtocolMarker(in: pending),
+                          ToolCallParser.unfinishedCallAttribute(in: pending, lineHasProse: lineHasProse),
                           pending.range(of: "NativeAgent tool result #")].compactMap { $0 }
         if let marker = heldStarts.min(by: { $0.lowerBound < $1.lowerBound }) {
             let safe = String(pending[..<marker.lowerBound])
             pending = String(pending[marker.lowerBound...])
-            return ToolCallParser.stripProtocolDebris(safe)
+            return release(safe)
         }
         if self == .textMarkers {
-            return ToolCallParser.stripProtocolDebris(
-                TextMarkerCodec.releasableProse(holding: &pending))
+            return release(TextMarkerCodec.releasableProse(holding: &pending))
         }
-        // Hold only a suffix that can still become a marker so ordinary final words do not wait for stream closure.
         let held = Self.markerPrefixTailLength(pending)
         let split = pending.index(pending.endIndex, offsetBy: -held)
         let safe = String(pending[..<split])
         pending = String(pending[split...])
-        return ToolCallParser.stripProtocolDebris(safe)
+        return release(safe)
     }
 
-    private static let markerStarts = ToolCallParser.protocolMarkerStarts + ["```", "~~~", "NativeAgent tool result #"]
+    private static let markerStarts = ToolCallParser.protocolMarkerStarts + ToolCallParser.callAttributeStarts
+        + ["```", "~~~", "NativeAgent tool result #"]
 
     static func markerPrefixTailLength(_ text: String) -> Int {
         let placeholder = text.range(of: #"(?<!\w)_\w*\z"#, options: .regularExpression)
@@ -124,19 +143,16 @@ enum ToolCallCodec: Sendable, Equatable {
     }
 
     /// Hide the marker suffix at round-end because it is call encoding or prose written before any result existed.
-    func proseReleasedAtDispatch(_ pending: String) -> String {
-        self == .textMarkers ? "" : visiblePrefix(in: ToolCallParser.stripToolUseMarkers(pending))
+    func proseReleasedAtDispatch(_ pending: String, lineHasProse: Bool) -> String {
+        self == .textMarkers ? "" : visiblePrefix(in: ToolCallParser.stripToolUseMarkers(pending), lineHasProse: lineHasProse)
     }
 
-    /// Retain only prose before the first potential marker when a turn stops or fails.
-    func visiblePrefix(in text: String) -> String {
-        ChatRichContentParser.visibleText(ToolCallParser.visiblePrefix(in: text))
+    func visiblePrefix(in text: String, lineHasProse: Bool = false) -> String {
+        ChatRichContentParser.visibleText(ToolCallParser.visiblePrefix(in: text, lineHasProse: lineHasProse))
     }
 
-    /// Reject non-object arguments at the round boundary; only offered stream events become dispatchable calls.
     func decode(_ call: LLMStreamToolCall) throws -> ParsedToolCall? {
-        // Nothing offered, so nothing streamed is a call.
-        if self != .native { return nil }
+        guard self == .native || self == .nativeAnthropic else { return nil }
         guard !ToolCallParser.isIgnorableToolName(call.name) else { return nil }
         guard let parsed = try? JSONValue.parse(call.inputJSON),
               case .object(let input) = parsed else {
@@ -145,25 +161,51 @@ enum ToolCallCodec: Sendable, Equatable {
         return ParsedToolCall(id: call.id, name: call.name, input: input)
     }
 
-    /// Parse finished calls only through this turn's offered transport grammar.
     func roundCalls(
         streamed: [ParsedToolCall], text: String, schemas: [LLMToolSchema], recordShims: Bool = true, turn: Turn?
     ) throws -> [ParsedToolCall] {
         let calls: [ParsedToolCall] = switch self {
-        case .native:
+        case .native, .nativeAnthropic:
             ToolCallParser.executableCalls(streamed)
         case .none:
             []
         case .textMarkers:
             try TextMarkerCodec(schemas: schemas, turnActiveTools: [], turn: turn).calls(in: text, recordShims: recordShims)
+                .map { call in
+                    guard call.undeclaredKeys.isEmpty, !schemas.contains(where: { $0.name == call.name }),
+                          try Self.resolvesActionMarker(call.name, schemas: schemas, turn: turn) else { return call }
+                    return Self.actionMarkerCall(call, id: call.id)
+                }
         }
         // Private root fields come from the host, never from a model. Action arguments retain their owner's declared vocabulary.
         return calls.map { call in
             var admitted = ParsedToolCall(id: call.id, name: call.name, input: Self.modelInput(call.input),
                 invokeRawText: call.invokeRawText.filter { !$0.key.hasPrefix("__") })
             admitted.undeclaredKeys = call.undeclaredKeys.filter { !$0.hasPrefix("__") }
+            admitted.declarationFailure = call.declarationFailure
             return admitted
         }
+    }
+
+    func nativeMarkupCalls(
+        in text: String, schemas: [LLMToolSchema], turn: Turn
+    ) throws -> (calls: [ParsedToolCall], violation: ToolCallProtocolViolation?)? {
+        guard self == .nativeAnthropic, schemas.contains(where: { $0.name == "app" }) else { return nil }
+        guard let calls = try ToolCallParser.writtenCalls(text, resolves: { name in
+            try name == "app" || Self.resolvesActionMarker(name, schemas: schemas, turn: turn)
+        }) else { return nil }
+        return (calls.map { Self.actionMarkerCall($0, id: "") }, calls.isEmpty ? .unreadCall : nil)
+    }
+
+    static func resolvesActionMarker(_ name: String, schemas: [LLMToolSchema], turn: Turn?) throws -> Bool {
+        guard let turn, schemas.contains(where: { $0.name == "app" }) else { return false }
+        return try AppActions.action(name, dataRoot: turn.dataRoot, turn: turn) != nil
+    }
+
+    private static func actionMarkerCall(_ call: ParsedToolCall, id: String) -> ParsedToolCall {
+        let input = modelInput(call.input)
+        let door = call.name == "app" || input["action"] == .string(call.name) ? input : ["action": .string(call.name), "args": .object(input)]
+        return ParsedToolCall(id: id, name: "app", input: door)
     }
 
     private static func modelInput(_ input: [String: JSONValue]) -> [String: JSONValue] {

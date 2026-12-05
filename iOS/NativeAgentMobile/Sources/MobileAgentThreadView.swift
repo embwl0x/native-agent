@@ -98,10 +98,12 @@ struct MobileAgentThreadView: View {
                     ?? "Read the paired Mac's contact before sending.", cause: nil, effects: .none), effects: .none)
             }
             do {
-                _ = try await sync.agentThreadAction(id: id, text: text,
+                let thread = try await sync.agentThreadAction(id: id, text: text,
                     sessionID: chatStore.selectedSessionID ?? chatStore.mainSessionID)
+                var committed: [FaceCommittedField] = [.init(id: "text", value: .string(""))]
+                if let facts = thread.messageFacts { committed.append(.init(id: "message_facts", value: facts)) }
                 return FaceActOutcome(words: "Message accepted by the Mac.", effects: .known, accepted: true,
-                    committed: [.init(id: "text", value: .string(""))])
+                    committed: committed)
             } catch { return .phoneFailure(error) }
         }
     }

@@ -6,13 +6,12 @@ import NativeAgentShared
 import MacNerves
 // Blueprint: | `EngineDoctorRuntime.swift` | Frozen repair admission, cancellation, rechecks and obligations |
 
-/// Native ports observe; Doctor owns interpretation and repair admission.
 public protocol EngineDoctorPlatformPort: Sendable {
     var doctorEngine: NativeAgentEngine { get }
     var doctorManager: SenseCore.BackgroundLoopLifetimes { get }
     func doctorRestartLoop(id: String) async -> LoopRestartOutcome
     func doctorRepairPhoneSync() async -> DoctorRepairAttempt?
-    func doctorStartBridge(name: String) async
+    func doctorStartBridge(name: String, settled: AsyncStream<String>.Continuation) async
     func doctorInspectorRepair(for check: CheckResult) async -> DoctorExecutableRepair?
     func doctorBridgeSnapshots() async -> [DoctorBridgeSnapshot]
     func doctorInspectorCheck() async -> CheckResult
@@ -33,7 +32,6 @@ public struct EngineDoctorRuntime<Port: EngineDoctorPlatformPort>: Sendable {
 
     public func runDoctor(repair: Bool = false, repairScope: DoctorRepairScope = .automatic,
                           checks suppliedChecks: SwiftNativeDoctorChecks? = nil, checkID: String? = nil) async throws -> DoctorReport {
-        // A requested repair either owns admission or reports the active repair.
         let ownsRepair = repair && doctorRepairInFlight.withLock { running in
             guard !running else { return false }
             running = true

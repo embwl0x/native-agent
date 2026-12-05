@@ -7,18 +7,16 @@ import Synchronization
 // Blueprint: | `BodyFelt.swift` | `BodyFelt`: the one body line a turn carries for deviations the agent's turns have not been told and told faults a real pass cleared, and its said-memory |
 
 /// The body felt on the decision path: when an organ deviates and no delivered turn has carried it yet, the next turn's facts carry one short line in the
-/// agent's own voice; when a deviation her turns were told clears with a completed pass, that line says once that the organ works again. A quiet body,
+/// agent's own voice; when a deviation the agent's turns were told clears with a completed pass, that line says once that the organ works again. A quiet body,
 /// an unread body and a body with no beats add nothing. What the agent's turns were told lives in `mind/body_said.json`, stamped only when the provider
 /// accepts a context that carried the line, so a refused turn leaves it owed and a relaunch does not say it again. A told mark stays until its organ
 /// passes, so a fault that went quiet without passing is still answered by its first real pass.
 enum BodyFelt {
     struct Pending: Sendable, Equatable {
         let line: String
-        /// The deviating organs the line names.
         let organs: [String]
         /// The told marks the line says cleared; a stamp drops each only while it is still the stored mark, so a newer fault keeps its own.
         let recovered: [String: OrganBody.Mark]
-        /// The said-memory once this line is delivered; nil when the saved memory could not be read and the line says so.
         let said: [String: OrganBody.Mark]?
     }
 
@@ -26,7 +24,6 @@ enum BodyFelt {
         dataRoot.appendingPathComponent("mind/body_said.json")
     }
 
-    /// The line this turn carries, or nil when there is nothing the agent's turns have not been told.
     static func pending(dataRoot: URL, now: Date) async -> Pending? {
         let read: OrganBody?
         do { read = try await OrganBody.read(now: now) }
@@ -76,7 +73,6 @@ enum BodyFelt {
         }
     }
 
-    /// A missing file is a body whose deviations no turn has been told.
     private static func load(dataRoot: URL) throws -> [String: OrganBody.Mark] {
         let data: Data
         do { data = try Data(contentsOf: saidURL(dataRoot: dataRoot)) }

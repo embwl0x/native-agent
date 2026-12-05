@@ -8,22 +8,21 @@ import PersistenceCore
 import NativeAgentCore
 // Blueprint: | `AppToolExecutor+PartRun.swift` | Part admission, previews, stopped-run checkpoints from the private journal, Desk reservations and settlement |
 
-/// Part calls retain turn gates. Previews preview every write; strict hand-backs retain resumable runs and surface owed upgrades.
 extension AppToolExecutor {
-    /// Primitive calls touch the outside world and cannot safely replay on resume.
     static let unresumable = """
-        This run used a host primitive (network, screen, hands, model, fetch or another part) before it stopped, so it can't be resumed; run the ability \
-        again and give it your answer as an input.
+        This run used a host primitive it can't replay. Only files.query, files.mime, files.names and ax.query can replay, each with no recorded effects. \
+        Run the ability again and give it your answer as an input.
         """
 
     static func usedOutside(_ journal: [JSONValue]) -> Bool {
         journal.contains { entry in
-            guard case .array(let call)? = JSONValue.objectOrEmpty(entry)["call"] else { return false }
-            return call.first == .string("primitive")
+            let fields = JSONValue.objectOrEmpty(entry)
+            guard case .array(let call)? = fields["call"], call.first == .string("primitive") else { return false }
+            let read = call.count > 1 && OwnedProgramRunner.hostFilePrimitives.union([MacAXQuery.operation]).contains(call[1].stringValue ?? "")
+            return !(read && JSONValue.objectOrEmpty(fields["row"])["effects"] == .string("none"))
         }
     }
 
-    /// Only decision and card-preview stops admit resumable strict checkpoints.
     static let partHandBacks: Set<String> = ["decide", "would_card"]
 
     @MainActor
@@ -36,7 +35,7 @@ extension AppToolExecutor {
                 remedy: "use_actions", "Pass a key as a single app action, not to an ability.")
         }
         let session = input["__session_id"]?.scalarText ?? turn.verifiedSessionID
-        // A part that is not done goes on by itself only inside this conversation's turn in flight, one the person can Stop, until a message or that Stop
+        // A part that is not done goes on by itself only inside this conversation's turn in flight, one the user can Stop, until a message or that Stop
         // arrives.
         let inFlight = session.flatMap { session in ChatCancelFlag.inFlightTurns(dataRoot: root).first {
             $0.sessionId == session && $0.turnId == turn.id } }
@@ -48,7 +47,6 @@ extension AppToolExecutor {
                                       turn: turn, execution: execution)
     }
 
-    /// Previews read live but preview every write, including nested calls.
     @MainActor
     func doorPartPreview(_ action: AppAction, args: [String: JSONValue], input: [String: JSONValue], surface: String, root: URL,
                          turn: Turn, execution: AppActionExecution) async -> JSONValue {
@@ -76,9 +74,8 @@ extension AppToolExecutor {
         } catch { return ChatToolOutcome.failure(error: error, tool: action.tool) }
     }
 
-    /// Surface the run's owed upgrade, stop remedy and resumable checkpoint without changing its outcome.
     static func afterPartRun(_ result: JSONValue, id: String, input given: [String: JSONValue], surface: String,
-        root: URL, turn: Turn, execution: AppActionExecution) async -> JSONValue {
+        root: URL, turn: Turn, execution: AppActionExecution, replacing predecessor: PartRunStore.Claim? = nil) async -> JSONValue {
         guard case .object(var out) = result else { return result }
         out["id"] = .string(id)
         // A self-carried run must report the actual input of its last execution.
@@ -136,18 +133,16 @@ extension AppToolExecutor {
             "steer": PeerDataTaint.carriedRecord(turn: turn, surface: surface),
         ]
         sealed["wake"] = execution.wake
-        do { try await PartRunStore.save(sealed, id: runID, root: root) }
+        do { try await PartRunStore.save(sealed, id: runID, root: root, replacing: predecessor) }
         catch {
-            if (error as? ToolFailureError)?.code == "run_retention_failed" {
-                out["saved_run_id"] = .string(runID)
-            }
             out["resume_failure"] = ChatToolOutcome.failure(error: error, tool: "ability.run_checkpoint")
+            if let code = (error as? ToolFailureError)?.code, ["run_capacity_full", "run_checkpoint_too_large"].contains(code) { return .object(out) }
             return .object(partSettlementFailure(out, error: error, operation: "ability.run_checkpoint", id: runID, root: root))
         }
         // The Desk items it touched stay its own until it is resumed or dropped: another conversation that works one is told "held by run <id>".
         var held: [String] = []
         do {
-            held = try await SwiftNativeDeskStore(dataRoot: root).hold(try deskRefs(calls, turn: turn), run: runID,
+            held = try await SwiftNativeDeskStore(dataRoot: root).hold(try deskRefs(calls, root: root, turn: turn), run: runID,
                 session: turn.verifiedSessionID ?? turn.session)
         }
         catch {
@@ -217,7 +212,7 @@ extension AppToolExecutor {
         case ready([String: JSONValue], PartRunStore.Claim?, String?)
     }
 
-    private final class PartResumeCheckpoint {
+    @MainActor private final class PartResumeCheckpoint {
         let runID: String
         let root: URL
         let claim: PartRunStore.Claim?
@@ -233,7 +228,6 @@ extension AppToolExecutor {
         }
     }
 
-    /// Bind the optional ability and read or claim the exact checkpoint.
     @MainActor
     private func readResumeRequest(_ args: [String: JSONValue], runID: String, preview: Bool, root: URL) async -> PartResumeRequest {
         // An optional ability reference binds the requested run without claiming it on a typo or a different ability. run_id remains the exact checkpoint.
@@ -266,7 +260,6 @@ extension AppToolExecutor {
         return .ready(run, claim, requestedAbility)
     }
 
-    /// Validate the claimed run, pass its holds and choose fresh execution or replay.
     @MainActor
     private func resumeClaimedPart(_ run: [String: JSONValue], requestedAbility: String?, args: [String: JSONValue],
                                    preview: Bool, surface: String, turn: Turn, execution: AppActionExecution,
@@ -286,8 +279,6 @@ extension AppToolExecutor {
             return await checkpoint(.object(Self.partSettlementFailure(failure, error: error, operation: "ability.resume_provenance", id: runID, root: root)),
                 consume: false, resume: resume)
         }
-        // Restore only at a live run, including a fresh one after a prior process
-        // life. A preview or a refused checkpoint mutates no turn authority.
         let heldTurn = turn
         var execution = execution
         execution.wake = run["wake"]
@@ -305,14 +296,8 @@ extension AppToolExecutor {
             if preview { return .object(["status": .string("stopped"), "reason": .string(DataRootLife.stoppedReason),
                 "execution": .string("not_run"), "effects": .string("none"), "resume_mode": .string("fresh"),
                 "run_id": .string(runID), "id": .string(id), "ability": .string(id), "input": .object(input)]) }
-            do {
-                let turn = resumedTurn(heldTurn, steer: steer)
-                let result = try await Parts(root: root).run(id: id, input: .object(input),
-                    invocation: execution.partInvocation(turn: turn, surface: surface))
-                let out = await Self.afterPartRun(result, id: id, input: input, surface: surface, root: root,
-                                                 turn: turn, execution: execution)
-                return await checkpoint(out, consume: !Self.resumeDidNotStart(result), resume: resume)
-            } catch { return await checkpoint(ChatToolOutcome.failure(error: error, tool: id), consume: false, resume: resume) }
+            return await runResume(run, name: name, id: id, input: input, surface: surface, turn: resumedTurn(heldTurn, steer: steer),
+                                   execution: execution, resume: resume)
         }
         if !preview {
             do {
@@ -321,7 +306,7 @@ extension AppToolExecutor {
                         The stopped run has no readable journal for Desk ownership. Inspect its checkpoint before resuming.
                         """, effects: .none, code: "run_journal_unavailable")
                 }
-                if let conflict = try await store.runHold(try Self.deskRefs(heldJournal, turn: turn)) {
+                if let conflict = try await store.runHold(try Self.deskRefs(heldJournal, root: root, turn: turn)) {
                     var refusal = JSONValue.objectOrEmpty(conflict.refusal("Run \(runID)'s Desk work"))
                     refusal["run_id"] = .string(runID)
                     return await checkpoint(.object(refusal), consume: false, resume: resume)
@@ -338,7 +323,6 @@ extension AppToolExecutor {
                                       heldTurn: heldTurn, steer: steer, execution: execution, resume: resume)
     }
 
-    /// Check the current ability and preview or replay the stopped call.
     @MainActor
     private func replayPartResume(_ run: [String: JSONValue], name: String, id: String, args: [String: JSONValue],
                                   preview: Bool, surface: String, heldTurn: Turn, steer: (sources: [String], elevated: [String]),
@@ -353,11 +337,14 @@ extension AppToolExecutor {
         }
         guard let row, row["status"] == .string("active"), row["codeFingerprint"] == run["digest"],
               run["hostRevision"] == .string(OwnedProgramStore.hostRevision), case .array(let journal)? = run["journal"] else {
-            await closeStep(preview: preview, name: name, resume: resume)
+            await settleStep(preview: preview, name: name, resume: resume)
             return await closed("script_changed", "\(name) changed or was switched off since run \(runID) stopped.", preview: preview, id: id, resume: resume)
         }
         let input = JSONValue.objectOrEmpty(run["input"])
-        if Self.usedOutside(journal) { await closeStep(preview: preview, name: name, resume: resume); return await closed("not_resumable", Self.unresumable, preview: preview, id: id, resume: resume) }
+        if Self.usedOutside(journal) {
+            await settleStep(preview: preview, name: name, resume: resume)
+            return await closed("not_resumable", Self.unresumable, preview: preview, id: id, resume: resume)
+        }
         if preview {
             // Retain the exact stopped call and step so the reply resumes at its original boundary.
             let last = JSONValue.objectOrEmpty(journal.last), row = JSONValue.objectOrEmpty(last["row"])
@@ -373,28 +360,40 @@ extension AppToolExecutor {
                     + "the call at stopped_at returns your answer, and its code goes on live from there. Nothing was claimed or run."),
             ])
         }
-        let turn = resumedTurn(heldTurn, steer: steer)
+        return await runResume(run, name: name, id: id, input: input, surface: surface, turn: resumedTurn(heldTurn, steer: steer),
+                               execution: execution, resume: resume, replay: .init(journal: journal, answer: args["answer"] ?? .null))
+    }
+
+    @MainActor
+    private func runResume(_ run: [String: JSONValue], name: String, id: String, input: [String: JSONValue], surface: String, turn: Turn,
+                           execution: AppActionExecution, resume: PartResumeCheckpoint, replay: OwnedProgramRunner.Replay? = nil) async -> JSONValue {
         do {
-            let result = try await Parts(root: root).run(id: id, input: .object(input),
-                requiredFingerprint: JSONValue.trimmedScalarTextOrEmpty(run["digest"]),
-                replay: OwnedProgramRunner.Replay(journal: journal, answer: args["answer"] ?? .null),
-                invocation: execution.partInvocation(turn: turn, surface: surface))
+            let result = try await Parts(root: resume.root).run(id: id, input: .object(input),
+                requiredFingerprint: replay == nil ? nil : JSONValue.trimmedScalarTextOrEmpty(run["digest"]),
+                replay: replay, invocation: execution.partInvocation(turn: turn, surface: surface))
             if Self.resumeDidNotStart(result) {
                 var out = JSONValue.objectOrEmpty(result)
                 out["id"] = .string(id)
                 out["name"] = .string(name)
                 return await checkpoint(.object(out), consume: false, resume: resume, waitingQuestion: run["question"] ?? .null)
             }
-            await closeStep(preview: preview, name: name, resume: resume)
-            return await checkpoint(settled(await Self.afterPartRun(result, id: id, input: input, surface: surface, root: root,
-                                                            turn: turn, execution: execution), resume: resume), consume: true, resume: resume)
+            let out = await settle { @MainActor in
+                await self.settleStep(preview: false, name: name, resume: resume)
+                let receipt = await Self.afterPartRun(result, id: id, input: input, surface: surface, root: resume.root,
+                                                     turn: turn, execution: execution, replacing: resume.claim)
+                return self.settled(receipt, resume: resume)
+            }
+            return await checkpoint(out, consume: true, resume: resume)
         } catch {
-            return await checkpoint(ChatToolOutcome.failure(error: error, tool: "ability.resume"), consume: false, resume: resume)
+            let failure = JSONValue.objectOrEmpty(ChatToolOutcome.failure(error: error, tool: replay == nil ? id : "ability.resume"))
+            let out = Self.partSettlementFailure(failure, error: error, operation: "ability.resume_result", id: resume.runID, root: resume.root)
+            return await checkpoint(.object(out), consume: true, resume: resume)
         }
     }
 
     private static func resumeDidNotStart(_ result: JSONValue) -> Bool {
-        result.objectValue?["execution"] == .string("not_run") || OwnedProgramRunner.turnedAway(result)
+        if case .int(let runs)? = result.objectValue?["runs"], runs > 1 { return false }
+        return result.objectValue?["execution"] == .string("not_run") || OwnedProgramRunner.turnedAway(result)
     }
 
     /// Return reservations and settle the claim outside cancellation.
@@ -417,8 +416,17 @@ extension AppToolExecutor {
                 out["unsettled_checkpoint"] = .string(claim.path)
                 return .object(out)
             }
+            if let waitingQuestion, let name = result.objectValue?["name"]?.stringValue, result.objectValue?["settlement_failures"] == nil {
+                let words = MyQueue.skillRunWords(skill: name, run: runID, question: waitingQuestion.stringValue ?? "", held: restored)
+                await self.settleStep(preview: false, name: name, resume: resume, waitingWords: words)
+                result = await self.settled(result, resume: resume)
+            }
             do {
                 if consume { try claim.consume() } else { try claim.release() }
+                if consume, var out = result.objectValue {
+                    out["consumed_run_id"] = .string(runID)
+                    return .object(out)
+                }
                 if let waitingQuestion, var out = result.objectValue, out["settlement_failures"] == nil {
                     out["resume"] = .object(["run_id": .string(runID), "question": waitingQuestion,
                                              "held": .array(restored.map(JSONValue.string))])
@@ -447,22 +455,24 @@ extension AppToolExecutor {
         return heldTurn.with(\.peerSteering, taint)
     }
 
-    /// Close the run's queued step when the checkpoint closes or resumes.
     @MainActor
-    private func closeStep(preview: Bool, name: String, resume: PartResumeCheckpoint) async {
+    private func settleStep(preview: Bool, name: String, resume: PartResumeCheckpoint, waitingWords: String? = nil) async {
         let (store, runID) = (resume.store, resume.runID)
-        // Its queued step closes once the run is taken up or closed. A pre-execution refusal leaves it open with the run and its holds.
         guard !preview else { return }
         do {
             let state = try await store.liveState()
             for entry in MyQueue.entries(state) where MyQueue.resumeRun(findingKey: entry.item.findingKey) == runID
                 || (entry.item.findingKey == nil && entry.step.words.hasPrefix(MyQueue.skillRunPrefix(skill: name, run: runID))) {
-                try await MyQueue.finish(entry, dropped: false, why: "resumed", store: store)
+                if let waitingWords {
+                    guard entry.step.words != waitingWords else { continue }
+                    var step = entry.step
+                    step.words = waitingWords
+                    _ = try await MyQueue.update(entry, step: step, store: store)
+                } else { try await MyQueue.finish(entry, dropped: false, why: "resumed", store: store) }
             }
         } catch { resume.closeFailure = error }
     }
 
-    /// Attach any queue settlement failure to the result.
     @MainActor
     private func settled(_ result: JSONValue, resume: PartResumeCheckpoint) -> JSONValue {
         let (runID, root) = (resume.runID, resume.root)
@@ -471,13 +481,11 @@ extension AppToolExecutor {
             operation: "ability.resume_queue", id: runID, root: root))
     }
 
-    /// Report closure and settle the stopped checkpoint.
     @MainActor
     private func closed(_ reason: String, _ why: String, preview: Bool, id: String, resume: PartResumeCheckpoint) async -> JSONValue {
         let runID = resume.runID
         return await checkpoint(settled(Self.failure(reason, why + (preview ? " Resuming run \(runID) would close it; nothing was claimed or run."
             : " Run \(runID) is closed; nothing ran."), extra: ["id": .string(id),
-                // A live close has already passed the run's holds, finished its queue step and consumed its checkpoint.
                 "effects": .string(preview ? "none" : "occurred"), "remedy": .object(["kind": .string("none"), "instruction": .string("""
                 Read the ability and affected state before choosing what remains; do not repeat completed effects.
                 """), "next_call": .null])]), resume: resume), consume: true, resume: resume)
@@ -488,14 +496,12 @@ extension AppToolExecutor {
         PeerDataTaintDispatcher.peerApproval(turn: turn, surface: surface, protectedAction: protectedAction)
     }
 
-    /// Preview reads SecurityCenter, explicit card requests and peer floors without filing a user card.
     @MainActor
     func doorWouldCard(_ action: AppAction, call: [String: JSONValue], input: [String: JSONValue], surface: String,
-                       turn: Turn, execution: AppActionExecution) async throws -> Bool {
+                       turn: Turn, execution: AppActionExecution, delegated: ContextExpandRoute.Target? = nil) async throws -> Bool {
         let root = quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()
-        // A folded action re-enters under its tool's own name; the rest are the app call's.
-        let tool = action.isFold ? action.tool : "app"
-        let args = action.isFold ? call : input.filter { $0.key != "preview" }
+        let tool = delegated?.tool ?? (action.isFold ? action.tool : "app")
+        let args = delegated?.input ?? (action.isFold ? call : input.filter { $0.key != "preview" })
         let center = SwiftNativeSecurityCenter(dataRoot: root)
         let origin = AppActionEnvironment.securityOrigin(turn: turn, surface: surface)
         let redacted = MacInjectionArgRedaction.redacted(tool: tool, input: args, turn: turn)
@@ -521,11 +527,15 @@ extension AppToolExecutor {
 
 extension AppToolExecutor {
     /// The journaled mutation receipt identifies the item even if its title has changed since the write.
-    static func deskRefs(_ journal: [JSONValue], turn: Turn?) throws -> [String] {
-        try journal.flatMap { entry -> [String] in
+    static func deskRefs(_ journal: [JSONValue], root: URL, turn: Turn?) throws -> [String] {
+        var actions: [AppAction]?
+        return try journal.flatMap { entry -> [String] in
             guard case .object(let fields) = entry, case .array(let call)? = fields["call"], call.count > 1,
                   call[0] == .string("action"), case .string(let id) = call[1] else { return [] }
-            guard let action = try AppActions.action(id, turn: turn) else {
+            if actions == nil, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                actions = try AppActions.checkedInventory(dataRoot: root, turn: turn).actions
+            }
+            guard let action = actions.flatMap({ AppActions.action(id, in: $0) }) else {
                 throw ToolFailureError("""
                     Stopped-run action \(id) is not in the checked catalog. Read its journal before reconciling Desk holds.
                     """, effects: .none, code: "run_action_unavailable")

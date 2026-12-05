@@ -43,7 +43,6 @@ public enum MemoryRecordDisclosurePolicy {
     public static let allSurfaces: Set<String> = [
         "chat", "telegram", "ios", "slack", "bridge", "bot", WorkshopSurfaceVocabulary.canonical,
     ]
-    /// Authenticated personal surfaces and local bot runs share the local-private tier.
     public static let localPrivateSurfaces: Set<String> = [
         "chat", "telegram", "ios", "bridge", "bot", WorkshopSurfaceVocabulary.canonical,
     ]

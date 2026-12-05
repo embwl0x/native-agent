@@ -38,7 +38,6 @@ private struct LiveAppearModifier: ViewModifier {
     }
 }
 extension View {
-    /// Suppress lifecycle work and writes for offscreen screenshots.
     func liveTask(
         @_inheritActorContext _ action: @escaping @Sendable () async -> Void
     ) -> some View {
@@ -52,7 +51,6 @@ extension View {
         modifier(LiveTaskModifier(id: id, action: action))
     }
 
-    /// Suppress appearance side effects for offscreen screenshots.
     func liveOnAppear(_ action: @escaping () -> Void) -> some View {
         modifier(LiveAppearModifier(action: action))
     }
@@ -81,9 +79,7 @@ enum QuietSelfAdminRender {
     /// Preserve wide layouts while keeping a PNG within the eight-MiB tool-image ceiling.
     static let defaultSize = CGSize(width: 1280, height: 860)
 
-    // MARK: - The page, built offscreen
 
-    /// A nil tab draws the page default without changing the mounted tab.
     @ViewBuilder
     static func pageView(for page: QuietPage, tab: String? = nil, appModel: AppModel, size: CGSize = defaultSize) -> some View {
         // Render tab destinations inside their rail frame so screenshots match the visible page.
@@ -105,11 +101,9 @@ enum QuietSelfAdminRender {
         .environment(\.faceHoldsDocuments, false)
         .macFaceStyle()
         .frame(width: size.width, height: size.height)
-        // Supply the same room colour as the onscreen ShellSheet.
         .background(NativeAgentShell.room.ignoresSafeArea())
     }
 
-    /// The body prepares data and the router supplies its actual applied-frame receipt.
     static func renderPage(_ request: PageRenderRequest, appModel: AppModel,
                            appliedEpoch: UUID, appliedBarrier: UUID) async throws -> PageRenderResult {
         guard request.epoch == appliedEpoch, request.barrier == appliedBarrier else {
@@ -258,7 +252,6 @@ enum QuietSelfAdminRender {
 final class QuietSelfAdmin {
     static let shared = QuietSelfAdmin()
 
-    /// Drafts belong to AppModel by session, not to this projection.
     private weak var cards: ComposerShellState?
 
     private init() {}
@@ -276,14 +269,12 @@ final class QuietSelfAdmin {
 
 }
 
-// MARK: - Pages
 
 struct QuietPage: Sendable, Equatable {
     let value: QuietToolPage
     var id: String { value.id }
     var title: String { value.title }
     var summary: String { value.summary }
-    /// The rail item the window opens for this page: its own page, or for a door-only page the page where the person sees and sets it.
     var item: SidebarItem {
         switch id {
         case "chat", "make", "simple", "simple_settings_menu": .chat
@@ -315,10 +306,8 @@ struct QuietPage: Sendable, Equatable {
 
 enum QuietPages {
     static let all = QuietToolPage.all.map(QuietPage.init)
-    /// The draw-only page that pictures Simple on Control's Settings tab.
     static let simpleSettings = QuietToolPage.simpleSettings
     static let drawOnly = QuietToolPage.drawOnly.map(QuietPage.init)
-    /// An app page by name or alias, or a page of the agent's own by its id.
     @MainActor static func page(named raw: String) -> QuietPage? {
         let key = AppDoorNames.resolve(raw)
         if key == "inbox" { return QuietPage(value: .inbox) }
@@ -327,8 +316,6 @@ enum QuietPages {
         return own(appModel, ids: [key]).first
     }
 
-    /// The page the window draws for a rail item, as the door names it (`SidebarItem.doorPage`); nil for a page of the agent's own,
-    /// which the selection names by its id.
     @MainActor static func shown(_ item: SidebarItem) -> QuietPage? {
         SidebarItem.doorPage(item).flatMap(page(named:))
     }

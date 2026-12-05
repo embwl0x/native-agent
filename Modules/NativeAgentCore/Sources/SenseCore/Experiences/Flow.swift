@@ -1,7 +1,7 @@
 import Synchronization
 import Foundation
 import NativeAgentCore
-// Blueprint: | `Flow.swift` | `Flow`. |
+// Blueprint: | `Flow.swift` | Records and reopens unfinished work by scope, preserves landed positions and settles completion or abandonment |
 
 /// Keep landed work on one unfinished experience; the latest complete list preserves positions that land or reconcile later.
 public enum Flow {

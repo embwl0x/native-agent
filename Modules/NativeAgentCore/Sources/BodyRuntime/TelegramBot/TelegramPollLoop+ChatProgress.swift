@@ -4,7 +4,6 @@ import NativeAgentShared
 import PersistenceCore
 import ProviderRouting
 // Blueprint: | `TelegramPollLoop+ChatProgress.swift` | `TelegramPollLoop`, `makeTurnProgressCard`, `makeAssistantDelivery`, `makeProgressSink` |
-// Final text and generated images share one notification policy.
 
 private actor TelegramTypingHeartbeat {
     let start: @Sendable () -> Task<Void, Never>
@@ -277,7 +276,7 @@ extension TelegramPollLoop {
     }
 
     static func chatErrorNotice(for error: Error) -> String {
-        ProviderRecoveryPolicy.personMessage(error)
+        ProviderRecoveryPolicy.userMessage(error)
             ?? "The reply could not be completed; try again."
     }
 }

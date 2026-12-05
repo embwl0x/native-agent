@@ -21,7 +21,7 @@ struct AdvancedView: View {
     @Environment(PairingStore.self) private var pairingStore
     @Environment(MacBridgeClient.self) private var bridgeClient
     @State private var showPairingRecovery = false
-    @State private var remoteDestination: FaceDestination?
+    @State private var remoteDestination: MobileFaceDestination?
     private let sync = iCloudSyncEngine.shared
     private var session: FacePageSession { sync.pageSessions.page(isAgent ? "phone-agent" : "phone-more") }
     enum Destination: String, Identifiable {
@@ -63,7 +63,7 @@ struct AdvancedView: View {
             case "turns": localDestination = .turns
             case "status", "diagnostics": localDestination = .diagnostics
             case "pairing": showPairingRecovery = true
-            case .some(let page): remoteDestination = FaceDestination("page:" + page)
+            case .some(let page): remoteDestination = MobileFaceDestination("page:" + page)
             case .none: break
             }
         }
@@ -141,7 +141,7 @@ struct AdvancedView: View {
         ClosureFaceDoor(open: { link in
             if case .page("phone.local", let id?)? = FaceLink(link), let destination = Destination(rawValue: id) {
                 localDestination = destination
-            } else if let destination = FaceDestination(link) { remoteDestination = destination }
+            } else if let destination = MobileFaceDestination(link) { remoteDestination = destination }
             else { SystemToastCenter.shared.push(info: "This page has not arrived from your Mac.") }
         }) { submission in
             guard !submission.checking, submission.expectedCall.action == "phone.pair" else {

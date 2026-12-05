@@ -5,7 +5,6 @@ import PersistenceCore
 // Blueprint: | `NativeOAuthFlow+TokenStatus.swift` | Adapter-owned sign-in verdicts and off-UI credential deletion, CLI consent and confirmed repair |
 
 extension NativeOAuthFlow {
-    /// Deletion failures must remain visible even when the credential lock cannot be acquired.
     private static func removeCredentialFile(at path: URL) -> Bool {
         do {
             return try CredentialFileLock.withLock(path) {
@@ -33,9 +32,7 @@ extension NativeOAuthFlow {
     private static func clearTokensAfterRetiringSignIn(providerId: String, dataRoot: URL?) -> Bool {
         let normalized = normalizedOAuthProviderId(providerId)
         switch providerId {
-        // Codex verifies against the same app-owned OpenAI credential, so its sign-out clears it the same way (the CLI's own file stays).
         case "openai_oauth_direct", "codex":
-            // Sign-out may delete only this root's app-owned credential.
             let root = dataRoot ?? PersistenceCore.defaultDataRoot()
             var removed = true
             let path = openAIAppOwnedAuthPath(dataRoot: root)
@@ -54,7 +51,6 @@ extension NativeOAuthFlow {
             return removeCredentialFile(at: anthropicTokenPath(dataRoot: dataRoot))
         default:
             guard normalized == "xai_oauth_direct" else { return false }
-            // Sign-out may delete only this root's app-owned credential.
             do {
                 try XAIOAuthCredentialStore.remove(at: XAIOAuthTransport.tokenPath(
                     dataRoot: dataRoot ?? PersistenceCore.defaultDataRoot()))
@@ -151,9 +147,7 @@ extension NativeOAuthFlow {
         return nil
     }
 
-    // MARK: - Paths (shared with the read-side adapters)
 
-    /// App sign-in writes only app-owned auth; the shared CLI session belongs to the CLI.
     public static func openAIAppOwnedAuthPath(
         dataRoot: URL = PersistenceCore.defaultDataRoot()
     ) -> URL {
@@ -195,9 +189,7 @@ extension NativeOAuthFlow {
         }
     }
 
-    // MARK: - Codex CLI session adoption offer
 
-    /// A usable CLI session without this root's consent remains an explicit offer, including after decline.
     public static func codexCLISessionOffer(
         dataRoot: URL? = nil
     ) -> CodexCLISessionOffer? {
@@ -218,7 +210,6 @@ extension NativeOAuthFlow {
         )
     }
 
-    /// Shared CLI-session presence is independent of app sign-in or adoption consent.
     public static func sharedCodexCLISessionRemains(
         providerId: String
     ) throws -> Bool {
@@ -229,7 +220,6 @@ extension NativeOAuthFlow {
         )
     }
 
-    /// Consent writes target the selected root; failure returns false and leaves the offer unaccepted.
     @discardableResult
     @concurrent public nonisolated static func recordCodexCLISessionDecision(
         allow: Bool,
@@ -260,7 +250,6 @@ extension NativeOAuthFlow {
 
 extension NativeOAuthFlow {
 
-    /// The Providers face sends sign-in through the account's protected connection card.
     public static func signInControl(providerID: String) -> String? {
         guard ["openai_oauth_direct", "codex", "anthropic_oauth_direct", "xai_oauth_direct"].contains(providerID) else { return nil }
         return "Providers → Accounts → " + SwiftNativeProviderRouting.displayName(for: providerID) + " → Sign in"

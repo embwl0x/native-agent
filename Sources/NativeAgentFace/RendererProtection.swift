@@ -33,7 +33,7 @@ final class RendererProtection {
         return try snapshot().windows.contains(where: \.keyHeld)
     }
 
-    /// Answers at once: the keyboard is free, or the key is refused with its one sentence. The agent never waits for the person to send or click away.
+    /// Answers at once: the keyboard is free, or the key is refused with its one sentence. The agent never waits for the user to send or click away.
     func requireKeyboardFree() throws {
         guard try !keyboardHeld() else {
             throw WireFailure(code: "person_keyboard_held", message: "A NativeAgent window has the keyboard; nothing was typed.", cause: nil,

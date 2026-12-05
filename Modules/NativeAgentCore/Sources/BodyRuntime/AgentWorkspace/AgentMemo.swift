@@ -7,10 +7,7 @@ import MindCore
 import DeskCore
 import NativeAgentShared
 // Blueprint: | `AgentMemo.swift` | `AgentMemo`: checked retained reads, invalidations and turn pins |
-// Retain a 30-minute/128-key window even for keys without values; completion publishes checked source failures and rebinds child watches.
 
-/// Retained world parts by input stamp; older reads never replace newer stored values.
-// The heterogeneous memo stores Any values selected by each synchronous reader.
 package final class AgentMemo: @unchecked Sendable {
     package static let shared = AgentMemo()
     private let lock = Mutex(())
@@ -22,7 +19,6 @@ package final class AgentMemo: @unchecked Sendable {
     private var glances: [String: String?] = [:]
     private var glanceOrder: [String] = []
 
-    /// Bound retained state to the recent working window, including transcript and send keys.
     private func prune(_ now: Date) {
         let keys = Set(store.keys).union(observations.keys)
         let recent = keys.map { key in
@@ -50,7 +46,6 @@ package final class AgentMemo: @unchecked Sendable {
         }
     }
 
-    /// Terminal engine retirement closes admission before cancelling readers.
     package func shutdown() {
         lock.withLock { _ in
             stopped = true
@@ -102,7 +97,6 @@ package final class AgentMemo: @unchecked Sendable {
         return value
     }
 
-    /// Expose stamp currency alongside the retained value.
     func peek<T>(_ key: String, stamp: [String]? = nil) -> (value: T, current: Bool, at: Date, identity: UUID)? {
         var result: (value: T, current: Bool, at: Date, identity: UUID)?
         lock.withLock { _ in
@@ -120,8 +114,8 @@ package final class AgentMemo: @unchecked Sendable {
         lock.withLock { _ in keep(key, stamp: stamp, value: value) }
     }
 
-    /// Owner events invalidate before reading; completions publish the retained picture.
     func observe<T>(_ key: String, paths: @escaping @Sendable () -> [URL], notifications: [Notification.Name],
+                    accept: (@Sendable (Notification) -> Bool)? = nil,
                     compute: @escaping @Sendable () async throws -> T) {
         lock.withLock { _ in
             prune(Date())
@@ -144,7 +138,7 @@ package final class AgentMemo: @unchecked Sendable {
                         NotificationCenter.default.post(AgentWorkspaceScreenPreview.DidChange())
                     }
                 }
-                let notifications = ObservationNotifications(names: notifications, invalidate: invalidate)
+                let notifications = ObservationNotifications(names: notifications, accept: accept, invalidate: invalidate)
                 defer { notifications.cancel(); events.continuation.finish() }
                 await withTaskCancellationHandler {
                     while !Task.isCancelled {
@@ -203,7 +197,6 @@ package final class AgentMemo: @unchecked Sendable {
         }
     }
 
-    /// Serialize read-merge-write of last_seen.json.
     let seenLock = Mutex(())
 
     /// Compare age-free rows within `within` seconds so unchanged Home output can reuse its last full observation.

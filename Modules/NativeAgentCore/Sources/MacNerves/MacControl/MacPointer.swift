@@ -8,7 +8,7 @@ import CoreGraphics
 import AppKit
 import Carbon
 
-// Blueprint: | `MacPointer.swift` | `MacMouseEvent`, `MacScrollEvent`, `AgentPointerHold`: Input-owned pointer holds restore the person's cursor |
+// Blueprint: | `MacPointer.swift` | `MacMouseEvent`, `MacScrollEvent`, `AgentPointerHold`: Input-owned pointer holds restore the user's cursor |
 
 public enum MacMouseButton: String, Sendable, Equatable {
     case left
@@ -60,7 +60,6 @@ public struct MacScrollEvent: Sendable, Equatable {
 }
 
 
-/// The emitted gesture holds the cursor until its buttons are released; move and scroll release when their post ends.
 enum AgentPointerHold {
     private struct State {
         var held = false

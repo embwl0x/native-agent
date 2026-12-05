@@ -41,7 +41,6 @@ extension VisionPercept {
             recognizedText: recognizedText
         )
 
-        // Bound and rank physical vocabulary so decorative pixel fragments cannot overwhelm action discovery.
         let spatialIndexes = Set(physicalRows.eligible
             .map { (offset: $0, element: perceivedRows[$0]) }
             .sorted { lhs, rhs in
@@ -83,7 +82,6 @@ extension VisionPercept {
         )
     }
 
-    /// What a rendered row hands its target: the facts its rendering decided.
     private struct VisionRowRendering {
         let kind: String
         let reason: String?
@@ -163,7 +161,6 @@ extension VisionPercept {
                 + (motion.map { [$0] } ?? [])
             return facts.map { MacScreenText($0, redacted: .string($0)) }
         }()
-        // Uncertain spatial regions must not become semantic controls or lose their content budget behind AX chrome.
         let isControl = !spatiallyAddressable
             && MacPerceptionCompiler.controlRoles.contains(row.roleGuess)
         if isControl {
@@ -365,7 +362,6 @@ extension VisionPercept {
                 rows: supplement.contentRows
             ))
         }
-        // Captured image extent remains exact on canvases without OCR; object confidence cannot erase the observed surface.
         let canvasConfidence = 1.0
         let fullCanvasRect = VisionRect(x: 0, y: 0, w: frameSize.width, h: frameSize.height)
         let canvasFrame = globalRegionOfInterest ?? geometry.screenRect(fullCanvasRect)
@@ -410,7 +406,6 @@ extension VisionPercept {
                 provenance: .vision($0.confidence)
             )
         }
-        // Publish bounded redacted OCR values independently of row-label and readout ranking.
         var valueKeys = Set(values.compactMap { $0.text.display?.lowercased() })
         for recognized in recognizedText {
             guard values.count < 16,
@@ -460,7 +455,6 @@ extension VisionPercept {
 
 }
 
-/// One supplement's accumulating render: the rows, controls and targets its stages append, and the ordinals they count.
 private final class VisionSupplementState {
     let geometry: MacScreenViewGeometry
     let viewId: String?

@@ -3,7 +3,6 @@ import CryptoKit
 import PersistenceCore
 // Blueprint: | `ChromeExtensionFiles.swift` | `ChromeExtensionFiles`; Registered/shipped identity and executable digest. |
 
-/// Chrome owns the registered folder; read its manifest and the shipped manifest without guessing paths or versions.
 struct ChromeExtensionFiles {
     private var bundled: (url: URL, revision: NSDictionary, key: String, id: String, version: String)?
     private(set) var watchedPaths = Set<URL>()

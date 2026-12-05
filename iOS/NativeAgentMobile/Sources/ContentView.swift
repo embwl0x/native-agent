@@ -1,7 +1,9 @@
+import Foundation
 import SwiftUI
 import NativeAgentShared
 import UIKit
 import UserNotifications
+// Blueprint: | `ContentView.swift` | Phone shell, primary navigation and pending notification destinations |
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
@@ -21,7 +23,6 @@ struct ContentView: View {
     @State private var selection = ContentView.surface(forScreen: ContentView.initialScreen) ?? .chat
     @State private var notificationOpenRefreshTask: Task<Void, Never>? = nil
     @State private var activityNavigationTarget: ActivitySection?
-    /// A card a face's link asked Today to open.
     @State private var activityCardID: String?
     @Environment(\.openURL) private var openURL
     @State private var notifiedSessionID: String?
@@ -115,8 +116,6 @@ struct ContentView: View {
         talk.begin(client: bridgeClient, controls: controls)
     }
 
-    /// A face's link to a place of the shell: a conversation in Chat, Today's queues and cards, the Desk, the browser. Answers the words for a
-    /// place this phone does not have.
     private func followFaceLink(_ link: String) -> String? {
         guard let target = FaceLink(link) else { return "This row has no destination on iPhone." }
         switch target {
@@ -144,7 +143,6 @@ struct ContentView: View {
             selection = .desk
             opensToday = false
         case .page("memory_proposals", _):
-            // The Memories face carries what waits to be kept, with Keep and Don't keep on each.
             opensMemories = true
             selection = .agent
         case .page(let page, let item):
@@ -158,7 +156,6 @@ struct ContentView: View {
                 if surface == .desk { opensToday = false }
                 return nil
             }
-            // A page is named by its own face; a page the phone has never read keeps its catalog name.
             return (sync.faces[page]?.face?.title ?? QuietToolPage.page(named: page)?.title ?? page) + " opens on your Mac."
         case .dream:
             return "This opens on your Mac."

@@ -2,8 +2,6 @@ import Foundation
 import MindCore
 // Blueprint: | `MacChatRetrySnapshot.swift` | `MacChatRetrySnapshot` struct; `capture`, `stillMatchesLocal` |
 
-/// Read-only evidence from the app's rendered/canonical transcript projection.
-/// The bubble and its metadata remain app-owned; retry validation lives here.
 public protocol MacChatRetryMessage {
     var id: String { get }
     var role: String { get }

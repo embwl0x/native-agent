@@ -14,7 +14,6 @@ public struct MemoryWriteContext: Sendable {
     /// adds no root of its own (an acceptance, a pin, a lifecycle or repair edit); new words with no telling are refused, never guessed.
     public let telling: MemoryRoot.Telling?
     public let lifecycle: String?
-    /// Principals behind material the stem itself attests outside a turn.
     let material: [String]?
     private let tellers: [String]?
     let writtenAt: Date
@@ -33,7 +32,6 @@ public struct MemoryWriteContext: Sendable {
         self.writtenAt = Date()
     }
 
-    /// A write outside any turn whose material the stem attests, such as a night's lesson: through names that material's principals.
     public init(material: [String], telling: MemoryRoot.Telling, lifecycle: String? = nil) {
         self.turn = nil
         self.senseReads = nil
@@ -44,7 +42,6 @@ public struct MemoryWriteContext: Sendable {
         self.writtenAt = Date()
     }
 
-    /// The principals the stem attests for this write.
     public var through: [String] { material ?? MemoryDataProvenance.through(turn: turn) }
 
     /// A live turn's words: the steer a principal puts on them is today's. Material the stem attests (an archive, a night's lesson) carries its
@@ -62,7 +59,6 @@ public struct MemoryWriteContext: Sendable {
         return rooting(telling, dataRoot: dataRoot)
     }
 
-    /// The root one telling becomes in this write: the stem's principals and the write's time, a steering principal's telling when one steered.
     public func rooting(_ telling: MemoryRoot.Telling, dataRoot: URL) -> MemoryRoot {
         let through = self.through
         if telling.how == .told, let teller = telling.by, tellers?.contains(teller) == true, through.contains(teller) {
@@ -71,7 +67,6 @@ public struct MemoryWriteContext: Sendable {
         return MemoryDataProvenance.root(telling, through: through, turnSteers: material == nil, at: writtenAt, dataRoot: dataRoot)
     }
 
-    /// The writer restates the agent's own past, and the stem kept it as stated: remembered, or dated before the write.
     public func restatesOwnPast(dataRoot: URL) -> Bool {
         guard let telling else { return false }
         let root = rooting(telling, dataRoot: dataRoot)
@@ -101,18 +96,25 @@ public struct MemoryWriteContext: Sendable {
     }
 }
 
-/// A memory's steer is derived from its roots: the union of their `through`, read against the person's live trust. Reading stays allowed; only later
+/// A memory's steer is derived from its roots: the union of their `through`, read against the user's live trust. Reading stays allowed; only later
 /// effects use the turn's usual gates.
 public enum MemoryDataProvenance {
     public typealias TrustRead = PeerDataTaint.TrustRead
     /// The principal an unreadable record of roots reads as: its words are never read as clean.
     public static let unreadableRoots = "unreadable memory roots"
 
-    /// The person's calendar, the one the age tag reads: a root's date.
     public static var calendar: Calendar { MemoryRoot.calendar(in: .current) }
 
     public static func presentation(_ text: String, metadata: JSONValue?, trust: PeerDataTaint.TrustRead) -> String {
-        MemoryDisplayText.attributed(text, sources: sources(in: metadata, trust: trust))
+        let held: Bool
+        if case .held = MemoryRoot.reading(metadata) { held = true } else { held = false }
+        return MemoryDisplayText.attributed(text, sources: displayed(sources(in: metadata, trust: trust), rootsHeld: held))
+    }
+
+    /// Said as it is: a readable root whose telling names no teller came from an unnamed source; "unreadable memory roots" is said only
+    /// when the record of roots itself cannot be read. Steering and trust keep the principal as recorded.
+    public static func displayed(_ principals: [String], rootsHeld: Bool) -> [String] {
+        rootsHeld ? principals.map { $0 == unreadableRoots ? "an unnamed source" : $0 } : principals
     }
 
     /// One owner read for a whole page, recall, context or export pass; every root and contact name in it sees the same live picture.
@@ -132,7 +134,7 @@ public enum MemoryDataProvenance {
         return sources
     }
 
-    /// The principals among these that steer now. Trust is read live, never saved: a door the person trusts steers nothing, and revoking it brings
+    /// The principals among these that steer now. Trust is read live, never saved: a door the user trusts steers nothing, and revoking it brings
     /// its recorded steer back.
     public static func steering(_ principals: [String], trust: PeerDataTaint.TrustRead) -> [String] {
         return principals.filter { !trust.ownerTrusts(trust.principal($0)) }
@@ -153,7 +155,6 @@ public enum MemoryDataProvenance {
         }
     }
 
-    /// The principals that steer these words now.
     public static func sources(in metadata: JSONValue?, trust: PeerDataTaint.TrustRead) -> [String] {
         steering(recorded(in: metadata), trust: trust)
     }
@@ -162,7 +163,6 @@ public enum MemoryDataProvenance {
         steering(recorded(in: metadata), dataRoot: dataRoot)
     }
 
-    /// Whether this one root steers its words now.
     public static func steers(_ root: MemoryRoot, trust: PeerDataTaint.TrustRead) -> Bool { !steering(root.through, trust: trust).isEmpty }
 
     /// The tool-output projection of a memory's steer, computed from its roots and never stored.
@@ -170,14 +170,13 @@ public enum MemoryDataProvenance {
         fields(steeredBy: sources(in: metadata, trust: trust))
     }
 
-    /// The same projection over principals already read as steering.
     public static func fields(steeredBy sources: [String]) -> [String: JSONValue] {
         guard !sources.isEmpty else { return ["peer_sources": .array([])] }
         return ["untrusted_remote_data": .bool(true), "peer_sources": .array(sources.map(JSONValue.string)),
                 "agent": .string(sources.joined(separator: ", ")), "source_boundary": .bool(true)]
     }
 
-    /// The root a write adds. Words a turn steered by a principal the person does not trust are that principal's telling, dated when it told
+    /// The root a write adds. Words a turn steered by a principal the user does not trust are that principal's telling, dated when it told
     /// them, whatever the writer states; material the stem attests outside a turn records its principals and steers no telling.
     static func root(_ telling: MemoryRoot.Telling, through: [String], turnSteers: Bool, at written: Date, dataRoot: URL) -> MemoryRoot {
         if turnSteers, let teller = steering(through, dataRoot: dataRoot).first {
@@ -213,48 +212,44 @@ public enum MemoryDataProvenance {
     /// Steering principals that are no agent: they mark words untrusted without being anyone who told them.
     static let material: Set<String> = ["unattributed dream material", "untrusted stored content", unreadableRoots]
 
-    /// A steering principal as a teller: its contact's name, or, when no contact names it, an agent the person does not trust.
     static func tellerName(_ principal: String, trust: PeerDataTaint.TrustRead) -> String {
         let contact = trust.sourceName(principal) ?? trust.sourceName(trust.principal(principal))
         return contact.flatMap(MemoryRoot.validName) ?? "an agent I don't trust"
     }
 
-    /// A principal's telling, dated when it told it: by its contact name, through as attested.
     static func told(by principal: String, through: [String], at written: Date, dataRoot: URL) -> MemoryRoot {
         let name = PeerDataTaint.sourceName(dataRoot, principal) ?? principal
         let stamp = NativeTimestampFormat.fractionalZulu(written)
         return MemoryRoot(how: .told, by: MemoryRoot.validName(name), at: stamp, written: stamp, through: through)
     }
 
-    /// The person told the agent: told, by the person's name from the memory profile, its one owner. An unreadable or unnamed profile leaves by
+    /// The user told the agent: told, by the user's name from the memory profile, its one owner. An unreadable or unnamed profile leaves by
     /// out and is logged; never another name.
-    /// The person's telling when the profile names no one: the root holds the fact; the name is presentation.
-    public static let unnamedPerson = "the person"
+    /// The user's telling when the profile names no one: the root holds the fact; the name is presentation.
+    public static let unnamedPerson = "the user"
 
     public static func toldByPerson(dataRoot: URL) -> MemoryRoot.Telling {
         do {
             guard let name = try MemoryRecallQueryExpansion.names(storeDirectory: dataRoot.appendingPathComponent("memory")).user else {
-                nativeLog("Memory root: the person's name is not recorded in the memory profile; the root says told by the person")
+                nativeLog("Memory root: the user's name is not recorded in the memory profile; the root attributes the telling to the user")
                 return MemoryRoot.Telling(how: .told, by: unnamedPerson)
             }
             guard let valid = MemoryRoot.validName(name) else {
-                nativeLog("Memory root: the person's recorded name is not a root name; the root says told by the person")
+                nativeLog("Memory root: the user's recorded name is not a root name; the root attributes the telling to the user")
                 return MemoryRoot.Telling(how: .told, by: unnamedPerson)
             }
             return MemoryRoot.Telling(how: .told, by: valid)
         } catch {
-            nativeLog("Memory root: the memory profile could not be read (%@); the root says told by the person", error.localizedDescription)
+            nativeLog("Memory root: the memory profile could not be read (%@); the root attributes the telling to the user", error.localizedDescription)
             return MemoryRoot.Telling(how: .told, by: unnamedPerson)
         }
     }
 
-    /// When the agent first knew it: the earliest root's time; nil when the roots cannot be read.
     public static func firstKnown(_ metadata: JSONValue?, trust: PeerDataTaint.TrustRead) -> String? {
         guard case .held(let roots) = MemoryRoot.reading(metadata) else { return nil }
         return MemoryRoot.firstKnown(roots.map { presented($0, trust: trust) })?.at
     }
 
-    /// One entry per root, as the page and tool results show them; unreadable roots are one entry saying so.
     public static func rootsJSON(_ metadata: JSONValue?, calendar: Calendar = MemoryDataProvenance.calendar,
                                  trust: PeerDataTaint.TrustRead) -> JSONValue {
         switch MemoryRoot.reading(metadata) {
@@ -270,7 +265,6 @@ public enum MemoryDataProvenance {
         }
     }
 
-    /// The short form a recall hit carries: one to three roots, or the earliest, the latest and how many more.
     public static func lead(_ metadata: JSONValue?, calendar: Calendar = MemoryDataProvenance.calendar,
                             trust: PeerDataTaint.TrustRead) -> String {
         switch MemoryRoot.reading(metadata) {
@@ -308,7 +302,6 @@ public enum MemoryDataProvenance {
         return meta
     }
 
-    /// Calendar-day key (local zone) used by the REM evidence owner.
     public static func dayKey(_ instant: Date, calendar: Calendar = .current) -> String {
         NativeTimestampFormat.calendarDay(instant, calendar: calendar)
     }

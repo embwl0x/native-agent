@@ -56,7 +56,6 @@ public enum MacLookHandle {
     public static func token(fingerprint: String) -> String {
         base36(StableHash.fnv1a64(fingerprint), length: tokenLength)
     }
-    /// Document-order suffixes disambiguate repeated tokens.
     public static func rendered(token: String, ordinal: Int) -> String {
         ordinal <= 1 ? token : "\(token).\(ordinal)"
     }
@@ -73,7 +72,6 @@ public enum MacLookHandle {
         }
     }
 }
-/// Paths preserve observed topology; identity drift refuses execution and requires a fresh look.
 public struct MacLookAffordance: Sendable, Equatable {
     public let handle: String
     public let role: String
@@ -91,10 +89,8 @@ public struct MacLookAffordance: Sendable, Equatable {
     /// Reuse full-context compiler redaction verbatim; hand-built affordances receive caption-less legend redaction.
     public let labelJSON: JSONValue?
     public let valueJSON: JSONValue?
-    /// Indistinguishable siblings remain actionable, with position-derived identity stated explicitly.
     public let handleAmbiguity: String?
     public var handleAmbiguous: Bool { handleAmbiguity != nil }
-    /// Placeholder aliases retain the same compile-time redaction as labels.
     public let placeholder: String?
     public let placeholderJSON: JSONValue?
     public init(
@@ -138,7 +134,6 @@ public struct MacLookAffordance: Sendable, Equatable {
     public var displayLabel: String? {
         MacPerceptionCompiler.displayText(label, json: labelJSON)
     }
-    /// Serialization shares legend secret handling and honors compiler-supplied group and nearby-caption context.
     public func toJSON(valueChars: Int = MacPerceptionCompiler.affordanceValueChars) -> JSONValue {
         var object: [String: JSONValue] = [
             "handle": .string(handle),
@@ -176,13 +171,11 @@ public struct MacLookAffordance: Sendable, Equatable {
     }
 }
 public struct MacLookReadout: Sendable, Equatable {
-    /// Path records topology even when no handle was minted.
     public let handle: String?
     public let role: String
     public let text: String
     public let source: String
     public let path: [Int]
-    /// Focused-subtree and sibling readouts are likely evidence of the act’s result.
     public let nearFocus: Bool
     public let inModal: Bool
     public let textJSON: JSONValue?
@@ -209,7 +202,6 @@ public struct MacLookReadout: Sendable, Equatable {
         self.textJSON = textJSON
         self.handleAmbiguity = handleAmbiguity
     }
-    /// Prose prints only approved clear text, never a digest.
     public var displayText: String? {
         MacPerceptionCompiler.displayText(text, json: textJSON)
     }
@@ -231,17 +223,14 @@ public struct MacLookReadout: Sendable, Equatable {
         return .object(object)
     }
 }
-/// Landmarks let callers name structural regions without reading a tree.
 public struct MacLookLandmark: Sendable, Equatable {
     public let kind: String
     public let role: String
     public let label: String?
-    /// Depth matches the reader’s one-based convention.
     public let depth: Int
     public let path: [Int]
     public let frame: MacAXFrame?
     public let enabled: Bool?
-    /// Preserve full-context label redaction; absent compiler context uses the legend redactor.
     public let labelJSON: JSONValue?
     public init(
         kind: String,
@@ -277,7 +266,6 @@ public struct MacLookLandmark: Sendable, Equatable {
         return .object(object)
     }
 }
-/// Modals constrain other controls and therefore need their own glance line.
 public struct MacLookModal: Sendable, Equatable {
     public let role: String
     public let subrole: String?
@@ -350,23 +338,19 @@ public struct MacLookPercept: Sendable, Equatable {
     public let modal: MacLookModal?
     public let landmarks: [MacLookLandmark]
     public let affordances: [MacLookAffordance]
-    /// Compact projections need the same unlabeled-control census as retained affordances.
     public let unlabeledByRole: [String: Int]
     /// Count affordance-cap omissions separately from serialization’s byte-budget omissions.
     public let affordancesOmitted: Int
     public let interactiveCount: Int
     public let labeledCount: Int
-    // Propagate truncation so absence cannot imply complete coverage.
     public let truncated: Bool
     public let truncationReasons: [String]
     public let skippedAtLeast: Int
     public let readFailures: [String]
-    /// Preserve full-context title redaction; absent compiler context uses the legend redactor.
     public let windowTitleJSON: JSONValue?
     public let readouts: [MacLookReadout]
     /// Count readout-cap omissions before serialization applies its byte budget.
     public let readoutsOmitted: Int
-    /// Count ordinal handles so position-derived identity is disclosed once per payload.
     public let ambiguousHandles: Int
     public init(
         app: MacAXAppInfo?,
@@ -417,7 +401,6 @@ public struct MacLookPercept: Sendable, Equatable {
         } else {
             parts.append(appName)
         }
-        // Lead with one redaction-approved readout: the act's result or the top-ranked value.
         if let reads = (leading ?? readouts.first)?.displayText {
             parts.append("reads: \"\(MacAccessibilityReader.truncate(reads, to: 40))\"")
         }
@@ -478,12 +461,10 @@ public struct MacLookPercept: Sendable, Equatable {
                 "truncation_reasons": .array(truncationReasons.map { .string($0) }),
                 "read_failures": .array(readFailures.map(JSONValue.string)),
                 "skipped_at_least": .int(Int64(skippedAtLeast)),
-                // Readouts need the same omission accounting as controls.
                 "readouts": .array(readoutRows),
                 "readout_count": .int(Int64(readoutRows.count)),
                 "readouts_omitted": .int(Int64(readoutsOmitted + readoutsDropped)),
                 "readouts_dropped_for_bytes": .int(Int64(readoutsDropped)),
-                // Controls rank before row content when the budget bites.
                 "affordance_ranking": .string(MacPerceptionCompiler.affordanceRankingName),
             ]
             object["byte_budget"] = .int(Int64(byteBudget))
@@ -517,7 +498,6 @@ public struct MacLookPercept: Sendable, Equatable {
         var json = try render(
             rows, readoutRows, truncatedForBytes: false, dropped: 0, readoutsDropped: 0
         )
-        // Drop from the longer list's tail; ties give way to affordances.
         while try size(json) > byteBudget, !(rows.isEmpty && readoutRows.isEmpty) {
             if readoutRows.count > rows.count {
                 readoutRows.removeLast()

@@ -89,7 +89,6 @@ extension MacSyncEngine {
     }
 }
 
-/// Retained snapshots must expose skipped-group staleness in syncError and durable diagnostic state.
 enum SnapshotGroupBuild: Sendable {
     case built(Data)
     case skipped(String)

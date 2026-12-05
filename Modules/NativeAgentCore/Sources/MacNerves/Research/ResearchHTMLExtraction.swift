@@ -3,10 +3,6 @@ import NativeAgentShared
 
 // Blueprint: | `ResearchHTMLExtraction.swift` | `ResearchHTMLExtraction`: cancellable HTML extraction |
 
-/// Joins inline text into paragraphs, list items and table rows, resolving links against the final URL or first valid head base; each URL label appears once.
-/// HN layout tables become story/points/comments rows or author/comment blocks. Scripts, navigation, footers, hidden content and recognized cookie banners are
-/// omitted. Extraction has no DOM node cutoff; excessive nesting is refused. Parsing and rendering check cancellation; Chrome snapshots own their separate
-/// node-limited readMore cursor, independent of this bounded-response extraction.
 enum ResearchHTMLExtraction {
     private static let whitespaceRegex = try! NSRegularExpression(pattern: #"\s+"#)
 
@@ -16,6 +12,8 @@ enum ResearchHTMLExtraction {
         let scripts: Int
         let canvases: Int
         let bodyCharacters: Int
+        let title: String?
+        let requiresJavaScript: Bool
     }
 
     private final class Node {
@@ -32,20 +30,30 @@ enum ResearchHTMLExtraction {
     }
 
     static func extract(_ html: String, base: URL, decode: (String) throws -> String) throws -> Evidence {
-        let (root, linkBase, scriptCharacters, scripts, canvases) = try parse(html, base: base, decode: decode)
-        let (text, bodyCharacters) = try renderEvidence(root, base: base, linkBase: linkBase)
+        let (root, linkBase, scriptCharacters, scripts, canvases, title) = try parse(html, base: base, decode: decode)
+        let (text, body) = try renderEvidence(root, base: base, linkBase: linkBase)
+        let gate = ["enable javascript", "javascript is required", "javascript must be enabled", "turn on javascript"]
+            .contains { body.localizedCaseInsensitiveContains($0) }
         return Evidence(text: text, scriptCharacters: scriptCharacters, scripts: scripts,
-                        canvases: canvases, bodyCharacters: bodyCharacters)
+                        canvases: canvases, bodyCharacters: body.count, title: title, requiresJavaScript: gate)
     }
 
-    /// Parse the bounded response and collect source coverage.
     private static func parse(_ html: String, base: URL, decode: (String) throws -> String) throws
-        -> (root: Node, linkBase: URL, scriptCharacters: Int, scripts: Int, canvases: Int) {
+        -> (root: Node, linkBase: URL, scriptCharacters: Int, scripts: Int, canvases: Int, title: String?) {
         let chars = Array(html), n = chars.count
         let root = Node("document")
         var stack = [root], i = 0
         var scripts = 0, scriptCharacters = 0, canvases = 0
         var linkBase = base, sawBase = false
+        var title: String?
+        var headOpen = true
+        let headTags: Set<String> = ["html", "head", "base", "basefont", "bgsound", "link", "meta", "noframes",
+                                     "script", "style", "noscript", "template", "title"]
+        func atHead() -> Bool { headOpen && ["document", "html", "head"].contains(stack.last!.tag) }
+        func closeHead() {
+            headOpen = false
+            if stack.last?.tag == "head" { stack.removeLast() }
+        }
         let voids: Set<String> = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]
         let rawTags: Set<String> = ["script", "style", "noscript"]
 
@@ -106,6 +114,7 @@ enum ResearchHTMLExtraction {
                 } while i < n && chars[i] != "<"
                 let node = Node("text")
                 let decoded = try decode(String(chars[start..<i]))
+                if atHead(), decoded.contains(where: { !$0.isWhitespace }) { closeHead() }
                 // Source wrapping is whitespace, not a paragraph boundary. Keep boundary spaces so adjacent inline elements join naturally.
                 node.text = stack.contains(where: { $0.tag == "pre" }) ? decoded
                     : whitespaceRegex.stringByReplacingMatches(
@@ -130,15 +139,18 @@ enum ResearchHTMLExtraction {
             i = end + 1
             if tag.isEmpty { continue }
             if closing {
+                if tag == "head" { headOpen = false }
                 if let index = stack.lastIndex(where: { $0.tag == tag }), index > 0 { stack.removeSubrange(index...) }
                 continue
             }
             if tag == "body", let head = stack.lastIndex(where: { $0.tag == "head" }) {
                 stack.removeSubrange(head...)
             }
+            if atHead(), !headTags.contains(tag) { closeHead() }
             if tag == "script" { scripts += 1 }
             if tag == "canvas" { canvases += 1 }
-            if rawTags.contains(tag) {
+            let headTitle = tag == "title" && atHead()
+            if headTitle || rawTags.contains(tag) {
                 if chars[end - 1] == "/" { continue }
                 let contentStart = i, needle = Array("</" + tag)
                 while i < n {
@@ -151,6 +163,10 @@ enum ResearchHTMLExtraction {
                     i += 1
                 }
                 if tag == "script" { scriptCharacters += i - contentStart }
+                if headTitle && title == nil {
+                    let value = TextNormalization.collapseWhitespace(try decode(String(chars[contentStart..<i])))
+                    if !value.isEmpty { title = String(value.prefix(200)) }
+                }
                 if i < n { i = try tagEnd(i + needle.count).map { $0 + 1 } ?? n }
                 continue
             }
@@ -169,7 +185,6 @@ enum ResearchHTMLExtraction {
             let node = Node(tag, attrs)
             stack.last!.children.append(node)
             if !voids.contains(tag) && chars[end - 1] != "/" {
-                // Refuse pathological nesting explicitly, never return a cut page.
                 guard stack.count < 512 else {
                     throw NSError(domain: "ResearchHTMLExtraction", code: 1,
                                   userInfo: [NSLocalizedDescriptionKey: "HTML nesting exceeds 512 levels; no complete page was extracted."])
@@ -177,11 +192,10 @@ enum ResearchHTMLExtraction {
                 stack.append(node)
             }
         }
-        return (root, linkBase, scriptCharacters, scripts, canvases)
+        return (root, linkBase, scriptCharacters, scripts, canvases, title)
     }
 
-    /// Render the extracted tree with and without link targets.
-    private static func renderEvidence(_ root: Node, base: URL, linkBase: URL) throws -> (String, Int) {
+    private static func renderEvidence(_ root: Node, base: URL, linkBase: URL) throws -> (String, String) {
         func excluded(_ node: Node) -> Bool {
             if ["head", "nav", "footer", "svg", "template", "script", "style", "noscript"].contains(node.tag) { return true }
             let attrs = node.attributes
@@ -224,47 +238,82 @@ enum ResearchHTMLExtraction {
             "tr", "ul"
         ]
         let hackerNews = base.host?.lowercased() == "news.ycombinator.com"
-        func render(_ node: Node, links: Bool = true) throws -> String {
+        enum Run {
+            case prose(String), pre(String)
+            var text: String {
+                switch self { case .prose(let s), .pre(let s): s }
+            }
+        }
+        func normalized(_ runs: [Run], lines: Bool = false) -> String {
+            var out = "", separator: Character?
+            func separate() {
+                if let separator, !out.isEmpty { out.append(separator) }
+                separator = nil
+            }
+            for run in runs {
+                switch run {
+                case .pre(let s):
+                    if !s.isEmpty { separate(); out += s }
+                case .prose(let s):
+                    for c in s {
+                        if !c.isWhitespace { separate(); out.append(c) }
+                        else if lines && c.isNewline { separator = "\n" }
+                        else if separator == nil { separator = " " }
+                    }
+                }
+            }
+            return out
+        }
+        func render(_ node: Node, links: Bool = true, inPre: Bool = false) throws -> [Run] {
             try Task.checkCancellation()
-            if excluded(node) { return "" }
-            if node.tag == "text" { return node.text }
-            if node.tag == "br" { return "\n" }
-            if node.tag == "img" { return node.attributes["alt"] ?? "" }
-            if hackerNews && node.tag == "form" { return "" }
-            if hackerNews && (node.hasClass("votelinks") || node.hasClass("sitebit") || node.hasClass("reply")) { return "" }
+            if excluded(node) { return [] }
+            if node.tag == "text" { return [.prose(node.text)] }
+            if node.tag == "br" { return [.prose("\n")] }
+            if node.tag == "img" { return [.prose(node.attributes["alt"] ?? "")] }
+            if node.tag == "pre" || inPre {
+                let body = try node.children.flatMap { try render($0, links: links, inPre: true) }
+                if node.tag == "pre" { return [.prose("\n"), .pre(body.map(\.text).joined()), .prose("\n")] }
+                if node.tag == "a" && links { return [.prose(link(node, body.map(\.text).joined()))] }
+                return body
+            }
+            if hackerNews && node.tag == "form" { return [] }
+            if hackerNews && (node.hasClass("votelinks") || node.hasClass("sitebit") || node.hasClass("reply")) { return [] }
+            let newline: [Run] = [.prose("\n")]
             if hackerNews && node.hasClass("comhead") {
                 let byline = try descendants(node, matching: { $0.hasClass("hnuser") || $0.hasClass("age") })
-                return "\n" + (try byline.map { TextNormalization.collapseWhitespace(try render($0, links: false)) }.joined(separator: " · ")) + "\n"
+                let names = try byline.map { normalized(try render($0, links: false)) }
+                return newline + [.pre(names.joined(separator: " · "))] + newline
             }
             if hackerNews && node.hasClass("comment") {
-                return "\n" + (try node.children.map { try render($0, links: links) }.joined()) + "\n"
+                return newline + (try node.children.flatMap { try render($0, links: links) }) + newline
             }
             // HN uses a story row followed by its subtext row in a layout table. Emit that pair as one readable item, without vote/profile/hide URLs.
             if hackerNews && ["table", "tbody"].contains(node.tag) {
-                var out = "", index = 0
+                var out: [Run] = [], index = 0
                 while index < node.children.count {
                     let child = node.children[index]
                     if child.tag == "tr", try containsFooter(child) { index += 1; continue }
                     if child.tag == "tr", child.hasClass("athing"),
                        let title = try descendants(child, matching: { $0.hasClass("titleline") }).first {
                         let rank = try descendants(child, matching: { $0.hasClass("rank") }).first
-                        out += "\n" + (try rank.map { TextNormalization.collapseWhitespace(try render($0, links: false)) + " " } ?? "")
-                        out += TextNormalization.collapseWhitespace(try render(title, links: links))
+                        out += newline
+                        if let rank { out += [.pre(normalized(try render(rank, links: false))), .prose(" ")] }
+                        out += [.pre(normalized(try render(title, links: links)))]
                         var next = index + 1
                         while next < node.children.count && node.children[next].tag == "text" { next += 1 }
                         if next < node.children.count, node.children[next].tag == "tr",
                            let subtext = try descendants(node.children[next], matching: { $0.hasClass("subtext") }).first {
                             let scores = try descendants(subtext, matching: { $0.hasClass("score") })
                             let comments = try descendants(subtext, matching: { $0.tag == "a" }).filter {
-                                let label = TextNormalization.collapseWhitespace(try render($0, links: false))
+                                let label = normalized(try render($0, links: false))
                                 return label.contains("comment") || label == "discuss"
                             }
-                            let details = try scores.map { TextNormalization.collapseWhitespace(try render($0, links: false)) }
-                                + comments.map { TextNormalization.collapseWhitespace(try render($0, links: links)) }
-                            if !details.isEmpty { out += " (" + details.joined(separator: ", ") + ")" }
+                            let details = try scores.map { normalized(try render($0, links: false)) }
+                                + comments.map { normalized(try render($0, links: links)) }
+                            if !details.isEmpty { out += [.prose(" ("), .pre(details.joined(separator: ", ")), .prose(")")] }
                             index = next
                         }
-                        out += "\n"
+                        out += newline
                     } else { out += try render(child, links: links) }
                     index += 1
                 }
@@ -273,23 +322,23 @@ enum ResearchHTMLExtraction {
             if node.tag == "tr" {
                 let nestedTables = try descendants(node, matching: { $0.tag == "table" })
                 if hackerNews || !nestedTables.isEmpty {
-                    return "\n" + (try node.children.map { try render($0, links: links) }.joined()) + "\n"
+                    return newline + (try node.children.flatMap { try render($0, links: links) }) + newline
                 }
-                var cells: [String] = []
+                var cells: [Run] = []
                 for child in node.children where child.tag == "td" || child.tag == "th" {
-                    let value = TextNormalization.collapseWhitespace(try render(child, links: links))
+                    let value = Run.pre(normalized(try render(child, links: links)))
+                    if !cells.isEmpty { cells.append(.prose(" | ")) }
                     cells.append(value)
                 }
-                return "\n" + cells.joined(separator: " | ") + "\n"
+                return newline + cells + newline
             }
-            let body = try node.children.map { try render($0, links: links) }.joined()
-            if node.tag == "a" { return links ? link(node, TextNormalization.collapseWhitespace(body)) : body }
-            if blocks.contains(node.tag) { return "\n" + body + "\n" }
+            let body = try node.children.flatMap { try render($0, links: links) }
+            if node.tag == "a" && links { return [.pre(link(node, normalized(body)))] }
+            if blocks.contains(node.tag) { return newline + body + newline }
             return body
         }
-        let text = try render(root).split(separator: "\n").map { TextNormalization.collapseWhitespace(String($0)) }
-            .filter { !$0.isEmpty }.joined(separator: "\n")
-        let bodyCharacters = TextNormalization.collapseWhitespace(try render(root, links: false)).count
-        return (text, bodyCharacters)
+        let text = normalized(try render(root), lines: true)
+        let body = try render(root, links: false).map(\.text).joined()
+        return (text, TextNormalization.collapseWhitespace(body))
     }
 }

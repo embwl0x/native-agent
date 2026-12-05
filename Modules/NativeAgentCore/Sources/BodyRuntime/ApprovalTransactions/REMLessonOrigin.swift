@@ -15,7 +15,6 @@ public enum REMLessonOrigin {
     static let momentLimit = 3
     static let quoteCap = 160
 
-    /// Retain source conversation and lived day so origin identity follows when it happened, not review time.
     static func sourceDays(_ row: REMProposalRow) -> Set<String> {
         var out = Set<String>()
         for ref in (row.supportingPassages ?? []).flatMap(\.sourceRefs) {
@@ -31,7 +30,6 @@ public enum REMLessonOrigin {
         Set(text.lowercased().split { !$0.isLetter }.map(String.init).filter { $0.count >= 4 })
     }
 
-    /// Shared words rank source moments; a moment sharing none cannot evidence the lesson.
     public static func originMoments(
         for row: REMProposalRow,
         moments: [MemoryRecord],
@@ -55,7 +53,6 @@ public enum REMLessonOrigin {
             .prefix(momentLimit).map(\.0)
     }
 
-    /// Only the person's exchange or a peer they trusted may supply a lesson origin.
     static func ownExchange(_ record: MemoryRecord, session: String, peerSessionTrusted: (String) -> Bool, dataRoot: URL) throws -> Bool {
         guard let kind = try SessionConversation.checkedKind(session, dataRoot: dataRoot, includingArchived: true), kind != .unclassified else { return false }
         let author = record.extras?.objectValue?["author"]?.stringValue ?? "user"
@@ -66,7 +63,6 @@ public enum REMLessonOrigin {
     /// One origin per lesson: the memory id is the proposal's, so a second approval run or a launch reconcile finds the row instead of adding one.
     public static func memoryID(for proposalID: String) -> String { "lesson-origin:" + proposalID }
 
-    /// Recall carries the source moment and what changed; include a lived day only with recorded evidence.
     public static func originText(for row: REMProposalRow, moment: MemoryRecord?) -> String? {
         guard let changed = row.whatChanged?.trimmingCharacters(in: .whitespacesAndNewlines),
               !changed.isEmpty else { return nil }

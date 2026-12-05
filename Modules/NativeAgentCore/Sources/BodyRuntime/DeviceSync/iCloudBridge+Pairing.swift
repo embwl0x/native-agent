@@ -21,7 +21,7 @@ extension iCloudBridge {
         return true
     }
 
-    /// Keep key publication owed until the account accepts it, so interrupted rotation cannot look like another Mac's claim. Failed person-requested moves
+    /// Keep key publication owed until the account accepts it, so interrupted rotation cannot look like another Mac's claim. Failed user-requested moves
     /// remain explicit errors, never standing claims.
     public func owePairingPublication(_ owed: Bool) {
         if owed {
@@ -48,7 +48,6 @@ extension iCloudBridge {
         return secret
     }
 
-    /// Account acceptance of this Mac's key settles owed publication, regardless of who initiated it.
     private func publishPairing(_ secret: Data) async -> Bool {
         guard let deviceTransport else { return false }
         let published = await PairingSecret.publishMaterial(secret, to: deviceTransport)
@@ -58,7 +57,7 @@ extension iCloudBridge {
         return published
     }
 
-    /// Claim only a free or self-held account record; another Mac keeps the phone until the person explicitly moves it here.
+    /// Claim only a free or self-held account record; another Mac keeps the phone until the user explicitly moves it here.
     public func claimPhonePairing() async {
         guard let transport = deviceTransport, sync.engine.pairingSecretRotation != .writing else { return }
         let generation = setupGeneration
@@ -89,7 +88,6 @@ extension iCloudBridge {
             }
         }
         guard generation == setupGeneration, let held else { return }
-        // A successful account answer supersedes the stored account failure.
         if accountFailure != nil, accountGeneration == accountFailureGeneration { await clearAccountFailure() }
         if held {
             notePairingHeld()
@@ -170,11 +168,12 @@ extension iCloudBridge {
         phonePairedElsewhere = true
         syncStatus = Self.pairedElsewhereStatus
         doctorTransportHealth = .pairedElsewhere
+        doctorSendTransportFailure = nil
         doctorSendFailures.removeAll()
         recordTransportOrgansOff("the iPhone is paired with another Mac")
     }
 
-    /// Each acceptance this Mac owes a phone goes out again: when this Mac starts speaking to the phone, when the person pairs one, and whenever a
+    /// Each acceptance this Mac owes a phone goes out again: when this Mac starts speaking to the phone, when the user pairs one, and whenever a
     /// phone is heard from. The paired-phone store holds what is owed; only the phone's acknowledgement clears it. The phone takes a repeat as a no-op.
     func deliverOwedPairingConfirmations() {
         // The published rows gate the fresh read; their own publication brings this back when they load or change.
@@ -224,7 +223,6 @@ extension iCloudBridge {
         catch { nativeLog("[PairingBootstrap] Pairing wake-up for %@ not sent: %@", rejectedID, error.localizedDescription) }
     }
 
-    // MARK: - The phone connection
 
     func notePhoneContact(at peerTimestamp: Date) {
         let contact = min(peerTimestamp, Date())
@@ -245,7 +243,6 @@ extension iCloudBridge {
                                confirming: live.filter(\.confirmationOwed).count)
     }
 
-    /// The same standing from a checked read of paired_phones.json, for a verdict that must not rest on the published copy. Nil when it can't be read.
     public func checkedPhoneStanding() async -> NAPhoneStanding? {
         guard let rows = await sync.pairedPhones.checkedPhones() else { return nil }
         return standing(of: rows)
@@ -256,6 +253,16 @@ extension iCloudBridge {
         if current != phoneStanding { phoneStanding = current }
         let next = NAPhoneConnection(pairing: phonePairingFact, transport: phoneTransportFact, exchange: phoneExchangeFact)
         if next != phoneConnection { phoneConnection = next }
+    }
+
+    var phoneRequestBlocker: String? {
+        let connection = NAPhoneConnection(pairing: phonePairingFact, transport: phoneTransportFact, exchange: phoneExchangeFact)
+        let fact = connection.headline
+        if fact.state != .holds {
+            return fact.line + (fact.lever.map { " " + $0 } ?? "")
+        }
+        guard !phoneIsOpen else { return nil }
+        return "There is no recent verified contact from your iPhone. \(fact.line) Open NativeAgent on the iPhone."
     }
 
     private var phonePairingFact: NAPhoneConnection.Fact {
@@ -354,7 +361,7 @@ extension iCloudBridge {
             return .init(.waiting, "No message from your iPhone yet.", owner: .personOnPhone,
                          lever: "Send a message from NativeAgent on your iPhone.")
         }
-        return .init(.holds, "Last message from your iPhone: \(contact.formatted(date: .abbreviated, time: .omitted)).")
+        return .init(.holds, "Last message from your iPhone: \(contact.formatted(date: .abbreviated, time: .shortened)).")
     }
 
 }

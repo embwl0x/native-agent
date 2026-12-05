@@ -2,16 +2,10 @@ import Foundation
 import CoreGraphics
 // Blueprint: | `VisionPerceptionTypes.swift` | `VisionConfidence`, `VisionStateGuess`, `VisionEvidenceSource`, `VisionCandidate` |
 
-// Pixel perception is capture- and input-free; its adapter adds physical evidence without inventing app-specific semantics. Every row retains vision provenance
-// and explicit abstention.
 
-// MARK: - Per-attribute confidence (the trust contract)
 
-/// Confidence is per attribute; only target confidence gates acting.
 public struct VisionConfidence: Sendable, Equatable {
-    /// Bounds confidence reflects observed edges rather than semantic role.
     public let bounds: Double
-    /// Target certainty incorporates role evidence and is capped by abstention.
     public let target: Double
 
     public init(bounds: Double, target: Double) {
@@ -25,7 +19,6 @@ public struct VisionConfidence: Sendable, Equatable {
     }
 }
 
-// MARK: - State guesses
 
 /// State guesses need confidence; bare booleans would turn uncertain enabled state into a fact.
 public struct VisionStateFlag: Sendable, Equatable {
@@ -55,18 +48,14 @@ public struct VisionStateGuess: Sendable, Equatable {
     }
 }
 
-// MARK: - Evidence
 
-/// Layer provenance lets callers distinguish bounded colour evidence from vague saliency.
 public enum VisionEvidenceSource: String, Sendable, Equatable, CaseIterable {
     case colorRegion = "color_region"
     case textBand = "text_band"
     case saliency = "saliency"
 }
 
-// MARK: - Candidates (the element layer's output, pre-fusion)
 
-/// Colour facts remain perceptual; a semantic label such as quest marker would be invented.
 public struct VisionColorSample: Sendable, Equatable {
     public let red: Double
     public let green: Double
@@ -117,12 +106,9 @@ public struct VisionCandidate: Sendable, Equatable {
     public let rect: VisionRect
     public let sources: [VisionEvidenceSource]
     public let boundsConfidence: Double
-    /// Missing luminance samples remain nil rather than inventing disabled-state evidence.
     public let fillLuminance: Double?
-    /// Keep saliency contribution distinct from bounds and role confidence.
     public let salience: Double
     public let fillColor: VisionColorSample?
-    /// Limit silhouettes to conservative connected-component geometry rather than invented object shapes.
     public let visualShape: String?
 
     public init(

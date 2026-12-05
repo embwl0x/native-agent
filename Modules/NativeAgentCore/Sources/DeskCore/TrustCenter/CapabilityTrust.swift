@@ -4,9 +4,7 @@ import PersistenceCore
 
 // Blueprint: | `CapabilityTrust.swift` | `SwiftNativeCapabilityTrust`: checked capability trust/catalog values, scoring, evaluation and display projections |
 
-// Capability trust is a checked metadata projection, without evaluation writes.
 
-// MARK: - Wire types
 
 public struct CapabilityTrustRoot: Sendable, Codable, Hashable, Identifiable {
     public var id: String
@@ -139,7 +137,6 @@ public struct CapabilityTrustEvaluation: Sendable, Codable, Hashable {
     }
 }
 
-// MARK: - Errors
 
 public enum CapabilityTrustError: Error, LocalizedError {
     case unknownCapability(String)
@@ -157,7 +154,6 @@ public enum CapabilityTrustError: Error, LocalizedError {
     }
 }
 
-// MARK: - Pure scoring
 
 public struct CapabilityTrustScore: Sendable, Equatable {
     public let score: Double
@@ -217,7 +213,6 @@ public func capabilityTrustTier(forScore score: Double) -> String {
     return "untrusted"
 }
 
-// MARK: - Static capability record (manifest-derived subset)
 
 public struct CapabilityRecord: Codable, Sendable, Hashable, Identifiable {
     public var id: String
@@ -360,7 +355,6 @@ extension CapabilityRecord {
         sentenceCase(rawTitle(for: capability))
     }
 
-    /// The records to list: built-in features first, then each service's actions together (`slack.*`, `github.*`, …), by title within a group.
     public static func displayRecords(_ records: [CapabilityRecord]) -> [CapabilityRecord] {
         func service(_ record: CapabilityRecord) -> String {
             let id = record.sourceId ?? ""
@@ -421,7 +415,6 @@ extension CapabilityRecord {
         return capability.kind == "skill" ? plainSkillLine(description) : description
     }
 
-    /// Skill triggers address the agent; the person sees a complete first sentence without trigger framing, using "helper" for "bot".
     public static func plainSkillLine(_ text: String) -> String {
         let leadIns = ["use this skill when ", "use this whenever ", "use this when ", "use whenever ", "use when "]
         func leadIn(_ sentence: String) -> String? {

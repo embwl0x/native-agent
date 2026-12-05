@@ -9,7 +9,6 @@ import ProviderRouting
 
 // Blueprint: | `ChatOrchestrationClient+Factories.swift` | `makeChatOrchestrationClient`; `makeGatedToolDispatchClient`; Shared canonical gated construction |
 
-// MARK: - Factory
 
 /// Routing and credentials use `providersRoot`; all other state uses `dataRoot` to preserve isolation.
 /// The engine and client share the injected clock.
@@ -48,10 +47,8 @@ public func makeChatOrchestrationClient(
     let llm = makeResidentProviderLLMClient(dataRoot: dataRoot, providersRoot: providersRoot,
         router: router, lifecycleObserver: providerLifecycleObserver)
     let recaller = makeChatMemoryRecaller(dataRoot: dataRoot)
-    // Alternate-root turns never feed the live memory singleton.
     let promoter = makeChatMemoryPromoter(dataRoot: dataRoot)
     let turnTraceBus = makeChatTurnTraceBus(dataRoot: dataRoot)
-    // REM-approved persona drift pins from `dataRoot` reach the system prompt.
     let engine = SwiftNativeTurnEngine(
         persona: persona,
         memory: recaller,
@@ -109,7 +106,6 @@ public func makeGatedToolDispatchClient(
         approvedReplayVerifier: ApprovalInboxApprovedReplayVerifier(inbox: SwiftNativeApprovalInbox(root: dataRoot), canonicalTool: ToolNameAliases.canonical))
 }
 
-/// Recall uses the root's canonical SQLite owner and managed embedder; unavailable stores remain fail-closed.
 func makeChatMemoryRecaller(dataRoot: URL) -> SwiftNativeMemoryV2Recaller {
     SwiftNativeMemoryV2Recaller(
         memory: SwiftNativeMemoryV2.resolvedOwner(dataRoot: dataRoot)

@@ -5,7 +5,6 @@ import NativeAgentCore
 import PersistenceCore
 import SenseCore
 // Blueprint: | `CodexOAuthAccessContext.swift` | Checked Codex OAuth access identity and stable re-sign-in-required exhaustion marker |
-/// Credential exhaustion requires sign-in repair, never a switch to an API-key route.
 public let OpenAIOAuthDirectExhaustedMarker = "openai_oauth_direct_exhausted: re-sign-in required"
 
 public struct CodexOAuthAccessContext: Sendable, Equatable {

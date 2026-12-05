@@ -42,7 +42,6 @@ public struct MacControlOperationRecord: Codable, Sendable, Equatable {
     public var terminalAt: Date?
     public var verification: MotorVerificationState
     public var expectedNextEvidence: String?
-    /// Bounded machine outcome such as `exit_1`, `policy_refused`, or `restart_interrupted`. Never user/application payload.
     public var outcomeCode: String?
 
     public init(

@@ -5,7 +5,7 @@ import PersistenceCore
 import NativeAgentCore
 import DeskCore
 import NativeAgentShared
-// Blueprint: | `ChromeControlRuntime+Reload.swift` | `ChromeControlRuntime`; Accepted identity alone proves reload. |
+// Blueprint: | `ChromeControlRuntime+Reload.swift` | Accept Chrome reload only on a tab-ready reconnect with matching shipped identity, browser PID and birth stamp |
 
 extension ChromeControlRuntime {
     /// Compare exactly the two code values status prints; shipped-version policy is separate.
@@ -54,11 +54,19 @@ extension ChromeControlRuntime {
             "started_at": ChromeControlRuntime.dateJSON(startedAt),
             "completed_at": ChromeControlRuntime.dateJSON(completedAt),
             "reason": reason.map(JSONValue.string) ?? .null,
-            "remedy": completedAt != nil && phase != "succeeded" ? Repair.remedy(
-                owner: "Chrome / extension reload", nextCall: .object(["tool": .string("app"),
-                    "input": .object(["action": .string(phase == "unconfirmed" ? "chrome.status" : "chrome.reload_extension")])]), tap: nil) : .null,
+            "remedy": remedy,
             "provenance": .string("raw view · Chrome native messaging reload transport and accepted reconnect version; no page snapshot was read."),
         ]) }
+        private var remedy: JSONValue {
+            guard completedAt != nil, phase != "succeeded" else { return .null }
+            if phase == "unconfirmed" {
+                return .object(["kind": .string("inspect"), "next_call": .object(["tool": .string("app"),
+                    "input": .object(["action": .string("chrome.status")])]),
+                    "instruction": .string("Check the accepted Chrome version before relying on the reload.")])
+            }
+            return Repair.remedy(owner: "Chrome / extension reload", nextCall: .object(["tool": .string("app"),
+                "input": .object(["action": .string("chrome.reload_extension")])]), tap: nil)
+        }
     }
     var currentReloadReceipt: JSONValue {
         if extensionReload?.pending == true { return extensionReload!.receipt }
@@ -68,7 +76,6 @@ extension ChromeControlRuntime {
                receipt["after_version"] == .string(files.shippedVersion),
                receipt["after_code"] == facts.extensionCode.map(JSONValue.string),
                receipt["folder_code"] == files.code.map(JSONValue.string) { return .object(receipt) }
-            // Only an accepted greeting after a failed read/preflight supersedes that failure.
             if case .object(let receipt)? = latest, receipt["status"] == .string("failed"),
                let completed = facts.extensionReloadAt, let seen = facts.extensionSeenAt,
                completed >= seen {
@@ -110,7 +117,6 @@ extension ChromeControlRuntime {
         extensionFileAccess = Dictionary(uniqueKeysWithValues: paths.map {
             ($0, access[$0] ?? FileManager.default.isReadableFile(atPath: $0.path))
         })
-        // On-demand reads remain available while off; passive observations belong to active transport.
         guard !runtimeStopped, listenerDescriptor >= 0 else { return }
         guard paths != extensionFilePaths || extensionFileEvents == nil else { return }
         extensionFileTask?.cancel()
@@ -179,10 +185,8 @@ extension ChromeControlRuntime {
             "provenance": .string(
                 "raw view · Chrome reload preflight, native connection and registered unpacked manifest; no reload was dispatched and no page was read."),
         ]
-        if let failure = error as? ToolFailureError, let owner = failure.owner {
-            fields["remedy"] = Repair.remedy(owner: owner,
-                nextCall: failure.nextCall.flatMap { try? JSONDecoder().decode(JSONValue.self, from: Data($0.utf8)) },
-                tap: failure.tap)
+        if let failure = error as? ToolFailureError {
+            fields["remedy"] = failure.remedy()
         } else if let failure = error as? ChromeControlRuntimeError {
             fields["remedy"] = failure.remedy
         }
@@ -302,7 +306,6 @@ extension ChromeControlRuntime {
                         Reload dispatch is unconfirmed: \(error.localizedDescription). Awaiting an accepted reconnect; the extension can retry a retained \
                         unaccepted reload once within this bound.
                         """
-                    // The pre-dispatch record preserves process and ID across later storage failures.
                     facts.extensionReload = extensionReload?.receipt
                     saveConnectionFacts()
                 } else {

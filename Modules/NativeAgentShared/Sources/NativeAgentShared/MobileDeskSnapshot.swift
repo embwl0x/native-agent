@@ -137,7 +137,6 @@ public struct WorkOverview: Codable, Equatable, Sendable {
     }
 }
 
-/// Execution-owned movement, independent of edits to a Desk row.
 public struct DeskExecutionEvidence: Codable, Equatable, Sendable {
     public var deskHandle: String?
     public var status: String
@@ -175,7 +174,6 @@ public enum DeskActivityState: String, Sendable {
         if execution != .unknown { return execution }
         if deferred { return .deferred }
         if status == "blocked" { return .blocked }
-        // "watch" is the status an item starts with. Only a watch is watching; any other item not yet started is queued.
         if kind == "watch" { return .watching }
         if ["todo", "next", "watch"].contains(status) { return .queued }
         if status == "now", let updated = NativeTimestampFormat.parseOptionalISO8601FractionalFirst(updatedAt),
@@ -295,10 +293,8 @@ public struct MobileDeskItemReadingCopy: Codable, Equatable, Identifiable, Senda
 
 /// Published Desk omissions are authoritative for both row and size bounds; readers never infer them.
 public struct MobileDeskProjectionReport: Codable, Equatable, Sendable {
-    /// Desk items the Mac holds, before any bound was applied.
     public var totalRows: Int
     public var includedRows: Int
-    /// Items the bounds dropped. Authoritative — never recomputed by a reader.
     public var omittedCount: Int
     public var truncated: Bool
 
@@ -321,7 +317,6 @@ public enum MobileDeskProjectionBounds {
     public static func clipped(_ text: String, to limit: Int) -> String {
         guard text.count > limit else { return text }
         var kept = text.prefix(max(0, limit - 1))
-        // A cut ends on a whole word when one ends near the bound, so it never leaves half a word.
         if let space = kept.lastIndex(where: \.isWhitespace), kept.distance(from: space, to: kept.endIndex) <= 24 { kept = kept[..<space] }
         return String(kept) + truncationMark
     }

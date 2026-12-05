@@ -13,10 +13,10 @@ public enum PhoneSensesGuide {
     }
 
     public static let steps = """
-    Guide for any agent helping its person. These are optional. Read the setup lines above first: they say what the phone last reported, not what silence \
-    proves. If setup has not arrived, ask the person to open the paired NativeAgent phone app with the Mac awake and NativeAgent running. Check again once; if \
+    Guide for any agent helping its user. These are optional. Read the setup lines above first: they say what the phone last reported, not what silence \
+    proves. If setup has not arrived, ask the user to open the paired NativeAgent phone app with the Mac awake and NativeAgent running. Check again once; if \
     still absent, inspect pairing rather than guessing permissions. An off switch, denied permission, unsupported device or no saved place each has its own \
-    remedy. A grant is the person's choice.
+    remedy. A grant is the user's choice.
 
     In NativeAgent on iPhone, open Control. Places and Phone senses are below the Mac settings. Every sense starts off; each \
     switch explains its summary, paired iCloud delivery and use by the AI provider selected on the Mac. Turning it off stops new observations and shares \
@@ -25,16 +25,16 @@ public enum PhoneSensesGuide {
     There is no promise of continuous sensing.
 
     Two senses are about where the phone is, and they are different. Places are arrival and departure: the phone tells the Mac when it enters or leaves a \
-    place the person saved. Location is the phone's last known position, which the agent can look up when wanted. A one-time look at where the phone is now \
-    is neither: it is a phone request (phone.location) the person answers on the phone, so do not send them to turn on Places for it.
+    place the user saved. Location is the phone's last known position, which the agent can look up when wanted. A one-time look at where the phone is now \
+    is neither: it is a phone request (phone.location) the user answers on the phone, so do not send them to turn on Places for it.
 
     Places: stand at the place. NativeAgent → Control → Places → Place name → Home, Work or Custom (enter Place name) → Save this location. Turn on \
     the saved place's own switch. No Home place is assumed or created for someone. Allow location when asked, then iPhone Settings → Apps → NativeAgent \
     → Location → Always; turn Precise Location on. If global location is off: Settings → Privacy & Security → Location Services → on. Enabled place \
     names and transition times leave the phone; a requested phone settings inspection also shares saved names and switches, including disabled places. \
-    Coordinates stay on the phone. 'No place added yet' means save one, not that the person is away.
+    Coordinates stay on the phone. 'No place added yet' means save one, not that the user is away.
 
-    The person may ask their agent to change an existing phone switch. setting.get with setting phone.settings reads the current phone-owned directory; its \
+    The user may ask their agent to change an existing phone switch. setting.get with setting phone.settings reads the current phone-owned directory; its \
     ids use setting.get and setting.set. The phone app must be open. Enabling a sense or saved place asks on the existing phone request sheet before any \
     permission acquisition; disabling uses the same owner without a card. No answer remains unconfirmed after the bounded wait. New current-location capture \
     and place deletion remain the phone's Places actions.

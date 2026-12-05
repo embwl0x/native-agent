@@ -1,6 +1,5 @@
 import Foundation
-
-// Blueprint: | `NativeAgentPublicSafety.swift` | `NativeAgentPublicSafety`. |
+// Blueprint: | `NativeAgentPublicSafety.swift` | Resolve public-safe mode, completed onboarding and neutral-organism admission |
 
 public enum NativeAgentPublicSafety {
     public static let publicSafeModeEnvironmentKey = "NATIVEAGENT_PUBLIC_SAFE_MODE"

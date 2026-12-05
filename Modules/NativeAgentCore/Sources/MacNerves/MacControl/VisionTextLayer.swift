@@ -1,16 +1,14 @@
 import Foundation
 import CoreGraphics
+import NativeAgentCore
 import Vision
 // Blueprint: | `VisionTextLayer.swift` | `VisionTextLayerResult`, `VisionTextLayer`, `VisionKitTextRecognizer` |
 
-// Refine only observed tiny or sparse text to avoid unnecessary recognition work.
 
 public struct VisionTextLayerResult: Sendable, Equatable {
     public let boxes: [VisionTextBox]
     public let tiled: Bool
-    /// Explain refinement decisions explicitly rather than forcing callers to infer them from box sizes.
     public let tilingReason: String
-    /// Count thrown tile OCR passes so the compiler can report incomplete text recovery.
     public let tileFailures: Int
 
     public init(boxes: [VisionTextBox], tiled: Bool, tilingReason: String, tileFailures: Int = 0) {
@@ -22,17 +20,14 @@ public struct VisionTextLayerResult: Sendable, Equatable {
 }
 
 public enum VisionTextLayer {
-    /// Use frame-relative height to detect genuinely tiny text.
     private static let tinyTextHeightFraction: Double = 0.009
     /// An absolute floor prevents ordinary text in small windows from triggering tiny-text refinement.
     private static let tinyTextHeightPixels: Double = 12
     private static let tileGrid: Int = 3
     /// Overlap tiles so seam-crossing strings remain whole in at least one crop.
     private static let tileOverlap: Double = 0.15
-    /// Equal overlapping strings from separate tiles represent one observation.
     private static let dedupeIoU: Double = 0.5
 
-    /// Refine only when observed text clears the tiny-text threshold.
     public static func tilingDecision(
         boxes: [VisionTextBox],
         imageHeight: Double
@@ -180,7 +175,6 @@ public enum VisionTextLayer {
             } catch {
                 if error is CancellationError { throw error }
                 try Task.checkCancellation()
-                // Count failed tiles so incomplete recognition stays visible.
                 tileFailures += 1
             }
         }
@@ -194,11 +188,27 @@ public enum VisionTextLayer {
     }
 }
 
-// MARK: - The real engine
 
-/// Convert native normalized observations at the pixel boundary.
 public struct VisionKitTextRecognizer: Sendable {
-    public init() {}
+    private let documentRequest: HeldHandle<VNRecognizeTextRequest>?
+
+    public init() { documentRequest = nil }
+
+    private init(documentRequest: HeldHandle<VNRecognizeTextRequest>) { self.documentRequest = documentRequest }
+
+    @concurrent package static func withDocumentRequest<T: Sendable>(_ read: @Sendable (Self) -> T) async -> T {
+        let request = HeldHandle(textRequest())
+        return await withTaskCancellationHandler {
+            read(Self(documentRequest: request))
+        } onCancel: { request.value.cancel() }
+    }
+
+    private static func textRequest() -> VNRecognizeTextRequest {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        return request
+    }
 
     func recognizeText(in image: CGImage, request: VNRecognizeTextRequest,
         select: ([VNRecognizedTextObservation]) -> [VNRecognizedTextObservation] = { $0 }
@@ -235,10 +245,7 @@ public struct VisionKitTextRecognizer: Sendable {
             offset = (Double(rect.origin.x), Double(rect.origin.y))
         }
 
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        // Preserve UI labels verbatim rather than correcting them into prose.
-        request.usesLanguageCorrection = false
+        let request = documentRequest?.value ?? Self.textRequest()
         let source = region == nil ? "whole_frame" : "tile"
         return try recognizeText(in: target, request: request).compactMap { box in
             guard box.confidence >= 0.3 else { return nil }

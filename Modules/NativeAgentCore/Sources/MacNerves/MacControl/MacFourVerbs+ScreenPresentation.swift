@@ -5,7 +5,6 @@ import SenseCore
 // Blueprint: | `MacFourVerbs+ScreenPresentation.swift` | `MacFourVerbs`: supplemental AX native-page merge, `zoom`, `parseVerb`, `isRightClick` |
 
 extension MacFourVerbs {
-    /// Pathless menus retain separate action roots; merge them ahead of the document without duplicating window-relative rows or pixel rendering.
     static func addingNativeAX(_ supplement: MacFourVerbsSupplement, to page: inout NativePage,
                                blocks: inout [[String: JSONValue]], targets: [ActTarget], frameID: String) throws {
         let bundle = if case .app(let bundle) = page.corner { bundle } else { "*" }
@@ -121,7 +120,6 @@ extension MacFourVerbs {
         return Self.offeredVerbs(verbs)
     }
 
-    /// Scope the native page from capture-local AX paths, retaining the independent pixel renderer without constructing another AX screen.
     static func zoom(
         _ percept: MacLookPercept, supplement: MacFourVerbsSupplement?,
         mergedAXPaths: Set<[Int]>, focusedControl: (label: String, kind: String)?, part: String?
@@ -204,13 +202,11 @@ extension MacFourVerbs {
         return ([], false, fullPixelText, fullPixelText)
     }
 
-    // MARK: - Words
 
     typealias ScrollDirection = MacActScrollDirection
 
     static func parseVerb(_ raw: String) -> (String, ScrollDirection) {
         let words = normalize(raw).split(separator: " ").map(String.init)
-        // Normalize natural verb synonyms at one owner so aliases share action admission.
         let synonyms = ["set": "type", "fill": "type", "enter": "type", "choose": "select", "pick": "select", "tap": "click", "menu": "click", "chord": "key",
             "shortcut": "key", "keys": "key"]
         // Keep right-click as a click with a button choice; double-click needs its own balanced physical gesture.
@@ -264,7 +260,6 @@ extension MacFourVerbs {
         let status: String
     }
 
-    /// Carry the one verifier's sentence without judging the screen again.
     static func effectWords(output: [String: JSONValue]) -> EffectWords {
         let status = string(output["status"]) ?? "acted_unobserved"
         return EffectWords(
@@ -273,7 +268,6 @@ extension MacFourVerbs {
             status: status)
     }
 
-    /// Present the action owner's refusal code; a fresh screen follows the reply.
     static func refusalWords(_ code: String) -> String {
         switch code {
         case "window_not_key":
@@ -406,6 +400,10 @@ extension MacFourVerbs {
         if detail["status"] == .string("outcome_unknown"), let app {
             detail["remedy"] = inspectAppRemedy(app,
                 instruction: "Inspect the affected app to establish what changed before another action.")
+        }
+        if !result.ok, output["performed"] == nil {
+            if detail["effects"] == nil, changedBeforeActing.contains(result.error ?? "") { detail["effects"] = .string("none") }
+            if detail["effects"] == .string("none") { detail["execution"] = .string("not_run") }
         }
         return detail
     }

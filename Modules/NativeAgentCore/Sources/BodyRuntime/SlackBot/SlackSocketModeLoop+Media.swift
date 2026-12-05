@@ -5,9 +5,17 @@ import NativeAgentShared
 import SenseCore
 // Blueprint: | `SlackSocketModeLoop+Media.swift` | Readable Slack input and named attachment failures reach the same turn |
 
+private final class SlackFileRedirect: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        guard let url = request.url, SlackWebAPI.trustedFileURL(url.absoluteString) != nil else { return completionHandler(nil) }
+        completionHandler(request)
+    }
+}
+
 extension SlackSocketModeLoop {
     enum AttachmentFailure: Error {
-        case missingMetadata, unsupported, untrustedURL, oversized, empty, limit
+        case missingMetadata, unsupported, typeMismatch, untrustedURL, unexpectedContent, oversized, empty, limit
         case permanent(Int), transient(String)
 
         var notice: String {
@@ -15,15 +23,19 @@ extension SlackSocketModeLoop {
             case .missingMetadata:
                 return "attachment_metadata_missing: Slack did not provide a MIME type or download URL. Upload the file again with complete metadata."
             case .unsupported:
-                return "attachment_unsupported: Expected an HTTPS JPEG, PNG, GIF or WebP image. Send a supported image or paste its text."
+                return "attachment_unsupported: Slack attachments support JPEG, PNG, GIF, WebP, PDF, TXT and Markdown. Send a supported file."
+            case .typeMismatch:
+                return "attachment_type_mismatch: The filename and Slack MIME type disagree. Upload the file with its correct name and type."
             case .untrustedURL:
                 return "attachment_untrusted_url: Expected an HTTPS file address on files.slack.com. Upload the file directly to Slack."
+            case .unexpectedContent:
+                return "attachment_unexpected_content: Slack returned a redirect or HTML page instead of the file. Check file access in Slack."
             case .oversized:
-                return "attachment_oversized: Image exceeds the remaining byte limit (10 MB each, 20 MB total). Send a smaller image."
+                return "attachment_oversized: File exceeds the remaining byte limit (10 MB each, 20 MiB total). Send a smaller file."
             case .empty:
-                return "attachment_empty: Slack returned no bytes. Upload a nonempty image."
+                return "attachment_empty: Slack returned no bytes. Upload a nonempty file."
             case .limit:
-                return "attachment_limit: At most four images and 20 MB total can be read. Send the remaining images in another message."
+                return "attachment_limit: At most four files and 20 MiB total can be read. Send the remaining files in another message."
             case .permanent(let status):
                 return "attachment_rejected: Slack download returned HTTP \(status). Check file access in Slack before sending it again."
             case .transient(let detail):
@@ -73,7 +85,7 @@ extension SlackSocketModeLoop {
             do {
                 let attachment = try await downloadInboundFile(
                     file,
-                    maximumBytes: min(10 * 1_024 * 1_024, remainingBytes)
+                    maximumBytes: min(ChatAttachmentTypeResolver.fileByteLimit, remainingBytes)
                 )
                 remainingBytes -= attachment.byteSize
                 attachments.append(attachment)
@@ -111,9 +123,15 @@ extension SlackSocketModeLoop {
         guard let mimeType = file.mimeType, !mimeType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let downloadURL = file.downloadURL, !downloadURL.isEmpty else { throw AttachmentFailure.missingMetadata }
         let mime = mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let supportedMIMEs: Set<String> = ["image/jpeg", "image/png", "image/gif", "image/webp"]
-        guard supportedMIMEs.contains(mime) else {
-            throw AttachmentFailure.unsupported
+        let canonicalMIME = ["text/markdown", "text/x-markdown"].contains(mime) ? "text/plain" : mime
+        let supported = ["jpg", "png", "gif", "webp", "pdf", "txt"].compactMap { ChatAttachmentTypeResolver.typeAndMime(forExtension: $0) }
+        guard let resolved = supported.first(where: { $0.mime == canonicalMIME }) else { throw AttachmentFailure.unsupported }
+        if let name = file.name.map({ ($0 as NSString).lastPathComponent }), let dot = name.lastIndex(of: ".") {
+            let ext = name[name.index(after: dot)...].lowercased()
+            guard ext != "docx" else { throw AttachmentFailure.unsupported }
+            if let named = ChatAttachmentTypeResolver.typeAndMime(forExtension: ext == "markdown" ? "md" : ext), named != resolved {
+                throw AttachmentFailure.typeMismatch
+            }
         }
         guard let url = SlackWebAPI.trustedFileURL(downloadURL) else { throw AttachmentFailure.untrustedURL }
         if let declared = file.byteSize, declared < 0 || declared > maximumBytes {
@@ -122,16 +140,20 @@ extension SlackSocketModeLoop {
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
         request.setValue("Bearer \(config.botToken)", forHTTPHeaderField: "Authorization")
-        let (bytes, response) = try await session.bytes(for: request)
+        let (bytes, response) = try await session.bytes(for: request, delegate: SlackFileRedirect())
+        defer { bytes.task.cancel() }
         guard let http = response as? HTTPURLResponse else {
             throw AttachmentFailure.transient("Slack returned a non-HTTP response")
         }
+        guard let finalURL = http.url, SlackWebAPI.trustedFileURL(finalURL.absoluteString) != nil else { throw AttachmentFailure.untrustedURL }
+        if (300..<400).contains(http.statusCode) { throw AttachmentFailure.unexpectedContent }
         if !(200..<300).contains(http.statusCode) {
             if (400..<500).contains(http.statusCode), ![408, 425, 429].contains(http.statusCode) {
                 throw AttachmentFailure.permanent(http.statusCode)
             }
             throw AttachmentFailure.transient("Slack download returned HTTP \(http.statusCode)")
         }
+        if http.mimeType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "text/html" { throw AttachmentFailure.unexpectedContent }
         if response.expectedContentLength > Int64(maximumBytes) {
             throw AttachmentFailure.oversized
         }
@@ -145,9 +167,9 @@ extension SlackSocketModeLoop {
         }
         guard !data.isEmpty else { throw AttachmentFailure.empty }
         return MultimodalAttachment(
-            type: "image",
+            type: resolved.type,
             base64: data.base64EncodedString(),
-            mime: mime,
+            mime: resolved.mime,
             name: file.name,
             byteSize: data.count
         )

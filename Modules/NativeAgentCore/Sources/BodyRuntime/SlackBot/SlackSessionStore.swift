@@ -21,7 +21,6 @@ struct SlackSessionStore: Sendable {
     }
 
     func activeSessionId(for inbound: SlackInboundMessage) async throws -> String {
-        // Mint/adopt this Slack conversation's binding in one locked transaction.
         let resolved = try await SwiftNativePersistenceCore.withFileLock(sessionMapPath) {
             var root = try loadSessionMap()
             guard case .object(var sessions)? = root["sessions"] else {
@@ -152,7 +151,6 @@ struct SlackSessionStore: Sendable {
                 sessions.removeValue(forKey: binding.key)
             }
         }
-        // Cold bindings are durable locators for retained conversations. The hot thread map stays bounded; old conversations remain resumable.
     }
 
     private func ensureSessionRow(id: String, inbound: SlackInboundMessage) async throws {
@@ -166,7 +164,6 @@ struct SlackSessionStore: Sendable {
         } else {
             title = "Slack \(inbound.channelId)"
         }
-        // The adapter declares what the conversation is: a DM is a direct conversation, a channel, thread or group has other people in it.
         try await ChatSessionIndexFile.ensureSession(
             id: id,
             title: title,

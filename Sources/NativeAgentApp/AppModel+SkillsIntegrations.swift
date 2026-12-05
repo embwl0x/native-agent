@@ -50,9 +50,7 @@ extension AppModel {
         statusText = "Clearing Telegram bot token..."
         do {
             try await engine.telegram.disconnectTelegram()
-            await refreshAll()
-            statusText = "Telegram bot token cleared"
-            return .success("Telegram bot token cleared")
+            return await telegramResultAfterReadback("Telegram bot token cleared", succeeded: true)
         } catch {
             setFailureStatus("Removing the Telegram token failed. " + UserFacingError.cause(error, action: "remove the Telegram token"), cause: error)
             return .failure(statusText, cause: error.localizedDescription)
@@ -78,17 +76,26 @@ extension AppModel {
         statusText = "Sending Telegram test reply..."
 
         do {
-            // The test goes to the first allowed chat, else the first allowed user, as the Telegram owner holds them now.
             let status = try await engine.telegram.refresh(manager: backgroundLoopsManager)
             let chatId = (status.allowedChatIds + status.allowedUserIds).first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
             let result = try await engine.telegram.sendTelegramTestReply(chatId: chatId, manager: backgroundLoopsManager)
-            await refreshAll()
-            statusText = TelegramTestReplyPresentation.summary(for: result)
-            return .init(succeeded: result.ok, userMessage: TelegramTestReplyPresentation.summary(for: result))
+            return await telegramResultAfterReadback(TelegramTestReplyPresentation.summary(for: result), succeeded: result.ok)
         } catch {
             setFailureStatus("Telegram test failed. " + UserFacingError.cause(error, action: "test Telegram"), cause: error)
             return .failure(statusText, cause: error.localizedDescription)
         }
+    }
+
+    private func telegramResultAfterReadback(_ message: String, succeeded: Bool) async -> AppMutationResult {
+        let detail: String
+        do {
+            try await engine.telegram.refresh(manager: backgroundLoopsManager)
+            detail = message
+        } catch {
+            detail = message + "\n" + UserFacingError.message(error, action: "read Telegram status")
+        }
+        statusText = detail
+        return .init(succeeded: succeeded, userMessage: detail)
     }
 
     @MainActor
@@ -113,7 +120,6 @@ extension AppModel {
     @MainActor
     @discardableResult
     func runDoctor(repair: Bool, repairScope: DoctorRepairScope = .automatic, checkID: String? = nil, turn: Turn? = nil) async -> DoctorFacade.RunOutcome {
-        // Reject concurrent Doctor invocations while exposing the in-flight state.
         let doctor = engine.doctor
         guard doctor.admitRun() else {
             return .unavailable("Health checks are already running.")

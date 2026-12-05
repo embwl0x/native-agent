@@ -4,7 +4,6 @@ import SwiftUI
 
 // Blueprint: | `NativeAgentMotion.swift` | `NativeAgentMotion`: shared transitions; Reduce Motion stops layout, retains fades |
 
-/// Reduce Motion stops layout interpolation while opacity keeps content transitions legible.
 enum NativeAgentMotion {
     static let quickDuration = 0.12
     static let standardDuration = 0.28

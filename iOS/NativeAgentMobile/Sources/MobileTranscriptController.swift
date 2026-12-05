@@ -1,15 +1,13 @@
+import CoreGraphics
+import ObjectiveC
 import Foundation
 import NativeAgentShared
 import Observation
 import QuartzCore
 import SwiftUI
 import UIKit
-
 // Blueprint: | `MobileTranscriptController.swift` | The phone's glass on the Shared reader core: text view and scroll, press calls, action links, edit menu and copy |
 
-/// The phone's reader: the Shared core owns the document, its edits, the reader's place and the paced reveal; this owns the text view
-/// and its scroll, the in-process press calls, action links, the edit menu and copy. The reader's place after an edit is the first
-/// visible paragraph at the offset it had, or the end when the reader follows it.
 /// Nothing here reads `.layoutManager`: that silently drops the view to TextKit 1.
 @MainActor
 final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate, UIGestureRecognizerDelegate {
@@ -39,7 +37,6 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
     private var lastAssistantID: String?
     private var data = TranscriptAttachmentData(messages: [:], asked: [:], inbox: [:])
 
-    /// The column the text lays out in; zero until the host gives a width.
     private var containerWidth: CGFloat = 0
     private var reduceMotion = false
     private var viewportSize = CGSize.zero
@@ -128,7 +125,6 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         }
     }
 
-    // MARK: Input
 
     func update(_ input: MobileTranscriptInput, width: CGFloat, bottomInset: CGFloat, environment: EnvironmentValues,
                 actions: MobileTranscriptActions, handle: MobileTranscriptHandle) {
@@ -211,7 +207,6 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
     override var feedSession: String? { sessionKey }
     override var isCurrentReader: Bool { mounted }
 
-    /// The column stays inside the page inset, centred in the room the host gives it.
     private func setWidth(_ width: CGFloat) {
         guard width > 0 else { return }
         let column = max(1, min(NativeAgentSpacing.chatRoomWidth, width - 2 * NativeAgentSpacing.pageInset))
@@ -225,7 +220,6 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         containerWidth = column
     }
 
-    // MARK: Geometry
 
     override var readingTop: CGFloat { textView.contentOffset.y + textView.contentInset.top }
     private var readingBottom: CGFloat { textView.contentOffset.y + textView.bounds.height - textView.contentInset.bottom }
@@ -305,8 +299,6 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         placeHostedViews()
     }
 
-    /// After every layout pass of the text view (scrolls included): open when the viewport first has a size, keep a following reader at
-    /// the end when the viewport resizes, and put hosted views over their paragraphs.
     func didLayout() {
         submitInput()
         if pendingOpen { open() }
@@ -345,7 +337,6 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         if let handle, handle.isAtEnd != following { handle.isAtEnd = following }
     }
 
-    // MARK: The reader's scroll
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         if !decelerate { readerRested() }
@@ -400,14 +391,12 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         return false
     }
 
-    /// The reader's own scroll came to rest: they follow the end exactly when it rests on it.
     private func readerRested() {
         guard !pendingOpen, let reached = reachesEnd else { return }
         following = reached
         didMove()
     }
 
-    // MARK: The one edit
 
     override func attachment(blockID: String, ref: TranscriptAttachmentRef, role: String) -> NSTextAttachment {
         attachments.attachment(blockID: blockID, ref: ref, role: role)
@@ -416,7 +405,6 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
     override func forgetAttachments(_ blockIDs: Set<String>) { attachments.forget(blockIDs) }
     override func placeHosted(_ frames: [String: CGRect]) { attachments.place(frames, in: textView) }
 
-    /// Receipts go straight to the in-process press.
     override func acknowledge(_ receipt: TranscriptReaderReceipt) {
         let id = readerID, press = owner.press
         Task {
@@ -445,7 +433,6 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         log("press.rejected reader=%@ cause=%@", readerID.uuidString, cause, level: .error)
     }
 
-    // MARK: Insets
 
     /// The composer's room (and the keyboard's, while it shows) is the bottom inset; the text scrolls under the glass and fades there.
     private func setBottomInset(_ bottom: CGFloat) {
@@ -456,14 +443,12 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         }
     }
 
-    // MARK: The live reply
 
     /// Reduce Motion and a view off screen show the current words at once; otherwise the display link paces them in.
     override var revealsAtOnce: Bool { reduceMotion || textView.window == nil }
 
     override func displayLink(target: Any, selector: Selector) -> CADisplayLink? { CADisplayLink(target: target, selector: selector) }
 
-    /// Paragraph by paragraph inside the place law; paragraphs leaving the live line regain their complete prepared body.
     override func applyReveal(including previousReveal: [String] = []) {
         let changes = revealChanges(including: previousReveal)
         guard let first = changes.first else { return }
@@ -472,7 +457,6 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         }
     }
 
-    // MARK: Folds and action links
 
     /// Action links dispatch transcript controls; other links open through the system.
     func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
@@ -499,7 +483,6 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         }
     }
 
-    // MARK: Requests from the host
 
     func goToLatest() {
         guard !pendingOpen else { return }
@@ -521,14 +504,11 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         true
     }
 
-    // MARK: The menu
 
-    /// The message a block's menu acts on: the person's or the agent's words, never a fold, an action line or a card.
+    /// The message a block's menu acts on: the user's or the agent's words, never a fold, an action line or a card.
     private func actionable(_ block: TranscriptBlock) -> ChatMessage? {
-        switch block.kind {
-        case .foldHeadline, .foldDetail, .gap, .attachment: return nil
-        default: break
-        }
+        guard block.allowsMessageActions else { return nil }
+        if case .attachment = block.kind { return nil }
         guard block.role != "system" else { return nil }
         return message(block.messageID)
     }
@@ -540,8 +520,6 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         return message
     }
 
-    /// Ours on top (copy the code, copy the message, copy as Markdown, read aloud, answer again), then the system's (Copy, Look Up,
-    /// Translate, Share).
     func textView(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
         guard let position = block(atCharacter: range.location), position < shown.blocks.count else {
             return UIMenu(children: suggestedActions)
@@ -551,7 +529,7 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         var ours: [UIMenuElement] = []
         if case .code(_, let text) = target.kind {
             ours.append(UIAction(title: "Copy code", image: UIImage(systemName: "doc.on.doc")) { _ in
-                UIPasteboard.general.string = text
+                UIPasteboard.general.string = text.replacingOccurrences(of: "\u{2028}", with: "\n")
             })
         }
         if let message = actionable(target) {
@@ -587,21 +565,18 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         return UIMenu(children: [UIMenu(options: .displayInline, children: ours)] + suggestedActions)
     }
 
-    /// Every paragraph of the message as it stands on screen.
     private func messageRange(_ id: String) -> NSRange? {
         guard let first = shown.blocks.firstIndex(where: { $0.messageID == id && actionable($0) != nil }),
               let last = shown.blocks.lastIndex(where: { $0.messageID == id && actionable($0) != nil }) else { return nil }
         return NSRange(location: start(first), length: start(last) + lengths[last] - start(first))
     }
 
-    /// The message's words as they read on screen, every paragraph of it.
     private func copyMessage(_ id: String) {
         guard let range = messageRange(id), let text = text(for: [range], markdown: false) else { return }
         UIPasteboard.general.string = text
         SystemToastCenter.shared.push(success: "Copied")
     }
 
-    /// A selection across paragraphs gives their markdown sources; otherwise the shown message's, cut where its words have revealed (as on the Mac).
     private func copyMarkdown(_ range: NSRange?, message: ChatMessage) {
         guard let markdown = (range ?? messageRange(message.id.uuidString)).flatMap({ text(for: [$0], markdown: true) }) else { return }
         UIPasteboard.general.string = markdown

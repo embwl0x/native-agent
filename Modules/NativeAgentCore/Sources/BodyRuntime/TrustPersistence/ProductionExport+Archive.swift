@@ -8,7 +8,6 @@ import MindCore
 extension ProductionExport {
     public typealias ArtifactProcessRunner = @Sendable (String, [String], URL) async throws -> (status: Int32, stdout: String, stderr: String)
 
-    /// Export consistent SQLite memory and selected stores as one checksummed archive recorded in the registry.
     @concurrent public static func createArchive(dataRoot root: URL, runProcess: ArtifactProcessRunner) async throws -> ProductionExport {
         let now = NativeTimestampFormat.plainZulu(Date())
         let id = UUID().uuidString.lowercased()
@@ -68,7 +67,6 @@ extension ProductionExport {
         )
     }
 
-    /// Support bundles exclude transcripts and memory while retaining diagnostics and selected logs/state.
     @concurrent public static func createSupportBundle<Diagnostics: Encodable & Sendable, Health: Encodable & Sendable>(
         dataRoot root: URL, runProcess: ArtifactProcessRunner,
         diagnostics: @Sendable () async throws -> Diagnostics, health: @Sendable () throws -> Health
@@ -112,7 +110,6 @@ extension ProductionExport {
     }
 
 
-    /// Unselected data scopes stay excluded; generated diagnostic reports are separate inputs.
     private static let supportBundleRelativePaths: [String] = [
         "doctor",
         "runtime",

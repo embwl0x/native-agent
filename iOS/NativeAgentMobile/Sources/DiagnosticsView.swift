@@ -3,16 +3,14 @@ import Foundation
 import NativeAgentShared
 // Blueprint: | `DiagnosticsView.swift` | Mac diagnostics face and phone push, verification, refusal and connection evidence |
 
-// MARK: - Diagnostics
 
-/// The Mac's diagnostics as the agent's face draws them, then what only this iPhone knows.
 struct DiagnosticsView: View {
     private let sync = iCloudSyncEngine.shared
     private let cloudReplies = iCloudBridge.shared
     @Environment(MacBridgeClient.self) private var bridgeClient
     @Environment(PairingStore.self) private var pairingStore
     @State private var pushReceipts: PushReceiptLedger.Reading?
-    @State private var pushed: FaceDestination?
+    @State private var pushed: MobileFaceDestination?
 
     var body: some View {
         let face = sync.faces["diagnostics"]?.face

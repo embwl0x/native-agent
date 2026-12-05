@@ -8,7 +8,6 @@ import PersistenceCore
 
 // Blueprint: | `MacSyncEngine.swift` | Snapshot/inbox lifecycle state; durable scoped Stop and active phone turns. |
 
-// MARK: - MacSyncEngine
 
 @MainActor
 public final class MacSyncEngine: ObservableObject {
@@ -28,12 +27,10 @@ public final class MacSyncEngine: ObservableObject {
     var snapshotIntegrityReconcileQueued = false
     var snapshotIntegrityRetryRequested = false
     var snapshotIntegrityObservedSkips: [String: String]?
-    /// The engine owns protocol state; BackgroundLoops owns the beat deadline.
     var presenceBeatRegistrationTask: Task<Void, Never>?
     var presenceBeatRegistrationID = UUID()
     var presenceBeatEvents: AsyncStream<Void>.Continuation?
     var presenceBeatDue: Date?
-    /// Resident-state events own normal phone updates; exact files and launch/repair reconciliation protect integrity.
     var cognitionSnapshotObservationTask: Task<Void, Never>?
     var helpersSnapshotWatcher: FileChangeWatcher?
     var workActivityObservationTask: Task<Void, Never>?
@@ -41,7 +38,6 @@ public final class MacSyncEngine: ObservableObject {
     var liveTurnRelayTask: Task<Void, Never>?
     /// Coalesce completion fan-out into one transcript pass without polling or rebuilding for each notification.
     var chatTurnCompletedObserver: NotificationCenter.ObservationToken?
-    /// Transcript rewrites outside turns feed the same snapshot coalescer as turn completions.
     var chatTranscriptDidChangeObserver: NSObjectProtocol?
     var pageFacePublishedObserver: NotificationCenter.ObservationToken?
     var turnSessionsFacePublishedObserver: NSObjectProtocol?
@@ -49,6 +45,7 @@ public final class MacSyncEngine: ObservableObject {
     var connectorHealthState: JSONValue?
     var activeDocsURL: URL?
     var snapshotWriteInFlight = false
+    var snapshotFacesDirty = false
     var snapshotWriteQueuedScope: SnapshotWriteScope?
     var snapshotWriteQueuedNeedsHeavy = false
     var snapshotWriteQueuedNeedsRepublish = false
@@ -58,7 +55,6 @@ public final class MacSyncEngine: ObservableObject {
     /// Generation fences stop late passes from publishing into a restarted cache or container.
     var snapshotLifecycleGeneration: UInt64 = 0
     var snapshotFileDigests: [String: SnapshotFileDigest] = [:]
-    // Maintain insertion order so oldest are evicted first.
     var processedMsgIds: Set<String> = []
     var processedMsgIdsOrdered: [String] = []
 
@@ -113,10 +109,8 @@ public final class MacSyncEngine: ObservableObject {
         return (active.map { [$0] } ?? []) + Array(waitingSteers[sessionID, default: [:]].keys)
     }
 
-    /// The phone's Steers still waiting for the agent's turn, by conversation and run: Stop there settles them as stopped.
     var waitingSteers: [String: [String: @Sendable () -> Void]] = [:]
 
-    /// A scoped Stop names exact runs. A session-wide handoff cancels the active task and every waiting Steer.
     public func cancelActiveChatTask(for sessionID: String, runIDs: [String] = []) -> MacSyncChatCancelOutcome {
         let trimmed = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .noActiveTask }

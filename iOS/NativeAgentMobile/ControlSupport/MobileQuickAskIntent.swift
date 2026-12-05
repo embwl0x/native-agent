@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+// Blueprint: | `MobileQuickAskIntent.swift` | Quick Ask shortcut and support for the phone control |
 
 enum MobileAskDestination: String, AppEnum {
     case ask

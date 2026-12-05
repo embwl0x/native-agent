@@ -375,7 +375,6 @@ public enum OrganismPlasticity {
              .organDeviated:
             return []
         case .horizonRefresh:
-            // Horizon refresh only moves prediction rows; it supplies no evidence for field associations.
             return []
         }
     }

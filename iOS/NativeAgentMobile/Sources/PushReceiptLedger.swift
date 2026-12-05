@@ -1,6 +1,7 @@
 // APNS receipt presence proves delivery to the app; absence is inconclusive after force-quit.
 
 import Foundation
+// Blueprint: | `PushReceiptLedger.swift` | On-device APNs delivery receipt recording |
 
 struct PushReceiptEntry: Codable, Identifiable, Sendable {
     let receivedAt: Date

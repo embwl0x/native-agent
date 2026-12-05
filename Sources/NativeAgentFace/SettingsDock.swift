@@ -85,10 +85,7 @@ final class SettingsDock {
         observers.append((center, token))
     }
 
-    // MARK: Placement
 
-    /// Beside the Settings window: right of it, else left of it, else against the screen edge it sits near. With no readable frame,
-    /// the top-right corner of the main screen.
     private func place(_ panel: NSPanel, settings: NSRect?) {
         let size = panel.frame.size
         guard let screen = Self.screen(containing: settings) else { return }
@@ -136,7 +133,6 @@ final class SettingsDock {
     }
 }
 
-// MARK: - Card
 
 private struct SettingsDockCard: View {
     let slot: FaceSlot
@@ -217,7 +213,6 @@ private final class AppIconDragNSView: NSView, NSDraggingSource {
         pressStart = nil
     }
 
-    // MARK: NSDraggingSource
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         .copy

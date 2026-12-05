@@ -22,9 +22,7 @@ private struct BodyJointSnapshot: Sendable {
     var entry: String?
     var frontTitleObservedAt: Date?
     var somaticObservedAt: Date?
-    /// Read under admitted Full Mac: her own body, felt whether or not the person is here.
     var fullMac = false
-    static let names = ["front", "browser", "files", "threads", "somatic"]
 
     func hasSameValues(as other: Self, joint: String?) -> Bool {
         guard status == other.status, pid == other.pid else { return false }
@@ -71,6 +69,8 @@ public actor BodyField {
     private var chrome: ChromeControlRuntime?
     private var network: Bool?
     private var microphoneInUse: Bool?
+    private var audioOut: [String]?
+    private var clipboard: (count: Int, felt: JSONValue)?
     private var thermalAndPower: (state: ProcessInfo.ThermalState, lowPowerMode: Bool, observedAt: Date)?
     private var nowOn: [String: String] = [:]
     private var lastDeliveredJointDigest: [String: [String: JSONValue]] = [:]
@@ -178,6 +178,7 @@ public actor BodyField {
         listen { [self] in
             for await inUse in MacBodyNerve.shared.microphone.changes { await setMicrophone(inUse) }
         }
+        listen { [self] in for await playing in MacBodyNerve.shared.microphone.playing { await setAudioOut(playing) } }
         listen { [self] in for await _ in await chrome.activeTabUpdates() { receive(.changed(agentDriven: false)) } }
         refreshRoom(front: MacBodyNerve.shared.frontmostApplication?.localizedName, opened: AgentOpened.shared.recordedLaunches())
         changed.yield(())
@@ -209,6 +210,22 @@ public actor BodyField {
         guard microphoneInUse != inUse else { return }
         microphoneInUse = inUse
         changes.continuation.yield(())
+    }
+
+    private func setAudioOut(_ playing: [String]?) {
+        guard audioOut != playing else { return }
+        audioOut = playing
+        changes.continuation.yield(())
+    }
+
+    private func feelClipboard() -> Bool {
+        guard let edge = MacClipboardRead.copied(since: clipboard?.count) else { return false }
+        var felt: [String: JSONValue] = ["kind": .string(edge.kind), "concealed": .bool(edge.concealed),
+                                         "change_count": .int(Int64(edge.count)),
+                                         "changed_at": clipboard == nil ? .null : .string(NativeTimestampFormat.plainZulu(Date()))]
+        if edge.byAgent { felt["by"] = .string("agent") }
+        clipboard = (edge.count, .object(felt))
+        return true
     }
 
     private func nextGeneration() -> Int64 {
@@ -253,7 +270,7 @@ public actor BodyField {
         let pid: pid_t
         let bundle: String
         let name: String
-        var isBrowser: Bool { ActivityPolicy.browserBundleIDs.contains(bundle) || MacChromiumAccessibility.isChromiumBrowser(bundleId: bundle) }
+        var isBrowser: Bool { ActivityPolicy.browserBundleIDs.contains(bundle) }
         init?(_ running: NSRunningApplication? = MacBodyNerve.shared.frontmostApplication) {
             guard let app = running, let bundle = app.bundleIdentifier,
                   let name = app.localizedName, !name.isEmpty else { return nil }
@@ -264,23 +281,24 @@ public actor BodyField {
     }
 
     private struct Console {
+        let fullFront: Bool
         let session: MacSessionState
         let here: Bool
         let fullMac: Bool
+        let policy: ActivityPolicy
     }
 
     private func admitted(_ app: Front, root: URL, turn: Turn?, agentDriven: Bool = false,
                           heldSheet: Bool = false, activation: Bool = false) async throws -> Console? {
         guard !ActivityPolicy.defaultExcludedBundleIDs.contains(app.bundle),
-              !ActivityPolicy.alwaysExcludedBundleIDs.contains(app.bundle) else { return nil }
+              PersonOnlyWindows.isOwnProcess(app.pid) || !ActivityPolicy.alwaysExcludedBundleIDs.contains(app.bundle) else { return nil }
         let origin = turn.map { SecurityOriginContext.currentTurn(turn: $0, surface: "chat", source: "mac:front") }
             ?? SecurityOriginContext(surface: "native_actions", source: "mac:front")
         let fullMac = await SwiftNativeSecurityCenter(dataRoot: root).fullMacYoloAuthority(origin: origin, turn: turn)
         let policy = try await Task.detached { try ActivityPolicyStore(dataRoot: root).loadChecked() }.value
-        guard !policy.isExcluded(bundleID: app.bundle), policy.allowModelAccess || fullMac.admitted else { return nil }
-        // Her body is hers: under admitted Full Mac she feels where things sit whether or not the person is at the Mac, and her own hands
-        // moving it hide nothing (User 11-22: she works as him while he is away). Without Full Mac, the picture is the person's activity shared
-        // with the model, so it reads only while the person is here and the move was theirs.
+        let fullFront = !PersonOnlyWindows.isOwnProcess(app.pid)
+        let excluded = fullFront ? policy.isExcluded(bundleID: app.bundle) : policy.excludedBundleIDs.contains(app.bundle)
+        guard !excluded, policy.allowModelAccess || fullMac.admitted else { return nil }
         let here = MacPersonInput.presence()?.here == true
         if !fullMac.admitted {
             guard here, heldSheet || !(agentDriven || MacBodyNerve.shared.isActing(pid: app.pid, foregroundOnly: activation)) else { return nil }
@@ -288,7 +306,7 @@ public actor BodyField {
         let session = defaultMacSessionStateSource().currentState()
         guard session.sessionReadable, session.onConsole, !session.obstructed, try !MacScreenLock.isCovered(),
               !stopped, !Task.isCancelled, MacBodyNerve.shared.frontmostApplication?.processIdentifier == app.pid else { return nil }
-        return Console(session: session, here: here, fullMac: fullMac.admitted)
+        return Console(fullFront: fullFront, session: session, here: here, fullMac: fullMac.admitted, policy: policy)
     }
 
     private static func stillPresent(_ pid: pid_t, fullMac: Bool, agentDriven: Bool = false) -> Bool {
@@ -302,41 +320,44 @@ public actor BodyField {
         let pid = app.pid, bundle = app.bundle, name = app.name
         do {
             guard let console = try await admitted(app, root: root, turn: turn, agentDriven: agentDriven) else { return next }
-            let tabs = await chrome?.bodyTabs(for: pid)
+            let tabs = console.fullFront ? await chrome?.bodyTabs(for: pid) : nil
             guard !stopped, !Task.isCancelled, Self.stillPresent(pid, fullMac: console.fullMac, agentDriven: agentDriven),
                   let nerve, let thermalAndPower else { return next }
-            let ax = nerve.observe(pid, agentDriven: agentDriven)
-            var front = ax.fields
-            let visibleTab = tabs?.active
-            let browserWindow = app.isBrowser || tabs != nil
-            let axDocument = front.removeValue(forKey: "document")?.stringValue
-            let title = (browserWindow ? visibleTab?.title : front["title"]?.stringValue).map(Self.cleanTitle)
-            front["title"] = title
-            next.frontTitleObservedAt = browserWindow || title?.stringValue == nil ? nil : ax.titleObservedAt
-            if let rawDocument = browserWindow ? visibleTab?.url : axDocument {
-                if rawDocument.hasPrefix("/") { next.document = URL(fileURLWithPath: rawDocument, isDirectory: false) }
-                else if let url = URL(string: rawDocument), url.isFileURL { next.document = url }
+            if console.fullFront {
+                let ax = nerve.observe(pid, agentDriven: agentDriven)
+                var front = ax.fields
+                let visibleTab = tabs?.active
+                let browserWindow = app.isBrowser || tabs != nil
+                let axDocument = front.removeValue(forKey: "document")?.stringValue
+                let title = (browserWindow ? visibleTab?.title : front["title"]?.stringValue).map(Self.cleanTitle)
+                front["title"] = title
+                next.frontTitleObservedAt = browserWindow || title?.stringValue == nil ? nil : ax.titleObservedAt
+                if let rawDocument = browserWindow ? visibleTab?.url : axDocument {
+                    if rawDocument.hasPrefix("/") { next.document = URL(fileURLWithPath: rawDocument, isDirectory: false) }
+                    else if let url = URL(string: rawDocument), url.isFileURL { next.document = url }
+                }
+                front["bundle_id"] = .string(bundle)
+                front["app_name"] = .string(Self.clean(name))
+                front["pid"] = .int(Int64(pid))
+                front["document_path"] = next.document.map { .string(Self.clean($0.path)) }
+                front["untrusted_data"] = .bool(true)
+                next.joints["front"] = .object(front)
+                let browser: JSONValue = visibleTab.map { tab in
+                    .object(["window_id": .int(Int64(tab.windowId)), "tab_id": .int(Int64(tab.tabId)),
+                             "title": tab.title.map(Self.cleanTitle) ?? .null,
+                             "url": tab.url.map { .string(Self.clean($0)) } ?? .null, "audible": .bool(tab.audible)])
+                } ?? .null
+                next.joints["browser"] = .object(["active_tab": browser, "own_tabs": tabs.map { .array($0.owned.map(JSONValue.int)) } ?? .null,
+                                                  "untrusted_data": .bool(true)])
+                next.joints["files"] = next.document.map { path in
+                    .object(["document_path": .string(Self.clean(path.path)), "change": path == document ? fileState : .null,
+                             "untrusted_data": .bool(true)])
+                } ?? .null
+                let launches = opened.keys.sorted()
+                next.joints["threads"] = .object(["opened_pids": .array(launches.map { .int(Int64($0)) }),
+                                                  "places": .object(nowOn.mapValues { .string(Self.clean($0)) }), "untrusted_data": .bool(true)])
+                next.entry = next.document?.path ?? visibleTab?.url.flatMap { URL(string: $0)?.host?.lowercased() }
             }
-            front["bundle_id"] = .string(bundle)
-            front["app_name"] = .string(Self.clean(name))
-            front["pid"] = .int(Int64(pid))
-            front["document_path"] = next.document.map { .string(Self.clean($0.path)) }
-            front["untrusted_data"] = .bool(true)
-            next.joints["front"] = .object(front)
-            let browser: JSONValue = visibleTab.map { tab in
-                .object(["window_id": .int(Int64(tab.windowId)), "tab_id": .int(Int64(tab.tabId)),
-                         "title": tab.title.map(Self.cleanTitle) ?? .null,
-                         "url": tab.url.map { .string(Self.clean($0)) } ?? .null, "audible": .bool(tab.audible)])
-            } ?? .null
-            next.joints["browser"] = .object(["active_tab": browser, "own_tabs": tabs.map { .array($0.owned.map(JSONValue.int)) } ?? .null,
-                                              "untrusted_data": .bool(true)])
-            next.joints["files"] = next.document.map { path in
-                .object(["document_path": .string(Self.clean(path.path)), "change": path == document ? fileState : .null,
-                         "untrusted_data": .bool(true)])
-            } ?? .null
-            let launches = opened.keys.sorted()
-            next.joints["threads"] = .object(["opened_pids": .array(launches.map { .int(Int64($0)) }),
-                                              "places": .object(nowOn.mapValues { .string(Self.clean($0)) }), "untrusted_data": .bool(true)])
             let thermal: JSONValue = switch thermalAndPower.state {
             case .nominal: .string("nominal")
             case .fair: .string("fair")
@@ -344,9 +365,12 @@ public actor BodyField {
             case .critical: .string("critical")
             @unknown default: .null
             }
+            let excluded = ActivityPolicy.defaultExcludedBundleIDs.union(console.policy.effectiveExcludedBundleIDs)
             next.joints["somatic"] = .object(["locked": .bool(console.session.screenIsLocked), "on_console": .bool(console.session.onConsole),
                                                "person_here": .bool(console.here), "network_up": network.map(JSONValue.bool) ?? .null,
                                                "microphone_in_use": microphoneInUse.map(JSONValue.bool) ?? .null,
+                                               "audio_out": audioOut.map { .array($0.filter { !excluded.contains($0) }.map(JSONValue.string)) } ?? .null,
+                                               "clipboard": clipboard?.felt ?? .null,
                                                "thermal_state": thermal, "low_power_mode": .bool(thermalAndPower.lowPowerMode)])
             next.somaticObservedAt = next.joints["somatic"] == snapshot.joints["somatic"] ? snapshot.somaticObservedAt : Date()
             for (joint, value) in next.joints {
@@ -354,7 +378,6 @@ public actor BodyField {
             }
             next.pid = pid
             next.fullMac = console.fullMac
-            next.entry = next.document?.path ?? visibleTab?.url.flatMap { URL(string: $0)?.host?.lowercased() }
             next.status = .object(["status": .string("available")])
             return next
         } catch { return BodyJointSnapshot(status: TurnBodyAccess.unavailable(error.localizedDescription)) }
@@ -362,6 +385,7 @@ public actor BodyField {
 
     private func refresh(agentDriven: Bool) async {
         guard let root, !stopped else { return }
+        _ = feelClipboard()
         if edges.withLock({ pending in
             defer { pending.thermalAndPowerChanged = false }
             return pending.thermalAndPowerChanged
@@ -390,7 +414,7 @@ public actor BodyField {
             guard !stopped, binding == epoch else { return }
             let previous = snapshot
             var next = sampled
-            if next.pid == nil, !agentDriven { nerve?.observe(nil) }
+            if next.joints["front"] == nil, !agentDriven { nerve?.observe(nil) }
             guard !previous.hasSameObservation(as: next) else { return }
             let generation = nextGeneration()
             next.generation = generation
@@ -398,15 +422,15 @@ public actor BodyField {
             watch(next.document)
             guard bound == root, let pid = next.pid, Self.stillPresent(pid, fullMac: next.fullMac, agentDriven: agentDriven), let front = next.joints["front"]?.objectValue,
                   let bundle = front["bundle_id"]?.stringValue else { return }
-            let changed = BodyJointSnapshot.names.filter { previous.digests[$0] != next.digests[$0] }
+            let changed = AbilityStore.bodyJointNames.filter { previous.digests[$0] != next.digests[$0] }
             for joint in changed {
                 var payload: [String: JSONValue] = ["kind": .string(joint), "bundle_id": .string(bundle), "pid": .int(Int64(pid)),
                                                     "generation": .int(generation)]
                 payload["window_id"] = front["window_id"]
                 payload["has_sheet"] = front["has_sheet"]
-                AbilityStore(dataRoot: root).signal("body.changed", payload)
+                AbilityStore(dataRoot: root).signal("body.changed:" + joint, payload)
             }
-            // Her own hands moving the Mac are not the person entering a place.
+            // The agent's own hands moving the Mac are not the user entering a place.
             if !agentDriven, !edges.withLock({ $0.motor }), !MacBodyNerve.shared.isActing(pid: pid),
                let entry = next.entry, previous.pid != pid || previous.entry != entry {
                 let day = Calendar.current.startOfDay(for: Date())
@@ -464,14 +488,21 @@ public actor BodyField {
         guard let app = Front(), let nerve else { return TurnBodyAccess.withheld }
         let epoch = binding
         var picture: BodyJointSnapshot
+        let admission: Console
+        let copied: Bool
         do {
-            guard try await admitted(app, root: root, turn: turn) != nil else { return TurnBodyAccess.withheld }
+            guard let console = try await admitted(app, root: root, turn: turn) else { return TurnBodyAccess.withheld }
+            admission = console
             guard bound == root, binding == epoch else { return TurnBodyAccess.withheld }
+            if !console.fullFront, let joint, joint != "somatic", AbilityStore.bodyJointNames.contains(joint) {
+                return TurnBodyAccess.withheld
+            }
             let ax = snapshot.joints["front"]?.objectValue?["status"]
+            copied = feelClipboard()
             if joint == "front", snapshot.pid != app.pid || ax != .string("available") {
                 await nerve.explicit(app.pid)
                 picture = await sample(root, turn: turn, app: app, opened: AgentOpened.shared.recordedLaunches())
-            } else if snapshot.pid != app.pid || app.isBrowser {
+            } else if snapshot.pid != app.pid || console.fullFront != (snapshot.joints["front"] != nil) || app.isBrowser || copied {
                 picture = await sample(root, turn: turn, app: app, opened: AgentOpened.shared.recordedLaunches())
             } else {
                 picture = snapshot
@@ -479,10 +510,10 @@ public actor BodyField {
         } catch { return TurnBodyAccess.unavailable(error.localizedDescription) }
         guard binding == epoch, bound == root, !Task.isCancelled else { return TurnBodyAccess.withheld }
         guard picture.pid == app.pid else { return picture.pid == nil ? picture.status : TurnBodyAccess.withheld }
-        let fullMac = picture.fullMac
+        let fullMac = admission.fullMac && picture.fullMac
         guard Self.stillPresent(app.pid, fullMac: fullMac) else { return TurnBodyAccess.withheld }
         if picture.generation == nil {
-            if !picture.hasSameObservation(as: snapshot, joint: joint) {
+            if copied || !picture.hasSameObservation(as: snapshot, joint: joint) {
                 await refreshSnapshot(root, app: app, opened: AgentOpened.shared.recordedLaunches(),
                                       agentDriven: edges.withLock { $0.motor })
                 guard binding == epoch, bound == root, !Task.isCancelled,
@@ -490,9 +521,15 @@ public actor BodyField {
             }
             if picture.hasSameValues(as: snapshot, joint: joint) { picture = snapshot }
         }
+        guard admission.fullFront == (picture.joints["front"] != nil) else { return TurnBodyAccess.withheld }
         let generation = picture.generation.map(JSONValue.int) ?? .null
-        let somaticObservedAt = picture.somaticObservedAt.map { JSONValue.string(NativeTimestampFormat.plainZulu($0)) } ?? .null
-        let frontTitleObservedAt = picture.frontTitleObservedAt.map { JSONValue.string(NativeTimestampFormat.plainZulu($0)) } ?? .null
+        let zone = TimeZone.current
+        func stamp(_ date: Date) -> JSONValue {
+            let utc = NativeTimestampFormat.plainZulu(date)
+            return .string(joint == nil ? NativeTimestampFormat.localInstant(utc, in: zone) : utc)
+        }
+        let somaticObservedAt = picture.somaticObservedAt.map(stamp) ?? .null
+        let frontTitleObservedAt = picture.frontTitleObservedAt.map(stamp) ?? .null
         var joints = picture.joints
         if var front = joints["front"]?.objectValue {
             front["title_observed_at"] = frontTitleObservedAt
@@ -518,13 +555,22 @@ public actor BodyField {
             return .object(reply)
         }
         var out = joints
+        if var somatic = out["somatic"]?.objectValue, var clipboard = somatic["clipboard"]?.objectValue,
+           let copiedAt = clipboard["changed_at"]?.stringValue {
+            clipboard["changed_at"] = .string(NativeTimestampFormat.localInstant(copiedAt, in: zone))
+            somatic["clipboard"] = .object(clipboard)
+            out["somatic"] = .object(somatic)
+        }
         out["generation"] = generation
         out["observed_at"] = somaticObservedAt
         out["digests"] = .object(picture.digests)
         if lastDeliveredJointDigest[session] == nil {
             lastDeliveredJointDigest[session] = picture.digests.filter { $0.key != "front" }
         }
-        if let moved = BodyJointSnapshot.names.first(where: { lastDeliveredJointDigest[session]?[$0] != picture.digests[$0] }) {
+        if let moved = AbilityStore.bodyJointNames.first(where: { joint in
+            guard let digest = picture.digests[joint] else { return false }
+            return lastDeliveredJointDigest[session]?[joint] != digest
+        }) {
             out["changed"] = .string(moved)
         }
         return .object(out)
@@ -557,7 +603,7 @@ public actor BodyField {
         default: return
         }
         do {
-            guard try await admitted(app, root: root, turn: nil, heldSheet: heldSheet, activation: !heldSheet) != nil,
+            guard try await admitted(app, root: root, turn: nil, heldSheet: heldSheet, activation: !heldSheet)?.fullFront == true,
                   bound == root, binding == epoch, edges.withLock({ $0.activation == activation }) else { return }
             if case .activated = edge, !Self.stillPresent(app.pid, fullMac: false) { return }
             post(happening, root: root)

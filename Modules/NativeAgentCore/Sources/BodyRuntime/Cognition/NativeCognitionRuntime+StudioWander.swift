@@ -8,7 +8,6 @@ import PersistenceCore
 import DeskCore
 // Blueprint: | `NativeCognitionRuntime+StudioWander.swift` | The hour's presence opportunity, material and wondering inside its ordinary thought |
 
-/// Material held by one thought; the care owner checks its generation when keeping a returned question.
 public struct HourOpportunity: Sendable {
     public let words: String
     let encounter: String
@@ -51,7 +50,7 @@ extension NativeCognitionRuntime {
                   let current = PersonPresence.read(dataRoot: dataRoot, now: now()).transition,
                   !current.here, current.since == presence.since else { return }
             await Attention.post(Happening(.`self`, subject: "hour", door: "sense:hour", who: "self",
-                words: "The person stepped away during their active hours. This time is mine, with nothing asked of it.",
+                words: "The user stepped away during their active hours. This time is mine, with nothing asked of it.",
                 once: once, shows: shows), dataRoot: dataRoot).value
             if try await ExperienceStore.at(dataRoot).experience("happening:" + once) != nil {
                 RepairOwed.settle(dataRoot, operation: "attention.hour", evidence: .init(source: "happening", id: "happening:" + once))
@@ -77,7 +76,6 @@ extension NativeCognitionRuntime {
                 || UserDefaults.standard.bool(forKey: "cognitiveSubstrateEnabled"))
     }
 
-    /// Empty sources permit exploration; unreadable sources keep their own named gaps beside the available material.
     public func hourOpportunity() async throws -> HourOpportunity {
         let (material, failures, cares, generation) = await composeStudioWanderMaterial()
         var words = try StudioWanderLane.prompt(material)
@@ -117,8 +115,6 @@ extension NativeCognitionRuntime {
         return (rest.isEmpty ? question : rest, offered[number - 1])
     }
 
-    /// Compose only canonical open cares, consults, graph works and recent writing.
-    /// Report unreadable sources separately from genuinely empty material.
     private func composeStudioWanderMaterial() async -> (
         material: StudioWanderLane.Material, sourceFailures: [String], offeredCares: [UUID], careGeneration: UInt64
     ) {
@@ -188,6 +184,5 @@ extension NativeCognitionRuntime {
         return (material, sourceFailures, cares.map(\.id), careGeneration)
     }
 
-    /// Saved provider preference identity; the hour's execution belongs to the ordinary mind stream.
     public static let studioWanderSurface = "studio_wander"
 }

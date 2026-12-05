@@ -12,7 +12,6 @@ struct ChatComposerInput: View {
     var isActive = true
     var recipient: String? = nil
     let voiceInput: FaceVoiceInput
-    /// Dictation may write only to the conversation where it started.
     let voiceSessionId: String
     let activeSessionId: String
     let screenCaptureAllowed: Bool
@@ -34,7 +33,6 @@ struct ChatComposerInput: View {
     let onDrop: ([NSItemProvider]) -> Void
     let composeVoiceDraft: (String) -> Void
 
-    /// Tab hands focus to settings words before the rail.
     @State private var focusWordToken = 0
 
     fileprivate var canSend: Bool {
@@ -67,7 +65,6 @@ struct ChatComposerInput: View {
     }
 }
 
-/// Character changes and slash filtering stay in the field's subtree.
 private struct ChatComposerField: View {
     let input: ChatComposerInput
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
@@ -215,7 +212,6 @@ struct ComposerRecipientChip: View {
     }
 }
 
-// MARK: - Visible text
 
 enum ChatTranscriptPresentation {
     static func hasVisibleText(_ text: some StringProtocol) -> Bool {

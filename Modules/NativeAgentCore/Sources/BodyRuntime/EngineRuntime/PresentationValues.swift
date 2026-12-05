@@ -24,7 +24,6 @@ public struct CapabilitySummaryResponse: Codable, Hashable, Sendable {
 }
 
 extension String {
-    /// Truncate only beyond `limit`.
     public func truncated(to limit: Int, suffix: String = "…") -> String {
         guard count > limit else { return self }
         return String(prefix(limit)) + suffix

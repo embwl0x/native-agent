@@ -1,0 +1,165 @@
+import Foundation
+import PersistenceCore
+// Blueprint: | `ResearchSearchResponse.swift` | Checked search envelope, result gaps and engine failures |
+
+public struct ResearchSearchResponse: Sendable, Equatable {
+    public let results: [ResearchSearchResult]
+    public let unresponsiveEngines: [String]
+    public let gaps: [String]
+    public let answers: [String]
+    public let infoboxes: [JSONValue]
+    public let suggestions: [String]
+    public let corrections: [String]
+
+    public init(results: [ResearchSearchResult], unresponsiveEngines: [String] = [], gaps: [String] = [],
+                answers: [String] = [], infoboxes: [JSONValue] = [], suggestions: [String] = [], corrections: [String] = []) {
+        self.results = results
+        self.unresponsiveEngines = unresponsiveEngines
+        self.gaps = gaps
+        self.answers = answers
+        self.infoboxes = infoboxes
+        self.suggestions = suggestions
+        self.corrections = corrections
+    }
+
+    public var hasContent: Bool { !results.isEmpty || !answers.isEmpty || !infoboxes.isEmpty }
+    public var enginesFailed: Bool { !hasContent && !unresponsiveEngines.isEmpty }
+
+    init(data: Data) throws {
+        let parsed: JSONValue
+        do { parsed = try JSONValue.parse(data) }
+        catch { throw ResearchClientError.malformedResponse("SearXNG body is not JSON: \(error)") }
+        guard case .object(let payload) = parsed else { throw ResearchClientError.malformedResponse("SearXNG body is not a JSON object") }
+        guard case .array(let items)? = payload["results"] else { throw ResearchClientError.malformedResponse("SearXNG results is missing or is not an array") }
+        var rows: [ResearchSearchResult] = []
+        var gaps: [String] = []
+        for (index, item) in items.enumerated() {
+            try Task.checkCancellation()
+            do {
+                guard case .object(let entry) = item else { throw ResearchClientError.malformedResponse("SearXNG results[\(index)] is not an object") }
+                func string(_ key: String) throws -> String {
+                    guard case .string(let value)? = entry[key] else {
+                        throw ResearchClientError.malformedResponse("SearXNG results[\(index)].\(key) must be a string")
+                    }
+                    return value
+                }
+                func optionalString(_ key: String) throws -> String? {
+                    guard let value = entry[key], value != .null else { return nil }
+                    return try string(key)
+                }
+                let title = try string("title"), url = try string("url"), content = try optionalString("content") ?? ""
+                guard let link = URLComponents(string: url), let scheme = link.scheme, !scheme.isEmpty,
+                      link.url != nil,
+                      !["http", "https"].contains(scheme.lowercased()) || link.host?.isEmpty == false,
+                      !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw ResearchClientError.malformedResponse("SearXNG results[\(index)].url must be an absolute URL")
+                }
+                let source: String?
+                switch entry["engines"] {
+                case .array(let engines)?:
+                    let names = try engines.enumerated().map { engineIndex, engine -> String in
+                        guard case .string(let name) = engine, !name.isEmpty else {
+                            throw ResearchClientError.malformedResponse("SearXNG results[\(index)].engines[\(engineIndex)] must be an engine name")
+                        }
+                        return name
+                    }
+                    source = names.isEmpty ? nil : names.joined(separator: ",")
+                case nil: source = nil
+                default: throw ResearchClientError.malformedResponse("SearXNG results[\(index)].engines must be an array when present")
+                }
+                // engine is separate current evidence, never a substitute for engines.
+                if let engine = entry["engine"] {
+                    guard case .string = engine else {
+                        throw ResearchClientError.malformedResponse("SearXNG results[\(index)].engine must be a string when present")
+                    }
+                }
+                let date: String?
+                do { date = try optionalString("publishedDate") }
+                catch { gaps.append(error.localizedDescription); date = nil }
+                rows.append(ResearchSearchResult(title: title, url: url, snippet: content, source: source, publishedDate: date))
+            } catch let error as ResearchClientError {
+                gaps.append(error.localizedDescription)
+            }
+        }
+        // Every usable result, taken in turn across the engines so one engine cannot lead the page; each keeps its own order.
+        var lanes: [(engine: String, rows: [ResearchSearchResult])] = []
+        for row in rows {
+            let engine = row.source?.split(separator: ",").first.map(String.init) ?? ""
+            if let lane = lanes.firstIndex(where: { $0.engine == engine }) { lanes[lane].rows.append(row) }
+            else { lanes.append((engine, [row])) }
+        }
+        var results: [ResearchSearchResult] = []
+        var round = 0
+        while lanes.contains(where: { round < $0.rows.count }) {
+            for lane in lanes where round < lane.rows.count { results.append(lane.rows[round]) }
+            round += 1
+        }
+        let engines: [JSONValue]
+        switch payload["unresponsive_engines"] {
+        case .array(let values)?: engines = values
+        default: throw ResearchClientError.malformedResponse("SearXNG unresponsive_engines must be an array")
+        }
+        var failures: [String] = []
+        for (index, value) in engines.enumerated() {
+            try Task.checkCancellation()
+            guard case .array(let pair) = value, pair.count == 2,
+                  case .string(let name) = pair[0], !name.isEmpty,
+                  case .string(let reason) = pair[1] else {
+                gaps.append("SearXNG unresponsive_engines[\(index)] must contain an engine name and reason")
+                continue
+            }
+            failures.append(name + ": " + reason)
+        }
+        // Answers arrive as plain strings or as {answer, url}; panels as {infobox, content, urls}. Each keeps a bounded summary.
+        var answers: [String] = []
+        if case .array(let values)? = payload["answers"] {
+            for value in values {
+                switch value {
+                case .string(let text) where !text.isEmpty: answers.append(text)
+                case .object(let fields): if case .string(let text)? = fields["answer"], !text.isEmpty { answers.append(text) }
+                default: break
+                }
+            }
+        }
+        var infoboxes: [JSONValue] = []
+        if case .array(let values)? = payload["infoboxes"] {
+            for case .object(let box) in values {
+                guard case .string(let title)? = box["infobox"], !title.isEmpty else { continue }
+                var panel: [String: JSONValue] = ["title": .string(title)]
+                if case .string(let content)? = box["content"], !content.isEmpty { panel["summary"] = .string(String(content.prefix(800))) }
+                if case .array(let urls)? = box["urls"], case .object(let first)? = urls.first, case .string(let url)? = first["url"] {
+                    panel["url"] = .string(url)
+                }
+                infoboxes.append(.object(panel))
+            }
+        }
+        func hints(_ key: String) -> [String] {
+            guard case .array(let values)? = payload[key] else { return [] }
+            var hints: [String] = []
+            for case .string(let raw) in values {
+                let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { hints.append(String(text.prefix(200))) }
+                if hints.count == 5 { break }
+            }
+            return hints
+        }
+        self.init(results: results, unresponsiveEngines: failures, gaps: gaps, answers: answers, infoboxes: Array(infoboxes.prefix(3)),
+                  suggestions: hints("suggestions"), corrections: hints("corrections"))
+    }
+
+    public func toJSON() -> JSONValue {
+        var obj: [String: JSONValue] = ["results": .array(results.map { $0.toJSON() })]
+        obj["gaps"] = .array(gaps.map(JSONValue.string))
+        let remote = hasContent || !unresponsiveEngines.isEmpty || !suggestions.isEmpty || !corrections.isEmpty
+        obj["untrusted_remote_data"] = .bool(remote)
+        if remote { obj["agent"] = .string("web") }
+        if !answers.isEmpty { obj["answers"] = .array(answers.map(JSONValue.string)) }
+        if !infoboxes.isEmpty { obj["infoboxes"] = .array(infoboxes) }
+        if !suggestions.isEmpty { obj["suggestions"] = .array(suggestions.map(JSONValue.string)) }
+        if !corrections.isEmpty { obj["corrections"] = .array(corrections.map(JSONValue.string)) }
+        if !unresponsiveEngines.isEmpty {
+            obj["unresponsive_engines"] = .array(unresponsiveEngines.map(JSONValue.string))
+        }
+        return .object(obj)
+    }
+}

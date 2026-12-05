@@ -1,7 +1,6 @@
 import Foundation
 // Blueprint: | `InboxWireModels.swift` | Inbox rows and `InboxActionVocabulary`: signed actions; `view` stays phone-local |
 
-/// The signed Mac inbox route's vocabulary, also used by phone controls.
 public enum InboxActionVocabulary {
     public static let nativeActionIDs: Set<String> = [
         "read", "archive", "dismiss", "act", "approve", "approve_task", "reject", "open_approvals"
@@ -70,7 +69,6 @@ public struct InboxSourcePresentation: Codable, Hashable, Sendable {
     public let icon: String
     public let badge: String
     public let words: String
-    /// Nil: the card's own action label says it.
     public let actLabel: String?
 
     enum CodingKeys: String, CodingKey { case icon, badge, words, actLabel = "act_label" }
@@ -89,8 +87,7 @@ public struct InboxItemRecord: Identifiable, Codable, Hashable, Sendable {
     public let title: String
     public let summary: String
     public let detail: String?
-    public let relatedWorkshopExecutionId: String?
-    /// Producer's durable delegated-job key; absent on notes without that link.
+    public let relatedExecutionId: String?
     public var relatedDelegationID: String? = nil
     public let related_approval_id: String?
     public let related_paths: [String]?
@@ -103,18 +100,17 @@ public struct InboxItemRecord: Identifiable, Codable, Hashable, Sendable {
     /// The original card's session and identity, separate from its mirror destination.
     public let interaction_session_id: String?
     public let interaction_id: String?
-    /// What the source means, when its owner supplies presentation.
     public var presentation: InboxSourcePresentation? = nil
 
     public init(id: String, created_at: String, source: String, severity: String, title: String,
-                summary: String, detail: String?, relatedWorkshopExecutionId: String?,
+                summary: String, detail: String?, relatedExecutionId: String?,
                 related_approval_id: String?, related_paths: [String]?, related_groups: [InboxRelatedGroup]?,
                 actions: [InboxActionRecord], status: String, read_at: String?,
                 chat_session_id: String? = nil, presentation: InboxSourcePresentation? = nil,
                 interaction_session_id: String? = nil, interaction_id: String? = nil) {
         self.id = id; self.created_at = created_at; self.source = source; self.severity = severity
         self.title = title; self.summary = summary; self.detail = detail
-        self.relatedWorkshopExecutionId = relatedWorkshopExecutionId; self.related_approval_id = related_approval_id
+        self.relatedExecutionId = relatedExecutionId; self.related_approval_id = related_approval_id
         self.related_paths = related_paths; self.related_groups = related_groups; self.actions = actions
         self.status = status; self.read_at = read_at; self.chat_session_id = chat_session_id
         self.presentation = presentation
@@ -123,16 +119,15 @@ public struct InboxItemRecord: Identifiable, Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, created_at, source, severity, title, summary, detail
-        case relatedWorkshopExecutionId = "related_execution_id"
+        case relatedExecutionId = "related_execution_id"
         case relatedDelegationID = "related_delegation_id"
         case related_approval_id, related_paths, related_groups, actions, status, read_at, chat_session_id, presentation
         case interaction_session_id, interaction_id
     }
 
-    /// The wire's word for an item whose matter owes the person's decide (`ForPerson.card` writes it): the fact that puts its row under
+    /// The wire's word for an item whose matter owes the user's decide (`ForPerson.card` writes it): the fact that puts its row under
     /// the Inbox's "Waiting for you".
     public static let waitingSeverity = "actionable"
-    /// The item waits on the person's answer, read from the one word the wire carries for it.
     public var waitsOnPerson: Bool { severity == Self.waitingSeverity }
 }
 
@@ -146,7 +141,7 @@ extension InboxItemRecord {
         title = try c.decode(String.self, forKey: .title)
         summary = try c.decode(String.self, forKey: .summary)
         detail = try c.decodeIfPresent(String.self, forKey: .detail)
-        relatedWorkshopExecutionId = try c.decodeIfPresent(String.self, forKey: .relatedWorkshopExecutionId)
+        relatedExecutionId = try c.decodeIfPresent(String.self, forKey: .relatedExecutionId)
         relatedDelegationID = try c.decodeIfPresent(String.self, forKey: .relatedDelegationID)
         related_approval_id = try c.decodeIfPresent(String.self, forKey: .related_approval_id)
         related_paths = try c.decodeIfPresent([String].self, forKey: .related_paths)

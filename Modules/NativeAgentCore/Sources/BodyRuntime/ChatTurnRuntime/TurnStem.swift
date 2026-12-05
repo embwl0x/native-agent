@@ -7,11 +7,10 @@ import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
 import NativeAgentShared
-// Blueprint: | `TurnStem.swift` | `TurnStem`: one turn's living state, which the stem's stages read and write from the opening to the settlement: its inputs and part, and its mutable state grouped by owner (`Wire`, what goes to the model, with `seeded`/`reseed`; `Owed`, deliveries owed once the model reads them; `Voice`, their words as they stream and are kept, with `retainProse`; `Tally`, the turn's measure); the person's turn is measured as it goes (model rounds, its own calls' tokens, minutes, the longest stretch of one round's calls repeated for `took`) |
+// Blueprint: | `TurnStem.swift` | `TurnStem`: one turn's living state, which the stem's stages read and write from the opening to the settlement: its inputs and part, and its mutable state grouped by owner (`Wire`, what goes to the model, with `seeded`/`reseed`; `Owed`, deliveries owed once the model reads them; `Voice`, the agent's words as they stream and are kept, with `retainProse`; `Tally`, the turn's measure); the user's turn is measured as it goes (model rounds, its own calls' tokens, minutes, the longest stretch of one round's calls repeated for `took`) |
 
-/// One turn's living state. The stem's stages (`TurnStem+Opening.swift`, `TurnStem+Effects.swift`, `TurnStem+ModelRound.swift`)
-/// are engine methods that take it; it lives for one turn and never crosses isolation.
 final class TurnStem {
+    typealias Reminder = (callID: String, text: String, ids: Set<ContextAtomID>, owner: ContextPreparedTurn)
     let surface: String
     let userMessage: String
     let sessionId: String?
@@ -26,7 +25,6 @@ final class TurnStem {
     let startNs: UInt64
     private(set) var turn: Turn
     let work: ChatTurnWork
-    /// The opening's call, with whether this is a thought already applied.
     let call: LLMCall
     let partRounds: AbilityRounds
     let toolCallCodec: ToolCallCodec
@@ -37,13 +35,12 @@ final class TurnStem {
     let requestDispatched: @Sendable () -> Void
     let dataRoot: URL?
 
-    var part: TurnPart
+    var part: TurnProgram
     let wire: Wire
     let owed: Owed
     let voice: Voice
     let tally: Tally
 
-    /// What goes to the model: the turn's context, its seeded prefix and system, the offered tools and the conversation.
     final class Wire {
         var resolvedTurnContext: TurnContext
         private var seed: ConversationPrefixSeeding.Seed?
@@ -61,7 +58,6 @@ final class TurnStem {
         var bookkeeping = Task<Void, Never> {}
         var conversation: [LLMMessage] = []
 
-        /// Only visible prose enters the next wire transcript.
         func keep(prose: String) {
             if prose.contains(where: { !$0.isWhitespace }) { conversation.append(.assistantText(prose)) }
         }
@@ -82,7 +78,6 @@ final class TurnStem {
             return (request.seed, (request.system, request.segments))
         }
 
-        /// Reads the stem's inputs it is handed; `turn` is the stem's own turn.
         func reseed(keeping additional: [LLMMessage], afterToolRound: Bool, turn: Turn, codec toolCallCodec: ToolCallCodec,
                     prefixSink: ConversationPrefixTelemetrySink?, surface: String, sessionId: String?, runId: String?,
                     replacementUserMessageID: String?, dataRoot remPinsDataRoot: URL?) throws {
@@ -107,7 +102,6 @@ final class TurnStem {
         }
     }
 
-    /// Deliveries owed to their owners once the model reads them.
     final class Owed {
         var commitInstructionDelivery: (@Sendable () async throws -> Void)?
         var commitPartsDelivery: (@Sendable (String) -> Void)?
@@ -120,6 +114,7 @@ final class TurnStem {
         /// The result lines recollection weighed; they become familiar only once the model has read the round that carried them.
         var familiarOwed: [String] = []
         var cameToMindHeld: Set<ContextAtomID> = []
+        var reminders: [Reminder] = []
         var agentNow: AgentNowCursor?
         var lastBreath: String?
         var breathActs: Set<String>
@@ -134,16 +129,14 @@ final class TurnStem {
         }
     }
 
-    /// Her words as they stream and are kept.
     final class Voice {
         var spoken = false
         var visibleText = ""
         var retainedProse = ""
         var workingCommentaryCharacters = 0
-        // The words she streams read as the kept reply does (`joinedProse`): words that follow a call start a new paragraph.
+        // The words the agent streams read as the kept reply does (`joinedProse`): words that follow a call start a new paragraph.
         var liveLast: Character?
         var liveBreakOwed = false
-        // Her own reply arrives in chunks of one piece of text: only the first chunk after something else starts a paragraph.
         var liveInAuthoredReply = false
         var replyTextSettled = false
         var emittedProviderFirstDelta = false
@@ -157,15 +150,12 @@ final class TurnStem {
         }
     }
 
-    /// The turn's measure.
     final class Tally {
         var dispatches: [TurnEngineResult.ToolDispatchRecord] = []
         var counters = TurnEngineResult.LoopCounters()
         var previousRoundFailed = false
-        // Account for the whole turn's model tokens, part rounds and longest repeated call stretch.
         let spent = LLMCallTraceRecorder.Tally(LLMCallTraceRecorder.Spend())
         var repeated = (calls: [JSONValue](), call: "", count: 0), longest = (call: "", count: 0)
-        // The familiarity nerve fires at most once a turn, and never on a route this turn already met.
         var practiceChecked: Set<String> = [], practiceNoted = false
         var providerCallCount = 0
         var openingAdditionalCharacters = 0
@@ -183,7 +173,7 @@ final class TurnStem {
          turn: Turn, work: ChatTurnWork, call: LLMCall, partRounds: AbilityRounds, toolCallCodec: ToolCallCodec,
          turnBudget: ContextBudgetPolicy.Resolved, turnWindowTokens: Int, prefixSink: ConversationPrefixTelemetrySink?,
          requestDispatched: @escaping @Sendable () -> Void, dataRoot: URL?,
-         part: TurnPart, wire: Wire, owed: Owed, voice: Voice, tally: Tally) {
+         part: TurnProgram, wire: Wire, owed: Owed, voice: Voice, tally: Tally) {
         self.surface = surface
         self.userMessage = userMessage
         self.sessionId = sessionId

@@ -10,20 +10,23 @@ extension CognitiveSubstrate {
     public static let replyTailMetadataKey = "replyTail"
 
     public func ingest(_ event: CognitiveEvent) async {
-        _ = await ingest(event, defersPersistenceToMicrocycle: false)
+        _ = try? await ingest(event, epoch: mindEpoch, defersPersistenceToMicrocycle: false)
     }
 
     /// Resident admission publishes semantic state before returning and coalesces persistence; direct library ingest still waits for durability.
     @discardableResult
-    public func ingestResident(_ event: CognitiveEvent) async -> (accepted: Bool, semanticMetadata: [String: JSONValue]) {
-        await ingest(event, defersPersistenceToMicrocycle: true)
+    public func ingestResident(_ event: CognitiveEvent, expectedEpoch: UInt64? = nil) async -> (accepted: Bool, semanticMetadata: [String: JSONValue]) {
+        do { return try await ingest(event, epoch: expectedEpoch ?? mindEpoch, defersPersistenceToMicrocycle: true) }
+        catch { return (false, [:]) }
     }
 
     func ingest(
         _ event: CognitiveEvent,
+        epoch: UInt64,
         defersPersistenceToMicrocycle: Bool,
         onAdmission: () -> Void = {}
-    ) async -> (accepted: Bool, semanticMetadata: [String: JSONValue]) {
+    ) async throws(CognitiveWriteDiscarded) -> (accepted: Bool, semanticMetadata: [String: JSONValue]) {
+        try requireMindEpoch(epoch)
         guard configuration.enabled, !field.hasSeenEvent(event) else { return (false, [:]) }
         let helper: Bool
         do { helper = try SessionConversation.checkedIsHelper(event.sessionId, dataRoot: conversationDataRoot, includingArchived: true) }
@@ -31,23 +34,33 @@ extension CognitiveSubstrate {
             nativeLog("Cognitive event ownership unavailable; interpretation withheld: %@", error.localizedDescription)
             return (false, [:])
         }
-        let aboutness = event.kind == .organismResolutionFelt
-            ? "\(event.summary) \(event.subject.id) \(event.subject.label ?? "")"
-            : event.summary
         let touchedCares: [CognitiveCare]
-        do {
-            if event.turnKind.contributesToLivedState { touchedCares = try await appraisalCares(in: aboutness) }
+        if event.kind == .organismResolutionFelt,
+           let concern = OrganismSemanticExpectation.concern(
+               in: event.metadata,
+               key: OrganismSemanticExpectation.mintMetadataKey
+           ) {
+            if let live = liveCare(forConcern: concern) { touchedCares = [live] }
             else { touchedCares = [] }
-        } catch {
-            oweCareEmbedding(error)
-            return (false, ["appraisalUnavailable": .string(error.localizedDescription)])
+        } else {
+            let aboutness = event.kind == .organismResolutionFelt
+                ? "\(event.summary) \(event.subject.id) \(event.subject.label ?? "")"
+                : event.summary
+            do {
+                if event.turnKind.contributesToLivedState { touchedCares = try await appraisalCares(in: aboutness) }
+                else { touchedCares = [] }
+            } catch {
+                try requireMindEpoch(epoch)
+                oweCareEmbedding(error)
+                return (false, ["appraisalUnavailable": .string(error.localizedDescription)])
+            }
         }
         // Inline commits exclude maintenance; deferred resident ingest marks dirty so suspended maintenance cannot overwrite newer state.
         if !(defersPersistenceToMicrocycle && configuration.backgroundMicrocyclesEnabled) {
             await waitForMaintenanceTransition()
         }
+        try requireMindEpoch(epoch)
         guard configuration.enabled else { return (false, [:]) }
-        // Felt resolutions without personal stakes are rejected before any state changes.
         guard feltResolutionIsAtStake(event, cares: touchedCares) else { return (false, [:]) }
         // Deduplicate before any mutation so replay cannot change affect, cadence, presence, attention or persistence.
         guard !field.hasSeenEvent(event) else { return (false, [:]) }
@@ -57,7 +70,6 @@ extension CognitiveSubstrate {
             for index in deferredTurns.indices where deferredTurns[index].event.metadata["runId"] == run {
                 deferredTurns[index].endedAt = event.occurredAt
             }
-            // Keep each live turn's input until journal recording releases it.
             var excess = max(0, deferredTurns.filter { $0.endedAt != nil }.count - 32)
             deferredTurns.removeAll { record in
                 guard excess > 0, record.endedAt != nil else { return false }
@@ -71,7 +83,6 @@ extension CognitiveSubstrate {
         let defersInterpretation = buildsAffectBundle && Self.isUserAuthored(event.kind)
             && event.sessionId != nil && !helper
         let userAppraisal = AffectAppraisal()
-        // Semantic relationship stake reads all lived warmth; affect consumes user turns only, and peer reach is halved.
         let turnWarmthBoost = !defersInterpretation && (buildsAffectBundle || event.kind == .userMessageReceived)
             ? relationalWarmthBoost(
                 for: event,
@@ -92,7 +103,7 @@ extension CognitiveSubstrate {
         markDirty(at: now)
         if defersInterpretation, !deferredTurns.contains(where: { $0.event.subject == event.subject }) {
             deferredTurns.append(CognitiveDeferredTurnRecord(
-                event: event, caring: caringEventCandidate(for: event),
+                event: event, caring: caringEventCandidate(for: event), admittedLive: true,
                 completionNodeKey: pendingCompletion?.nodeKey, completionRecordedAt: pendingCompletion?.recordedAt,
                 completionSessionId: pendingCompletion?.sessionId,
                 outcomeKey: ingestOutcome?.key,
@@ -104,7 +115,6 @@ extension CognitiveSubstrate {
         // Accepted live completions advance cadence even when no cue was emitted. Commits preserve these counters across a suspended frozen render.
         if contributesToLivedState, event.kind == .assistantTurnCompleted {
             capsulePresentationState.soundRutTurnsSinceSurfaced = min(capsulePresentationState.soundRutTurnsSinceSurfaced + 1, Self.soundRutTurnCounterCap)
-            // The reminded-of cadence counts the same boundary for the same reason: it is the one accepted-turn tick the substrate owns.
             capsulePresentationState.remindedOfTurnsSinceSurfaced = min(
                 capsulePresentationState.remindedOfTurnsSinceSurfaced + 1, Self.soundRutTurnCounterCap)
             // Persist the accepted-turn tick with ingest so relaunch cannot restore cadence one turn behind.
@@ -124,7 +134,6 @@ extension CognitiveSubstrate {
                 precomputedWarmthBoost: turnWarmthBoost
             )
             : affect
-        // Stamp the feeling produced by this event only when affect is enabled.
         if contributesToLivedState, configuration.enabled, let ingestOutcome {
             // Appraise meaning in the same await-free segment so the emotion tag reflects what happened, not merely that an event arrived.
             let semantic = semanticAppraisal(
@@ -164,10 +173,13 @@ extension CognitiveSubstrate {
                 }
             }
             if event.kind == .assistantTurnCompleted, let outcome = ingestOutcome {
+                let matchedCare = touchedCares.first.flatMap { candidate -> CognitiveCare? in
+                    guard let live = cares[candidate.id], live.fadedAt == nil else { return nil }
+                    return live
+                }
                 pendingCompletion = PendingCompletion(nodeKey: outcome.key, recordedAt: now,
-                                                      sessionId: event.sessionId)
-                if let matchedCareID = touchedCares.first?.id, let care = cares[matchedCareID], care.fadedAt == nil,
-                   let session = event.sessionId, !outcome.key.isEmpty {
+                                                      sessionId: event.sessionId, careID: matchedCare?.id)
+                if let care = matchedCare, let session = event.sessionId, !outcome.key.isEmpty {
                     semanticMetadata[OrganismSemanticExpectation.mintMetadataKey] = .object([
                         OrganismSemanticExpectation.concernField: .string("care:" + care.id.uuidString),
                         OrganismSemanticExpectation.sessionField: .string(session),
@@ -187,12 +199,13 @@ extension CognitiveSubstrate {
         }
         if configuration.persistenceEnabled {
             await notingPersistence("snapshot") { try await persistAffectAndNodes() }
+            try requireMindEpoch(epoch)
             await flushCapsulePresentationIfNeeded(at: now)
+            try requireMindEpoch(epoch)
         }
         return (true, semanticMetadata)
     }
 
-    // MARK: - Affect dynamics
 
     /// A matched reaction changes only its completion node, never the resident slot.
     func reconsolidateCompletion(

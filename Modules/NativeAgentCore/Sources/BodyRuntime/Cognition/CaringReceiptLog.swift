@@ -3,8 +3,8 @@ import Foundation
 import SenseCore
 import PersistenceCore
 import NativeAgentShared
+// Blueprint: | `CaringReceiptLog.swift` | Read and amend checked caring receipts |
 
-// Blueprint: | `CaringReceiptLog.swift` | `CaringReceiptLog`. |
 
 /// Record appraisal interpretations and the body's later response as immutable details of the same heard experience (the appraised turn's
 /// `Turn.id`). The row's `turn` stays the cognitive subject (`session:message`) the substrate names it by.

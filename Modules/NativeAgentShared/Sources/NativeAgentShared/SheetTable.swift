@@ -7,7 +7,6 @@ import Foundation
 public struct SheetTable: Sendable, Equatable {
     public struct Field: Sendable, Equatable {
         public var value: String
-        /// The field as the file wrote it, quotes included.
         public var raw: String
     }
     public struct Row: Sendable, Equatable {
@@ -23,7 +22,6 @@ public struct SheetTable: Sendable, Equatable {
 
     private static let delimiters: [String: Unicode.Scalar] = ["csv": ",", "tsv": "\t"]
 
-    /// The field delimiter of a file type, or nil when the type is not a table file.
     public static func delimiter(type: String) -> Unicode.Scalar? { delimiters[type.lowercased()] }
 
     public init(_ text: String, delimiter: Unicode.Scalar) {
@@ -92,7 +90,6 @@ public struct SheetTable: Sendable, Equatable {
 
     public var width: Int { rows.map(\.fields.count).max() ?? 0 }
 
-    /// One cell's new words, quoted only if they need it; a short row grows with empty fields to reach the cell.
     public mutating func set(row: Int, column: Int, to value: String) {
         guard rows.indices.contains(row), column >= 0 else { return }
         if rows[row].fields.count <= column {
@@ -110,7 +107,6 @@ public struct SheetTable: Sendable, Equatable {
         rows.append(Row(fields: Array(repeating: Field(value: "", raw: ""), count: max(1, width)), end: lineEnd))
     }
 
-    /// An empty column at the right: every row grows to the table's width plus one.
     public mutating func addColumn() {
         guard !rows.isEmpty else { return addRow() }
         let wide = width + 1

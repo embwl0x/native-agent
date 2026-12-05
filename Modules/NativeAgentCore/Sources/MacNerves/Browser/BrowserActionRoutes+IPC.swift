@@ -82,7 +82,7 @@ extension BrowserActionRoutes {
             let run = try BrowserRun(row: try await routes.executeVisibleBrowserRun(
                 parsed: parsed, runID: runID, approvalId: nil,
                 // IPC has no model continuation; screenshot reads return their encoded bytes directly.
-                captureSource: false, captureScreenshot: false, imageSink: nil))
+                captureSource: false, captureScreenshot: false, imageSink: nil, retainRead: nil))
             let receipt = (run.sourceReceipt.flatMap { try? $0.serializedData(pretty: false) })
                 .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
             return ["ok": run.status == "succeeded", "runId": run.id, "status": run.status,

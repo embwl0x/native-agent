@@ -17,7 +17,6 @@ struct BodyInboxCardActionEffects: InboxCardActionEffects {
         try await answerRequest(id: id, action: action, quiet: quiet, turn: turn)
     }
 
-    /// Provider requests open the same protected entry as Providers; other requests open their conversation.
     @MainActor
     private func answerRequest(id: String, action: String, quiet: Bool, turn: Turn) async throws {
         let interactions = engine.interactions
@@ -36,28 +35,8 @@ struct BodyInboxCardActionEffects: InboxCardActionEffects {
         }
     }
 
-    func resolveApproval(id: String, decision: String, dataRootOverride: URL?, turn: Turn) async throws {
-        let provenance = try await ApprovalExecution.decisionProvenance(id: id, turn: turn,
-            dataRoot: dataRootOverride ?? PersistenceCore.defaultDataRoot())
-        _ = try await ApprovalExecution.app()
-            .resolveApproval(id: id, decision: decision, provenance: provenance, turn: turn)
-    }
-
-    func inboxItems(dataRoot: URL) async throws -> [InboxItemRecord] {
-        try await ForPerson.at(dataRoot).inbox()
-    }
-
-    func cleanUpDiskHygiene(dataRoot: URL) async throws -> String {
-        try await NativeAgentEngine.cleanUpDiskHygiene(dataRoot: dataRoot)
-    }
-
-    func chatClient(dataRoot: URL) -> SwiftNativeChatOrchestrationClient {
-        NativeAgentEngine.forRoot(dataRoot).chatClient(profile: .background)
-    }
-
-
     @MainActor func openApprovals() async throws { try await present(.navigate(.init(
-        destination: .init(page: "inbox", item: nil, session: nil, message: nil), policy: .foreground))) }
+        destination: .init(page: "approvals", item: nil, session: nil, message: nil), policy: .foreground))) }
     @MainActor func openChatDraft(_ draft: String) async throws { try Self.requireDraft(try await call(.prepareChatDraft(text: draft))) }
     @MainActor func openSpokenChat(_ sessionID: String) async throws {
         try await present(.openConversation(session: sessionID, message: nil))

@@ -52,12 +52,10 @@ struct TranscriptLiveMarkdown {
         committed = end
     }
 
-    /// The renderer owns each local source map; the line only seats its glyphs in reveal order.
     static func line(_ paragraphs: [TranscriptRenderedParagraph], rowID: String, text: String, streaming: Bool) -> TranscriptLiveLine {
         var result: [String: [TranscriptRevealCut]] = [:]
         var glyphs = ""
         for paragraph in paragraphs where paragraph.block.id.hasPrefix(paragraph.block.messageID + "#") {
-            // Failed mappings stay whole on the face and retain their cause in the press's issue.
             guard case .mapped(let cuts) = paragraph.mapping else { continue }
             if !glyphs.isEmpty { glyphs += "\n\n" }
             let offset = glyphs.utf8.count

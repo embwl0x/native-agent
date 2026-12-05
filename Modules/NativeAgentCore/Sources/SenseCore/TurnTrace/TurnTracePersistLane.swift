@@ -9,7 +9,6 @@ import os
 /// One trace writer: a turn's events are details about its heard experience (subject = turn id); a standalone receipt is a detail about none.
 /// `append` logs failures; checked and terminal writes propagate them.
 public struct TurnTracePersistLane: Sendable {
-    /// Reads and writes resolve the same root: environment, instance, default.
     public func resolvedDataRoot() -> URL {
         if let raw = ProcessInfo.processInfo.environment["NATIVE_AGENT_TURN_TRACE_ROOT"], !raw.isEmpty {
             return literalFileURL(raw)
@@ -23,10 +22,8 @@ public struct TurnTracePersistLane: Sendable {
     }
 
     var store: ExperienceStore { ExperienceStore.at(resolvedDataRoot()) }
-    /// The record names this lane as the owner of the details it writes; it reads only those.
     static let source = "trace"
 
-    /// Write one event; log a failure.
     public func append(_ event: TurnTraceEvent) async {
         do { try await appendChecked(event) }
         catch { ModuleLog(category: "TurnTracePersistLane")("append failed (\(event.kind), turn \(event.turnId)): \(error)", level: .error) }
@@ -84,7 +81,7 @@ public struct TurnTracePersistLane: Sendable {
     /// A deed, said once for the record and for memory: a written `tool.dispatch` row is something the agent's own mind did when it ended `ok` and
     /// `succeeded`, not as a preview, top-level (no `parentId`), not the body's own (no `automaticOrigin`), and inside a turn holding an admitted
     /// model (`receipt.model`, the route admitted at the turn's boundary that made the call). What the app runs by itself holds none: a runner
-    /// (`DeskNotifyRunner`'s ability), a part's wake or a carried habit (`withCurrentChatModel` clears it), a person's tap, a page's own read.
+    /// (`DeskNotifyRunner`'s ability), a part's wake or a carried habit (`withCurrentChatModel` clears it), the user's tap, a page's own read.
     private enum Deed {
         static let action = "$.payload.receipt.action"
         /// Scalars only: their serialized text is the JSON SQLite compares with.
@@ -95,9 +92,8 @@ public struct TurnTracePersistLane: Sendable {
 
         static func query(doing done: String? = nil) throws -> ExperienceStore.DetailQuery {
             var query = ExperienceStore.DetailQuery(sources: [TurnTracePersistLane.source], kinds: ["tool.dispatch"])
-            var held = holding
-            if let done { held[action] = .string(done) }
-            query.holding = try held.mapValues { try $0.serialize(pretty: false) }
+            query.dispatchAction = done
+            query.holding = try holding.mapValues { try $0.serialize(pretty: false) }
             (query.lacking, query.bearing) = (lacking, bearing)
             return query
         }
@@ -141,22 +137,29 @@ public struct TurnTracePersistLane: Sendable {
         return verbs
     }
 
-    @concurrent public func gaveBack(action: String) async throws -> [JSONValue] {
+    /// `inAScript` is the view a script's step gets of a receipt; where it differs from the receipt's own shape, the shape carries it too.
+    @concurrent public func gaveBack(action: String, inAScript: @Sendable (JSONValue) -> JSONValue) async throws -> [JSONValue] {
         guard try doneVerbs().contains(action) else { return [] }
         var query = try Deed.query(doing: action)
         (query.limit, query.newestFirst) = (48, true)
-        var shapes: [(with: [String], shape: JSONValue, from: Int)] = []
+        var shapes: [(with: [String], shape: JSONValue, script: JSONValue, from: Int)] = []
         for detail in try await store.details(query) {
             let payload = try JSONValue.parse(detail.row).objectValue?["payload"]?.objectValue
             guard let call = payload?["args"]?.stringValue.flatMap({ try? JSONValue.parse(Data($0.utf8)) })?.objectValue,
                   let result = payload?["result"]?.stringValue.flatMap({ try? JSONValue.parse(Data($0.utf8)) }),
                   result.objectValue?["result_handle"] == nil, result.objectValue?["full_result_retained"] == nil else { continue }
             let with = call["args"]?.objectValue?.keys.sorted() ?? []
+            let (shape, script) = (Self.skeleton(result), Self.skeleton(inAScript(result)))
             if let at = shapes.firstIndex(where: { $0.with == with }) {
-                shapes[at] = (with, Self.merged(shapes[at].shape, Self.skeleton(result)), shapes[at].from + 1)
-            } else if shapes.count < 3 { shapes.append((with, Self.skeleton(result), 1)) }
+                let had = shapes[at]
+                shapes[at] = (with, Self.merged(had.shape, shape), Self.merged(had.script, script), had.from + 1)
+            } else if shapes.count < 3 { shapes.append((with, shape, script, 1)) }
         }
-        return shapes.map { .object(["with": .array($0.with.map(JSONValue.string)), "shape": $0.shape, "from_calls": .int(Int64($0.from))]) }
+        return shapes.map { gave in
+            var fields: [String: JSONValue] = ["with": .array(gave.with.map(JSONValue.string)), "shape": gave.shape, "from_calls": .int(Int64(gave.from))]
+            if gave.script != gave.shape { fields["in_a_script"] = gave.script }
+            return .object(fields)
+        }
     }
 
     private static func merged(_ a: JSONValue, _ b: JSONValue) -> JSONValue {
@@ -196,7 +199,6 @@ public struct TurnTracePersistLane: Sendable {
         }
     }
 
-    /// A deed written is in the agent's done set from that write on; a root not yet read keeps it for its first read.
     private func noteDeed(_ event: TurnTraceEvent) {
         guard event.kind == "tool.dispatch", let verb = Deed.doneVerb(in: event.row) else { return }
         let key = resolvedDataRoot().standardizedFileURL.path
@@ -299,7 +301,6 @@ public struct TurnTracePersistLane: Sendable {
     }
 }
 
-/// Trace events read from the record, with the count of rows that no longer decode and the newest sequence read.
 public struct TraceRead: Sendable {
     public let events: [TurnTraceEvent]
     public let unreadable: Int
@@ -308,14 +309,11 @@ public struct TraceRead: Sendable {
 }
 
 extension TurnTraceEvent {
-    /// The detail this event is: about its turn (the turn's id is its heard experience's id), or about none for a standalone receipt. The row is the
-    /// full envelope plus any receipt fields, so every detail reads back as the event it was.
     func detail(once: String? = nil) throws -> ExperienceStore.Detail {
         ExperienceStore.Detail(source: TurnTracePersistLane.source, at: ts, subject: turnId == "unknown" ? "" : turnId, kind: kind,
                                row: try row.serializedData(pretty: false), once: once)
     }
 
-    /// The row this event is written as; a reading of a written event reads this.
     var row: JSONValue {
         .object(Self.ordinaryEnvelope(payload: payload, turnId: turnId, ts: ts, kind: kind, sessionId: sessionId, surface: surface,
                                       destinationId: destinationId, threadId: threadId).merging(diagnostic) { _, receipt in receipt })

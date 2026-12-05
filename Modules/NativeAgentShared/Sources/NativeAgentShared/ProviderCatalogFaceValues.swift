@@ -34,9 +34,7 @@ public struct ModelCatalogResponse: Codable, Hashable, Sendable {
     public var models: [ModelCatalogItem]
     public var reasoningEfforts: [ReasoningEffortOption]
     public var updatedAt: String?
-    /// Retain whether discovered rows are live, cached, stale or unavailable.
     public var catalogFreshness: String?
-    /// Keep failure cause and last-known age; nil means the provider’s current answer.
     public var catalogNote: String? = nil
     public init(
         status: String,

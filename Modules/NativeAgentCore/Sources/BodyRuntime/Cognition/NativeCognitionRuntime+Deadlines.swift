@@ -5,10 +5,9 @@ import NativeAgentCore
 import DeskCore
 import PersistenceCore
 import ProviderRouting
+// Blueprint: | `NativeCognitionRuntime+Deadlines.swift` | Register and fire coalesced cognition deadlines |
 
-// Blueprint: | `NativeCognitionRuntime+Deadlines.swift` | `CoalescingDeadline`. |
 
-/// Only the latest arm may fire an owner's cancellable deadline.
 struct CoalescingDeadline {
     let id = UUID().uuidString
     /// Compare captured generation on firing so a superseded arm cannot act.
@@ -23,7 +22,6 @@ struct CoalescingDeadline {
         return generation
     }
 
-    /// Clear the consumed arm as its firing body begins.
     mutating func consumeForFire() {
         scheduledAt = nil
     }
@@ -62,7 +60,6 @@ extension NativeCognitionRuntime {
     func scheduleDirtyMicrocycle(
         reason: String
     ) {
-        // After terminal snapshot, late replay or organism arrivals cannot arm new microcycles.
         guard !isAdmissionClosed, mindStarted else { return }
         microcycleTelemetry.scheduledSignalCount &+= 1
         if microcycleTask != nil {
@@ -182,14 +179,12 @@ extension NativeCognitionRuntime {
     }
 
     func rescheduleResidualRepairDeadline(afterUnappliedPass: Bool = false) async {
-        // Termination prevents every path from rearming this deadline; a mind not started arms none.
         guard !isAdmissionClosed, mindStarted else { return }
         let generation = residualDeadline.invalidate()
         let opportunity = await organismKernel.residualRepairOpportunity()
         guard generation == residualDeadline.generation else { return }
         // Source reads run only on invalidation or real time boundaries; cooldown and expiry share this deadline.
         considerStudioCanonTending()
-        // Use source dirtiness and real horizon boundaries to gate forward-register reads.
         considerHorizonExpectations()
         considerRhythm()
         // Prediction expiry only rederives pressure and quiet-repair scheduling; it cannot run cognition or call a provider.
@@ -248,11 +243,9 @@ extension NativeCognitionRuntime {
         return after > before && !stillReady
     }
 
-    /// Project one wake from canonical substrate deadlines; cognition remains the sole scheduling owner.
     func rescheduleCognitionMaintenanceDeadline(
         force: Bool = false
     ) async {
-        // Termination prevents every path from rearming this deadline.
         guard !isAdmissionClosed, mindStarted, maintenanceFailure == nil else { return }
         let currentGeneration = cognitionDeadline.generation
         let opportunity = await substrate.maintenanceOpportunity()
@@ -309,7 +302,6 @@ extension NativeCognitionRuntime {
             .recordOutOfBandOutcome(loopId: loopId, outcome: tick)
     }
 
-    /// Reanchor after wake only while the bootstrapped runtime remains active.
     public func reanchorDeadlinesAfterWake() async {
         guard bootstrapTask != nil, !isAdmissionClosed else { return }
         sourceWakes.canonDirty = true

@@ -4,7 +4,6 @@ import SenseCore
 import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `DelegationOutcome.swift` | Owner-proven terminal outcomes; durable cursor progress requires card settlement |
-// Durable cursor progress requires card settlement.
 
 
 public struct DelegationJobsRead: Sendable, Equatable {
@@ -43,7 +42,6 @@ extension DelegationReadout {
         let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return normalized.isEmpty ? nil : normalized
     }
-    /// A run awaiting its bridge POST has no delivery settlement yet.
     var isDelivering: Bool {
         guard completedAt == nil, deliveryOutcome == nil, deliveryLost != true else {
             return false
@@ -61,7 +59,6 @@ extension DelegationReadout {
         if let statusWord, Self.terminalStatusWords.contains(statusWord) { return true }
         return false
     }
-    /// The real delegation outcome this record proves, if any.
     public var terminalOutcome: DelegationOutcome? {
         guard isTerminal else { return nil }
         // A dry run made no POST, so a completed run proves no delegation outcome.
@@ -75,10 +72,8 @@ extension DelegationReadout {
         // Inbox-only delivery without a confirmed reader remains unknown.
         if statusWord == "delivered_inbox" { return .unknown }
         if let statusWord, Self.failureStatusWords.contains(statusWord) { return .failed }
-        // A completed run with an unconfirmed handoff remains unknown.
         if ["unknown", "owed", "sent_unconfirmed"].contains(deliveryOutcome ?? "") { return .unknown }
         if let statusWord, Self.terminalStatusWords.contains(statusWord) { return .succeeded }
-        // completedAt with no status word at all: it ended, we cannot say how.
         return .unknown
     }
     /// Runner completion proves only that the delegate returned; satisfying the request remains unverified.
@@ -145,10 +140,8 @@ public enum DelegationOutcome: String, Sendable, Equatable, CaseIterable {
     case deliveryLost = "delivery_lost"
     case unknown
 
-    /// Unconfirmed delivery needs attention; a resident-delivered notice avoids a duplicate push to the person.
     public var severity: String { self == .succeeded ? "info" : "actionable" }
 
-    /// Re-card only when the alarm rank increases; cards never quietly downgrade.
     public var alarmRank: Int {
         switch self {
         case .succeeded: return 0

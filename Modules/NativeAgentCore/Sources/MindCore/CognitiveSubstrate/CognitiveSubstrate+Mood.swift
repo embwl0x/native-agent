@@ -7,7 +7,6 @@ import PersistenceCore
 
 // Blueprint: | `CognitiveSubstrate+Mood.swift` | `CognitiveSubstrate` mood: read-time emotional-tag integration, disposition, congruence, felt-day summaries |
 
-/// Considered outcomes move the persisted disposition undertone, which decays over about a day.
 struct CognitiveDisposition: Sendable, Equatable {
     var valence: Double
     var updatedAt: Date
@@ -18,11 +17,8 @@ struct CognitiveDisposition: Sendable, Equatable {
     }
 }
 
-/// Mood is a pure slow-background projection.
 public struct CognitiveMoodReading: Sendable, Equatable {
-    /// Valence ranges from heavy (−1) to good (+1).
     public var valence: Double
-    /// How many tagged, recently-activated nodes fed the integral (0 → mood is the current-affect proxy alone).
     public var basis: Int
 
     public init(valence: Double, basis: Int) {
@@ -32,29 +28,20 @@ public struct CognitiveMoodReading: Sendable, Equatable {
 }
 
 extension CognitiveSubstrate {
-    // MARK: - Mood
 
-    /// Only nodes re-activated within this window feed the mood integral.
     static let moodActivationWindow: TimeInterval = 24 * 60 * 60
-    /// Blend of the tag integral vs. the current-affect proxy when basis > 0.
     static let moodTagBlendWeight: Double = 0.6
     static let moodAffectBlendWeight: Double = 0.4
 
-    // MARK: - Disposition
     // Considered outcomes move disposition; daily decay feeds a small mood baseline without a second fast channel.
 
     static let dispositionMoodWeight = 0.15
-    /// Mood-congruent recall: max score contribution (small — flavors, never dominates).
     static let moodCongruenceWeight: Double = 0.08
-    /// Congruence only applies once mood has left the neutral band.
     static let moodCongruenceValenceThreshold: Double = 0.15
-    /// Only a meaningful congruence contribution earns its reason label.
     static let moodCongruenceReasonThreshold: Double = 0.04
 
-    /// Only strong mood may color phrasing.
     static let moodPhrasingValenceThreshold: Double = 0.3
 
-    /// Keep felt-day count and text bounds beside mood so one owner tunes the shared surface.
     static let feltDaySummaryMaxNodes: Int = 4
     static let feltDaySummaryMaxCharacters: Int = 600
     static let feltDaySummaryNodeSignalCharacters: Int = 90
@@ -64,7 +51,6 @@ extension CognitiveSubstrate {
     /// `studio_journal` is a wire contract shared with studio event production and dream reads.
     static let studioEntrySubjectType = "studio_entry"
 
-    /// The felt-day population, read without advancing decay or disclosing content.
     func feltDayNodes(at now: Date) -> [CognitiveNode] {
         field.peekNodes().filter { node in
             guard node.feltDirection != nil else { return false }
@@ -103,7 +89,6 @@ extension CognitiveSubstrate {
             basis += 1
         }
 
-        // The decayed disposition adds a slow undertone, zero until an outcome moves it.
         let undertone = Self.dispositionMoodWeight * decayedDispositionValence(at: now, dynamics: dyn)
 
         guard basis > 0, weightTotal > 0 else {
@@ -114,9 +99,7 @@ extension CognitiveSubstrate {
         return CognitiveMoodReading(valence: (blended + undertone).clampedSigned(), basis: basis)
     }
 
-    // MARK: - Disposition mechanics
 
-    /// The disposition's valence decayed to `now` — pure, no mutation.
     func decayedDispositionValence(
         at now: Date,
         dynamics capturedDynamics: PersonalityDynamicsConfiguration? = nil
@@ -126,21 +109,20 @@ extension CognitiveSubstrate {
         return disposition.valence * pow(0.5, elapsed / (capturedDynamics ?? dynamics).dispositionHalfLife)
     }
 
-    /// All disposition writers share capped, decaying, saturating nudges and proportional relaxation toward zero.
     static let dispositionHomeostasis = 0.12
 
     /// Bound the trail to one week at four writers per day so it answers only what moved this week.
     static let maximumDispositionTransitions = 28
 
-    /// Returns true when nothing needs writing or the undertone is durable, false when persistence refuses it.
     @discardableResult
     func integrateDisposition(
         tone: Double,
         at now: Date,
         dreamNight: String? = nil,
-        // Each disposition writer names its source so experience remains distinguishable from decay.
+        epoch: UInt64,
         source: String = "experience"
-    ) async -> Bool {
+    ) async throws -> Bool {
+        try requireMindEpoch(epoch)
         guard configuration.enabled, tone != 0 else { return true }
         let previousDisposition = disposition
         let previousDreamNights = dreamDispositionNights
@@ -151,30 +133,32 @@ extension CognitiveSubstrate {
         let written = disposition
         do {
             try await persistArtifactChecked(
+                epoch: epoch,
                 kind: "disposition",
                 id: stableArtifactID("disposition"),
                 status: "current",
                 score: (written.valence + 1) / 2,
                 payload: dispositionArtifactPayload(at: now)
             )
-            await recordDispositionUndo(what: "undertone nudge: \(source)",
+            try await recordDispositionUndo(what: "undertone nudge: \(source)",
                 previous: .object([
                     "valence": .double(previousDisposition.valence),
                     "updatedAt": .double(previousDisposition.updatedAt.timeIntervalSince1970),
                 ]),
-                stamp: Self.undoStamp(written))
+                stamp: Self.undoStamp(written), epoch: epoch)
             return true
         } catch {
             // Restore only this failed write; a later writer owns its own value.
+            try requireMindEpoch(epoch)
             guard disposition == written else { return false }
             disposition = previousDisposition
             dreamDispositionNights = previousDreamNights
             dispositionTransitions = previousTransitions
+            if error is CognitiveWriteDiscarded { throw error }
             return false
         }
     }
 
-    /// One synchronous disposition law, used inside each owner's transaction. Callers retain and restore its value, claims and evidence on write failure.
     func integrateDispositionInMemory(
         tone: Double, at now: Date, dreamNight: String? = nil, source: String
     ) {
@@ -224,7 +208,6 @@ extension CognitiveSubstrate {
             guard now.timeIntervalSince(node.createdAt) <= window,
                   now.timeIntervalSince(node.createdAt) >= 0 else { continue }
             let path = node.subjectReference.label ?? node.subjectReference.id
-            // A path needs a moment newer than the previous tick to qualify. The caller also limits nudges to one per path/kind/day.
             let isNew = previousTick.map { node.createdAt > $0 } ?? true
             if case .string(let kind)? = node.metadata["resolutionKind"] {
                 if kind == "disappointment" {
@@ -279,7 +262,6 @@ extension CognitiveSubstrate {
         if case .array(let nights)? = object["dreamNights"] {
             dreamDispositionNights = Set(nights.compactMap(\.stringValue))
         }
-        // Absent transition evidence leaves an empty trail.
         if case .array(let rows)? = object["transitions"] {
             var restored: [CognitiveDispositionTransition] = []
             for row in rows {
@@ -299,7 +281,6 @@ extension CognitiveSubstrate {
         }
     }
 
-    /// One payload for every disposition write, carrying the current undertone and day claims.
     func dispositionArtifactPayload(at now: Date) -> JSONValue {
         var object: [String: JSONValue] = [
             "valence": .double(disposition.valence),
@@ -310,14 +291,12 @@ extension CognitiveSubstrate {
         }
         object["reflectionClaims"] = .array(reflectionDispositionClaims.map(\.uuidString).sorted().map(JSONValue.string))
         object["dreamNights"] = .array(dreamDispositionNights.sorted().map(JSONValue.string))
-        // Transitions share the disposition value's durable write; rows without a trail restore an empty one.
         if !dispositionTransitions.isEmpty {
             object["transitions"] = .array(dispositionTransitions.map { $0.toJSON() })
         }
         return .object(object)
     }
 
-    /// Felt-day projections rank strength, arousal, then stable identity.
     static func feltDayStronger(_ lhs: CognitiveNode, _ rhs: CognitiveNode) -> Bool {
         let lv = abs(lhs.emotionalValence), rv = abs(rhs.emotionalValence)
         if lv != rv { return lv > rv }
@@ -327,25 +306,18 @@ extension CognitiveSubstrate {
         return lhs.id.uuidString < rhs.id.uuidString
     }
 
-    /// Mood-congruent recall boost for a workspace node — the read-time bias by which a node whose stored feeling matches the agent's current mood surfaces a
-    /// little more readily. Returns zero for untagged nodes and neutral mood.
     func moodCongruence(for node: CognitiveNode, mood: CognitiveMoodReading) -> Double {
         guard abs(mood.valence) >= Self.moodCongruenceValenceThreshold else { return 0 }
         guard node.feltDirection != nil else { return 0 }
-        // Mood congruence requires sign agreement before closeness scales the boost.
         guard node.emotionalValence * mood.valence > 0 else { return 0 }
-        // Closeness in [0,1]: 1 when the node's valence equals mood's, 0 when maximally opposite (the two span −1…1, so the gap spans 0…2).
         let closeness = 1 - abs(node.emotionalValence - mood.valence) / 2
         return Self.moodCongruenceWeight * closeness
     }
 
-    /// Pure felt-day reads color dream tone without scripting it; no feeling means no section. Name only live conversation/correction subjects and studio
-    /// pointers, never journal prose.
     public func feltDaySummary(at now: Date, redacting: @Sendable (String) -> String = TurnSecretRedactor.redactText) async -> String? {
         guard configuration.enabled else { return nil }
 
         let felt = feltDayNodes(at: now)
-        // Nothing felt in the window → silence stays silence (omit the section).
         guard !felt.isEmpty else { return nil }
 
         let mood = derivedMood(at: now)
@@ -355,7 +327,6 @@ extension CognitiveSubstrate {
         let nameable = felt.filter { node in
             guard node.turnKind == .live else { return false }
             if node.kind == .conversationFocus || node.kind == .correction { return true }
-            // Studio subjects stay nameable by pointer, regardless of event kind.
             return node.subjectReference.type == Self.studioEntrySubjectType
                 && CognitiveFeltOrigin(node: node).studioEntryID != nil
         }

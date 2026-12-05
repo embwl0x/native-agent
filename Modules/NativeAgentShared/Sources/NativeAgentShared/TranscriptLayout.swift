@@ -76,7 +76,6 @@ open class TranscriptFragment: NSTextLayoutFragment {
         return ink.insetBy(dx: -horizontal, dy: -vertical)
     }
 
-    /// The x where the first line's text starts, in fragment space.
     public final var textStartX: CGFloat? {
         guard let line = textLineFragments.first else { return nil }
         return line.typographicBounds.minX + line.locationForCharacter(at: line.characterRange.lowerBound).x
@@ -89,8 +88,6 @@ open class TranscriptFragment: NSTextLayoutFragment {
 }
 
 extension TranscriptBlock.Lead {
-    /// The space above a block led this way. `message` is the platform's gap between messages: the Mac's
-    /// `NativeAgentShellLayout.transcriptGap` (16), the phone's 26.
     public func topGap(message: CGFloat) -> CGFloat {
         switch self {
         case .none: 0
@@ -104,7 +101,6 @@ extension TranscriptBlock.Lead {
 }
 
 extension TranscriptFragment {
-    /// Fills `rect` with the path `shape` makes, cached per rect; `stroke` also outlines it (the phone's code inset).
     public final func fillBackground(_ rect: CGRect, color: TranscriptColor, stroke: TranscriptColor? = nil, at point: CGPoint,
                                      in context: CGContext, shape: (CGRect) -> CGPath) {
         guard rect.width > 0, rect.height > 0 else { return }
@@ -133,7 +129,6 @@ extension TranscriptFragment {
 public final class TranscriptFoldFragment: TranscriptFragment {
     public var isOpen = false
 
-    /// Just before the label's first glyph, centred on its first line.
     private var chevronRect: CGRect {
         guard let line = textLineFragments.first, let start = textStartX else { return .zero }
         return CGRect(x: start - 14, y: line.typographicBounds.midY - 4, width: 8, height: 8)
@@ -179,7 +174,6 @@ public final class TranscriptFoldFragment: TranscriptFragment {
 public final class TranscriptLayoutDelegate: NSObject, NSTextContentStorageDelegate, NSTextLayoutManagerDelegate {
     public typealias Make = (NSTextElement, NSTextRange?) -> NSTextLayoutFragment
 
-    /// Tool-run group ids the reader opened. Folds start closed.
     public var openFolds: Set<String> = []
     private let user: Make
     private let code: Make
@@ -248,7 +242,6 @@ public final class TranscriptAttachment: NSTextAttachment {
                                textContainer: NSTextContainer?) -> UIImage? { UIImage() }
 #endif
 
-    /// The hosted view's measured size (kept in `bounds` by the owner), never wider than the line; zero until measured.
     public override func attachmentBounds(for attributes: [NSAttributedString.Key: Any], location: any NSTextLocation,
                                           textContainer: NSTextContainer?, proposedLineFragment: CGRect, position: CGPoint) -> CGRect {
         CGRect(x: 0, y: 0, width: min(bounds.width, proposedLineFragment.width), height: bounds.height)

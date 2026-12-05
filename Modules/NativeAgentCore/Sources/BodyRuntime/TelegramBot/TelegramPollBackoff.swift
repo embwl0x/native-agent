@@ -7,9 +7,7 @@ import SenseCore
 
 // Blueprint: | `TelegramPollBackoff.swift` | `TelegramExponentialBackoff`, `TelegramErrorLog`: bounded locked rotation |
 
-// MARK: - TelegramExponentialBackoff
 
-/// Deadline-gated retries using LoopFailureBackoffPolicy; callers skip work until due.
 public actor TelegramExponentialBackoff {
     private let policy: LoopFailureBackoffPolicy
 
@@ -46,7 +44,6 @@ public actor TelegramExponentialBackoff {
     }
 }
 
-// MARK: - TelegramErrorLog
 
 /// Rotation and append are one locked transaction; failure prevents append.
 public enum TelegramErrorLog {

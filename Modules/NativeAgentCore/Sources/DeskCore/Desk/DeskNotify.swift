@@ -28,7 +28,6 @@ public struct DeskNotificationProposal: Codable, Sendable {
     public let deadline: Double?
 }
 
-/// Freeze facts before calling the part through its originating app door.
 public struct DeskNotificationRead: Sendable {
     public let state: DeskState
     public let config: DeskNagConfig
@@ -198,7 +197,6 @@ public struct DeskNotificationRead: Sendable {
         return nil
     }
 
-    /// Dependency and defer truth stay native even when parent chains are malformed.
     static func parking(_ item: DeskItem, in state: DeskState, now: Date) -> (parked: Bool, until: Date?) {
         var current: DeskItem? = item
         var seen: Set<String> = []

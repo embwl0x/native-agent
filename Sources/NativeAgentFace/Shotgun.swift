@@ -1,6 +1,6 @@
 import NativeAgentShared
 
-// Blueprint: | `Shotgun.swift` | `ShotgunController`: person-only driving chat; scoped Stop/Resume, placement and fade settlement |
+// Blueprint: | `Shotgun.swift` | `ShotgunController`: user-only driving chat; scoped Stop/Resume, placement and fade settlement |
 
 import AppKit
 import Observation
@@ -35,7 +35,7 @@ final class ShotgunPanel: NSPanel {
         isOpaque = false
         hasShadow = true
         animationBehavior = .none
-        // The body excludes this window from agent captures; person recordings retain it.
+        // The body excludes this window from agent captures; the user's recordings retain it.
         sharingType = .readOnly
         setFull(true)
     }
@@ -70,9 +70,7 @@ extension ShotgunShortcut {
 final class ShotgunController: NSObject, NSWindowDelegate {
     static let shared = ShotgunController()
     static let enabledKey = "NativeAgent.shotgun.enabled"
-    /// Preserve user placement across launches as a bottom-right corner.
     static let cornerKey = "NativeAgent.shotgun.corner"
-    /// Preserve the user's chosen panel size across launches.
     static let sizeKey = "NativeAgent.shotgun.size"
     static let defaultSize = NSSize(width: 400, height: 560)
     /// Keep the panel clear of the Dock and menu bar.
@@ -123,7 +121,6 @@ final class ShotgunController: NSObject, NSWindowDelegate {
         observeTurns()
     }
 
-    // MARK: - User's controls
 
     func toggle() {
         if isShown { hide() } else { show(from: nil, makeKey: true) }
@@ -151,7 +148,7 @@ final class ShotgunController: NSObject, NSWindowDelegate {
 
     func close() { hide() }
 
-    /// Resume uses the person's own handback authority, just like the main composer.
+    /// Resume uses the user's own handback authority, just like the main composer.
     func resume() {
         guard let appModel, let session = driver?.session ?? selectedSessionID else { return }
         guard NativePersonInput.currentActivation else { return }
@@ -177,7 +174,7 @@ final class ShotgunController: NSObject, NSWindowDelegate {
         publish()
     }
 
-    /// A click away folds completed work without taking the person's focus.
+    /// A click away folds completed work without taking the user's focus.
     func setDone(_ done: Bool) {
         if let clickAwayMonitor { NSEvent.removeMonitor(clickAwayMonitor) }
         clickAwayMonitor = nil
@@ -221,7 +218,6 @@ final class ShotgunController: NSObject, NSWindowDelegate {
         publish()
     }
 
-    // MARK: - Stepping aside
 
     /// Prefer the visible chat's drive so Shotgun follows the work the user is watching.
     private func drivingTurnID() -> String? { drivingSession()?.turn }
@@ -273,12 +269,11 @@ final class ShotgunController: NSObject, NSWindowDelegate {
         }
         guard enabled else { return }
         guard Self.mainWindow().map({ $0.isVisible && !$0.isMiniaturized }) == true else { return }
-        // A window the user brought back during this turn must stay visible.
         if let driving {
             guard driving.turn != steppedAsideTurn else { return }
             steppedAsideTurn = driving.turn
         }
-        // Settlement must release the fade waiter even if the person brings the window back.
+        // Settlement must release the fade waiter even if the user brings the window back.
         await withCheckedContinuation { continuation in stepAside { continuation.resume() } }
         try Task.checkCancellation()
         try await synchronizeProtection()
@@ -324,7 +319,6 @@ final class ShotgunController: NSObject, NSWindowDelegate {
         })
     }
 
-    /// Activation restores the displaced window the person can bring forward.
     private func appBecameActive() {
         guard hiddenMain != nil else { return }
         expand()
@@ -336,7 +330,6 @@ final class ShotgunController: NSObject, NSWindowDelegate {
         if isShown { hide() }
     }
 
-    // MARK: - The panel
 
     private func makePanel() -> ShotgunPanel {
         if let panel { return panel }
@@ -432,7 +425,6 @@ final class ShotgunController: NSObject, NSWindowDelegate {
         )
     }
 
-    /// Keep remembered placement only on an available screen and clamp it inside that screen's visible frame.
     private func placedFrame() -> NSRect {
         let size = savedSize()
         let parts = (UserDefaults.standard.string(forKey: Self.cornerKey) ?? "")
@@ -478,7 +470,7 @@ final class ShotgunController: NSObject, NSWindowDelegate {
         NSApp.windows.first { $0.identifier?.rawValue.contains(ApplicationLifetime.mainSceneID) == true }
     }
 
-    /// Publish CGEvent-space geometry and keyboard ownership so Core can protect the person's window.
+    /// Publish CGEvent-space geometry and keyboard ownership so Core can protect the user's window.
     private func publish() {
         let shown = panel.flatMap { isShown || $0.isVisible ? $0 : nil }
         RendererProtection.shared.publishShotgun(window: shown)
@@ -511,7 +503,6 @@ final class ShotgunController: NSObject, NSWindowDelegate {
         appModel = nil
     }
 
-    // MARK: - NSWindowDelegate
 
     func windowDidMove(_ notification: Notification) {
         rememberFrame()

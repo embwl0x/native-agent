@@ -25,7 +25,6 @@ public actor ChatSessionIndexReconciler {
         self.dataRoot = dataRoot
     }
 
-    /// Revisit previews generated before reconciliation read the row's saved provenance.
     private static let legacyTranscriptStampKey = "reconciledTranscriptModifiedAt"
     private static let transcriptStampKey = "reconciledTranscriptPreviewAt"
 
@@ -62,7 +61,7 @@ public actor ChatSessionIndexReconciler {
     public func reconcile(
         maximumBytes: Int64 = 32 * 1_024 * 1_024
     ) async throws -> ChatSessionIndexReconciliationReport {
-        let sessionsPath = dataRoot.appendingPathComponent("chat/sessions.json")
+        let sessionsPath = DataRootPaths.chatSessionIndex(in: dataRoot)
         let messagesDirectory = dataRoot.appendingPathComponent("chat/messages", isDirectory: true)
         guard FileManager.default.fileExists(atPath: messagesDirectory.path) else { return .init() }
 
@@ -98,7 +97,6 @@ public actor ChatSessionIndexReconciler {
             ).filter { $0.pathExtension == "jsonl" }
 
             // Exclude indexed transcripts before the bounded recovery budget so healthy history cannot starve orphan repair.
-            // Keep invalid filenames visible as corruption candidates.
             let candidates = directoryEntries.filter { transcript in
                 let raw = transcript.deletingPathExtension().lastPathComponent
                 guard NativeAgentChatSessionID.normalizedPathComponent(raw) == raw else {
@@ -133,7 +131,6 @@ public actor ChatSessionIndexReconciler {
                 transcriptsByID[raw] = (entry, modified)
             }
 
-            // Bound transcript locks across all stale repairs, including legacy previews.
             var staleCandidates: [StaleCandidate] = []
             for row in rows {
                 let legacy = row[Self.legacyTranscriptStampKey] != nil
@@ -214,7 +211,6 @@ public actor ChatSessionIndexReconciler {
                 ($0["role"])?.trimmedString?.lowercased() == "user"
             }).flatMap { Self.readableSpeech($0)?.text }
             let title = Self.bounded(firstUserContent ?? "", to: 80)
-            // Session origin comes from the first surface-authored row, excluding system rows.
             let creation = objectRows.first(where: { row in
                 guard (row["source"])?.trimmedString != nil else { return false }
                 return (row["role"])?.trimmedString?.lowercased() != "system"
@@ -254,7 +250,6 @@ public actor ChatSessionIndexReconciler {
     ) async throws -> (repairs: [StaleRepair], report: ChatSessionIndexReconciliationReport) {
         var report = startingReport
         var consumedBytes = startingBytes
-        // Each transcript read holds its own lock through completion.
         var repairs: [StaleRepair] = []
         for candidate in selection.candidates {
             try Task.checkCancellation()
@@ -270,7 +265,6 @@ public actor ChatSessionIndexReconciler {
             }
             consumedBytes += read.bytes
 
-            // Stale and orphan repairs require the same trusted transcript shape.
             guard read.rows != nil else {
                 // Leave damaged transcripts unstamped; repair the index only from trusted transcript evidence.
                 report.corruptTranscripts += 1
@@ -300,7 +294,6 @@ public actor ChatSessionIndexReconciler {
                 guard let position = positions[repair.candidate.sessionID] else { continue }
                 var row = rows[position]
                 let read = repair.read
-                // Apply repair only while the selected index state remains unchanged.
                 guard row["updatedAt"] == repair.candidate.updatedAt,
                       row[Self.transcriptStampKey] == repair.candidate.stamp,
                       row[ChatSessionIndexFile.acknowledgedTranscriptKey] == repair.candidate.version else { continue }
@@ -321,7 +314,6 @@ public actor ChatSessionIndexReconciler {
                     row[Self.transcriptStampKey] = .string(NativeTimestampFormat.fractionalZulu(repair.candidate.modified))
                     row[ChatSessionIndexFile.acknowledgedTranscriptKey] = read.version
                 }
-                // No preview can quote a missing or provenance-damaged row.
                 let preview = JSONValue.string(read.preview?.text ?? "")
                 let previewStamp = read.preview?.stamp.json ?? .null
                 if row["lastMessagePreview"] != preview || row[TranscriptRowStamp.previewKey] != previewStamp {
@@ -406,7 +398,6 @@ public actor ChatSessionIndexReconciler {
         }
     }
 
-    /// Repair only from JSON-object rows with string role/content and no conflicting session identity.
     private nonisolated static func rowsAreTrustworthy(
         _ objectRows: [[String: JSONValue]],
         parsedRowCount: Int,

@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentShared
 import UserNotifications
-// Blueprint: | `MobileNotificationActions.swift` | `MobileNotificationActions` enum; `handle` |
+// Blueprint: | `MobileNotificationActions.swift` | Verified notification approvals, replies and navigation |
 
 enum MobileNotificationActions {
     struct Response: Sendable {

@@ -50,7 +50,6 @@ extension SwiftNativeDeskStore {
         try await runHold([ref])
     }
 
-    /// Check reservations without acquiring ownership for the caller.
     @concurrent public func runHold(_ refs: [String]) async throws -> DeskHoldConflict? {
         try await editHolds { holds, state in
             for ref in refs {
@@ -111,24 +110,28 @@ extension SwiftNativeDeskStore {
         try await SwiftNativePersistenceCore.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
             let state = Self.compact(base: feed.base, feed.ops)
-            var holds: [String: DeskHold]
-            do {
-                let data = try Data(contentsOf: holdsPath)
-                holds = try JSONDecoder().decode([String: DeskHold].self, from: data)
-            } catch CocoaError.fileReadNoSuchFile {
-                holds = [:]
-            } catch {
-                throw PersistenceCoreError.ioFailure(
-                    "Desk holds at \(holdsPath.path) are unavailable: \(error.localizedDescription). Existing bytes were preserved.")
-            }
-            let before = holds
-            let open = Set(state.items.filter { !$0.status.isTerminal }.map(\.handle))
-            holds = try holds.filter { try open.contains($0.key) && retainedRun($0.value) }
-            let result = try edit(&holds, state)
-            if holds != before {
-                try SwiftNativePersistenceCore.writeDataAtomicDurable(try JSONEncoder().encode(holds), to: holdsPath)
-            }
-            return result
+            return try editHoldsUnlocked(in: state) { try edit(&$0, state) }
         }
+    }
+
+    func editHoldsUnlocked<T>(in state: DeskState, _ edit: (inout [String: DeskHold]) throws -> T) throws -> T {
+        var holds: [String: DeskHold]
+        do {
+            let data = try Data(contentsOf: holdsPath)
+            holds = try JSONDecoder().decode([String: DeskHold].self, from: data)
+        } catch CocoaError.fileReadNoSuchFile {
+            holds = [:]
+        } catch {
+            throw PersistenceCoreError.ioFailure(
+                "Desk holds at \(holdsPath.path) are unavailable: \(error.localizedDescription). Existing bytes were preserved.")
+        }
+        let before = holds
+        let open = Set(state.items.filter { !$0.status.isTerminal }.map(\.handle))
+        holds = try holds.filter { try open.contains($0.key) && retainedRun($0.value) }
+        let result = try edit(&holds)
+        if holds != before {
+            try SwiftNativePersistenceCore.writeDataAtomicDurable(try JSONEncoder().encode(holds), to: holdsPath)
+        }
+        return result
     }
 }

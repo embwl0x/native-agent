@@ -5,19 +5,16 @@ import PersistenceCore
 import NativeAgentCore
 
 // Blueprint: | `FamiliarLines.swift` | `FamiliarLines`, `mind/familiar.bin`: first encounters alone prime recall |
-// Retain the last 16,384 encountered lines so habituation stays bounded.
 
 /// Habituate repeated app and self-authored words, never outside voices; normalize numbers so changing times do not defeat familiarity.
 public enum FamiliarLines {
     static let keep = 16_384
-    /// Keep familiarity scoped to each data root.
     private static let met = Mutex<(roots: [String: [UInt64: UInt64]], tick: UInt64)>(([:], 0))
 
     static func url(_ dataRoot: URL) -> URL {
         dataRoot.appendingPathComponent("mind/familiar.bin")
     }
 
-    /// Return only first encounters; when recording, mark every encountered line familiar.
     @discardableResult
     public static func firstMet(_ lines: some Sequence<String>, dataRoot: URL, recording: Bool = true) throws -> [String] {
         do { return try met.withLock { state in
@@ -52,7 +49,6 @@ public enum FamiliarLines {
         return StableHash.fnv1a64(TextNormalization.collapseWhitespace(normalized))
     }
 
-    /// Retain encounter order.
     private static func read(_ dataRoot: URL, tick: inout UInt64) throws -> [UInt64: UInt64] {
         let data: Data
         do { data = try Data(contentsOf: url(dataRoot)) }

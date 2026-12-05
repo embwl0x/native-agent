@@ -152,7 +152,6 @@ final class BodyFaceVoice {
             let watch = speech.removeValue(forKey: id)
             watch?.cancel()
             await watch?.value
-            // The stopped value goes back in this reply; the feed lets the operation go.
             await engine.face.remove(.voice(id))
             let value = VoiceFace(operation: id, session: nil, message: nil,
                 phase: .cancelled, text: nil, attachment: nil, state: .ready)
@@ -223,7 +222,7 @@ final class BodyFaceVoice {
 }
 
 extension VoiceOutputController {
-    /// Spoken replies keep one owner in her body; the window process only presents.
+    /// Spoken replies keep one owner in the agent's body; the window process only presents.
     static let sharedMessagePlayback = VoiceOutputController(
         failureMessage: { UserFacingError.message($0, action: $1) },
         failureCause: { UserFacingError.cause($0, action: $1) }

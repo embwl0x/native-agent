@@ -57,7 +57,6 @@ private struct TrustFaceWorkbench: View {
     }
 }
 
-/// Windows retain native presentation; their buttons send acts to the body.
 @MainActor enum TrustFaceWindows {
     static var controllers: [String: NSWindowController] = [:]
     private static var frames: [String: WindowFrame] = [:]

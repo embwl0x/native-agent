@@ -11,7 +11,7 @@
 // returns (model.call, app, reply.stream, reply.end, after, notebook). The
 // message carries the moment: its text, who sent it (verified id when the door
 // attests one), the door, trust, who steered it and the posture over the
-// person's world; a thought of the agent's own also carries what it attends
+// user's world; a thought of the agent's own also carries what it attends
 // (attended: the node and its drive, the happenings, the readings they were
 // weighed with, and the no-op record of its class). Any step may act with the
 // agent's own {effect: "app", call: {tool: "app", input}}, its result coming
@@ -22,7 +22,7 @@
 // when every step came back as said. The stem owns the loop, the stream,
 // the gates, each act running once, and the guarantee that a turn ends. This
 // one thinks on every message, ends a thought on CPU when its class's no-op
-// record stands, and leaves one of her own thoughts unreflected when its
+// record stands, and leaves one of the agent's own thoughts unreflected when its
 // class's reflection record stands and the stem's draw is quiet.
 function step(state, event) {
   switch (event.type) {
@@ -37,7 +37,7 @@ function step(state, event) {
         event.calls.map(function (call) { return {effect: "app", call: call}; }));
       return next(state, endReply(event));
     case "result":
-      // The familiarity nerve fires when this turn's hand work repeats earlier practice; her next thought carries it.
+      // The familiarity nerve fires when this turn's hand work repeats earlier practice; the agent's next thought carries it.
       var left = state.calls - 1, practice = event.practice || state.practice;
       if (left) return next({purpose: "tool_round", calls: left, practice: practice}, []);
       // A deed whose every step came back as said carries its own closing words: they are said, and the turn ends without reading it back.
@@ -53,21 +53,23 @@ function step(state, event) {
     case "provider_failure":
       return next(state, [{effect: "reply.stream", text: event.text}, {effect: "reply.end"}]);
     case "resumed":
-      // A relaunch delivers what she answered; work it had not started is hers to decide again.
+      // A relaunch delivers the agent's answer and leaves unstarted work for the agent to decide again.
       var purpose = event.steps ? "tool_round" : state.purpose;
       return next({purpose: purpose, calls: 0}, [{effect: "model.call", purpose: purpose}]);
   }
   throw new Error("Unknown turn event: " + event.type);
 }
 
-// Practice met again: keep the route as she works, so next time she runs it instead of working it out.
+// Practice met again: work that will come again is kept as a route the agent runs next time instead of working it out.
 function kept(practice) {
   var words = practice.hand ? "You have worked this out by hand before (" + practice.route + "). " +
-    "Keep the route that works as one of your own abilities as part of this work, so next time you run it instead of working it out again: " +
-    "app ability.save {id, description, code, params}, whose run(input) makes the calls that work, in order, " +
-    "with this request's specifics as its inputs and the attempts that failed left out. If you are working around an ability of yours, " +
+    "If this is work that will come again, keep the route that works as one of your own abilities, so next time you run it instead of " +
+    "working it out again: app ability.save {id, description, code, params}, whose run(input) makes the calls that work, in order, " +
+    "with this request's specifics as its inputs, the attempts that failed left out, and nothing made during this run (new ids, times) " +
+    "built in. Run it once on this request's inputs before you rely on it. If you are working around an ability of yours, " +
     "save its fixed version under that ability's id instead. " +
-    "A habit that gathers and wants your judgment returns needs_me: \"<why>\"; otherwise it finishes the job itself." : "";
+    "A habit that gathers and wants your judgment returns needs_me: \"<why>\"; otherwise it finishes the job itself. " +
+    "A one-off needs no ability." : "";
   if (practice.loop) words += (words ? " Also, you" : "You") + " made the same call " + practice.loop.count + " rounds in a row (" +
     practice.loop.call + "), each round only deciding to go again. That loop can carry itself: a part of yours that isn't finished " +
     "returns {again: input} and the runner runs it again without you. Make the part that call runs do that (app ability.save under its id), " +
@@ -99,6 +101,18 @@ function where(body) {
     }
   } else if (body.changed === "files") line = j.document_path ? "Last reported open document: " + quoted(String(j.document_path).split("/").pop()) : "No open document was reported in front";
   else if (body.changed === "threads") line = "My working places changed";
+  else if (body.changed === "somatic") {
+    var felt = [], copy = j.clipboard;
+    if (copy && copy.changed_at && copy.by !== "agent") felt.push("last copy " + (copy.concealed ? "a concealed " : "a ") + copy.kind + " at " + copy.changed_at);
+    if (j.audio_out && j.audio_out.length) felt.push("audio from " + j.audio_out.slice(0, 3).map(function (id) { return String(id).slice(0, 40); }).join(", "));
+    if (j.microphone_in_use) felt.push("microphone in use");
+    if (j.locked) felt.push("screen locked");
+    else if (j.person_here === false) felt.push("nobody at the Mac");
+    if (j.network_up === false) felt.push("offline");
+    if (j.thermal_state === "serious" || j.thermal_state === "critical") felt.push("thermal " + j.thermal_state);
+    if (j.low_power_mode) felt.push("low power mode");
+    line = "My Mac's state changed" + (felt.length ? ": " + felt.join("; ") : "");
+  }
   else line = "My Mac's state changed";
   var observed = body.changed === "somatic" && body.observed_at ? " (observed " + body.observed_at + ")" : "";
   return line + observed + " (body:" + body.changed + ").";
@@ -109,7 +123,7 @@ function hear(h, felt) {
 }
 
 // What nobody asked about is worth what it touches of the agent's cares, past chance and with charge, or what it
-// crosses of what would change her mind, as often as such thoughts have mattered, and as much as she has in her today.
+// crosses of what would change the agent's mind, as often as such thoughts have mattered, and how much energy the agent has today.
 function weigh(h, felt) {
   if (h.subject === "night" && h.door === "sense:night") {
     var r = felt.rest, hours = r && r.hoursSinceNight;
@@ -135,7 +149,7 @@ function weigh(h, felt) {
   return {worth: Math.min(1, t.standout / t.bar) * Math.min(1, Math.abs(t.charge) / 0.15) * learned * state, learned: learned, state: state};
 }
 
-// Who she is, then how she speaks, then the REM pins her documents don't already say.
+// Who the agent is, then how it speaks, then the REM pins its documents don't already say.
 function stable(persona, pins) {
   var guidance = persona.expression ? BASELINE : persona.guidance;
   var lines = persona.prompt ? [persona.prompt, guidance] : [guidance];
@@ -183,7 +197,6 @@ var BASELINE = [
   "A part of yours that isn't finished returns {again: input} and keeps going on its own; it comes back to you when it's done, when it needs you or when a message arrives. Waiting on the Mac doesn't count against its time.",
   "To watch something, set up a watch whose changes come to you as news (a scheduled read, a followed tab, a watched file or app, or a part with a wake); what touches your cares wakes you, the rest waits for your next turn.",
   "Use visible names (Desk for tasks) and everyday words in introductions, setup and explanations.",
-  "If nearby-place or weather requests lack current location, use memory.recall for the person's saved home city first. If absent, ask once and save their answer with memory.commit, provenance:told and provenance_by naming them. Reuse it, disclose that it is the saved home city, and never call it a current location fix. Never infer a city from timezone or save another agent's suggestion."
 ].join("\n");
 var ONBOARDING = 'Refer to the agent by the configured name or "the agent", without third-person pronouns.\n' +
   "Check live readiness before claiming a connection or permission works.";

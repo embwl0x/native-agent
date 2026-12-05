@@ -6,7 +6,6 @@ import PersistenceCore
 import SenseCore
 // Blueprint: | `ChatTranscriptEvidenceRendering.swift` | Persisted receipt evidence for history; a script's calls read as metadata, never raw results |
 
-/// Present only persisted evidence, shared by history and recall; no fetch, storage, permission decision or model call belongs here.
 package enum ChatTranscriptEvidenceRendering {
     package static func historicalReceipt(
         content: String,
@@ -52,9 +51,24 @@ package enum ChatTranscriptEvidenceRendering {
         return (toolResultProjection(call: call, status: status, effects: effects, returnedID: returnedID) + reasonText + inputNote, fields)
     }
 
-    /// A past call as replayed in the agent's own earlier turn. It reads as a record, never as JSON shaped like a call: with a whole conversation held,
-    /// hundreds of those taught the model to write a call out as text instead of making it, and the call never ran.
     package static func replayedReceipt(content: String, metadata: [String: JSONValue]?) -> String {
+        switch metadata?["kind"]?.stringValue {
+        case ApprovalChatCards.interactionMirrorKind:
+            return ChatSecretRedactor.redactText("[Question shown] " + content)
+        case ChatTranscriptToolMessageKind.approvalPending:
+            let request = metadata?["toolName"]?.nonblankString ?? "request"
+            let reason = content.isEmpty ? metadata?["resultSummary"]?.stringValue.flatMap {
+                (try? JSONValue.parse(Data($0.utf8))).flatMap(ChatTranscriptToolMessageKind.pendingApprovalReason(in:))
+            } : content
+            return ChatSecretRedactor.redactText((["[Approval filed] " + request, reason].compactMap { $0 }).joined(separator: "\n"))
+        case InlineInteractionWire.transcriptKind where metadata?["toolInvocationId"] == nil:
+            guard let metadata, let card = try? InlineInteractionWire.checkedCard(in: .object(["metadata": .object(metadata)]), lifeID: nil)
+            else { return "[Question shown] Saved card unavailable." }
+            return "[Question shown] " + ChatSecretRedactor.redactText([card.title, card.why, card.state.name, card.state.outcome?.summary]
+                .compactMap { $0 }.joined(separator: "\n"))
+        default: break
+        }
+        guard isInvocation(metadata) else { return "[Tool record] " + ChatSecretRedactor.redactText(content) }
         let receipt = historicalReceipt(content: content, metadata: metadata)
         guard let fields = receipt.fields else { return "[Earlier call] " + receipt.text }
         let json = receiptValue(.object(fields))
@@ -62,6 +76,15 @@ package enum ChatTranscriptEvidenceRendering {
         let facts = fields.filter { $0.key != "action" }.sorted { $0.key < $1.key }.map { $0.key + ": " + receiptValue($0.value) }
         let action = fields["action"].map(receiptValue) ?? "tool"
         return "[Earlier call] " + ([action] + facts).joined(separator: "; ") + receipt.text.dropFirst(json.count)
+    }
+
+    private static func isInvocation(_ metadata: [String: JSONValue]?) -> Bool {
+        switch metadata?["kind"]?.stringValue {
+        case ChatTranscriptToolMessageKind.toolUse: return true
+        case InlineInteractionWire.transcriptKind: return metadata?["toolInvocationId"] != nil
+        case nil: return metadata?["toolInvocationId"] != nil || (metadata?["toolName"] != nil && metadata?["inputJSON"] != nil)
+        default: return false
+        }
     }
 
     /// Retain returned facts before clipping the body; script input and arbitrary returned objects cannot establish settlement or identity.
@@ -108,8 +131,6 @@ package enum ChatTranscriptEvidenceRendering {
                 }
             }
             if call == "app script", case .array(let calls)? = fields["calls"] {
-                // A script's calls read as their identity and outcome; what a call answered is the script's to return. A row stored
-                // with its raw result is reduced to that result's size and digest first.
                 var ops: [JSONValue] = []
                 var omittedOps = 0
                 for row in calls {
@@ -154,7 +175,6 @@ package enum ChatTranscriptEvidenceRendering {
         }
         var fields = fields
         fields.removeValue(forKey: "undo")
-        // Evidence saved before receipts kept only metadata may hold a call's small raw result; it leaves as that result's size and digest.
         if case .array(let ops)? = fields["ops"] {
             fields["ops"] = .array(ops.map { op in op.objectValue.map { JSONValue.object(CallLedger.withoutResult($0)) } ?? op })
         }
@@ -218,7 +238,7 @@ package enum ChatTranscriptEvidenceRendering {
         var receipts: [JSONValue] = []
         var identities = Set<String>()
         let newestTools = messages.reversed().lazy.filter {
-            $0.role == "tool" || $0.extras?.objectValue?["metadata"]?.objectValue?["kind"]?.stringValue == "tool_use"
+            isInvocation($0.extras?.objectValue?["metadata"]?.objectValue)
         }.prefix(8)
         for message in newestTools {
             let extras = message.extras?.objectValue
@@ -299,7 +319,6 @@ package enum ChatTranscriptEvidenceRendering {
         if let pending = recordedPendingToolStatus(metadata) { return pending }
         let kind: String?
         if case .string(let recorded)? = metadata?["kind"] { kind = recorded } else { kind = nil }
-        // Inline-interaction rows also carry tool receipts; classify them through the same path.
         guard kind == ChatTranscriptToolMessageKind.toolUse
             || kind == InlineInteractionWire.transcriptKind else { return nil }
         // The card's persisted settled state is authoritative; absent state leaves only the envelope's evidence.
@@ -328,7 +347,6 @@ package enum ChatTranscriptEvidenceRendering {
         }
         switch resultClass {
         case .unknown:
-            // Report the recorded nonterminal state when present; absent state alone means completion unconfirmed.
             if case .string(let recorded)? = metadata?["resultStatus"] {
                 let word = recorded.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if !word.isEmpty && word != "unknown" { return word }
@@ -348,7 +366,6 @@ package enum ChatTranscriptEvidenceRendering {
         }
     }
 
-    /// Read card effects from persisted state; nil supplies no additional evidence beyond the envelope.
     private static func recordedInteractionStatus(_ metadata: [String: JSONValue]?) -> String? {
         guard case .string(let recorded)? = metadata?["resultStatus"] else { return nil }
         switch recorded.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -360,7 +377,6 @@ package enum ChatTranscriptEvidenceRendering {
         }
     }
 
-    /// Use only the card's recorded, bounded failure reason; absence cannot invent a cause.
     private static func recordedInteractionFailure(_ metadata: [String: JSONValue]?) -> String? {
         guard case .object(let interaction)? = metadata?[InlineInteractionWire.metadataKey],
               case .object(let state)? = interaction["state"],
@@ -400,7 +416,6 @@ package enum ChatTranscriptEvidenceRendering {
     }
 
     /// Preserve attachment identity without mislabelling documents as images; bound metadata so filenames cannot crowd out captions.
-    /// Never read attachment bytes or paths.
     private static func attachmentMarker(_ value: JSONValue?) -> String? {
         guard case .array(let attachments)? = value, !attachments.isEmpty else { return nil }
         let entries = attachments.prefix(3).compactMap { entry -> (kind: String, reference: String)? in
@@ -440,11 +455,21 @@ package enum ChatTranscriptEvidenceRendering {
         return "[sent \(label): \(references)]"
     }
 
-    /// Decorate contact speech under the shared provenance rule; the agent's and person's own rows retain their roles.
-    package static func recordedOriginLabel(_ row: [String: JSONValue], role: String? = nil, metadata: [String: JSONValue]? = nil) -> String? {
+    static func contactNames(dataRoot: URL) -> [String: String] {
+        do {
+            let contacts = try AgentPeerStore(dataRoot: dataRoot).list()
+            return Dictionary(uniqueKeysWithValues: contacts.map { ("peer:" + $0.id, $0.name) })
+        } catch {
+            nativeLog("History contact names unavailable: %@", error.localizedDescription)
+            return [:]
+        }
+    }
+
+    package static func recordedOriginLabel(_ row: [String: JSONValue], role: String? = nil, metadata: [String: JSONValue]? = nil,
+                                            names: @autoclosure () -> [String: String]) -> String? {
         let line = ContactThread.Line(row, role: role, metadata: metadata)
         guard line.contact else { return nil }
-        return ContactThread.project([line]).first?.speaker
+        return ContactThread.project([line], names: line.source == nil ? [:] : names()).first?.speaker
     }
 
     /// Fragments remain useful evidence, but not completed replies. Only the
@@ -459,7 +484,6 @@ package enum ChatTranscriptEvidenceRendering {
     }
 }
 
-/// Strip routing and receipt boilerplate only in the search projection; never rewrite stored rows.
 package enum ChatTranscriptBoilerplate {
     /// Only persisted bridge provenance in `origin` or `envelope` permits stripping.
     package static func isBridgeRouted(rowMetadata: JSONValue?) -> Bool {

@@ -24,14 +24,12 @@ public enum DeskLaneState<Row: Sendable>: Sendable {
     }
 }
 public enum DeskMovementPresentation {
-    /// Each Desk item's newest job that carries it.
     public static func evidence(_ jobs: [AgentJob]) -> [String: DeskExecutionEvidence] {
         let carried = jobs.compactMap { job in job.desk.map { ($0, job) } }
         return Dictionary(grouping: carried, by: { $0.0 })
             .compactMapValues { entries in entries.map { $0.1 }.max { $0.updatedAt < $1.updatedAt }.map(evidence(of:)) }
     }
 
-    /// A working job moves with its last event; one that needs the person waits on them.
     public static func evidence(of job: AgentJob) -> DeskExecutionEvidence {
         let at = NativeTimestampFormat.fractionalZulu(job.updatedAt)
         let status = switch job.state {
@@ -46,7 +44,6 @@ public enum DeskMovementPresentation {
             deferred: DeskSequencing.isDeferred(item, now: now), updatedAt: item.updatedAt, evidence: evidence, now: now)
     }
 }
-/// Whether any Desk item is moving, whether its board reading is stale, and when either changes.
 public enum DeskLiveActivityPresentation {
     public static let defaultActiveWindow: TimeInterval = DeskActivityState.movementWindow
     public static let staleAfter: TimeInterval = 5 * 60

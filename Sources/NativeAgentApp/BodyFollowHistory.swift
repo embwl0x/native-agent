@@ -54,7 +54,7 @@ actor BodyFollowHistory {
 
     private func publish(_ history: History) {
         let origins = history.filter { !$0.value.isEmpty }
-        // Each page the person was on stands on its own record, as each carried habit does.
+        // Each page the user was on stands on its own record, as each carried habit does.
         // A page left in place still follows now and then (`Expectation.withholding`), so a page that stops being taken back comes back.
         var sampling: [String: Double] = [:]
         let leaves = origins.compactMap { origin, trials -> String? in

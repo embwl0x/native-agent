@@ -5,18 +5,14 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `EngineSleep.swift` | `EngineSleep`: evidence-based trial and candidate readings, measured costs and explicit source gaps |
 
-/// What surprised a part is what the agent may reshape at night. A source that cannot be read is a named gap of that source.
 public enum EngineSleep {
     /// A candidate must be able to decide its trial within this span at its own use rate.
     static let decisionSpan: TimeInterval = 14 * 86_400
-    /// The kept turn program is read from its turns over at most this span before its trial opened.
     static let keptSpan: TimeInterval = 28 * 86_400
-    /// The longest line of the night's reading.
     static let lineLimit = 280
     static let turnCountUnit = "settled_turn_union"
     static let turnBaselineEvidence = "complete_traces_and_corrections"
 
-    /// What one reading found, before it is shaped; `said` is the line each judged trial carries, `asked` one line per candidate.
     struct Findings {
         var revision: Bool
         var trials: [JSONValue] = []
@@ -25,11 +21,9 @@ public enum EngineSleep {
         var gaps: [JSONValue] = []
         var said: [String: String] = [:]
         var asked: [String] = []
-        /// Turn-program trials whose kept self was read from the traces this time: the night keeps that record on the trial.
         var baselines: [(part: String, version: String, kept: PartTrial.Tally)] = []
     }
 
-    /// Overnight revision is on unless the person turned it off.
     static var revision: Bool {
         let defaults = UserDefaults.standard
         return defaults.object(forKey: "selfImprovementEnabled") == nil || defaults.bool(forKey: "selfImprovementEnabled")
@@ -40,13 +34,15 @@ public enum EngineSleep {
             throw ToolFailureError("The night's window must start before it ends.", argumentPath: "since",
                 accepted: "An ISO time before now.", effects: .none)
         }
-        let window = await SurpriseReading.read(dataRoot: dataRoot, since: since, through: through)
-        let found = await Self.findings(dataRoot: dataRoot, since: since, through: through, window: window)
+        let capture = await SurpriseReading.capture(dataRoot: dataRoot, since: since, through: through)
+        let window = await capture.slice(dataRoot: dataRoot, since: since, through: through, checkLateCommits: false)
+        let found = await Self.findings(dataRoot: dataRoot, since: since, through: through, window: window, capture: capture)
         return .object(Self.reading(since: since, through: through, found))
     }
 
-    /// The reading of one window over the traces already read for it.
-    static func findings(dataRoot: URL, since: Date, through: Date, window: SurpriseReading) async -> Findings {
+    static func findings(
+        dataRoot: URL, since: Date, through: Date, window: SurpriseReading, capture: SurpriseReading.Capture? = nil
+    ) async -> Findings {
         var found = Findings(revision: Self.revision)
         noteGaps(window, "window", found: &found)
         let store = AbilityStore(dataRoot: dataRoot)
@@ -57,12 +53,14 @@ public enum EngineSleep {
         }
         let current = catalog.retained[.current] ?? [:]
 
-        found = await readSleepTrials(found, dataRoot: dataRoot, through: through, store: store, catalog: catalog, current: current)
+        found = await readSleepTrials(
+            found, dataRoot: dataRoot, through: through, store: store, catalog: catalog, current: current, capture: capture
+        )
         guard found.revision else { return found }
         let (withGaps, debts, considered, traced) = await sleepCandidateIDs(found, dataRoot: dataRoot, since: since, through: through,
             window: window, store: store, catalog: catalog, current: current)
         return await rankSleepCandidates(withGaps, dataRoot: dataRoot, since: since, through: through, window: window,
-            store: store, catalog: catalog, current: current, debts: debts, considered: considered, traced: traced)
+            store: store, catalog: catalog, current: current, debts: debts, considered: considered, traced: traced, capture: capture)
     }
 
     private typealias SleepCatalog = (files: [AbilityStore.File], retained: [AbilityStore.Slot: [String: AbilityStore.File]], states: [String: JSONValue])
@@ -75,8 +73,15 @@ public enum EngineSleep {
         }
     }
 
-    private static func readSleepTrials(_ initial: Findings, dataRoot: URL, through: Date,
-                                        store: AbilityStore, catalog: SleepCatalog, current: [String: AbilityStore.File]) async -> Findings {
+    private static func readSleepTrials(
+        _ initial: Findings,
+        dataRoot: URL,
+        through: Date,
+        store: AbilityStore,
+        catalog: SleepCatalog,
+        current: [String: AbilityStore.File],
+        capture: SurpriseReading.Capture?
+    ) async -> Findings {
         var found = initial
         for (id, value) in catalog.states.sorted(by: { $0.key < $1.key }) {
             guard let row = value.objectValue, let trial = row["trial"]?.objectValue else { continue }
@@ -99,11 +104,28 @@ public enum EngineSleep {
                     }
                     let born = versions[keptKey]?.objectValue?["first_seen"]?.stringValue.flatMap(NativeTimestampFormat.parseISO8601)
                     let from = born.map { max($0, opened.addingTimeInterval(-Self.keptSpan)) }
-                    let sinceOpened = await SurpriseReading.read(dataRoot: dataRoot, since: opened, through: through)
+                    let frozen = trial["kept_turns"]?.objectValue
+                    let needsBefore = frozen == nil && from.map { $0 < opened } == true
+                    let trialSince = needsBefore ? (from ?? opened) : opened
+                    let trialCapture: SurpriseReading.Capture?
+                    let trialCheckLate: Bool
+                    if let capture, capture.covers(since: trialSince, through: through) {
+                        trialCapture = capture
+                        trialCheckLate = capture.unboundedUpper
+                    } else if needsBefore {
+                        trialCapture = await SurpriseReading.capture(dataRoot: dataRoot, since: trialSince, through: through)
+                        trialCheckLate = false
+                    } else {
+                        trialCapture = capture
+                        trialCheckLate = capture?.unboundedUpper ?? true
+                    }
+                    let sinceOpened = await SurpriseReading.read(
+                        dataRoot: dataRoot, since: opened, through: through,
+                        capture: trialCapture, checkLateCommits: trialCheckLate
+                    )
                     noteGaps(sinceOpened, "trial", found: &found)
                     // The kept self's turns are read from the traces once, while they still hold them, and kept on the trial by the night.
                     // A kept self first seen once its trial opened has no turns before it: no baseline, and the trial stays open.
-                    let frozen = trial["kept_turns"]?.objectValue
                     if trial["kept_turns"] != nil, frozen == nil {
                         found.gaps.append(.object(["source": .string("trial_baseline"), "part": .string(id),
                             "reason": .string("frozen_turn_evidence_unknown")]))
@@ -120,7 +142,10 @@ public enum EngineSleep {
                         continue
                     }
                     if frozen == nil, let from, from < opened {
-                        let read = await SurpriseReading.read(dataRoot: dataRoot, since: from, through: opened)
+                        let read = await SurpriseReading.read(
+                            dataRoot: dataRoot, since: from, through: opened,
+                            capture: trialCapture, checkLateCommits: trialCheckLate
+                        )
                         noteGaps(read, "kept_record", found: &found)
                         before = read
                     }
@@ -196,14 +221,12 @@ public enum EngineSleep {
             }
         } catch { found.gaps.append(Self.gap("repair_owed", reason: error.localizedDescription)) }
 
-        // An ability is read from its record alone: the window is its current version's hours, in the record's own outcome classes.
         var considered = debts
         for (id, file) in current where file.kind != .turn {
             do {
                 if try Self.hours(runs(id, catalog: catalog)[store.versionKey(file)], from: since, to: through).misses > 0 { considered.insert(id) }
             } catch { found.gaps.append(Self.accountingGap(id, error)) }
         }
-        // The turn program's own kinds are read from the traces, per settled turn.
         let traced = !Self.unread(window)
         if let turn = current.values.first(where: { $0.kind == .turn }), window.misses(.turnProgram(store.identity(turn))) > 0 {
             considered.insert(turn.id)
@@ -213,7 +236,8 @@ public enum EngineSleep {
 
     private static func rankSleepCandidates(_ initial: Findings, dataRoot: URL, since: Date, through: Date, window: SurpriseReading,
                                               store: AbilityStore, catalog: SleepCatalog, current: [String: AbilityStore.File],
-                                              debts: Set<String>, considered: Set<String>, traced: Bool) async -> Findings {
+                                              debts: Set<String>, considered: Set<String>, traced: Bool,
+                                              capture: SurpriseReading.Capture?) async -> Findings {
         var found = initial
         var candidates: [(owed: Bool, rounds: Double?, id: String, value: JSONValue, line: String)] = []
         var span: SurpriseReading?
@@ -225,7 +249,6 @@ public enum EngineSleep {
                 let record = try Self.partTally(evidence)
                 let owner: SurpriseReading.Owner = file.kind == .turn ? .turnProgram(store.identity(file)) : .ability(id)
                 let uses: Int, misses: Int, expected: Int
-                // The record outside the window: what the window is compared against, in the same unit.
                 let rest: (uses: Int, misses: Int)
                 if file.kind == .turn {
                     guard traced else { found.skipped["unread", default: 0] += 1; continue }
@@ -233,12 +256,28 @@ public enum EngineSleep {
                         found.gaps.append(Self.gap("turn_provenance", reason: "The turn version has no first_seen provenance.", part: id))
                         continue
                     }
-                    // The turn program's surprise is per turn: its version's turns before the window.
-                    let life = await SurpriseReading.read(dataRoot: dataRoot, since: born, through: since)
+                    let decisionStart = through.addingTimeInterval(-Self.decisionSpan)
+                    let candidateSince = min(born, decisionStart)
+                    let candidateCapture: SurpriseReading.Capture
+                    let candidateCheckLate: Bool
+                    if let capture, capture.covers(since: candidateSince, through: through) {
+                        candidateCapture = capture
+                        candidateCheckLate = capture.unboundedUpper
+                    } else {
+                        candidateCapture = await SurpriseReading.capture(dataRoot: dataRoot, since: candidateSince, through: through)
+                        candidateCheckLate = false
+                    }
+                    let life = await SurpriseReading.read(
+                        dataRoot: dataRoot, since: born, through: since,
+                        capture: candidateCapture, checkLateCommits: candidateCheckLate
+                    )
                     noteGaps(life, "turn_program_record", found: &found)
                     guard !Self.unread(life) else { found.skipped["unread", default: 0] += 1; continue }
                     if span == nil {
-                        let read = await SurpriseReading.read(dataRoot: dataRoot, since: through.addingTimeInterval(-Self.decisionSpan), through: through)
+                        let read = await SurpriseReading.read(
+                            dataRoot: dataRoot, since: decisionStart, through: through,
+                            capture: candidateCapture, checkLateCommits: candidateCheckLate
+                        )
                         noteGaps(read, "decision_span", found: &found)
                         span = read
                     }
@@ -248,7 +287,6 @@ public enum EngineSleep {
                 } else {
                     (uses, misses) = try Self.hours(evidence, from: since, to: through)
                     rest = (record.uses - uses, record.targetMisses - misses)
-                    // The part's own use rate: its current and previous versions' runs in the span.
                     let from = through.addingTimeInterval(-Self.decisionSpan)
                     let previous = try catalog.retained[.previous]?[id].map { try Self.hours(runs(id, catalog: catalog)[store.versionKey($0)], from: from, to: through).uses }
                     expected = try Self.countSum(Self.hours(evidence, from: from, to: through).uses, previous ?? 0)
@@ -259,7 +297,6 @@ public enum EngineSleep {
                     guard let longRun else { found.skipped["no_baseline", default: 0] += 1; continue }
                     guard PartTrial.rose(uses: uses, misses: misses, longRun: longRun) else { continue }
                 }
-                // Decidable only: the trial must be able to decide within the span at the part's own rates.
                 let total = file.kind == .turn
                     ? (uses: try Self.countSum(rest.uses, uses), misses: try Self.countSum(rest.misses, misses))
                     : (uses: record.uses, misses: record.targetMisses)
@@ -306,7 +343,6 @@ public enum EngineSleep {
                                heals: reading.count(owner, kind: "healed"))
     }
 
-    /// The line a judged trial carries: kept, with its record against the kept self's; set aside, with what is worse and the save that does it.
     static func said(_ id: String, _ verdict: PartTrial.Verdict, tried: PartTrial.Tally, kept: PartTrial.Tally) -> String? {
         switch verdict.outcome {
         case .kept:
@@ -326,8 +362,6 @@ public enum EngineSleep {
         }
     }
 
-    /// The night's reading in the agent's words, numbers and part ids only: each trial closed tonight, each open trial judged set aside,
-    /// each candidate, and one line for the gaps.
     static func lines(_ found: Findings, closed: [JSONValue]) -> [String] {
         var lines: [String] = []
         for case .object(let close) in closed {
@@ -352,7 +386,6 @@ public enum EngineSleep {
 
     static func percent(_ rate: Double) -> String { String(Int((rate * 100).rounded())) + "%" }
 
-    /// Each part's folded surprise by kind; `unattributed` counts surprise no retained version was first seen by.
     static func folded(_ folded: [String: [String: Int]]) -> JSONValue {
         var parts: [String: JSONValue] = [:]
         for (part, counts) in folded {
@@ -363,13 +396,26 @@ public enum EngineSleep {
         return .object(parts)
     }
 
-    /// The night's reading: the window's reading with whether the agent attends, its lines, the trials closed and the surprise folded.
-    static func night(_ found: Findings, since: Date, through: Date, closed: [JSONValue], folded: [String: [String: Int]], attend: Bool) -> JSONValue {
+    static func night(
+        _ found: Findings,
+        since: Date,
+        through: Date,
+        closed: [JSONValue],
+        folded: [String: [String: Int]],
+        attend: Bool,
+        extraLines: [String] = [],
+        repairIDs: [String] = [],
+        repairPeers: [String] = []
+    ) -> JSONValue {
         var fields = Self.reading(since: since, through: through, found)
+        let clippedExtra = extraLines.map { $0.count <= Self.lineLimit ? $0 : String($0.prefix(Self.lineLimit - 1)) + "…" }
         fields["attend"] = .bool(attend)
-        fields["lines"] = .array(Self.lines(found, closed: closed).map(JSONValue.string))
+        fields["silent"] = .bool(Self.silent(found) && extraLines.isEmpty)
+        fields["lines"] = .array((Self.lines(found, closed: closed) + clippedExtra).map(JSONValue.string))
         fields["closed"] = .array(closed)
         fields["folded"] = Self.folded(folded)
+        if !repairIDs.isEmpty { fields["repair_ids"] = .array(repairIDs.map(JSONValue.string)) }
+        if !repairPeers.isEmpty { fields["repair_peers"] = .array(repairPeers.map(JSONValue.string)) }
         return .object(fields)
     }
 
@@ -400,7 +446,6 @@ public enum EngineSleep {
             instruction: "Read the named version's accounting and repair its cause without replacing the saved evidence.", recovery: .repair)
     }
 
-    /// Window and cross-version totals are computed here; version evidence is validated by AbilityStore.
     static func countSum(_ lhs: Int, _ rhs: Int) throws -> Int {
         let (sum, overflow) = lhs.addingReportingOverflow(rhs)
         guard !overflow else { throw accountingFailure("Accounting count overflow.") }

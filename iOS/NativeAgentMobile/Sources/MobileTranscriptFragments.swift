@@ -4,8 +4,6 @@ import UIKit
 
 // Blueprint: | `MobileTranscriptFragments.swift` | The phone's user bubble (with its provenance line, as on the Mac) and code fragments; the shared delegate picks them |
 
-/// Right-seated bubble on the house's soft surface; the text sits inside by paragraph indents set at render.
-/// A provenance or bridge line, when the message has one, sits above the bubble at its trailing edge, as on the Mac.
 final class TranscriptUserFragment: TranscriptFragment {
     private lazy var tag: (text: NSAttributedString, symbol: UIImage?)? = {
         guard let label = paragraphAttributes[TranscriptKey.tagLabel] as? String else { return nil }
@@ -93,7 +91,6 @@ final class TranscriptCodeFragment: TranscriptFragment {
     override var topMargin: CGFloat { topGap + header + TranscriptMetrics.codePad }
     override var bottomMargin: CGFloat { TranscriptMetrics.codePad }
 
-    /// From the text's own start back by the inset padding, to the column's trailing edge.
     var insetRect: CGRect {
         guard let start = textStartX else { return .zero }
         let left = start - TranscriptMetrics.codePad

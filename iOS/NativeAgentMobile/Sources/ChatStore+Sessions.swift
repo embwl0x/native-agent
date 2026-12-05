@@ -1,9 +1,10 @@
+import Foundation
 import SwiftUI
 import UIKit
 import NativeAgentShared
+// Blueprint: | `ChatStore+Sessions.swift` | Phone conversation selection, session loading and navigation |
 
 extension ChatStore {
-    /// Session loading and refresh share MacTranscriptRead's distinction between unavailable and published empty.
     typealias SessionTranscriptLoader = (String?) async throws -> MacTranscriptRead
 
     static func shouldReturnToMainSession(

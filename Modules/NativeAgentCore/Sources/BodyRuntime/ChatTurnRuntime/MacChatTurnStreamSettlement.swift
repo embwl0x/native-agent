@@ -34,7 +34,6 @@ public struct MacChatStreamSettlement: Sendable {
 }
 
 public extension MacChatTurnPresentationPort {
-    /// Join producer settlement before presenting its result.
     func completeMacChatStream(
         execution: ChatStreamExecution,
         sessionId: String,
@@ -93,7 +92,6 @@ public extension MacChatTurnPresentationPort {
                     proof = .unavailable
                     kind = .outcomeUnknown(reason: "The conversation owner could not be read: \(error.localizedDescription)")
                 }
-            // Waiting on the person is a known ending; only an interrupted or unreported ending is unknown.
             case .waiting:
                 proof = .waitingOnPerson
                 kind = .waitingOnPerson(action: response.statusDetail)
@@ -102,7 +100,6 @@ public extension MacChatTurnPresentationPort {
                 kind = .outcomeUnknown(reason: response.statusDetail ?? "This reply was saved, but the turn did not finish.")
             }
         } else {
-            // Restart and ambiguous persistence failures require exact disk evidence.
             proof = await readCanonicalChatTurnTerminalProof(identity: identity)
             switch proof {
             case .completed: kind = .completed
@@ -129,7 +126,7 @@ public extension MacChatTurnRuntime {
     nonisolated static let syntheticErrorIDPrefix = "na-synthetic-error-"
 
     nonisolated static func normalizeStreamErrorForChat(_ error: Error, advice: (Error) -> String) -> String {
-        if let person = ProviderRecoveryPolicy.personMessage(error) { return person }
+        if let message = ProviderRecoveryPolicy.userMessage(error) { return message }
         let raw = error.localizedDescription
         let text = ChatStreamErrorText.normalize(raw)
         return text == "Chat error: \(raw)" ? advice(error) : text
@@ -179,6 +176,7 @@ public extension ChatStreamExecution {
                     outcome = .failure(error)
                 }
                 await settle {
+                    guard !ChatCancelFlag.interruptedForRestart(dataRoot: dataRoot, sessionId: sessionId, runId: turn.run) else { return }
                     do { try TurnCheckpoint.read(dataRoot: dataRoot, sessionId: sessionId, turnId: turn.id)?.remove(dataRoot: dataRoot) }
                     catch { ModuleLog.app("[chat] helper send's checkpoint could not be removed: %@", error.localizedDescription) }
                 }

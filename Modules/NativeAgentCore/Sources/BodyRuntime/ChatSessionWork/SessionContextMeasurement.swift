@@ -5,7 +5,7 @@ import PersistenceCore
 import ProviderRouting
 import SenseCore
 import MindCore
-// Blueprint: | `SessionContextMeasurement.swift` | SessionContextMeasurement owner. |
+// Blueprint: | `SessionContextMeasurement.swift` | Measure context input and compare saved receipts |
 
 /// Calibrate only from the same provider request's measured input; the selected adapter owns output allowance and admission.
 public struct SessionContextMeasurement: Sendable {
@@ -23,7 +23,6 @@ public struct SessionContextMeasurement: Sendable {
     /// Observed head of the last successful request on this route, never a replay selection input.
     package let previousHistoryContextWindow: String?
 
-    /// Ask the admitted request owner for overrides and remaining budget; unbound readouts use the same resident assembly.
     static func outputAllowance(model: String, providerID: String?, dataRoot: URL, call: LLMCall) async throws -> Int {
         guard let providerID, !providerID.isEmpty else {
             throw ProviderRoutingError.configurationFailed("The request's provider is unavailable; its output allowance cannot be measured.")
@@ -58,7 +57,6 @@ public struct SessionContextMeasurement: Sendable {
             dataRoot: dataRoot, windowTokens: windowTokens, call: call, requestBuilder: { _, _, _ in request })
     }
 
-    /// Check the exact request after tail selection and late additions.
     public static func requireFits(_ request: SessionContextRequest, sessionId: String,
                                    model: String, providerID: String?, dataRoot: URL,
                                    windowTokens: Int?, call: LLMCall) async throws {
@@ -166,13 +164,13 @@ public struct SessionContextMeasurement: Sendable {
             guard plan.model.caseInsensitiveCompare(model) == .orderedSame, plan.provider == providerID else {
                 throw ProviderRoutingError.configurationFailed("The provider receipt and its request builder disagree on the selected route.")
             }
-            let request = try plan.build(rows, dataRoot: dataRoot,
+            let request = try await plan.build(rows, dataRoot: dataRoot,
                 windowTokens: windowTokens, outputTokens: output, charactersPerToken: ratio)
             characters = request.characters
             historyCharacters = request.historyCharacters
             source = "provider_calibrated_request"
         } else {
-            let history = try rendered(rows, windowTokens: windowTokens, outputTokens: output)
+            let history = try await rendered(rows, dataRoot: dataRoot, windowTokens: windowTokens, outputTokens: output)
             characters = history
             historyCharacters = history
             source = "rendered_history_estimate"
@@ -190,10 +188,9 @@ public struct SessionContextMeasurement: Sendable {
             previousHistoryContextWindow: receipt?.historyContextWindow)
     }
 
-    /// The readout sizes the conversation under the same input budget as a live request.
-    private static func rendered(_ rows: [JSONValue], windowTokens: Int,
-                                 outputTokens: Int) throws -> Int {
-        let renderables = try rows.compactMap { row -> SessionHistoryPromptRenderer.Renderable? in
+    private static func rendered(_ rows: [JSONValue], dataRoot: URL, windowTokens: Int,
+                                 outputTokens: Int) async throws -> Int {
+        let messages = try rows.compactMap { row -> HistoryChatMessage? in
             guard case .object(let fields) = row,
                   case .string(let id)? = fields["id"], !id.isEmpty,
                   ContactThread.Line(fields).provenanceFailure == nil,
@@ -201,12 +198,9 @@ public struct SessionContextMeasurement: Sendable {
                   case .string(let content)? = fields["content"] else { throw CocoaError(.fileReadCorruptFile) }
             if fields["metadata"]?.objectValue?["awaitingConsumption"] == .bool(true) { return nil }
             let createdAt = try JSONRow(row).string("createdAt")
-            let message = HistoryChatMessage(role: role, content: content, timestamp: createdAt, extras: row)
-            // Every row, the current one included, is sized in the form replay sends it: saved exact words when kept, else the stored
-            // message with its speech and attachment evidence. Measurement and replay read the same `replayed` bytes.
-            return SessionHistoryPromptRenderer.renderable(message)
+            return HistoryChatMessage(role: role, content: content, timestamp: createdAt, extras: row)
         }
-        guard let admission = try SessionHistoryMessages.admission(renderables: renderables, historyLimit: 1,
+        guard let admission = try await SessionHistoryMessages.admission(messages: messages, dataRoot: dataRoot, historyLimit: 1,
             budget: ContextBudgetPolicy.resolve(windowTokens: windowTokens)) else { return 0 }
         var projected = SessionHistoryMessages.project(admission)
         let inputBudget = Double(ContextBudgetPolicy.inputTokens(windowTokens: windowTokens, outputTokens: outputTokens))

@@ -139,6 +139,27 @@
     Object.defineProperty(request, "name", {value: ""});
     Object.defineProperty(globalThis, "app", {enumerable: true, configurable: true, get: () => roots.app,
         set(value) { Object.defineProperty(globalThis, "app", {value, writable: true, configurable: true, enumerable: true}); }});
+    const b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    Object.defineProperty(globalThis, "atob", {configurable: true, writable: true, value: function (text) {
+        const clean = String(text).replace(/[\t\n\f\r ]/g, "").replace(/=+$/, "");
+        if (/[^A-Za-z0-9+/]/.test(clean) || clean.length % 4 === 1) throw new Error("atob: the text is not base64.");
+        const out = [];
+        for (let i = 0, bits = 0, held = 0; i < clean.length; i++) {
+            held = held << 6 | b64.indexOf(clean[i]); bits += 6;
+            if (bits >= 8) { bits -= 8; out.push(String.fromCharCode(held >> bits & 255)); }
+        }
+        return out.join("");
+    }});
+    Object.defineProperty(globalThis, "btoa", {configurable: true, writable: true, value: function (text) {
+        const bytes = String(text), out = [];
+        for (let i = 0; i < bytes.length; i += 3) {
+            const a = bytes.charCodeAt(i), b = bytes.charCodeAt(i + 1), c = bytes.charCodeAt(i + 2);
+            if (a > 255 || b > 255 || c > 255) throw new Error("btoa: the text has a character above 255.");
+            out.push(b64[a >> 2], b64[(a & 3) << 4 | (b || 0) >> 4], i + 1 < bytes.length ? b64[(b & 15) << 2 | (c || 0) >> 6] : "=",
+                i + 2 < bytes.length ? b64[c & 63] : "=");
+        }
+        return out.join("");
+    }});
     if (settings.part) {
         Object.defineProperty(globalThis, "part", {value: Object.freeze({
           call: function (id, input) {

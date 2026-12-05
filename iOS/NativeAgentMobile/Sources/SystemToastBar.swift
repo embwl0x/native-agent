@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import NativeAgentShared
+// Blueprint: | `SystemToastBar.swift` | Phone toast presentation and dismissal |
 
 public struct iOSSystemToastBar: View {
     private static let maxVisible = 3
@@ -34,7 +35,6 @@ public struct iOSSystemToastBar: View {
         .frame(maxWidth: .infinity, alignment: .center)
         .animation(Animation.respecting(AppMotion.snappy, reduceMotion: reduceMotion), value: center.queue.map(\.id))
         .allowsHitTesting(!center.queue.isEmpty)
-        // The overlay caller preserves status-bar safe area so the stack stays beneath it on phone and tablet.
     }
 }
 
@@ -87,7 +87,6 @@ private struct iOSSystemToastPill: View {
     }
 }
 
-// MARK: - Mac connection chip
 
 
 /// Name every connection state so a healthy dot still explains its meaning and tappability.
@@ -169,7 +168,6 @@ private struct MacStatusDetail: View {
 
 }
 
-// MARK: - Sync error banner
 
 /// Release dismissal on changed/cleared engine warnings so new failures remain visible.
 struct MacSyncErrorBanner: View {

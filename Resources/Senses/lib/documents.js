@@ -3,7 +3,7 @@ var SenseDocuments = (() => {
     function title(material) { return material.path.split("/").pop(); }
     function addTable(rows, name, at, cells, addressedOnly = false) {
         const lines = cells.map(row => row.map(cell => cell.text.replace(/\s+/g, " ").trim()).join(" | "));
-        rows.push(K.thing(name, "table", at, lines.join("\n")));
+        rows.push(K.thing(name, "table", at, lines.filter(line => line !== undefined).join("\n")));
         cells.forEach((row, r) => {
             const rowAt = K.address(at, "row", r + 1);
             rows.push({ ...K.thing("Row " + (r + 1), "row", rowAt, lines[r]), addressedOnly });

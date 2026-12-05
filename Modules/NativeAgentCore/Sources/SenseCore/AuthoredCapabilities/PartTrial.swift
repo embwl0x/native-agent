@@ -6,16 +6,11 @@ import PersistenceCore
 /// A trial is kept when its target surprise is confidently rarer than the kept self's and no reading is confidently worse.
 /// Nothing expires by date: a trial without enough record stays open.
 public enum PartTrial {
-    /// One version's record: `runs.versions["<identity>@<v>"]` in abilities/state.json.
     public struct Tally: Sendable, Equatable {
         public var uses: Int
-        /// For a part: error + cut.
         public var targetMisses: Int
-        /// error + cut + every stored surprise kind.
         public var surprises: Int
-        /// Model rounds of one turn that ran this version -> uses.
         public var rounds: [Int: Int]
-        /// Turn-program recoveries away from this version.
         public var heals: Int
         /// An unreadable tally cannot decide a trial. Store reads report this gap before a production tally is made.
         public private(set) var accountingGap: String?
@@ -37,7 +32,6 @@ public enum PartTrial {
             }
         }
 
-        /// Mean model rounds over the uses that have rounds; nil when none do.
         public var meanRounds: Double? {
             guard valid else { return nil }
             let tries = rounds.values.reduce(0.0) { $0 + Double($1) }
@@ -45,7 +39,6 @@ public enum PartTrial {
             return rounds.reduce(0.0) { $0 + Double($1.key) * (Double($1.value) / tries) }
         }
 
-        /// Of the uses that have rounds: how many ran more rounds than `mean`, of how many.
         func above(_ mean: Double) -> (hits: Int, tries: Int)? {
             guard valid else { return nil }
             var hits = 0, tries = 0
@@ -73,7 +66,6 @@ public enum PartTrial {
         }
     }
 
-    /// A lower confidence bound against the bar it must clear.
     public struct Reading: Sendable, Equatable {
         public let lower: Double
         public let bar: Double
@@ -85,7 +77,6 @@ public enum PartTrial {
         public let outcome: Outcome
         /// The kept self's target miss rate; nil when the kept self has no uses (no baseline: the trial stays open).
         public let m0: Double?
-        /// The trial's target hit rate against 1 - m0.
         public let target: Reading?
         /// The trial's surprise rate against the kept self's upper bound on its own.
         public let surprise: Reading?
@@ -111,8 +102,6 @@ public enum PartTrial {
         return Verdict(outcome: outcome, m0: m0, target: target, surprise: surprise, cost: cost, heals: trial.heals)
     }
 
-    /// The fewest clean uses that keep a trial against miss rate `m0`: the smallest n with lowerBound(n, n) > 1 - m0.
-    /// nil when no n up to `limit` decides it (m0 = 0 never does).
     public static func needed(m0: Double, limit: Int = 10_000) -> Int? {
         guard m0.isFinite, m0 > 0 else { return nil }
         func decides(_ n: Int) -> Bool { Expectation.lowerBound(hits: n, tries: n) > 1 - m0 }
@@ -131,7 +120,6 @@ public enum PartTrial {
         1 - Expectation.lowerBound(hits: tries - min(max(0, hits), tries), tries: tries)
     }
 
-    /// Surprise above the part's own record: the lower bound of the window's miss share clears the long-run miss rate.
     public static func rose(uses: Int, misses: Int, longRun: Double) -> Bool {
         Expectation.lowerBound(hits: misses, tries: uses) > longRun
     }

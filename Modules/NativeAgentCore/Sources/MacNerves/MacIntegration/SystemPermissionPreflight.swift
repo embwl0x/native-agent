@@ -34,7 +34,6 @@ public enum SystemPermissionCapability: String, CaseIterable, Sendable {
     case camera
     case photos
 
-    /// Derive permission request names from the capability owner so new capabilities cannot be omitted.
     public static let requestable = allCases.filter { $0 != .automation }.map(\.rawValue).joined(separator: ", ")
 
     public var displayName: String {
@@ -57,7 +56,6 @@ public enum SystemPermissionCapability: String, CaseIterable, Sendable {
         }
     }
 
-    /// What the grant lets the agent do, in plain words, as a permission card's row says it after the grant's name.
     public var purpose: String {
         switch self {
         case .speechRecognition: return "turn what you say into words"
@@ -248,11 +246,10 @@ public enum SystemPermissionPreflight {
         }
     }
 
-    /// The grants macOS never asks in place: their switch is only in System Settings, so a walk opens their pane. Any other grant the person already
+    /// The grants macOS never asks in place: their switch is only in System Settings, so a walk opens their pane. Any other grant the user already
     /// declined joins them, read live.
     public static let keptInSettings: Set<SystemPermissionCapability> = [.accessibility, .screenRecording, .inputMonitoring, .fullDiskAccess]
 
-    /// One line per grant the card sends to System Settings; macOS asks the others in place.
     public static func cardSettingsInstructions(_ ids: [String]) -> [String] {
         var seen: Set<SystemPermissionCapability> = []
         return ids.compactMap { id in
@@ -276,7 +273,6 @@ public enum SystemPermissionPreflight {
         return MacFourVerbsReply.permissionRemedy(target, name: name, mode: mode)
     }
 
-    // MARK: - Non-prompting reads
 
     /// Keep probe evidence with its status so an unreadable source cannot be presented as a denied grant.
     @concurrent public static func snapshot(_ capability: SystemPermissionCapability) async -> SystemPermissionSnapshot {
@@ -408,7 +404,6 @@ public enum SystemPermissionPreflight {
         }
     }
 
-    /// The permission card owns acquisition; status reads never prompt.
     public static func warningSummary(for snapshot: SystemPermissionSnapshot) -> String {
         let name = snapshot.capability.displayName
         if snapshot.status == .unknown, !snapshot.detail.isEmpty { return snapshot.detail }
@@ -424,7 +419,6 @@ public enum SystemPermissionPreflight {
         }
     }
 
-    // MARK: - Foreground acquisition
 
     /// TCC delivers Speech completion on an arbitrary queue. Keep the callback nonisolated to avoid a Swift 6 actor-isolation trap.
     public nonisolated static func awaitSpeechAuthorization(
@@ -466,10 +460,8 @@ public enum SystemPermissionPreflight {
     }
 }
 
-// MARK: - Setup cards
 
 extension SystemPermissionPreflight {
-    /// Offer only the first switch still off so opening Settings does not hide an earlier required pane.
     @concurrent public static func cardBlockReason(
         _ ids: [String], mode: InlineInteraction.AccessMode?, requiresLaunch: Bool = false
     ) async -> String? {
@@ -538,9 +530,6 @@ extension SystemPermissionPreflight {
         return ids.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }.map(\.element)
     }
 
-    /// What a card's grants wait on now, read live and never prompting: the first grant still off in friction order that the walk has not
-    /// already shown the person (`passed`: its pane opened and the person came back without it reading on). Past those, the one restart when
-    /// a launch-applied grant reads on, else the first unresolved grant, so the card can open it again; nothing when all are on.
     @concurrent public static func waitingOn(
         _ ids: [String], mode: InlineInteraction.AccessMode?, passed: Set<String> = []
     ) async -> InlineInteraction.WaitingOn? {
@@ -562,7 +551,6 @@ extension SystemPermissionPreflight {
         return left.first.map { .target($0) }
     }
 
-    /// The launch-applied grants on a card that this process did not launch with, in walk order: one restart is what makes them take effect.
     public static func launchPending(_ ids: [String]) -> [SystemPermissionCapability] {
         var seen: Set<SystemPermissionCapability> = []
         return frictionOrder(ids).compactMap(cardSettingsCapability).filter {
@@ -570,20 +558,15 @@ extension SystemPermissionPreflight {
         }
     }
 
-    /// The macOS grants that make up the reach on this Mac, as the permission card names them; each app's Automation joins them from
-    /// `AppleScriptExecution.automationTargetApps`.
     public static let reach: [SystemPermissionCapability] = [.notifications, .calendars, .reminders, .contacts, .microphone, .speechRecognition,
         .accessibility, .screenRecording, .inputMonitoring, .fullDiskAccess]
 
-    /// The whole reach as it reads now, from the app's own grant reading and never the screen, never prompting: what a walk through System
-    /// Settings reports after each pane, so it says what is granted rather than what it hoped landed.
     @concurrent public static func reachNow() async -> (text: String, detail: JSONValue) {
         var cached: Set<SystemPermissionCapability>??
         var granted: [String] = [], off: [String] = [], restart: [String] = [], unknown: [String] = []
         var fields: [String: JSONValue] = [:]
         for target in frictionOrder(reach.map { "privacy:" + $0.rawValue }) {
             guard let gate = cardSettingsCapability(target) else { continue }
-            // An unreadable grant stays unknown with its cause; it is never reported as off.
             let reading = await cardReading(target, gate: gate, mode: nil, cached: &cached)
             switch reading.status {
             case .unknown:
@@ -623,7 +606,6 @@ extension SystemPermissionPreflight {
         return (text, .object(fields))
     }
 
-    /// The notification grant as macOS reports it for this app, never prompting.
     static func notificationStatus() async -> SystemPermissionStatus {
         switch await UNUserNotificationCenter.current().notificationSettings().authorizationStatus {
         case .authorized, .provisional: return .granted
@@ -633,7 +615,6 @@ extension SystemPermissionPreflight {
         }
     }
 
-    /// Where the person turns a grant on, in System Settings' own names.
     public static func settingsPath(_ capability: SystemPermissionCapability) -> String {
         capability == .notifications ? "System Settings → Notifications → NativeAgent"
             : "System Settings → Privacy & Security → \(capability.displayName)"
@@ -681,7 +662,6 @@ public enum MacIntegrationFrameworkPermission: String, CaseIterable {
         }
     }
 
-    /// Single source of truth for the pane anchors: the shared capability vocabulary, not a second hand-maintained copy.
     public var capability: SystemPermissionCapability {
         switch self {
         case .calendar: return .calendars

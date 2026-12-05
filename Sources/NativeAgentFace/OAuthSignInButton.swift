@@ -6,7 +6,14 @@ import NativeAgentShared
 
 import SwiftUI
 struct OAuthSignInButton: View {
+    @ViewBuilder static func accountButtons(offered: Bool = true) -> some View {
+        OAuthSignInButton(provider: .chatgpt, offered: offered)
+        OAuthSignInButton(provider: .anthropic, offered: offered)
+        OAuthSignInButton(provider: .xai, offered: offered)
+    }
+
     let provider: OAuthProvider
+    var offered = true
     @Environment(AppModel.self) private var appModel
 
     private var authStatus: ProviderSignInStatus? {
@@ -30,6 +37,10 @@ struct OAuthSignInButton: View {
     @State private var cliConsentRepairMessage: String? = nil
 
     var body: some View {
+        if offered || flowTask != nil || credentialOperationRunning { controls }
+    }
+
+    private var controls: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Button {
@@ -162,7 +173,6 @@ struct OAuthSignInButton: View {
         )
     }
 
-    // MARK: - Flow
 
     @MainActor
     private func runFlow() async {
@@ -170,9 +180,10 @@ struct OAuthSignInButton: View {
         defer { flowTask = nil }
         lastError = nil
         do {
-            _ = try await appModel.committedFaceAct(.beginOAuth(provider: provider.id))
+            let result = try await appModel.committedFaceAct(.beginOAuth(provider: provider.id))
+            if let failure = result.publicationFailure { appModel.systemToasts.push(error: failure.localizedDescription) }
         } catch {
-            // The person pressing Cancel ends this task; the link then reports its own "stopped waiting" failure, which is not news to them.
+            // The user pressing Cancel ends this task; the link then reports its own "stopped waiting" failure, which is not news to them.
             lastError = Task.isCancelled || error is CancellationError ? "Sign-in cancelled." : error.localizedDescription
         }
     }
@@ -195,9 +206,7 @@ struct OAuthSignInButton: View {
 
 }
 
-// MARK: - Provider catalog
 
-/// Bordered controls keep provider branding from introducing competing accents.
 struct OAuthProvider {
     let id: String
     let displayShort: String

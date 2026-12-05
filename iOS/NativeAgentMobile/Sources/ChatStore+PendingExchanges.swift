@@ -26,7 +26,6 @@ enum ChatWaitStatusPresentation {
     }
 }
 
-/// Durable observation and request arguments; only a signed expiry permits "Send now".
 struct ChatPendingExchange: Codable, Equatable, Sendable {
     struct ExpiredRequest: Codable, Equatable, Sendable {
         let message: String
@@ -71,7 +70,6 @@ struct ChatPendingExchange: Codable, Equatable, Sendable {
 
 @MainActor
 extension ChatStore {
-    // MARK: - Durability
 
     func persistPendingExchanges() {
         guard storageErrors[Self.pendingExchangesKey] == nil else { return }
@@ -85,7 +83,6 @@ extension ChatStore {
         }
     }
 
-    // MARK: - The Mac's turn here
 
     var activeTurnRunIDs: Set<String> {
         let session = Self.cleanSessionID(selectedSessionID)
@@ -104,7 +101,6 @@ extension ChatStore {
         return runs.contains { liveTurnBubbles[$0] != nil || pendingExchanges[$0]?.acknowledged == true }
     }
 
-    // MARK: - Lifecycle
 
     func openPendingExchange(
         correlationID: String,
@@ -149,7 +145,6 @@ extension ChatStore {
         pendingExchanges[correlationID] = record
     }
 
-    /// Only a signed expiry for a bubble in this transcript authorizes "Send now".
     func expiredExchange(for placeholderID: UUID) -> ChatPendingExchange? {
         pendingExchanges.values.first { $0.isExpired && $0.placeholderID == placeholderID && messages.contains(where: { $0.id == placeholderID }) }
     }
@@ -222,7 +217,6 @@ extension ChatStore {
         streamingHintsByMessageId[placeholderId] = record.statusLine()
     }
 
-    // MARK: - Restore
 
     @discardableResult
     func restorePendingExchanges(for sessionID: String?) -> [String] {

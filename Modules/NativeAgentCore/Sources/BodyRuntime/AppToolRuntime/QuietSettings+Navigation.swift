@@ -10,7 +10,6 @@ extension QuietSettings {
         public let tab: String?
     }
 
-    /// Discovery reads identities, never credentials or control values.
     @MainActor public static func navigation(host: any QuietLowerOnlySettingsHost) async throws -> [Navigation] {
         let root = host.dataRootOverride ?? PersistenceCore.defaultDataRoot()
         let (bots, peers) = try await navigationIdentities(root)

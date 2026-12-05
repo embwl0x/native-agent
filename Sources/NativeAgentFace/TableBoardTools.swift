@@ -15,7 +15,6 @@ private extension TableBoardTool {
     }
 }
 
-/// Named tools floating above the standing table.
 struct TableBoardTools: View {
     @Binding var tool: TableBoardTool
     @Binding var picking: Bool
@@ -24,6 +23,7 @@ struct TableBoardTools: View {
     let choose: ([String: PartFace.Value]) -> Void
     let zoom: (CGFloat) -> Void
     let fit: () -> Void
+    var popOut: (() -> Void)? = nil
 
     @MainActor static let windowMinimumSize: NSSize = {
         let toolbar = Self(tool: .constant(.select), picking: .constant(false), choices: [],
@@ -71,10 +71,14 @@ struct TableBoardTools: View {
         Button(action: fit) {
             Label("Fit", systemImage: "arrow.up.left.and.arrow.down.right").fixedSize().padding(6).contentShape(Rectangle())
         }.help("Centre the table and follow changes.")
+        if let popOut {
+            Button(action: popOut) {
+                Label("Pop out", systemImage: "macwindow.on.rectangle").fixedSize().padding(6).contentShape(Rectangle())
+            }.help("Open the table in its own window.")
+        }
     }
 }
 
-/// Actions attached to the chosen table element.
 struct TableElementTools: View {
     let starting: Bool
     let connectable: Bool
@@ -112,30 +116,52 @@ struct TableElementTools: View {
     }
 }
 
-/// Searchable live references supplied by the Desk page.
 struct TableCardPicker: View {
     let choices: [[String: PartFace.Value]]
     let choose: ([String: PartFace.Value]) -> Void
     @State private var search = ""
-    private var matches: [[String: PartFace.Value]] {
-        let words = search.split(whereSeparator: \.isWhitespace)
-        return choices.filter { choice in
-            let text = [choice["label"]?.stringValue, choice["detail"]?.stringValue].compactMap { $0 }.joined(separator: " ")
-            return words.allSatisfy { text.localizedStandardContains(String($0)) }
-        }
+
+    private struct IdentifiedChoice: Identifiable {
+        let id: String
+        let choice: [String: PartFace.Value]
     }
+
+    private func identifiedMatches() -> [IdentifiedChoice] {
+        let words = search.split(whereSeparator: \.isWhitespace)
+        var seen: Set<String> = []
+        var result: [IdentifiedChoice] = []
+        for choice in choices {
+            let label = choice["label"]?.stringValue ?? ""
+            let detail = choice["detail"]?.stringValue ?? ""
+            if !words.isEmpty {
+                let text = label + " " + detail
+                guard words.allSatisfy({ text.localizedStandardContains(String($0)) }) else { continue }
+            }
+            let base = choice["id"]?.stringValue ?? choice["item"]?.stringValue
+                ?? choice["piece"]?.stringValue ?? (label + "\u{1F}" + detail)
+            var stableID = base
+            var suffix = 1
+            while !seen.insert(stableID).inserted {
+                stableID = "\(base)#\(suffix)"
+                suffix += 1
+            }
+            result.append(IdentifiedChoice(id: stableID, choice: choice))
+        }
+        return result
+    }
+
     var body: some View {
+        let items = identifiedMatches()
         VStack(alignment: .leading, spacing: 10) {
             TextField("Search title or Desk number", text: $search).textFieldStyle(.roundedBorder)
-            if matches.isEmpty { Text(choices.isEmpty ? "No cards available in this reading." : "No matching cards.").foregroundStyle(.secondary) }
+            if items.isEmpty { Text(choices.isEmpty ? "No cards available in this reading." : "No matching cards.").foregroundStyle(.secondary) }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
-                    ForEach(matches.indices, id: \.self) { index in
-                        let choice = matches[index]
-                        Button { choose(choice) } label: {
+                    ForEach(items) { item in
+                        Button { choose(item.choice) } label: {
                             VStack(alignment: .leading) {
-                                Text(choice["label"]?.stringValue ?? "").foregroundStyle(.primary)
-                                Text(choice["detail"]?.stringValue ?? "").font(ShellType.label).foregroundStyle(.secondary)
+                                Text(item.choice["label"]?.stringValue ?? "").foregroundStyle(.primary)
+                                Text(item.choice["detail"]?.stringValue ?? "").font(ShellType.label).foregroundStyle(.secondary)
                             }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).padding(8).contentShape(Rectangle())
                         }.buttonStyle(.plain)
                     }

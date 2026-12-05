@@ -3,7 +3,6 @@ import Foundation
 
 // Blueprint: | `JSONValueBounding.swift` | `JSONValueBounding`: shared metadata bounds and secret redaction |
 
-/// Bound persisted depth and size, and redact secret paths/values before metadata crosses surfaces.
 enum JSONValueBounding {
     static func bounded(
         _ value: JSONValue,
@@ -44,7 +43,6 @@ enum JSONValueBounding {
         }
     }
 
-    /// Depth cap for substrate and continuity metadata, beyond realistic nesting.
     static let uncappedDepth = 32
 
     static func containsSecretMarker(_ key: String) -> Bool {

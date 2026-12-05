@@ -38,10 +38,10 @@ without closing the link. Act cancellation stops execution; its terminal reply
 runs through `settle` with unknown effects preserved. EOF, malformed framing or
 envelope correlation, pipe failure and owner shutdown end the connection.
 The body and face share `diagnostics/FaceLink.log`, with PID and role on each
-line. The record is the recent past: the write that takes it past 32 MiB copies it
-to `diagnostics/FaceLink.previous.log` (replacing the earlier one) and truncates it,
-under a lock every write shares, so no line is lost or lands in the copy. Body
-failures retain code, message and cause; disconnect records precede cleanup.
+line. Past 32 MiB the writer takes an exclusive lock, tries to clone the record to
+`diagnostics/FaceLink.previous.log` and truncates the open file. If the clone fails,
+the new record names the cause. A failed truncate fails the write. Body
+failures retain code, message and cause. Disconnect records precede cleanup.
 Frame receipts name epoch, sequence and barriers, and cancellation records name
 their target request. Observations name their demand with `slot=`. Failure
 details are credential-redacted.
@@ -151,9 +151,7 @@ reconciliation, feedback, generation, pressure and lease edges refresh health
 through `CognitionViewFacade`'s existing `LatestRead`. Arena signals follow lock
 release. Subscription precedes the initial read, and final release cancels and
 joins the producer. Explicit refresh and context-mode readbacks use the same
-health owner. Context events do not read cognition. Memory counts follow
-SQLite/WAL events, and embedding state follows the managed runtime;
-source-opening errors remain visible.
+health owner. Context events do not read cognition. The memory upkeep page refreshes status and diagnostics and reads the body's memory presentation, including embedding failures.
 `EngineFaceContextProjection` supplies the composer's Context receipt through
 the existing trace and provider readers. Turn-completion, provider-usage,
 disclosure-file and routing events refresh the mounted session; the last reader cancels and
@@ -202,9 +200,6 @@ Checked command results retain their scope:
 - Session selection keeps the existing `activeChatSessionId` key; an empty
   selection removes that key.
 
-This source unit is not the completed stage-(c) process split. The app's
-`AppQuietSettingsHost`, `AppQuietToolHost`, composer/session presentation ports
-and several app-specific services still depend on the mounted `AppModel`.
 `NativeAgentApp.prepare` installs `BodySettingsActHandler` before it opens the
 face process's window. `BodyFaceTranscripts`, `BodyFaceVoice` and `BodyFaceServices`
 supply transcript readers, speech/capture, resource grants, contacts, graph
@@ -353,16 +348,11 @@ Think and Fast carry an explicit field edit; their routing transactions do not
 pin an inherited model or account or write the other control.
 
 The renderer process mounts its views and reverse-call hosts from
-`Sources/NativeAgentFace`, and it is the only window. Attachment installs the call closure before admission; disconnect joins
+`Sources/NativeAgentFace`. Attachment installs the call closure before admission. Disconnect joins
 renderer-owned readers and captures while leaving turns alone. Capture and
 keyboard protection aggregate local windows with per-epoch renderer groups;
 credential entry awaits the body's exclusion receipt before drawing secrets.
-The body draws no window of its own; it keeps the services and owners the face reaches through the link.
-
-No saved format, phone packet or ability argument changes. There is no one-time
-data move. The release lead performs the single build, installation and bounded
-installed checks for the assembled phase.
-
+The body owns the tool browser's WebKit window and the services the renderer reaches through the link.
 
 Copied page taps carry their renderer connection on `FacePresentationPart` of
 the admitted turn. Copied chat sends carry the same part into their tool calls.

@@ -4,9 +4,7 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `MemoryV2Contracts.swift` | `MemoryCommitArguments`, `MemoryProposalEvidence`, `MemoryPatchContract` |
 
-// MARK: - Request / response types
 
-/// The explicit save's scope contract, shared with its advertised bounds.
 public enum MemoryCommitArguments {
     public static let topicLimit = 8
     public static let topicCharacterLimit = 120
@@ -92,7 +90,6 @@ public struct MemoryV2RecallRequest: Sendable, Codable, Equatable {
     public var persona: String?
     public var surface: String?
     public var requiresRelevance: Bool?
-    /// Count examined disclosed candidates from the same nextOffset.
     public var offset: Int?
 
     public init(
@@ -152,7 +149,6 @@ public struct MemoryV2RecallResponse: Sendable, Equatable {
     }
 }
 
-// MARK: - ProposalRecord (memory promotion lifecycle)
 
 public struct ProposalRecord: Sendable, Codable, Equatable, Identifiable {
     public var id: String
@@ -164,7 +160,6 @@ public struct ProposalRecord: Sendable, Codable, Equatable, Identifiable {
     /// When the row left `pending`, anchoring supersession-link recovery; nil while pending.
     public var resolvedAt: String?
     public var rejectionReason: String?
-    /// Carry extractor confidence and kind through promotion so acceptance preserves the original signal.
     public var metadata: JSONValue?
 
     public init(
@@ -190,7 +185,6 @@ public struct ProposalRecord: Sendable, Codable, Equatable, Identifiable {
     }
 }
 
-// MARK: - Patch contract
 
 public enum MemoryPatchContract {
     /// Untyped metadata round-trips pinning, tags, importance and duplicate counts. Exclude kind: semantic classification and approved backfill own
@@ -201,7 +195,6 @@ public enum MemoryPatchContract {
 
 }
 
-/// Retain the reviewed replacement target and its staging-time fingerprint.
 public struct SupersedingAcceptance: Sendable, Equatable {
     public let targetId: String
     /// Acceptance requires a target fingerprint; proposals without one stay pending for re-review.

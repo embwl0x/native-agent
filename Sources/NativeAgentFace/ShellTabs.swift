@@ -41,19 +41,6 @@ private struct PageScrollColumn: ViewModifier {
     }
 }
 
-
-
-/// Persist stable keys independently of user-facing tab words.
-struct ShellTab<Key: Hashable>: Identifiable {
-    let key: Key
-    let title: String
-    /// The segment's accessibility identifier, where one already names the page the tab selects.
-    var identifier: String? = nil
-    /// Something waits on the person here, the mark the rail's Desk row carries too.
-    var needsYou = false
-    var id: Key { key }
-}
-
 struct ShellTabs<Key: Hashable>: View {
     let tabs: [ShellTab<Key>]
     @Binding var selection: Key
@@ -77,7 +64,6 @@ struct ShellTabs<Key: Hashable>: View {
         .accessibilityLabel("Sections")
     }
 
-    /// The one accent's dot marks a tab where something waits on the person, as it marks the rail row.
     private func word(_ tab: ShellTab<Key>) -> Text {
         guard tab.needsYou else { return Text(tab.title) }
         return Text("\(tab.title) \(Text("●").foregroundStyle(NativeAgentShell.needsYou))")

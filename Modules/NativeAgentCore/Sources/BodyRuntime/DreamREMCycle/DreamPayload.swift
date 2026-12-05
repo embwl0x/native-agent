@@ -47,7 +47,7 @@ public struct DreamClaim: Sendable, Codable {
 
     /// Absent judgments remain unknown; only trailing section blocks establish them.
     public static func read(in content: String) -> [DreamClaimSection<Self>] {
-        DreamEntryProvenance.readClaims(in: content, as: Self.self)
+        DreamEntryProvenance.readClaims(in: content)
     }
 }
 

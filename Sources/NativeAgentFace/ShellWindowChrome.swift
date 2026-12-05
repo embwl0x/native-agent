@@ -55,14 +55,11 @@ struct ShellWindowChrome: NSViewRepresentable {
 }
 
 
-/// A window opens where the person left it. AppKit keeps its frame under one stable autosave name in this process's defaults; beside it are
+/// A window opens where the user left it. AppKit keeps its frame under one stable autosave name in this process's defaults; beside it are
 /// kept what a frame cannot say: whether the window was zoomed, its unzoomed frame for the zoom button to return to, and full screen.
-/// A frame that no longer fits any connected screen (a display since detached) comes back onto the nearest screen at the same size,
-/// smaller only where that screen cannot hold it.
 @MainActor
 final class WindowFrame {
     private(set) weak var window: NSWindow?
-    /// False when nothing was saved under the name: the window keeps its first placement.
     let restored: Bool
     private let name: String
     private var observers: [NSObjectProtocol] = []
@@ -88,7 +85,7 @@ final class WindowFrame {
         if restored {
             let zoomed = defaults.bool(forKey: zoomedKey)
             let unzoomed = zoomed ? defaults.string(forKey: unzoomedKey) : nil
-            // Zooming from the unzoomed frame lets AppKit remember it again, so the zoom button returns to the person's size.
+            // Zooming from the unzoomed frame lets AppKit remember it again, so the zoom button returns to the user's size.
             if let unzoomed { window.setFrame(from: unzoomed) }
             let fitted = Self.onScreen(window.frame, screens: NSScreen.screens.map { (frame: $0.frame, visible: $0.visibleFrame) })
             if fitted != window.frame { window.setFrame(fitted, display: true) }
@@ -108,7 +105,6 @@ final class WindowFrame {
                 Task { @MainActor [weak self] in self?.recordZoom() }
             }
         }
-        // A quit in full screen opens in full screen.
         if defaults.bool(forKey: fullScreenKey), !window.styleMask.contains(.fullScreen) { window.toggleFullScreen(nil) }
     }
 
@@ -125,7 +121,6 @@ final class WindowFrame {
         observers.removeAll()
     }
 
-    /// The frame where it is when a screen holds it whole; otherwise moved onto the screen it overlaps most, or the nearest one.
     static func onScreen(_ frame: NSRect, screens: [(frame: NSRect, visible: NSRect)]) -> NSRect {
         let usable = screens.filter { $0.visible.width > 1 && $0.visible.height > 1 }
         guard !usable.contains(where: { $0.frame.contains(frame) }) else { return frame }
@@ -142,13 +137,12 @@ final class WindowFrame {
             overlap(a) != overlap(b) ? overlap(a) > overlap(b) : distance(a) < distance(b)
         }) else { return frame }
         let size = NSSize(width: min(frame.width, target.width), height: min(frame.height, target.height))
-        // Keep the top-left corner where it can stay, as the person placed it, then pull the whole frame inside the screen.
+        // Keep the top-left corner where it can stay, as the user placed it, then pull the whole frame inside the screen.
         let moved = NSRect(x: frame.minX, y: frame.maxY - size.height, width: size.width, height: size.height)
         return DetachedChatFramePlacement.clamp(moved, within: target)
     }
 }
 
-/// The main window's frame, zoom and full screen are the person's, kept across quits, restarts and installs of a new build.
 struct MainWindowFrame: NSViewRepresentable {
     static let autosaveName = "NativeAgent.MainWindow"
     /// The name SwiftUI saved the frame under before the window kept its own: the scene id.
@@ -163,7 +157,7 @@ struct MainWindowFrame: NSViewRepresentable {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            // The scene places a new window at its default size; the person's frame replaces it once the window exists.
+            // The scene places a new window at its default size; the user's frame replaces it once the window exists.
             DispatchQueue.main.async { [weak self] in self?.keep() }
         }
 
@@ -199,7 +193,6 @@ struct ShellFrame<Sidebar: View, Detail: View>: View {
                 .overlay { if reduceTransparency && shellLampUnderContent { ShellLamp() } }
         }
         .overlay { if reduceTransparency && !shellLampUnderContent { ShellLamp() } }
-        // One masked mood tint warms the sheet, rail and composer without tinting transcript prose.
         .moodTintWindow()
         // The window has no accent of its own: controls take the text colour in every place, as the settings pages already did, so the
         // system's accent never lands on the glass. A switch carries its own neutral; the one colour that means something is drawn where it means it.
@@ -208,8 +201,6 @@ struct ShellFrame<Sidebar: View, Detail: View>: View {
     }
 }
 
-/// Explicit Tab destinations. Receipt positions are measured in the transcript;
-/// only receipts intersecting its visible scroll region participate.
 @MainActor
 final class ShellKeyboardOrder {
     enum Region: Int { case rail, receipt, composer, send }
@@ -217,13 +208,14 @@ final class ShellKeyboardOrder {
         var id: UUID
         var region: Region
         var y: CGFloat
+        var enabled: Bool
         var focus: () -> Void
     }
     var destinations: [UUID: Destination] = [:]
     private var enteredReceiptsFromComposer = false
 
     var ordered: [Destination] {
-        destinations.values.sorted {
+        destinations.values.filter(\.enabled).sorted {
             if $0.region != $1.region { return $0.region.rawValue < $1.region.rawValue }
             return $0.region == .receipt ? $0.y > $1.y : $0.y < $1.y
         }
@@ -275,8 +267,6 @@ private struct ShellKeyboardTarget: ViewModifier {
     @Environment(\.isEnabled) private var enabled
     @FocusState private var focused: Bool
     @State private var id = UUID()
-    @State private var y: CGFloat = 0
-    @State private var visible = false
     let region: ShellKeyboardOrder.Region
     var composerFocused: Bool = false
     var focusComposer: (() -> Void)?
@@ -308,24 +298,17 @@ private struct ShellKeyboardTarget: ViewModifier {
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midY } action: {
-            y = $0
-            register()
-        }
-        .onScrollVisibilityChange(threshold: 0.01) {
-            visible = $0
-            register()
+            register(y: $0)
         }
         .onAppear { register() }
         .onChange(of: enabled) { register() }
         .onDisappear { order?.destinations.removeValue(forKey: id) }
     }
 
-    private func register() {
-        guard enabled, region != .receipt || visible else {
-            order?.destinations.removeValue(forKey: id)
-            return
-        }
-        order?.destinations[id] = .init(id: id, region: region, y: y) {
+    private func register(y: CGFloat? = nil) {
+        guard let order else { return }
+        let position = y ?? order.destinations[id]?.y ?? 0
+        order.destinations[id] = .init(id: id, region: region, y: position, enabled: enabled) {
             if let focusComposer { focusComposer() } else { focused = true }
         }
     }

@@ -60,7 +60,6 @@ struct DoneStep: View {
     }
 }
 
-/// Repair writes only the missing profile through its existing owner.
 struct ProfileRepairStep: View {
     @Bindable var state: OnboardingWizardState
     let onSave: (FaceActSubmission) async -> FaceActOutcome

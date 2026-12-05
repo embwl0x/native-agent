@@ -48,11 +48,9 @@ public final class SensesHub: Sendable {
             state.memoryProvenanceSink = sink
         }
     }
-    /// Record served evidence only after serving a page and before returning it.
     public func didServe(_ provenance: SenseProvenance, reads: SenseTurnReads?) {
         reads?.record(provenance)
     }
-    /// Attribute a wrong view to the exact version that served it.
     public func markVersionWrong(senseID: String, version: Int) async throws {
         let sink = memoryProvenanceSink
         guard let sink else {

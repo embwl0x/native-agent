@@ -7,53 +7,8 @@ import DeskCore
 import ProviderRouting
 import MindCore
 import NativeAgentShared
-// Blueprint: | `QuietSetting.swift` | Throwing read/choice contract, explicit turn-bound writes, checked Trust and MainActor receipt detail |
+// Blueprint: | `QuietSetting.swift` | Checked setting declaration, read and write |
 
-public typealias QuietSettingsHostProvider = @MainActor @Sendable () -> (any QuietSettingsHost)?
-
-public enum QuietSettingError: Error, LocalizedError {
-    /// A rejected value, before any mutation. Failed saves are unavailable.
-    case badValue(String)
-    case unavailable(String)
-    case users(String)
-
-    public var errorDescription: String? {
-        switch self {
-        case .badValue(let detail): return detail
-        case .unavailable(let detail): return detail
-        case .users(let detail): return detail
-        }
-    }
-}
-
-/// Multi-surface writes record their actual reach in the transcript receipt, not a second ledger.
-/// Main-actor detail is taken exactly once per call so concurrent writes cannot borrow each other's evidence.
-@MainActor
-public final class QuietWriteDetail {
-    private var pending: [String: JSONValue] = [:]
-
-    public init() {}
-
-    public func record(_ key: String, _ value: JSONValue) { pending[key] = value }
-
-    public func take() -> [String: JSONValue] {
-        defer { pending = [:] }
-        return pending
-    }
-}
-
-/// One setting mutation holds its admitted turn and its own receipt accumulator.
-public struct QuietSettingWrite: Sendable {
-    public let turn: Turn
-    public let detail: QuietWriteDetail
-
-    public init(turn: Turn, detail: QuietWriteDetail) {
-        self.turn = turn
-        self.detail = detail
-    }
-}
-
-/// Register each control once with its page-owned read/write; absent controls must never be guessed or reflected into writes.
 public struct QuietSetting: Sendable {
     public enum Kind: String, Sendable {
         case boolean, text, choice, number
@@ -67,20 +22,17 @@ public struct QuietSetting: Sendable {
     public private(set) var tab: String?
     public let label: String
     public let kind: Kind
-    /// Publish nonempty choice values so callers need not discover them through refused writes.
     public let choices: [String]
     /// Catalog and validation share one runtime choice owner so separate lists cannot drift.
     public let liveChoices: (@MainActor @Sendable (@escaping QuietSettingsHostProvider) async throws -> [String])?
     public let note: String
     public let ownerOnly: Bool
-    /// The agent's own thought and memory controls do not ask for a person's request or Trust posture.
+    /// The agent's own thought and memory controls do not ask for a user's request or Trust posture.
     public private(set) var mindOwned = false
-    /// The preference owner this row reads; page invalidation watches only its declared keys.
     public private(set) var defaultsKey: String?
     /// Page reads list remote settings without waiting on another device; setting.get performs that read.
     public let readsAnotherDevice: Bool
     public let read: @MainActor @Sendable (any QuietSettingsHost) async throws -> JSONValue
-    /// File-backed reads name their owner without retaining the mounted host.
     public private(set) var storedRead: StoredRead?
     public let write: (@MainActor @Sendable (any QuietSettingsHost, JSONValue, QuietSettingWrite) async throws -> Void)?
     /// Preview shares the read-only direction/value rule that write checks before mutation.
@@ -189,7 +141,6 @@ public struct QuietSetting: Sendable {
         return ReadSnapshot(setting: descriptor, choices: offered, reading: reading)
     }
 
-    /// The same typed reader serves setting.get/write readback and the host-free Settings face.
     public enum StoredRead: Sendable {
         case multimodal(KeyPath<TrustMultimodalPolicy, Bool> & Sendable)
         case memory(KeyPath<TrustMemoryPolicy, Bool> & Sendable)

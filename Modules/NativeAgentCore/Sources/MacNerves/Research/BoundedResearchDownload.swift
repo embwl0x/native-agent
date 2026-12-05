@@ -95,7 +95,13 @@ final class BoundedResearchDownload: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         do {
-            guard let url = request.url else { throw ResearchClientError.transport("Redirect has no URL") }
+            guard var url = request.url else { throw ResearchClientError.transport("Redirect has no URL") }
+            var request = request
+            if url.scheme?.lowercased() == "http", var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                parts.scheme = "https"
+                if parts.port == 80 { parts.port = nil }
+                if let secure = parts.url { url = secure; request.url = secure }
+            }
             try Self.checkRedirect(url, publicOrigin: publicOrigin)
             completionHandler(request)
         } catch {
@@ -172,8 +178,11 @@ final class BoundedResearchDownload: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let (result, wasCancelled) = state.withLock { ($0.snapshot(truncated: false), $0.cancelled) }
         if wasCancelled { finish(.failure(CancellationError())) }
-        else if let error { finish(.failure(error)) }
-        else if let result { finish(.success(result)) }
+        else if let error {
+            if (error as? URLError)?.code == .timedOut, let partial = state.withLock({ $0.body.isEmpty ? nil : $0.snapshot(truncated: true) }) {
+                finish(.success(partial))
+            } else { finish(.failure(error)) }
+        } else if let result { finish(.success(result)) }
         else { finish(.failure(ResearchClientError.transport("missing HTTP response"))) }
     }
 }

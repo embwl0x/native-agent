@@ -20,7 +20,6 @@ package func completionPolicy(_ job: String, section: String = "prompt", argumen
     return String(format: template, locale: Locale(identifier: "en_US_POSIX"), arguments: arguments.map { $0 as CVarArg })
 }
 
-/// Serializes compatibility prose and image disclosure; callers retain role semantics and traces.
 package func llmCompatibilityPrompt(
     messages: [LLMMessage],
     attachingImages: Bool = false,

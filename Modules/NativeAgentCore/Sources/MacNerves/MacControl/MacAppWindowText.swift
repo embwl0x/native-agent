@@ -6,7 +6,6 @@ import Vision
 import ApplicationServices
 // Blueprint: | `MacAppWindowText.swift` | `MacAppWindowText`: On-device window OCR; retain only redacted text/positions |
 
-/// Read only the named window's pixels so background text recognition cannot capture unrelated desktop content or change focus.
 public enum MacAppWindowText {
     public static func read(bundleID: String, window: JSONValue?, context: MacOperationContext) async throws -> (rows: JSONValue, text: String) {
         if context.observationMode == .passive, try MacScreenLock.isCovered() {
@@ -131,7 +130,6 @@ public enum MacAppWindowText {
                 rect: VisionRect(x: rect.origin.x, y: rect.origin.y, w: rect.width, h: rect.height),
                 confidence: Double(candidate.confidence))
         }
-        // Whole-image captions protect values before either output is assembled.
         let redacted = VisionTextRedaction.redact(boxes: boxes,
             imageSize: VisionSize(width: Double(image.width), height: Double(image.height)),
             valueChars: boxes.map { $0.text.count }.max() ?? 120)

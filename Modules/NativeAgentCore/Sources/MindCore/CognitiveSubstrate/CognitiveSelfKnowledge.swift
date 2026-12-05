@@ -7,7 +7,6 @@ import NativeAgentShared
 
 // Blueprint: | `CognitiveSelfKnowledge.swift` | Evidence-linked nightly self reading; cached, epoch-checked atomic mind/self.json |
 
-/// The agent's reading of its own care stories, never a second persona or fact store.
 public struct CognitiveSelfKnowledge: Codable, Sendable, Equatable {
     public struct Trait: Codable, Sendable, Equatable {
         public var when: String
@@ -148,7 +147,6 @@ public struct CognitiveSelfKnowledge: Codable, Sendable, Equatable {
     }
 }
 
-/// A turn's own signature and relationship, outside competition for a felt cue.
 public struct CognitiveTurnSelf: Sendable, Equatable {
     public var trait: String?
     public var withPerson: String?
@@ -389,7 +387,7 @@ extension CognitiveSubstrate {
         let grouped = Dictionary(grouping: live.flatMap { care in care.with.filter {
             carePeopleReadFailure == nil || CognitiveCareProvenance.independentPersonKey($0)
         }.map { ($0, care) } }, by: { $0.0 })
-        // The person this mind is with comes first, then whoever's care moved most recently, so a tight night never cuts by spelling.
+        // The user this mind is with comes first, then whoever's care moved most recently, so a tight night never cuts by spelling.
         func newest(_ person: String) -> Date { (grouped[person] ?? []).map { $0.1.updatedAt }.max() ?? .distantPast }
         let order = grouped.keys.sorted {
             ($0 == CognitiveCare.ownerKey) != ($1 == CognitiveCare.ownerKey) ? $0 == CognitiveCare.ownerKey
@@ -399,7 +397,7 @@ extension CognitiveSubstrate {
             let held = (grouped[person] ?? []).map { $0.1 }.sorted {
                 $0.updatedAt != $1.updatedAt ? $0.updatedAt > $1.updatedAt : $0.id.uuidString < $1.id.uuidString
             }
-            let movements = held.flatMap(\.story).filter { $0.by == .them && $0.who == person && $0.moved != 0 }
+            let movements = held.flatMap(\.story).filter { $0.by.current == .them && $0.who == person && $0.moved != 0 }
             let toward = movements.filter { $0.moved > 0 }.count
             let away = movements.count - toward
             let predictability = movements.isEmpty ? "unknown (no attributed movements)"
@@ -432,7 +430,7 @@ extension CognitiveSubstrate {
             guard let ref = CognitiveSelfKnowledge.reference(moment, in: care) else { return nil }
             let depth = moment.depthChange.map { " | depth: \($0.from.rawValue) → \($0.to.rawValue)" } ?? ""
             return (ref, """
-                \(ref): \(NativeTimestampFormat.calendarDay(moment.at)) | \(moment.by.rawValue)\(moment.who.map { " (\($0))" } ?? "") | moved \
+                \(ref): \(NativeTimestampFormat.calendarDay(moment.at)) | \(moment.by.current.rawValue)\(moment.who.map { " (\($0))" } ?? "") | moved \
                 \(moment.moved) | \(moment.felt): \(moment.note)\(depth)
                 """)
         }

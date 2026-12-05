@@ -3,9 +3,7 @@ import UIKit
 import NativeAgentShared
 // Blueprint: | `AliveRoom.swift` | Phone room and chat-driven mood presenting the shared `HazeView` |
 
-// Cap peak haze overlap at 0.44 alpha to preserve room text contrast.
 
-// MARK: - The room
 
 /// Screen backgrounds must remain clear so the edge-to-edge room shows through.
 struct AliveRoom: View {
@@ -29,7 +27,6 @@ struct AliveRoom: View {
     }
 }
 
-/// Only changed turn inputs reach the representable, avoiding redundant room updates.
 struct AliveChatRoom: View {
     var store: ChatStore
 

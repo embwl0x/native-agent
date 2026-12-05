@@ -4,20 +4,9 @@ import MindCore
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-import MacNerves
 import DeskCore
-import ProviderRouting
-// Blueprint: | `AppActions+KeptParts.swift` | Bounded kept-part glance |
-
-extension PartFaces {
-    public func authoredPageDescriptions() throws -> [QuietToolPage] {
-        guard let catalog else {
-            throw PartCallError(code: "page_inventory_pending", message: "Waiting on the authored-page inventory; read the pages again after it arrives.")
-        }
-        if let failure = catalog.failure { throw failure }
-        return QuietToolPage.descriptions(catalog, ids: Set(catalog.claims.keys)) { snapshots[$0] }
-    }
-}
+import Dispatch
+// Blueprint: | `AppActions+KeptParts.swift` | Bounded kept-part glance and retained run evidence |
 
 extension AppActions {
     /// Autonomous parts collapse to one findable count so kept-part context stays bounded.
@@ -30,7 +19,6 @@ extension AppActions {
         } catch {
             return PreparedWorkspaceGlance("Parts could not be ranked: " + error.localizedDescription)
         }
-        let memory = SwiftNativeMemoryV2.resolvedOwner(dataRoot: dataRoot)
         var timings: [String: JSONValue] = [:]
         var readStart = DispatchTime.now().uptimeNanoseconds
         func measured(_ name: String) {
@@ -48,15 +36,6 @@ extension AppActions {
                     ? "Your abilities: no saved abilities."
                     : "Your abilities: none callable. Read ability.list for saved versions and their status.")
             }
-            let rankedActions: [AppAction]
-            if message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                rankedActions = []
-            } else {
-                let ranking = try await ranked(message, pages: index, dataRoot: dataRoot, memory: memory, inventory: snapshot, turn: turn)
-                rankedActions = ranking.actions
-            }
-            measured("ranking")
-            let rank = Dictionary(rankedActions.compactMap(call).enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
             let store = AbilityStore(dataRoot: dataRoot)
             let catalog = try store.catalog()
             let states = catalog.states
@@ -71,13 +50,24 @@ extension AppActions {
             let failures = Dictionary(uniqueKeysWithValues: files.values.compactMap { file in
                 lastRunFailure(file, state: states[file.id], store: store, clock: clock).map { (file.id, $0) }
             })
-            measured("states_kept")
             func onItsOwn(_ action: AppAction) -> Bool {
                 guard let file = files[action.tool] else { return false }
                 return file.metadata["resident"] == .bool(true) || !(file.metadata["wake"]?.arrayValue ?? []).isEmpty
             }
-            let autonomous = own.filter { onItsOwn($0.1) }.count
-            let ordered = own.enumerated().filter { !onItsOwn($0.element.1) }.sorted {
+            let rows = own.enumerated().filter { !onItsOwn($0.element.1) }
+            let autonomous = own.count - rows.count
+            measured("states_kept")
+            let rankedActions: [AppAction]
+            if rows.count > 1 && !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let memory = SwiftNativeMemoryV2.resolvedOwner(dataRoot: dataRoot)
+                let ranking = try await ranked(message, pages: index, dataRoot: dataRoot, memory: memory, inventory: snapshot, turn: turn)
+                rankedActions = ranking.actions
+            } else {
+                rankedActions = []
+            }
+            measured("ranking")
+            let rank = Dictionary(rankedActions.compactMap(call).enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+            let ordered = rows.sorted {
                 let left = $0.element, right = $1.element
                 let leftRank = rank[left.0] ?? .max, rightRank = rank[right.0] ?? .max
                 if leftRank != rightRank { return leftRank < rightRank }
@@ -90,7 +80,6 @@ extension AppActions {
                 }
                 return $0.offset < $1.offset
             }.map(\.element)
-            /// Include source-read guidance only when every part line has room.
             func line(_ call: String, _ action: AppAction, reads: Bool) -> String {
                 var used = ""
                 if case .int(let count)? = states[action.tool]?.objectValue?["useCount"] {
@@ -101,7 +90,7 @@ extension AppActions {
                 return "- " + call + used + (reads ? " (read: ability.read " + action.tool + ")" : "")
                     + failed + " — " + partDescription(firstSentence(action.schema?.description ?? action.label))
             }
-            var text = "Your abilities, best matches first, then failed and recent:"
+            var text = "My abilities, best matches first, then failed and recent:"
             let autonomousLine = autonomous > 0 ? "\n+\(autonomous) run on their own (find)" : ""
             let reads = ordered.reduce(text.count + autonomousLine.count) { $0 + 1 + line($1.0, $1.1, reads: true).count } <= 900
             let lines = ordered.map { line($0.0, $0.1, reads: reads) }
@@ -117,11 +106,10 @@ extension AppActions {
             return PreparedWorkspaceGlance("Your abilities could not be read: " + AgentScreen.readFailure(error,
                 reason: "ability_inventory_unavailable", remedy: Repair.remedy(owner: "ability inventory",
                     nextCall: .object(["tool": .string("app"), "input": .object(["action": .string("ability.list")])]),
-                    tap: nil, instruction: "Read ability.list for the affected source and its repair; preserve saved versions and owner authority.")))
+                    tap: nil, instruction: "Read ability.list for the affected source and its repair; preserve saved versions and the user's authority.")))
         }
     }
 
-    /// Truncation never splits a word; the ellipsis itself fits inside the 100 characters.
     private static func partDescription(_ text: String) -> String {
         guard text.count > 100 else { return text }
         let end = text.index(text.startIndex, offsetBy: 99)

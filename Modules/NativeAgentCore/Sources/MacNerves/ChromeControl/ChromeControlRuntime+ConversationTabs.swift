@@ -4,9 +4,8 @@ import NativeAgentCore
 import Darwin
 import NativeAgentChromeRelayCore
 import DeskCore
-// Blueprint: | `ChromeControlRuntime+ConversationTabs.swift` | `ChromeControlRuntime`, `ChromeTabTaken`; Per-conversation tab memory, release evidence and the person taking a tab. |
+// Blueprint: | `ChromeControlRuntime+ConversationTabs.swift` | `ChromeControlRuntime`, `ChromeTabTaken`; Per-conversation tab memory, release evidence and the user taking a tab. |
 
-/// The person took one of the agent's tabs by selecting it, touching it or navigating it. The agent's own close and group changes are status, not this.
 public struct ChromeTabTaken: NotificationCenter.AsyncMessage {
     public typealias Subject = ChromeControlRuntime
 

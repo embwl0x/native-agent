@@ -4,7 +4,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `MemoryRecallScoring.swift` | `MemoryRecallScoring`: candidate bounds, decay and explicit kinds |
 
-// MARK: - Semantics tunables
 
 /// Shared near-verbatim threshold for tombstones and semantic duplicates, which also require matching quantities and negations. Cosine cannot separate all bge
 /// paraphrases from contradictions; the memory manager judges claim identity.
@@ -20,7 +19,6 @@ public let memoryDecayHalfLifeDays: [String: Double] = [
 ]
 
 public enum MemoryRecallScoring {
-    /// Share candidate-window limits between judgment and paging receipts.
     public static func relevanceCandidateLimit(topK: Int, count: Int) -> Int {
         let bounded = min(max(topK, 0), count)
         return bounded > count / 12 ? count : min(count, max(bounded * 12, 60))
@@ -45,7 +43,6 @@ public enum MemoryRecallScoring {
         return parseTimestamp(validFrom).map { $0 <= now } == true
     }
 
-    /// Only configured kinds with readable timestamps decay; all others retain full relevance.
     public static func decayFactor(kind: String?, updatedAt: String, now: Date = Date()) -> Double {
         guard let kind, let halfLifeDays = memoryDecayHalfLifeDays[kind] else { return 1.0 }
         guard let updated = parseTimestamp(updatedAt) else { return 1.0 }
@@ -58,7 +55,6 @@ public enum MemoryRecallScoring {
         0.9 + 0.1 * decayFactor(kind: kind, updatedAt: updatedAt, now: now)
     }
 
-    /// Kind values are literal: only a missing/non-string or empty value is absent.
     public static func kind(of metadata: JSONValue?) -> String? {
         metadata?.objectValue?["kind"]?.nonemptyString
     }

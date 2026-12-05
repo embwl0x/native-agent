@@ -1,0 +1,18 @@
+import Foundation
+import NativeAgentCore
+// Blueprint: | `ChatCompletionsWire.swift` | Chat Completions request and stream decoder binding |
+
+struct ChatCompletionsWire: ProviderWireCodec {
+    let request: URLRequest
+    let label: String
+    let model: String
+    let profile: any HTTPProviderProfile
+    let call: LLMCall
+    var reasoning: ChatReasoningReplay?
+
+    func consume(_ events: ProviderEvents, _ continuation: ReplyStream.Continuation, started: UInt64) async throws {
+        var decoder = ChatCompletionsStreamDecoder(providerLabel: label, mode: reasoning?.mode ?? .none)
+        try await decoder.consume(events, continuation: continuation, request: request, providerID: profile.providerId,
+            model: model, started: started, telemetry: profile.telemetry, call: call, replay: reasoning)
+    }
+}

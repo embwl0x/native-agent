@@ -74,7 +74,6 @@ enum BotsFace {
         var detail: [String] = []
         if let issue { detail.append(issue + " Tell me in chat to change this helper.") }
         if let issue = record.runReadIssue { detail.append(issue) }
-        // The schedule line carries the cadence and the next run in words, so the model choice is named on its own.
         detail += [record.statusWord, bot.modelSelection(currentModel: record.followingModel), record.scheduleLine]
         if let indexProblem { detail.append(indexProblem) }
         else if !conversation { detail.append("No conversation yet — Run once, or tell me in chat.") }
@@ -117,8 +116,6 @@ enum BotsFace {
         ]
     }
 
-    /// A requested check (`bots.check`): the helper `id` names, readable and not deleted (the lookup); it runs once and its reply stays in
-    /// its own conversation (the effect).
     @MainActor static func check(_ engine: NativeAgentEngine, _ input: [String: JSONValue]) async throws -> HostVerbEffect {
         let id = try await helper(engine, input)
         return {
@@ -129,8 +126,6 @@ enum BotsFace {
         }
     }
 
-    /// The Paused switch (`bots.paused`): a position, and the helper `id` names (the lookups); value true pauses the helper's scheduled and
-    /// event work, false resumes it (the effect).
     @MainActor static func paused(_ engine: NativeAgentEngine, _ input: [String: JSONValue]) async throws -> HostVerbEffect {
         guard case .bool(let paused)? = input["value"] else {
             throw PartCallError(code: "paused_value", message: "Paused takes value true or false; nothing changed.")
@@ -144,7 +139,6 @@ enum BotsFace {
         }
     }
 
-    /// The helper `id` names, refused when it is unreadable or deleted.
     @MainActor private static func helper(_ engine: NativeAgentEngine, _ input: [String: JSONValue]) async throws -> UUID {
         guard let id = input["id"]?.stringValue.flatMap(UUID.init(uuidString:)) else {
             throw PartCallError(code: "helper_row", message: "id is a helper's id from Helpers; nothing changed.")

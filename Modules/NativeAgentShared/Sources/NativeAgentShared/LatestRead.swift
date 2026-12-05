@@ -25,8 +25,6 @@ public final class LatestRead {
 
     public nonisolated init() {}
 
-    /// Returns this load's value; publishes unless a later-started operation already published. Cancellation returns the value without advancing
-    /// publication.
     public func read<Value>(
         isolation: isolated (any Actor)? = #isolation,
         _ load: () async throws -> Value,

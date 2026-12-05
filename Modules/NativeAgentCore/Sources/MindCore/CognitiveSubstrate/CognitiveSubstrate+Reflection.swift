@@ -5,7 +5,6 @@ import SenseCore
 import NativeAgentShared
 // Blueprint: | `CognitiveSubstrate+Reflection.swift` | `CognitiveSubstrate`: `planReflectionChecked`, frozen causes and receipts |
 
-/// Keep admission reasons and readings so a skipped reflection is explainable.
 public struct CognitiveReflectionAdmission: Sendable, Equatable {
     public var admitted: Bool
     public var reason: String
@@ -23,13 +22,13 @@ public enum CognitiveReflectionPlan: Sendable {
 }
 
 extension CognitiveSubstrate {
-    /// Return the admission cause with its receipt budget and reservation evidence.
     public func planReflectionChecked(
         reason: String,
-        material: [String: CognitiveReflectionCause]? = nil
+        material: [String: CognitiveReflectionCause]? = nil,
+        expectedEpoch: UInt64? = nil
     ) async -> CognitiveReflectionPlan {
+        let epoch = expectedEpoch ?? mindEpoch
         await waitForMaintenanceTransition()
-        let epoch = mindEpoch
         let admission = await reflectionAdmission(reason: reason)
         guard admission.admitted else { return .refused(admission) }
         let now = dependencies.now()
@@ -77,7 +76,6 @@ extension CognitiveSubstrate {
         let sourceExcerpts = causes.sorted { $0.key < $1.key }.map { "[\($0.key)]\n\($0.value.text)" }
         let sourcePeers = CognitiveReflectionCause.unionPeerIds(causes.values.map(\.sourcePeerIds)
             + (capsule.combined.isEmpty ? [] : [capsule.sourcePeerIds]))
-        // Embeddings order cares; the reflection names the care its thought belongs to.
         let shownCares: [CognitiveCareLine]
         do {
             shownCares = try await caresShown(
@@ -192,14 +190,16 @@ extension CognitiveSubstrate {
         if durable, !persistenceRestored || persistenceHealth.writesBlocked {
             throw CognitivePersistenceError.artifactWriteFailed(family: "reflection_receipt", detail: "cognition/cognition.sqlite is unavailable")
         }
-        try await persistArtifactTransition(artifacts: reflectionEffectArtifacts(receipt, at: dependencies.now()),
+        try await persistArtifactTransition(epoch: mindEpoch, artifacts: reflectionEffectArtifacts(receipt, at: dependencies.now()),
             at: dependencies.now())
         if durable, !configuration.persistenceEnabled { throw CognitivePersistenceError.storeUnavailable }
     }
 
     /// Resume only the effects of a retained judgment. Prefer the live owner: the journal's receipt is input, never a second progress authority.
     public func persistReflectionResultChecked(_ input: CognitiveReflectionReceipt) async throws {
+        let epoch = mindEpoch
         await waitForMaintenanceTransition()
+        try requireMindEpoch(epoch)
         if input.journalPending == true, !persistenceRestored || persistenceHealth.writesBlocked {
             throw CognitivePersistenceError.artifactWriteFailed(family: "reflection_receipt", detail: "cognition/cognition.sqlite is unavailable")
         }
@@ -212,6 +212,7 @@ extension CognitiveSubstrate {
         if let epoch = receipt.integrationEpoch, epoch != mindEpoch { throw CognitiveWriteDiscarded() }
         if receipt.careIntegrationPending == true, configuration.enabled, configuration.reflectiveCallsEnabled {
             try await applyReflectionCares(receipt: receipt)
+            try requireMindEpoch(epoch)
             guard let current = reflectionReceipts[input.id] else { throw CognitiveWriteDiscarded() }
             receipt = current
         } else if receipt.careIntegrationPending == true {
@@ -246,13 +247,14 @@ extension CognitiveSubstrate {
         let written = disposition
         // On failure the resident values and done flags stay together. The next attempt writes them; it does not apply them again. On restart their atomic
         // receipt is the witness that the effects already landed.
-        try await persistArtifactTransition(artifacts: artifacts, at: at)
+        try await persistArtifactTransition(epoch: epoch, artifacts: artifacts, at: at)
+        try requireMindEpoch(epoch)
         if receipt.journalPending == true, !configuration.persistenceEnabled { throw CognitivePersistenceError.storeUnavailable }
         try requireIntegratedReflectionReceipt(receipt)
         if nudged {
-            await recordDispositionUndo(what: "undertone nudge: reflection", previous: .object([
+            try await recordDispositionUndo(what: "undertone nudge: reflection", previous: .object([
                 "valence": .double(previous.valence), "updatedAt": .double(previous.updatedAt.timeIntervalSince1970)
-            ]), stamp: Self.undoStamp(written))
+            ]), stamp: Self.undoStamp(written), epoch: epoch)
         }
     }
 
@@ -299,7 +301,6 @@ extension CognitiveSubstrate {
         }
     }
 
-    /// Stable refusal strings keep loop outcomes and receipts consistent.
     public static let reflectionRefusalDisabled = "reflection_disabled"
     public static let reflectionRefusalCeilingReached = "reflection_cost_ceiling_reached"
     public static let reflectionRefusalInFlight = "reflection_in_flight"
@@ -322,7 +323,6 @@ extension CognitiveSubstrate {
     /// A dream's judgment is the night sorting its day: it is owed every night, so the waking ceiling neither counts nor refuses it.
     static func isDream(_ reason: String?) -> Bool { reason?.hasPrefix("dream:") == true }
 
-    /// Evidence-driven reflection shares the receipt budget and reservation.
     public func reflectionAdmission(reason: String? = nil) async -> CognitiveReflectionAdmission {
         let now = dependencies.now()
         let ceiling = configuration.dailyReflectionCallBudget
@@ -344,7 +344,6 @@ extension CognitiveSubstrate {
         )
     }
 
-    /// Unknown peer provenance remains tainted.
     func reflectionIsTainted(_ request: CognitiveReflectionRequest) -> Bool {
         guard let peers = request.sourcePeerIds else { return true }
         return !Set(peers).isSubset(of: dependencies.trustedPeers(peers))
@@ -420,7 +419,7 @@ extension CognitiveSubstrate {
             } else {
                 target = .new(about: careTitle(from: text), between: false)
             }
-            judgments.append(CognitiveCareJudgment(target: target, moved: 0, by: .her, felt: "reflected",
+            judgments.append(CognitiveCareJudgment(target: target, moved: 0, by: .agent, felt: "reflected",
                 note: "my reflection", open: open, stance: stance))
         }
         _ = try await applyCareJudgments(judgments,

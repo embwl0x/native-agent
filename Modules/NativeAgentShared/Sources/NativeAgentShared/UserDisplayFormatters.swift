@@ -9,7 +9,6 @@ public enum UserDisplayFormatters {
         return path == home || path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
     }
 
-    // MARK: - Timestamps
 
     // Value-typed, immutable parse strategies are safe to share and avoid constructing two Foundation formatter objects for every timestamp in a list
     // render. Fractional and plain wire shapes remain distinct because both are produced by NativeAgent's durable stores.

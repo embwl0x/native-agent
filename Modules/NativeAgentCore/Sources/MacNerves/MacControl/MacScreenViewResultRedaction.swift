@@ -12,9 +12,7 @@ import ApplicationServices
 import UserNotifications
 import os
 // Blueprint: | `MacScreenViewResultRedaction.swift` | Persisted result previews omit image payloads |
-/// Screenshots belong in the live model call but not trace, persistence or sync; those sinks retain only size, hash and pixel dimensions.
 public enum MacScreenViewResultRedaction {
-    /// All view names and mac_wake share top-level image stripping and text redaction.
     public static let viewToolNames: Set<String> = [
         "mac_view", "mac.view", "view",
         "mac_attention", "mac.attention", "attention",
