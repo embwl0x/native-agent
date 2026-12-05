@@ -170,8 +170,11 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
 
     private var receiptFields: [String: JSONValue] {
         var fields: [String: JSONValue] = if case .object(let fields)? = executedAction { fields } else { [:] }
+        if fields["detail"] == nil, fields["op"] == .string("chat_tool_approval_replay"),
+           case .string(let preview)? = fields["resultPreview"], !preview.hasPrefix("{"), !preview.hasPrefix("[") {
+            fields["detail"] = .string(preview)
+        }
         if fields["detail"] == nil, let executionDetail { fields["detail"] = .string(executionDetail) }
-        if fields["op"] == .string("chat_tool_approval_replay"), let preview = fields["resultPreview"] { fields["detail"] = preview }
         return fields
     }
 

@@ -127,9 +127,11 @@ extension MindMemoryJudgment {
         }
         turn[DigestPart.Key.self] = digest
         // The agent's own pass over a finished exchange, model-only: it runs as the agent's own work, never as an act the exchange's door asked for.
-        // Under that door's envelope a remote exchange carded it for the user, and an approved card could not run it (it needs this turn).
+        // Under that door's envelope or its peer steering a remote exchange carded it for the user, and an approved card could not run it (it
+        // needs this turn).
         let result = try await NativeAgentEngine.forRoot(root).withPartDoor(
-            envelope: TurnEnvelope.native("background:memory-digest"), fileAccess: turn.fileAccess ?? "auto", turn: turn
+            envelope: TurnEnvelope.native("background:memory-digest"), fileAccess: turn.fileAccess ?? "auto",
+            turn: turn.with(\.peerSteering, nil)
         ) { door in
             await parts.call(id: DigestPart.id, input: evidence.input, requiredFingerprint: version,
                 within: .init(actions: [], capabilities: [.model]), invocation: door.invocation, as: JSONValue.self)

@@ -4,6 +4,11 @@ Reverse-chronological. Each phase: 1–2 lines.
 
 ---
 
+## 0.6.27 — the digest asks no one (2026-12-05)
+
+- Connected agents: an untrusted contact's turn no longer cards the agent's own after-turn digest; an approval whose run did not succeed
+  says why in the result's own words, never its raw record
+
 ## 0.6.26 — two providers, sign-in abilities, a turn that comes back (2026-12-05)
 
 - Providers: Google Gemini and Amazon Bedrock by API key; a rate limit stops the turn and says when service resumes; a model switch keeps

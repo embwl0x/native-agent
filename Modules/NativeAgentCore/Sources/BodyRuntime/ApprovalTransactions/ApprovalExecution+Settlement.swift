@@ -352,6 +352,7 @@ extension ApprovalExecution {
             "resultClass": .string(resultClass.rawValue),
             "resultPreview": .string(preview),
         ]
+        if let said = ChatToolOutcome.explanation(redactedResult) { action["detail"] = .string(said) }
         // Retain only the result's own class; nested queued evidence stays in the body.
         if let recorded = result.objectValue?["status"]?.stringValue { action["resultStatus"] = .string(recorded) }
         if let returnedID { action["returned_id"] = .string(returnedID) }
