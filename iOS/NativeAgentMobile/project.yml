@@ -20,7 +20,7 @@ settings:
   TARGETED_DEVICE_FAMILY: "1,2"  # iPhone + iPad
   SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
   MARKETING_VERSION: "0.6.28"
-  CURRENT_PROJECT_VERSION: "103"
+  CURRENT_PROJECT_VERSION: "105"
   # Set DEVELOPMENT_TEAM locally in Xcode or on the xcodebuild command line
   # for device builds. Do not commit a personal Apple Developer Team ID.
   CODE_SIGN_STYLE: "Automatic"

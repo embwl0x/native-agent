@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import NativeAgentShared
+import QuartzCore
 import SwiftUI
 
 // Blueprint: | `TranscriptDocumentController+TurnLine.swift` | The turn line's place in the document: hosted below the last paragraph for the whole running turn, its height part of the document's end, ticking only while its window is on screen |
@@ -32,6 +33,9 @@ extension TranscriptDocumentController {
         turnLineShown = false
         turnLineHost?.passes = true
         turnLineHost?.alphaValue = 0
+        turnLineEase = nil
+        turnLineLink?.invalidate()
+        turnLineLink = nil
         updateTurnLineActivity()
     }
 
@@ -52,22 +56,39 @@ extension TranscriptDocumentController {
     func refreshTurnLine() {
         guard let host = turnLineHost else { return }
         let shows = turnLineReport.session == sessionID && turnLineReport.shown
-        if shows != turnLineShown {
+        let turned = shows != turnLineShown
+        if turned {
             turnLineShown = shows
             if shows { placeTurnLine() }
             host.passes = !shows
             updateTurnLineActivity()
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = NativeAgentMotion.standardDuration
-                host.animator().alphaValue = shows ? 1 : 0
-            }
         }
         let reserved = shows ? turnLineReport.height : 0
-        if reserved != turnLineHeight {
-            turnLineHeight = reserved
-            if !pendingOpen { keepingPlace(editStart: lengths.count, removed: 0, inserted: 0) {} }
+        if turned || reserved != (turnLineEase?.to ?? turnLineHeight) {
+            turnLineEase = (turnLineHeight, reserved, host.alphaValue, CACurrentMediaTime())
+            if turnLineLink == nil, !revealsAtOnce, let link = displayLink(target: self, selector: #selector(stepTurnLine(_:))) {
+                link.add(to: .main, forMode: .common)
+                turnLineLink = link
+            }
+            stepTurnLine(nil)
         }
         placeTurnLine()
+    }
+
+    @objc func stepTurnLine(_ link: CADisplayLink?) {
+        guard let ease = turnLineEase, let host = turnLineHost else { return }
+        let elapsed = revealsAtOnce ? 1 : min(1, (CACurrentMediaTime() - ease.start) / NativeAgentMotion.standardDuration)
+        let t = CGFloat(elapsed * elapsed * (3 - 2 * elapsed))
+        host.alphaValue = ease.alpha + ((turnLineShown ? 1 : 0) - ease.alpha) * t
+        let height = ease.from + (ease.to - ease.from) * t
+        if elapsed >= 1 {
+            turnLineEase = nil
+            turnLineLink?.invalidate()
+            turnLineLink = nil
+        }
+        guard height != turnLineHeight else { return }
+        turnLineHeight = height
+        if !pendingOpen { keepingPlace(editStart: lengths.count, removed: 0, inserted: 0) {} }
     }
 
     func placeTurnLine() {

@@ -4,6 +4,11 @@ Reverse-chronological. Each phase: 1–2 lines.
 
 ---
 
+## 0.6.29 — the end of a reply holds still (2026-12-13)
+
+- Chat: a finished reply is not hidden and typed out again for a frame at turn end; the turn line's space eases open and closed with its fade,
+  where the whole chat jumped a line in one frame
+
 ## 0.6.28 — the HUD of panes, a finger that points, the turn as one line (2026-12-13)
 
 - HUD: each pane is its own dark glass window, dragged, resized and remembered; the chat resizes from every edge, runs slash commands, switches

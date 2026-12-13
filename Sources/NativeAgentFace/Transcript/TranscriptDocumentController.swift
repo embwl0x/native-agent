@@ -23,6 +23,8 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
     var turnLineReport = TranscriptTurnLine.Report()
     var turnLineHeight: CGFloat = 0
     var turnLineShown = false
+    var turnLineEase: (from: CGFloat, to: CGFloat, alpha: CGFloat, start: CFTimeInterval)?
+    var turnLineLink: CADisplayLink?
 
     private(set) var sessionID = ""
     private(set) var presentation = ""

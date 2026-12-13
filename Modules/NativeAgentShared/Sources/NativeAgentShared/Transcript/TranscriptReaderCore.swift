@@ -75,6 +75,7 @@ open class TranscriptReaderCore: NSObject {
     private var fitWidth = 0
     public private(set) var hiddenLive: Set<String> = []
     public private(set) var live: Live?
+    private var revealedRow: String?
     private var link: CADisplayLink?
     private var sent: [[TranscriptRenderedParagraph]] = []
     private var sentBodies: [String: NativeParagraph] = [:]
@@ -316,7 +317,8 @@ open class TranscriptReaderCore: NSObject {
             let previousReveal = live?.cuts.keys.map { $0 } ?? []
             if let line = packet.live {
                 if live?.messageID != line.rowID {
-                    live = Live(messageID: line.rowID, target: line.text, glyphs: line.glyphs, cuts: line.cuts, streaming: line.streaming)
+                    live = Live(messageID: line.rowID, target: line.text, glyphs: line.glyphs, cuts: line.cuts,
+                                revealed: line.rowID == revealedRow ? line.glyphs.utf8.count : 0, streaming: line.streaming)
                 } else if var live {
                     retarget(&live, line)
                     live.cuts = line.cuts
@@ -614,6 +616,7 @@ open class TranscriptReaderCore: NSObject {
         applyReveal()
         if caughtUp && !live.streaming {
             self.live = nil
+            revealedRow = live.messageID
             acknowledge(.revealed(row: live.messageID))
         }
         if caughtUp { stopLink() }
