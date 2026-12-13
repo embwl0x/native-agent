@@ -18,8 +18,6 @@ public struct AuthoredEffectExecutor: Sendable {
 
 public enum AuthoredToolEffects {
 
-    /// Certify only a single, literal read command. Shell syntax, expansion, unknown programs and unknown flags retain write authority. The launch owner binds
-    /// these words to system executables under read confinement.
     public static func shellReadOnlyWords(_ input: [String: JSONValue]) -> [String]? {
         let literal = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 /._-:=@%,+")
         guard case .string(let command)? = input["cmd"], !command.isEmpty,
@@ -27,7 +25,10 @@ public enum AuthoredToolEffects {
         var words = command.split(separator: " ").map(String.init)
         guard let first = words.first else { return nil }
         let paths = ["pwd": "/bin/pwd", "df": "/bin/df", "uname": "/usr/bin/uname",
-                     "whoami": "/usr/bin/whoami", "uptime": "/usr/bin/uptime", "git": "/usr/bin/git"]
+                     "whoami": "/usr/bin/whoami", "uptime": "/usr/bin/uptime", "git": "/usr/bin/git",
+                     "lsof": "/usr/sbin/lsof", "pgrep": "/usr/bin/pgrep", "id": "/usr/bin/id", "sw_vers": "/usr/bin/sw_vers",
+                     "vm_stat": "/usr/bin/vm_stat", "which": "/usr/bin/which", "date": "/bin/date",
+                     "hostname": "/bin/hostname", "sysctl": "/usr/sbin/sysctl"]
         let name = URL(fileURLWithPath: first).lastPathComponent
         guard let path = paths[name], first == name || first == path else { return nil }
         words[0] = path
@@ -35,14 +36,16 @@ public enum AuthoredToolEffects {
         switch name {
         case "pwd": return args.allSatisfy { ["-L", "-P"].contains($0) } ? words : nil
         case "whoami", "uptime": return args.isEmpty ? words : nil
-        case "df", "uname": return words // These programs have no mutating operation.
+        case "df", "uname", "lsof", "pgrep", "id", "sw_vers", "vm_stat", "which": return words
+        case "date": return args.allSatisfy { $0.hasPrefix("+") || $0 == "-u" } ? words : nil
+        case "hostname": return args.allSatisfy { ["-s", "-f"].contains($0) } ? words : nil
+        case "sysctl": return args.contains { $0.contains("=") || $0.hasPrefix("-") && $0.contains("w") } ? nil : words
         case "git":
             guard let operation = args.first, ["log", "status", "diff", "show"].contains(operation) else { return nil }
             let flags: Set<String> = ["--oneline", "--stat", "--name-only", "--name-status", "--short", "--branch",
                 "--porcelain", "--porcelain=v1", "--porcelain=v2", "--no-pager", "--no-ext-diff", "--no-textconv",
                 "--staged", "--cached", "--patch", "--no-patch", "--all", "--decorate", "--no-decorate",
                 "--reverse", "--no-merges", "--first-parent", "--", "-n", "-p", "-s", "-b"]
-            // An operand names a revision or a path inside the working tree; git diff compares out-of-tree paths as plain files.
             guard args.dropFirst().allSatisfy({ arg in
                 arg.hasPrefix("-") || !(arg.hasPrefix("/") || arg.hasPrefix("~") || arg == ".." || arg.hasPrefix("../") || arg.contains("/../"))
             }) else { return nil }
@@ -57,9 +60,6 @@ public enum AuthoredToolEffects {
         }
     }
 
-    /// Programs whose effect cannot be undone. A shell call whose command starts with one asks the user even under Full Mac (permanent deletion
-    /// and macOS privacy resets are the user's). Only the first word counts: command text is never certified beyond it, so a deletion hidden inside a
-    /// script or another program's arguments is not seen here.
     public static let irreversiblePrograms: Set<String> = ["rm", "rmdir", "srm", "unlink", "shred", "dd", "truncate", "tccutil", "diskutil"]
 
     public static func shellIrreversible(_ tool: String, input: [String: JSONValue]) -> Bool {
@@ -72,9 +72,10 @@ public enum AuthoredToolEffects {
         ["shell", "bash"].contains(ToolNameAliases.canonical(tool)) && shellReadOnlyWords(input) != nil
     }
 
-    /// A watching part acts on its watched window under the same effect class as act.
     public static let handOperations: Set<String> = ["hand.click", "hand.double_click", "hand.right_click", "hand.move",
                                                      "hand.drag", "hand.key", "hand.hold", "hand.down", "hand.up"]
+    private static let sseOpenCapabilities: CapabilitySet = [.networkWrite, .externalSend]
+
     public static let primitiveCapabilities: [String: CapabilitySet] = [
         "network.receive": [.safeRead, .networkRead],
         "network.connect": [.networkWrite], "network.listen": [.networkWrite],
@@ -82,14 +83,12 @@ public enum AuthoredToolEffects {
         "network.send": [.networkWrite, .externalSend],
         "network.websocket.open": [.networkWrite, .externalSend], "network.websocket.send": [.networkWrite, .externalSend],
         "network.websocket.receive": [.safeRead, .networkRead], "network.websocket.close": [.networkWrite, .externalSend],
-        "fetch.sse.open": [.networkWrite, .externalSend], "fetch.sse.next": [.safeRead, .networkRead], "fetch.sse.close": [.networkWrite],
+        "fetch.sse.open": sseOpenCapabilities, "fetch.sse.next": [.safeRead, .networkRead], "fetch.sse.close": [.networkWrite],
         "apps.call": [.applescript, .systemControl],
         PartOpenURLRequest.effect: [.shell, .appDataWrite],
-        // The stem's file readers open a snapshot copy read-only; reach to the path is the part's declared readPaths.
         "files.query": [.safeRead], "files.mime": [.safeRead], "files.names": [.safeRead],
         "screen.watch": [.safeRead], "screen.next": [.safeRead], "frame.read": [.safeRead],
         "ax.query": [.safeRead],
-        // Program start owns shell admission; later talk stays within it.
         "program.start": [.processSpawn, .shell], "program.send": [.processSpawn],
         "program.receive": [.safeRead], "program.close": [.processSpawn],
     ].merging(handOperations.map { ($0, [.macControl, .axInjection]) }) { $1 }
@@ -100,10 +99,23 @@ public enum AuthoredToolEffects {
     }
 
     public static func appReadOnly(_ args: [String: JSONValue]) -> Bool {
-        // Read-only script declarations are enforced per event by MacControl's send callback before the event reaches the app.
         if case .string? = args["script"] { return args["read_only"] == .bool(true) }
         return args["script"] == nil && (args["dictionary"] == .bool(true) || args["event_class"] == .string("core")
             && [.string("getd"), .string("cnte"), .string("doex")].contains(args["event_id"] ?? .null))
+    }
+
+    package static func fetchEffect(_ args: [String: JSONValue], streaming: Bool = false) -> (keepsRecord: Bool, capabilities: CapabilitySet) {
+        let method = (args["method"]?.stringValue ?? "GET").uppercased()
+        let noBody = args["body"] == nil && args["body_base64"] == nil && args["multipart"] == nil
+        let readOnlyRequest = (!streaming && args["read"] == .bool(true)) || (["GET", "HEAD"].contains(method) && noBody)
+        let capabilities: CapabilitySet = if streaming {
+            sseOpenCapabilities
+        } else if readOnlyRequest {
+            [.safeRead, .networkRead]
+        } else {
+            [.networkWrite, .externalSend]
+        }
+        return (!readOnlyRequest, capabilities)
     }
 
     public static func primitiveEffect(_ operation: String, arguments: JSONValue?) -> (tool: String, capabilities: CapabilitySet) {
@@ -116,17 +128,19 @@ public enum AuthoredToolEffects {
            let arguments, let request = try? PartOpenURLRequest(arguments), request.classification == .standard {
             return (operation, [.appDataWrite])
         }
-        if fetchOperations.contains(operation) {
-            let method = arguments?.stringFields["method"]?.uppercased() ?? "GET"
-            let read = args["read"] == .bool(true)
-                || ["GET", "HEAD"].contains(method) && args["body"] == nil && args["body_base64"] == nil && args["multipart"] == nil
-            if operation == "fetch.secret" || operation == "fetch" && !Keyring.names(in: arguments ?? .null).isEmpty {
-                return ("fetch.secret", read ? [.safeRead, .networkRead, .secrets] : [.networkWrite, .externalSend, .secrets])
+        let streaming = operation == "fetch.sse.open"
+        if streaming || fetchOperations.contains(operation) {
+            let effect = fetchEffect(args, streaming: streaming)
+            let usesSecrets = !Keyring.names(in: arguments ?? .null).isEmpty
+            if streaming {
+                return (operation, usesSecrets ? effect.capabilities.union([.secrets]) : effect.capabilities)
             }
-            return ("fetch.keyless", read
-                ? [.networkPublic, .safeRead, .networkRead] : [.networkPublic, .networkWrite, .externalSend])
+            if operation == "fetch.secret" || (operation == "fetch" && usesSecrets) {
+                return ("fetch.secret", effect.capabilities.union([.secrets]))
+            }
+            return ("fetch.keyless", effect.capabilities.union([.networkPublic]))
         }
-        if ["network.websocket.open", "network.websocket.send", "fetch.sse.open"].contains(operation),
+        if ["network.websocket.open", "network.websocket.send"].contains(operation),
            !Keyring.names(in: arguments ?? .null).isEmpty {
             return (operation, (primitiveCapabilities[operation] ?? [.destructive]).union([.secrets]))
         }

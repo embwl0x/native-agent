@@ -3,7 +3,6 @@ import PersistenceCore
 import MacNerves
 // Blueprint: | `NonBlockingApprovalFiler.swift` | Approval filing port for transports that keep receiving while a decision is pending |
 
-/// Nonblocking transports return the durable request immediately so their loop can keep receiving the user's decision.
 public protocol NonBlockingApprovalFiler: ApprovalFiler {
     func pendingApprovalResult(
         id: String,

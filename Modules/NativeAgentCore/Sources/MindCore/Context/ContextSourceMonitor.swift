@@ -7,14 +7,16 @@ public actor ContextSourceMonitor {
     public typealias DirectoryChangeSink = @Sendable (URL) async -> Void
 
     private let handler: DirectoryChangeSink
+    private let onWatchFailure: FileChangeWatcher.ChangedPathSink?
     private var watches: [URL: FileChangeWatcher] = [:]
     private let events: AsyncStream<URL>
     private let continuation: AsyncStream<URL>.Continuation
     private var delivery: Task<Void, Never>?
     private var stopped = false
 
-    public init(handler: @escaping DirectoryChangeSink) {
+    public init(onWatchFailure: FileChangeWatcher.ChangedPathSink? = nil, handler: @escaping DirectoryChangeSink) {
         self.handler = handler
+        self.onWatchFailure = onWatchFailure
         (events, continuation) = AsyncStream.makeStream()
     }
 
@@ -33,15 +35,19 @@ public actor ContextSourceMonitor {
             watch.cancel()
             watches[directory] = nil
         }
-        for directory in desired.sorted(by: { $0.path < $1.path }) where watches[directory] == nil {
-            watches[directory] = FileChangeWatcher(paths: [directory], eventHandler: { [continuation] path, _ in
-                continuation.yield(path)
-            })
+        for directory in desired.sorted(by: { $0.path < $1.path }) {
+            if let watch = watches[directory] {
+                watch.retryArming()
+            } else {
+                watches[directory] = FileChangeWatcher(paths: [directory], onFailure: onWatchFailure) { [continuation] path in
+                    continuation.yield(path)
+                }
+            }
         }
     }
 
     public func watchedDirectories() -> [URL] {
-        watches.keys.sorted { $0.path < $1.path }
+        watches.compactMap { $0.value.isArmed ? $0.key : nil }.sorted { $0.path < $1.path }
     }
 
     public func stop() async {

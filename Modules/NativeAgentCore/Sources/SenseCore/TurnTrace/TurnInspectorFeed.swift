@@ -65,7 +65,6 @@ public actor TurnInspectorFeed {
     public func showLive(reader id: UUID, after cutoff: Date?) {
         guard !Task.isCancelled else { return }
         start()
-        // A new cutoff is a new key: its first face is always published.
         let previous = readers[id].flatMap { $0.cutoff == cutoff ? $0.face : nil }
         readers[id] = Reader(cutoff: cutoff, face: previous)
         publishLive(id)
@@ -76,8 +75,8 @@ public actor TurnInspectorFeed {
     }
 
     public func readLive(after cutoff: Date?) async throws -> InspectorFace {
-        _ = try await readGroups().get()
-        return liveFace(after: cutoff, requiresObservation: false)
+        let checked = try await readGroups().get()
+        return liveFace(after: cutoff, groups: checked, status: .ready, issue: nil)
     }
 
     public func showReplay(for date: Date, reader id: UUID) async {
@@ -89,19 +88,20 @@ public actor TurnInspectorFeed {
 
     private func publishLive(_ id: UUID) {
         guard let reader = readers[id], reader.live else { return }
-        let face = liveFace(after: reader.cutoff)
+        let observationIssue = observationActive ? nil : "Inspector cannot observe changes to its persisted traces."
+        let issues = [readIssue, observationIssue].compactMap { $0 }
+        let status: InspectorFace.Status = issues.isEmpty ? (hasRead ? .ready : .reading) : .failed
+        let face = liveFace(after: reader.cutoff, groups: groups, status: status, issue: issues.isEmpty ? nil : issues.joined(separator: "\n"))
         guard reader.face != face else { return }
         readers[id]?.face = face
         publication.yield((.inspector(after: reader.cutoff), face))
     }
 
-    private func liveFace(after cutoff: Date?, requiresObservation: Bool = true) -> InspectorFace {
+    private func liveFace(after cutoff: Date?, groups: [TurnTraceGroup], status: InspectorFace.Status, issue: String?) -> InspectorFace {
         var face = InspectorFace()
         face.observationActive = observationActive
-        let observationIssue = requiresObservation && !observationActive ? "Inspector cannot observe changes to its persisted traces." : nil
-        let issues = [readIssue, observationIssue].compactMap { $0 }
-        face.issue = issues.isEmpty ? nil : issues.joined(separator: "\n")
-        face.status = face.issue == nil ? (hasRead ? .ready : .reading) : .failed
+        face.issue = issue
+        face.status = status
         let cards: [InspectorTurnCard]
         if let cutoff {
             let now = Date()
@@ -112,12 +112,10 @@ public actor TurnInspectorFeed {
         return face
     }
 
-    /// The selection and persisted reader use the same day boundary, regardless of a picker's time of day.
     public nonisolated static func replayDay(for date: Date) -> Date {
         TurnTracePersistLane.dayCalendar.startOfDay(for: date)
     }
 
-    /// Replay keeps its loaded date with the cards; a newer request cannot relabel retained evidence.
     public func loadReplay(for date: Date, reader id: UUID) async {
         guard !Task.isCancelled, readers[id] != nil else { return }
         let date = Self.replayDay(for: date)

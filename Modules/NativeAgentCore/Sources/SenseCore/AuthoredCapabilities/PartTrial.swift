@@ -3,8 +3,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `PartTrial.swift` | `PartTrial`: the trial judge over two version tallies, decidability and the candidate test; pure, no I/O |
 
-/// A trial is kept when its target surprise is confidently rarer than the kept self's and no reading is confidently worse.
-/// Nothing expires by date: a trial without enough record stays open.
 public enum PartTrial {
     public struct Tally: Sendable, Equatable {
         public var uses: Int
@@ -12,14 +10,12 @@ public enum PartTrial {
         public var surprises: Int
         public var rounds: [Int: Int]
         public var heals: Int
-        /// An unreadable tally cannot decide a trial. Store reads report this gap before a production tally is made.
         public private(set) var accountingGap: String?
 
         public init(uses: Int, targetMisses: Int, surprises: Int, rounds: [Int: Int] = [:], heals: Int = 0) {
             (self.uses, self.targetMisses, self.surprises, self.rounds, self.heals) = (uses, targetMisses, surprises, rounds, heals)
         }
 
-        /// Reads the version record's counters; a field that is absent counts nothing, a version with no record has no uses.
         public init(record: JSONValue?, heals: Int = 0) {
             guard let record else { self.init(uses: 0, targetMisses: 0, surprises: 0, heals: heals); return }
             do {
@@ -75,13 +71,9 @@ public enum PartTrial {
     public struct Verdict: Sendable, Equatable {
         public enum Outcome: String, Sendable { case kept, setAside = "set_aside", open }
         public let outcome: Outcome
-        /// The kept self's target miss rate; nil when the kept self has no uses (no baseline: the trial stays open).
         public let m0: Double?
         public let target: Reading?
-        /// The trial's surprise rate against the kept self's upper bound on its own.
         public let surprise: Reading?
-        /// The trial's share of uses above the kept self's mean rounds against the kept self's upper bound on its own share; nil without rounds
-        /// on the kept self.
         public let cost: Reading?
         public let heals: Int
     }
@@ -90,7 +82,6 @@ public enum PartTrial {
         guard trial.valid, kept.valid, kept.uses > 0 else { return Verdict(outcome: .open, m0: nil, target: nil, surprise: nil, cost: nil, heals: trial.heals) }
         let m0 = Double(kept.targetMisses) / Double(kept.uses)
         let target = Reading(lower: Expectation.lowerBound(hits: trial.uses - trial.targetMisses, tries: trial.uses), bar: 1 - m0)
-        // Worse is two-sided: the trial's lower bound must clear the kept self's upper bound, since both records are samples.
         let surprise = Reading(lower: Expectation.lowerBound(hits: trial.surprises, tries: trial.uses),
                                bar: upperBound(hits: kept.surprises, tries: kept.uses))
         let cost = kept.meanRounds.flatMap { mean -> Reading? in
@@ -106,7 +97,6 @@ public enum PartTrial {
         guard m0.isFinite, m0 > 0 else { return nil }
         func decides(_ n: Int) -> Bool { Expectation.lowerBound(hits: n, tries: n) > 1 - m0 }
         guard limit > 0, decides(limit) else { return nil }
-        // lowerBound(n, n) rises with n, so the first deciding n is found by bisection.
         var low = 1, high = limit
         while low < high {
             let middle = low + (high - low) / 2
@@ -115,7 +105,6 @@ public enum PartTrial {
         return low
     }
 
-    /// Wilson's upper hit-rate bound: one minus the lower bound of the misses, so both sides read through `Expectation` unchanged.
     static func upperBound(hits: Int, tries: Int) -> Double {
         1 - Expectation.lowerBound(hits: tries - min(max(0, hits), tries), tries: tries)
     }

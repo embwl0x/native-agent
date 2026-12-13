@@ -3,16 +3,13 @@ import Foundation
 // Blueprint: | `ActivityRollups.swift` | `ActivityRollups`: timezone-relative buckets, top apps and exemplars; span overlap is clipped to the requested range |
 
 
-/// Epoch-second bounds avoid persisting timezone-dependent day strings.
 public struct ActivityBucket: Sendable, Equatable {
     public let start: Double
     public let end: Double
     public let bundleId: String
     public let appName: String
     public let seconds: Double
-    /// A span crossing buckets counts in each because it was open in each.
     public let spanCount: Int
-    /// Prorated events remain fractional until display so bucket splits conserve their total.
     public let eventCount: Double
 
     public init(
@@ -29,7 +26,6 @@ public struct ActivityBucket: Sendable, Equatable {
     }
 }
 
-/// Report dropped rows and seconds so a bounded top-N result cannot masquerade as the whole history.
 public struct ActivityTopN: Sendable, Equatable {
     public let rows: [ActivityAppTotal]
     public let truncated: Bool
@@ -76,7 +72,6 @@ public struct ActivityAnswerBundle: Sendable, Equatable {
     public let topApps: ActivityTopN
     public let buckets: [ActivityBucket]
     public let exemplars: [ActivitySpan]
-    /// Report removed rows across every section so truncation is visible.
     public let truncatedSections: [String]
 
     public init(
@@ -96,7 +91,6 @@ public struct ActivityAnswerBundle: Sendable, Equatable {
 }
 
 
-/// Stored offsets are provenance only; calendar boundaries preserve 23- and 25-hour DST days.
 public struct ActivityRollups: Sendable {
     public enum RollupError: Error, LocalizedError, Equatable {
         case sourceRowsExceeded(limit: Int)
@@ -136,7 +130,6 @@ public struct ActivityRollups: Sendable {
 
     public static let maxBuckets = 24 * 400
 
-    /// Carry the actual coverage bound so a bucket cap cannot silently omit the requested years.
     public static func boundedBuckets(
         from: Double, to: Double, grain: Grain, timezone: TimeZone
     ) -> (boundaries: [(start: Double, end: Double)], coveredTo: Double) {
@@ -159,7 +152,6 @@ public struct ActivityRollups: Sendable {
         return (boundaries, min(to, boundaries.last?.end ?? to))
     }
 
-    /// Sweep each span into and out of the active set once to avoid bucketCount × spanCount work.
     static func buckets(
         spans: [ActivitySpan],
         from: Double,
@@ -257,7 +249,6 @@ public struct ActivityRollups: Sendable {
                     eventCount: try checkedEventCount(events[bundleId] ?? 0, source: "app \(bundleId)")
                 )
             }
-            // Tie-break by bundle id so identical queries never depend on dictionary order.
             .sorted { ($0.seconds, $1.bundleId) > ($1.seconds, $0.bundleId) }
 
         let kept = Array(all.prefix(max(0, limit)))
@@ -283,7 +274,6 @@ public struct ActivityRollups: Sendable {
         )
     }
 
-    /// Merge only matching app/title spans without gaps; retain a real row id for exemplar references.
     public static func merge(spans: [ActivitySpan]) throws -> [ActivitySpan] {
         let ordered = spans.sorted { $0.startedAt < $1.startedAt }
         var out: [ActivitySpan] = []
@@ -346,7 +336,6 @@ public struct ActivityRollups: Sendable {
         guard spans.count <= Self.sourceSpanLimit else {
             throw RollupError.sourceRowsExceeded(limit: Self.sourceSpanLimit)
         }
-        // Use day buckets above roughly 36 hours, when hourly detail obscures the shape.
         let chosenGrain: Grain = (to - from) > 36 * 3600 ? .daily : .hourly
 
         let cap = max(3, rowCap)
@@ -364,7 +353,6 @@ public struct ActivityRollups: Sendable {
         let allBuckets = Self.buckets(
             spans: spans, from: from, to: to, boundaries: coverage.boundaries
         )
-        // Choose the heaviest buckets, then restore chronology for a readable timeline.
         let keptBuckets = allBuckets
             .sorted { $0.seconds > $1.seconds }
             .prefix(bucketLimit)

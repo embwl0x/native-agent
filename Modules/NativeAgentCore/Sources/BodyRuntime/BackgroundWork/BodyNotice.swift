@@ -26,7 +26,6 @@ enum BodyNotice {
     static func resolve(_ matter: Experience, dataRoot: URL) async throws {
         guard matter.progress != "resolved", matter.outcome?.domain != matter.face?.from else { return }
         let forPerson = ForPerson.at(dataRoot)
-        // The user's terminal outcome stays theirs; the owner's clear still ends the episode after the user put it away.
         if matter.outcome != nil {
             try await ExperienceStore.at(dataRoot).append([.progress("resolved")], to: matter.id)
         }

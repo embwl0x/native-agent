@@ -2,14 +2,11 @@ import Foundation
 // Blueprint: | `OrganismPredictionRetention.swift` | Prediction receipt retention and restore bounds |
 
 enum OrganismPredictionRetention {
-    static func bounded(
-        _ rows: [OrganismPrediction],
-        maximum: Int
-    ) -> [OrganismPrediction] {
-        guard maximum > 0 else { return [] }
+    static let maximum = 96
+
+    static func bounded(_ rows: [OrganismPrediction]) -> [OrganismPrediction] {
         let peerWaits = rows.filter { $0.horizon?.peerJobID != nil }
         let predictions = rows.filter { $0.horizon?.peerJobID == nil }
-        // Pending horizons rank after operational expectations so calendar rows cannot evict live work.
         let allPending = predictions.filter { $0.status == .pending }
         let pending = allPending.filter { $0.horizon == nil }.sorted(by: recentFirst)
             + allPending.filter { $0.horizon != nil }.sorted(by: recentFirst)

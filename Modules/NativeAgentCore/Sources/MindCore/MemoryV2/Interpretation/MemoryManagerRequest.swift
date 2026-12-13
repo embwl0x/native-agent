@@ -1,0 +1,112 @@
+import Foundation
+import NativeAgentShared
+import CoreFoundation
+import NativeAgentCore
+import PersistenceCore
+import SenseCore
+import DeskCore
+// Blueprint: | `MemoryManagerRequest.swift` | Grounding input and held memory for after-turn judgment |
+
+public struct MemoryManagerExistingMemory: Sendable, Equatable {
+    public let id: String
+    public let content: String
+    public let correctionSubject: String?
+    public let kind: String?
+    public init(id: String, content: String, correctionSubject: String? = nil, kind: String? = nil) {
+        self.id = id
+        self.content = content
+        self.correctionSubject = correctionSubject
+        self.kind = kind
+    }
+}
+
+public struct MemoryManagerRequest: Sendable, Equatable {
+    public enum Origin: String, Sendable, Equatable {
+        case person, peer, agent
+
+        init?(recordedPrincipal: String?) {
+            switch recordedPrincipal {
+            case "person": self = .person
+            case "self": self = .agent
+            case "agent:unknown": return nil
+            case let principal? where principal.hasPrefix("agent:"): self = .peer
+            default: return nil
+            }
+        }
+    }
+
+    public let userMessage: String
+    public let assistantMessage: String
+    public let origin: Origin?
+    public let turnId: String?
+    public let careWake: Bool
+    public let existing: [MemoryManagerExistingMemory]
+    public let standing: Int
+    public let pendingTargets: [MemoryManagerExistingMemory]
+    public let personName: String?
+    public let standingAgent: Bool
+    public let appAuthored: Bool
+    public let took: String?
+    public let occurredAt: Date?
+    public let personWords: String
+    public let openMoments: [DeskItem]
+    public let completedActs: [MemoryManagerAct]
+    public let completedActsUnavailable: String?
+    public let replyDelivered: Bool
+    public let personReplyAt: Date?
+    public let settlesOnly: Bool
+    public let judgmentRejections: [AfterTurnPart: String]
+    package let blockedJudgments: [AfterTurnPart: String]
+
+    package func judges(_ part: AfterTurnPart) -> Bool {
+        blockedJudgments[part] == nil && (judgmentRejections.isEmpty || judgmentRejections[part] != nil)
+    }
+
+    public init(
+        userMessage: String,
+        assistantMessage: String,
+        existing: [MemoryManagerExistingMemory] = [],
+        standing: Int = 0,
+        pendingTargets: [MemoryManagerExistingMemory] = [],
+        personName: String? = nil,
+        standingAgent: Bool = false,
+        appAuthored: Bool = false,
+        took: String? = nil,
+        occurredAt: Date? = nil,
+        personWords: String = "",
+        openMoments: [DeskItem] = [],
+        completedActs: [MemoryManagerAct] = [],
+        completedActsUnavailable: String? = nil,
+        replyDelivered: Bool = false,
+        settlesOnly: Bool = false,
+        personReplyAt: Date? = nil,
+        origin: Origin? = nil,
+        turnId: String? = nil,
+        careWake: Bool = false,
+        judgmentRejections: [AfterTurnPart: String] = [:],
+        blockedJudgments: [AfterTurnPart: String] = [:]
+    ) {
+        self.userMessage = userMessage
+        self.assistantMessage = assistantMessage
+        self.origin = origin
+        self.turnId = turnId
+        self.careWake = careWake
+        self.judgmentRejections = judgmentRejections
+        self.blockedJudgments = blockedJudgments
+        self.existing = existing
+        self.standing = standing
+        self.pendingTargets = pendingTargets
+        self.personName = personName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? personName : nil
+        self.standingAgent = standingAgent
+        self.appAuthored = appAuthored
+        self.took = took
+        self.occurredAt = occurredAt
+        self.personWords = personWords
+        self.openMoments = openMoments
+        self.completedActs = completedActs
+        self.completedActsUnavailable = completedActsUnavailable
+        self.replyDelivered = replyDelivered
+        self.settlesOnly = settlesOnly
+        self.personReplyAt = personReplyAt
+    }
+}

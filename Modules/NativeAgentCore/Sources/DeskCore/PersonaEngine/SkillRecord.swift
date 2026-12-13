@@ -1,8 +1,6 @@
 import Foundation
 // Blueprint: | `SkillRecord.swift` | `SkillRecord`: built-in guidance carried directly through discovery, reads, Mac and phone |
 
-// Built-in skill guidance is read-only persona material; authored executable work belongs to parts.
-
 public struct SkillRecord: Identifiable, Codable, Hashable, Sendable {
     public var id: String
     public var name: String

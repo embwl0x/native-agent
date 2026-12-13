@@ -4,9 +4,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `CapabilityCatalog.swift` | Read-only checked sources/roots. |
 
-// Saved sources and roots are checked authority: reads neither rewrite them nor create signing identity. Storage exclusions do not remove hidden retained files
-// from privacy inventory.
-
 
 public enum CapabilityCatalogPersistenceError: Error, LocalizedError {
     case unreadable(path: String, detail: String)
@@ -92,9 +89,7 @@ private func loadObjectRowsChecked(
     return try CapabilityCatalogStoreReader.objectRowsChecked(raw, at: path, recordKind: recordKind, validate: validate)
 }
 
-/// Use the same strict boundary for live reads and restore preflight so missing and damaged authority never collapse.
 public enum CapabilityCatalogStoreReader {
-    /// Pure, strict read of saved catalog sources. A missing store has no records. An existing damaged store throws; its bytes remain untouched.
     public static func catalogSources(dataRoot: URL) throws -> [[String: JSONValue]] {
         let sourcesPath = dataRoot
             .appendingPathComponent("catalog", isDirectory: true)
@@ -103,7 +98,6 @@ public enum CapabilityCatalogStoreReader {
         return try loadCatalogSourcesChecked(at: sourcesPath)
     }
 
-    /// Strict saved-root read; never rewrites the list or creates a key.
     public static func capabilityTrustRoots(dataRoot: URL) throws -> [[String: JSONValue]] {
         let trustPath = dataRoot
             .appendingPathComponent("catalog", isDirectory: true)

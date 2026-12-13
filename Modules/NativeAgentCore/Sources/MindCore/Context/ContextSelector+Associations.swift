@@ -18,14 +18,13 @@ extension ContextSelector {
             if sourceCounts[atom.draft.sourceID, default: 0] + 1
                 > configuration.maximumAtomsPerSource { return false }
             let kind = atom.draft.kind
-            let memoryLane = kind == .memory || kind == .correction
+            let memoryLane = Self.memoryKinds.contains(kind)
             var cap = configuration.maximumAtoms(forKind: memoryLane ? .memory : kind)
-            // The caller's memory row limit also bounds the kind quota; mandatory atoms bypass it.
             if memoryLane, let memoryAtomRowLimit {
                 cap = min(cap, memoryAtomRowLimit)
             }
             let used = memoryLane
-                ? kindCounts[.memory, default: 0] + kindCounts[.correction, default: 0]
+                ? Self.memoryKinds.reduce(0) { $0 + kindCounts[$1, default: 0] }
                 : kindCounts[kind, default: 0]
             if used + 1 > cap { return false }
         }
@@ -34,7 +33,7 @@ extension ContextSelector {
 
     func hasAssociationRoom(in packet: ContextPacket, rowLimit: Int?) -> Bool {
         let dynamic = packet.selectedItems.filter { !$0.mandatory }
-        let memories = dynamic.filter { $0.pointer.kind == .memory || $0.pointer.kind == .correction }
+        let memories = dynamic.filter { Self.memoryKinds.contains($0.pointer.kind) }
         return dynamic.count < configuration.maximumDynamicAtoms && packet.expandablePointers.count < configuration.maximumDynamicAtoms
             && memories.count < min(rowLimit ?? Int.max, configuration.maximumAtoms(forKind: .memory))
             && packet.characterCount < packet.budget.characterLimit
@@ -42,7 +41,7 @@ extension ContextSelector {
 
     func addingAssociations(to packet: ContextPacket, seeds: [ContextAtomID], rowLimit: Int?, graph: ContextAssociationGraph,
                             verified: Set<ContextAtomID>, studioAllowed: Bool, need: NeedSignal, generation: ContextStoredGeneration) -> ContextPacket {
-        let eligible = Set(packet.receipt.eligibility.filter(\.eligible).map(\.atomID))
+        let eligible = Set(packet.receipt.eligibility.filter(\.eligible).map(\.atomID)).subtracting(packet.receipt.withheldAgreements.keys)
         let degraded = Set(packet.degradedSources.map(\.sourceID))
         let now = Date()
         func current(_ atom: ContextStoredAtom) -> Bool {

@@ -27,19 +27,29 @@ public enum CognitiveNodeKind: String, Sendable, Equatable, CaseIterable {
 }
 
 public struct CognitiveSubjectReference: Codable, Sendable, Hashable, Equatable {
+    package static let studioEntryType = "studio_entry"
+    package static let studioEntryCitationLimit = 120
+
     public var type: String
     public var id: String
     public var label: String?
 
     public init(type: String, id: String, label: String? = nil) {
-        self.type = type.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.id = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kind = type.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.type = kind
+        self.id = kind.lowercased() == Self.studioEntryType ? id : id.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.label = trimmedLabel?.isEmpty == true ? nil : trimmedLabel
     }
 
     var stableKey: String {
-        "\(type.lowercased()):\(id.lowercased())"
+        let kind = type.lowercased()
+        return "\(kind):\(kind == Self.studioEntryType ? id : id.lowercased())"
+    }
+
+    var studioEntryID: String? {
+        guard type.lowercased() == Self.studioEntryType else { return nil }
+        return id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : id
     }
 
     var isChatTurn: Bool {
@@ -67,9 +77,7 @@ public struct CognitiveNode: Sendable, Equatable, Identifiable {
     private var _emotionalValence: Double
     private var _emotionalArousal: Double
     private var _emotionalWarmth: Double
-    /// The last moment that stamped or reconsolidated this feeling; nil carries no fold evidence.
     public var livedSeq: UInt64? = nil
-    /// Worth landed here that no thought has attended yet. Never clamped; it fades on the node's half-life and a thought attending the node drains it.
     public var drive: Double = 0
 
     public var emotionalValence: Double {
@@ -168,29 +176,17 @@ public struct CognitiveSubstrateSnapshot: Sendable, Equatable {
     }
 }
 
-/// Presentation-only state frozen by value with a cognition epoch. This is not durable cognition: it only prevents previews or failed provider calls from
-/// consuming cadence or continuity state.
 public struct CognitiveCapsulePresentationState: Sendable, Equatable {
     public var fingerprintFamily: String?
-    /// A gap cue that lost its slot remains owed on the user's next turn.
     public var owedSinceGap: Date?
     public var lastSessionBridgeAt: Date?
     public var soundRutSignature: String?
     public var soundRutLastSurfacedAt: Date?
-    /// Accepted live capsules since the rut nudge last spoke. Counted rather than timed so a burst of turns inside one minute cannot re-fire it.
     public var soundRutTurnsSinceSurfaced: Int
-    /// One early repeat is allowed per signature; a new signature re-arms it.
     public var soundRutEarlyRepeatSpent: Bool
-    /// When the unbidden-recall line last spoke, and how many accepted turns ago — the two halves of "at most once every `remindedOfMinTurns` turns". `nil`
-    /// last-surfaced means it has never spoken, which is eligible.
     public var remindedOfLastSurfacedAt: Date?
-    /// Accepted live turns since the line last spoke. Free-running (advanced by the substrate's own accepted-turn tick), exactly like the Sound rut counter, so
-    /// a stretch of empty capsules cannot freeze the cadence.
     public var remindedOfTurnsSinceSurfaced: Int
-    /// Bounded moment ids prevent repeated sideways recall from becoming a loop; text is never retained.
     public var remindedOfSurfaced: [String: Date]
-    /// Dream residue phrase id → when it surfaced. The newest stamp is the line's cooldown; a phrase never surfaces twice in a diary's life. Ids only, never
-    /// text.
     public var dreamThemeSurfaced: [String: Date]
     public var feltHistory: [Double: String] = [:]
     public var feltShown: String?
@@ -225,7 +221,6 @@ public struct CognitiveCapsulePresentationState: Sendable, Equatable {
     }
 }
 
-/// A fixed-time read that settles a copy of the continuity field. The live actor's decay anchors, capacity, dirty state, and persistence are untouched.
 public struct CognitiveFrozenRead: Sendable, Equatable {
     public let fixedAt: Date
     public let mindEpoch: UInt64
@@ -340,11 +335,13 @@ public struct CognitivePersistenceHealth: Sendable, Equatable {
     )
 }
 
-public enum CognitivePersistenceError: Error, Sendable, Equatable, CustomStringConvertible {
+public enum CognitivePersistenceError: LocalizedError, Sendable, Equatable, CustomStringConvertible {
     case storeUnavailable
     case invalidRestoreArtifact(family: String, index: Int, detail: String)
     case artifactWriteFailed(family: String, detail: String)
     case writesBlocked(status: CognitivePersistenceStatus, detail: String?)
+
+    public var errorDescription: String? { description }
 
     public var description: String {
         switch self {

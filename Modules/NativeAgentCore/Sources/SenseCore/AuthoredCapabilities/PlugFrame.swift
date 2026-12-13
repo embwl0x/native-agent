@@ -4,6 +4,10 @@ import PersistenceCore
 
 public struct PlugFrame: Sendable {
     public static let limit = 24 * 1024 * 1024
+    private static let headerLengthOffset = 2
+    private static let lengthWidth = MemoryLayout<UInt32>.size
+    private static let payloadLengthOffset = headerLengthOffset + lengthWidth
+    public static let prefixWidth = payloadLengthOffset + lengthWidth
     public let header: Data
     public let flags: UInt8
     public let payload: Data
@@ -43,24 +47,24 @@ public struct PlugFrame: Sendable {
     }
 
     public static func lengths(_ buffer: Data) throws(SenseFailure) -> (UInt8, Int, Int) {
-        guard buffer.count >= 10 else { throw SenseFailure(code: "bad_frame", message: "Truncated frame prefix.") }
+        guard buffer.count >= prefixWidth else { throw SenseFailure(code: "bad_frame", message: "Truncated frame prefix.") }
         let start = buffer.startIndex
         guard buffer[start] == 1 else { throw SenseFailure(code: "bad_frame", message: "Unknown plug version.") }
         func length(_ offset: Int) -> Int {
-            buffer[(start + offset)..<(start + offset + 4)].reduce(0) { ($0 << 8) | Int($1) }
+            buffer[(start + offset)..<(start + offset + lengthWidth)].reduce(0) { ($0 << 8) | Int($1) }
         }
-        let flags = buffer[start + 1], head = length(2), payload = length(6)
+        let flags = buffer[start + 1], head = length(headerLengthOffset), payload = length(payloadLengthOffset)
         try validate(flags, head, payload)
         return (flags, head, payload)
     }
 
     public static func take(from buffer: inout Data) throws(SenseFailure) -> PlugFrame? {
-        guard buffer.count >= 10 else { return nil }
+        guard buffer.count >= prefixWidth else { return nil }
         let start = buffer.startIndex
         let (flags, head, payload) = try lengths(buffer)
-        let middle = start + 10 + head, end = middle + payload
+        let headerStart = start + prefixWidth, middle = headerStart + head, end = middle + payload
         guard buffer.endIndex >= end else { return nil }
-        let frame = PlugFrame(header: buffer.subdata(in: start + 10..<middle), flags: flags,
+        let frame = PlugFrame(header: buffer.subdata(in: headerStart..<middle), flags: flags,
                               payload: buffer.subdata(in: middle..<end))
         buffer.removeSubrange(start..<end)
         return frame

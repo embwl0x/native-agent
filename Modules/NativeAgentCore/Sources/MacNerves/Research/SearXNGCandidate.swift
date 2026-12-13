@@ -1,8 +1,8 @@
 // Blueprint: | `SearXNGCandidate.swift` | Checked SearXNG setup candidate |
 
 public struct SearXNGCandidate: Sendable, Equatable {
-    public let source: String   // "common-port" | "docker"
-    public let baseURL: String  // no trailing "/"
+    public let source: String
+    public let baseURL: String
 
     public init(source: String, baseURL: String) {
         self.source = source

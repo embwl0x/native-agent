@@ -4,10 +4,8 @@ import PersistenceCore
 
 public enum SenseRequest: Sendable, Equatable {
     case read(address: String?)
-    /// Only a verb invoked in the agent's turn may produce door requests; senses cannot act independently.
     case act(verb: String, address: String, args: JSONValue)
     case watch
-    /// View and part-wake handling grants no door action authority.
     case event(JSONValue, revision: String? = nil)
 }
 
@@ -23,8 +21,6 @@ public struct SenseReadOptions: Sendable {
     }
 }
 
-/// One read or watch operation, captured by its source and asynchronous callbacks.
-/// A passive owner has no turn and no action callback; it never inherits either.
 public struct SenseReadOperation: Sendable {
     public var turn: Turn?
     public var options: SenseReadOptions

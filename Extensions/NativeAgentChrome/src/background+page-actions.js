@@ -348,8 +348,6 @@ export async function scrollPage(payload, actionId) {
     ...payload,
     nodeId: payload.targetNodeId,
   }) : { frameId: 0, localSnapshotId: payload.snapshotId, localNodeId: undefined };
-  // Only when the host says the user is away (idle or locked): the
-  // debugging bar must never appear while they are using the Mac.
   requireActiveRequest(actionId);
   const perform = async () => {
     const topDocument = await chrome.webNavigation.getFrame({ tabId: ownedTab.tabId, frameId: 0 });

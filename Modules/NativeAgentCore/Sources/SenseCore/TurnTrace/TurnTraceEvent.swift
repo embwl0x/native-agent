@@ -4,18 +4,13 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `TurnTraceEvent.swift` | Canonical events; bounded envelopes retain receipt evidence |
 
-/// A turn event delivered by TurnTraceBus.deliver or deliverDurably. Callers must pre-redact payloads: no raw prompt/completion bodies or bot tokens.
 public struct TurnTraceEvent: Sendable, Equatable {
     public enum TerminalState: String, Sendable, Codable {
         case completed, stopped, interrupted, waiting, failed
     }
-    /// Per-string payload cap, except for projected tool results, model-call receipts and the first-class feeling frame.
     public static let maxPayloadStringChars = 2000
-    /// Shared with result projection: larger bodies are durable references before reaching the trace.
     public static let toolResultInlineUTF8Bytes = 8_000
-    /// Ordinary row budget includes the envelope; tool results reserve escaping space, model calls and feeling frames use the detail ceiling.
     public static let maxPayloadBytes = 12 * 1024
-    // Keep hostile envelope metadata from consuming the space reserved for the frozen context.snapshot scalar manifest.
     private static let maxEnvelopeFieldUTF8Bytes = 480
     private static let maxEnvelopeFieldJSONBytes = 512
     private static let oversizedPreviewBytes = 6 * 1024
@@ -28,18 +23,61 @@ public struct TurnTraceEvent: Sendable, Equatable {
     public let ts: Date
     public let kind: String
     package static let dispatchSettledKind = "tool.dispatch.settled"
-    private static let terminalKinds: Set<String> = ["turn.terminal", "turn.cancelled", "turn.failed"]
+    private static let checkpointProseSavedKey = "checkpointProseSaved"
+    package static let terminalKinds: Set<String> = ["turn.terminal", "turn.cancelled", "turn.failed"]
     public static func isTerminalKind(_ kind: String) -> Bool { terminalKinds.contains(kind) }
     public let sessionId: String?
     public let surface: String?
     public let destinationId: String?
     public let threadId: String?
-    /// Callers redact content; turn payloads are bounded, standalone receipts retain their content under the shared feed's retention budget.
     public let payload: JSONValue
     internal var diagnostic: [String: JSONValue] = [:]
 
-    /// Standalone receipts keep their envelope; bound turns store receipt metadata beside their canonical event.
-    /// Supply the turn being served, or explicit nil for a receipt with no held turn.
+    struct TerminalVerdict {
+        let state: TerminalState
+        let proseSaved: Bool
+
+        var isReply: Bool { state == .completed || state == .waiting }
+        var confirmsCheckpointProse: Bool { isReply || proseSaved }
+    }
+
+    func checkedTerminalVerdict() throws -> TerminalVerdict? {
+        guard Self.isTerminalKind(kind) else { return nil }
+        let unreadable = PersistenceCoreError.ioFailure("Turn \(turnId)'s terminal verdict is unreadable. Its checkpoint remains owed.")
+        guard let fields = payload.objectValue else { throw unreadable }
+        let pending = fields["repairPending"]
+        let prose = fields[Self.checkpointProseSavedKey]
+        guard pending == nil || pending?.boolValue != nil, prose == nil || prose?.boolValue != nil else { throw unreadable }
+        if pending == .bool(true) || fields["status"] == .string("abandoned") { return nil }
+        guard let status = fields["status"]?.stringValue, let state = TerminalState(rawValue: status) else { throw unreadable }
+        switch (kind, state) {
+        case ("turn.terminal", _), ("turn.cancelled", .stopped), ("turn.cancelled", .interrupted),
+             ("turn.failed", .failed), ("turn.failed", .interrupted):
+            return TerminalVerdict(state: state, proseSaved: prose == .bool(true))
+        default:
+            throw unreadable
+        }
+    }
+
+    package var isReplyTerminal: Bool { (try? checkedTerminalVerdict())?.isReply == true }
+    package var confirmsCheckpointProse: Bool { (try? checkedTerminalVerdict())?.confirmsCheckpointProse == true }
+    package var terminalState: TerminalState? { (try? checkedTerminalVerdict())?.state }
+
+    package func confirmingCheckpointProse() -> Self {
+        addingBoundedPayloadField(Self.checkpointProseSavedKey, .bool(true))
+    }
+
+    func addingBoundedPayloadField(_ key: String, _ value: JSONValue) -> Self {
+        guard case .object(var fields) = payload else { return self }
+        fields[key] = value
+        let bounded = Self.boundPayload(.object(fields), turnId: turnId, ts: ts, kind: kind, sessionId: sessionId,
+            surface: surface, destinationId: destinationId, threadId: threadId, boundLeaf: { $0 })
+        var event = Self(canonicalTurnId: turnId, ts: ts, canonicalKind: kind, canonicalSessionId: sessionId,
+            canonicalSurface: surface, canonicalDestinationId: destinationId, canonicalThreadId: threadId, boundedPayload: bounded)
+        event.diagnostic = diagnostic
+        return event
+    }
+
     public init(
         kind: String, title: String, status: String, payload: JSONValue,
         id: String = UUID().uuidString.lowercased(), createdAt: String, ts: Date = Date(),
@@ -82,13 +120,11 @@ public struct TurnTraceEvent: Sendable, Equatable {
             destination = route?.destinationId
             thread = route?.threadId
         } else {
-            // Explicit recorded fields (including nil) stay recorded; omitted fields capture trace correlation here.
             destination = destinationId
             thread = threadId
         }
         let boundedDestination = destination.map(Self.boundEnvelopeString)
         let boundedThread = thread.map(Self.boundEnvelopeString)
-        // A terminal emitter hands over the turn before detached persistence; replaying a saved row adds no current provenance.
         var payload = payload
         if let turn, turn.id == turnId, Self.isTerminalKind(boundedKind), case .object(var fields) = payload {
             if let part = turn.partID { fields["part"] = .string(part) }
@@ -138,7 +174,7 @@ public struct TurnTraceEvent: Sendable, Equatable {
         self.payload = boundedPayload
     }
 
-    static func boundPayload(
+    private static func boundPayload(
         _ value: JSONValue,
         turnId: String,
         ts: Date,
@@ -146,7 +182,8 @@ public struct TurnTraceEvent: Sendable, Equatable {
         sessionId: String?,
         surface: String?,
         destinationId: String? = nil,
-        threadId: String? = nil
+        threadId: String? = nil,
+        boundLeaf: (String) -> String = TurnTraceEvent.boundString
     ) -> JSONValue {
         let byteLimit = rowByteLimit(kind: kind, payload: value)
         let summaryThreshold = kind == "llm.call" ? byteLimit : maxPayloadBytes
@@ -160,11 +197,11 @@ public struct TurnTraceEvent: Sendable, Equatable {
                     && field.stringValue.map { $0.utf8.count <= toolResultInlineUTF8Bytes } == true
                 let settled = kind == dispatchSettledKind && key == "receipt"
                     && (try? field.serializedData(pretty: false).count).map { $0 <= toolResultInlineUTF8Bytes } == true
-                bounded[key] = (kind == "context.snapshot" && key == "feelingFrame") || result || settled ? field : field.mapStrings(boundString)
+                bounded[key] = (kind == "context.snapshot" && key == "feelingFrame") || result || settled ? field : field.mapStrings(boundLeaf)
             }
             leafBound = .object(bounded)
         } else {
-            leafBound = value.mapStrings(boundString)
+            leafBound = value.mapStrings(boundLeaf)
         }
         guard (try? JSONValue.object(ordinaryEnvelope(
                 payload: leafBound,
@@ -195,15 +232,12 @@ public struct TurnTraceEvent: Sendable, Equatable {
         ]
         if case .object(let object) = leafBound {
             if kind == "tool.dispatch" {
-                // A whole result or its reference survives row summarization, including JSON escaping.
                 summary["result"] = object["result"]
                 summary["face"] = object["face"]
             }
             if kind == "context.snapshot", let frame = object["feelingFrame"] {
-                // The complete paragraph has its own place; preview and cue bounds cannot clip or evict it.
                 summary["feelingFrame"] = frame
             }
-            // Canonical model-call receipts retain every scalar measurement when larger structured metadata forces preview summarization.
             if kind == "llm.call" {
                 for (key, field) in object {
                     switch field {
@@ -213,16 +247,15 @@ public struct TurnTraceEvent: Sendable, Equatable {
                 }
             }
             let stableKeys = [
-                "schema", "phase", "status", "name", "tool", "stage",
+                "schema", "phase", "status", "name", "tool", "stage", checkpointProseSavedKey, "repairPending",
                 "milestone", "provider", "model", "resultClass",
                 "durationMs", "elapsedMs", "inputTokens", "outputTokens",
-                "argKeys", "shown", "receipt", "result_recovery", "parentId", "automaticOrigin", "cacheMarkers",
+                "argKeys", "shown", "step", "receipt", "result_recovery", "parentId", "automaticOrigin", "cacheMarkers", "dispatchCoverage",
                 "invocationID", "callID", "result_retention_failed",
-                // Preserve context scalar integrity facts when large previews are summarized so rows stay queryable despite sorted-key truncation.
                 "containsCognitiveSubstrate", "cognitiveCapsuleBytes", "cognitiveCue",
                 "toolSchemaCount", "toolSchemaParameterBytes",
                 "toolSchemaMaterialBytes", "toolSchemaFingerprintSHA256",
-                "promptFingerprintSHA256", "systemTotalBytes",
+                "promptFingerprintSHA256", "systemTotalBytes", "systemTotalChars",
                 "snapshotBoundary", "wireMessageCount",
                 "stableBytes", "dynamicBytes", "userMessageBytes",
                 "userBlockBytes", "preparationMs",
@@ -260,7 +293,6 @@ public struct TurnTraceEvent: Sendable, Equatable {
             previewBytes = max(0, previewBytes - max(256, rowBytes - byteLimit + 64))
         }
 
-        // Optional lifecycle fields may yield space; the persisted context scalar manifest must survive hostile envelope metadata.
         summary.removeValue(forKey: "_preview")
         for key in [
             "argKeys", "outputTokens", "inputTokens",
@@ -280,7 +312,7 @@ public struct TurnTraceEvent: Sendable, Equatable {
             )).serializedData(pretty: false).count + 1).map({ $0 <= byteLimit }) == true {
                 return candidate
             }
-            summary.removeValue(forKey: key)
+            if key != "status" || !isTerminalKind(kind) { summary.removeValue(forKey: key) }
         }
         return .object(summary)
     }
@@ -318,14 +350,26 @@ public struct TurnTraceEvent: Sendable, Equatable {
         return row
     }
 
-    static func boundString(_ s: String) -> String {
+    private static func boundString(_ s: String) -> String {
         let cap = maxPayloadStringChars
-        guard s.count > cap else { return s }
-        let prefix = String(s.prefix(cap))
-        return prefix + "…[+\(s.count - cap) chars]"
+        let count = s.count
+        guard count > cap else { return s }
+        return String(s.prefix(cap)) + omissionSuffix(count - cap)
     }
 
-    /// Cap serialized UTF-8 bytes: grapheme counts miss multibyte content and JSON escaping adds further bytes.
+    private static func omissionSuffix(_ count: Int) -> String { "…[+\(count) chars]" }
+
+    private static func boundSavedString(_ s: String) -> String {
+        hasOmissionSuffix(s) ? s : boundString(s)
+    }
+
+    private static func hasOmissionSuffix(_ s: String) -> Bool {
+        guard s.hasSuffix(" chars]"), let marker = s.range(of: "…[+", options: [.literal, .backwards]),
+              let omitted = Int(s[marker.upperBound...].dropLast(7)), omitted > 0,
+              s.utf8[marker.lowerBound...].elementsEqual(omissionSuffix(omitted).utf8) else { return false }
+        return String(decoding: s.utf8[..<marker.lowerBound], as: UTF8.self).count == maxPayloadStringChars
+    }
+
     private static func boundEnvelopeString(_ value: String) -> String {
         let source = Data(value.utf8)
         if source.count <= maxEnvelopeFieldUTF8Bytes,
@@ -353,21 +397,18 @@ public struct TurnTraceEvent: Sendable, Equatable {
         return "…[+\(source.count) bytes]"
     }
 
-    /// Decode and re-bound a persisted row through the construction path. Malformed fields or timestamps return nil; replay reports skipped rows.
     public init?(jsonRow value: JSONValue) {
         self.init(persistedJSONRow: value, physicalByteCount: 0)
     }
 
-    /// Reuse the writer's size proof only for physically bounded rows with canonical envelopes and unclipped leaves; otherwise reapply construction.
-    /// `at` is the record's own time for the row: when given it is the event's time, exactly as the record orders and filters it (the row's
-    /// `ts` text keeps only milliseconds).
     public init?(persistedJSONRow value: JSONValue, physicalByteCount: Int, at: Date? = nil) {
         guard case .object(let obj) = value,
-              case .string(let turnId)? = obj["turnId"],
+              case .string(let recordedTurnId)? = obj["turnId"],
               case .string(let kind)? = obj["kind"],
               case .string(let tsString)? = obj["ts"],
               let ts = at ?? Self.parseISO8601(tsString)
         else { return nil }
+        let turnId = kind == SessionIdentityTrace.kind && recordedTurnId == "unbound" ? "unknown" : recordedTurnId
         let sessionId: String? = if case .string(let value)? = obj["sessionId"] {
             value
         } else {
@@ -389,46 +430,28 @@ public struct TurnTraceEvent: Sendable, Equatable {
             nil
         }
         let payload = obj["payload"] ?? .object([:])
-        let envelopeIsCanonical = Self.boundEnvelopeString(turnId) == turnId
-            && Self.boundEnvelopeString(kind) == kind
-            && sessionId.map(Self.boundEnvelopeString) == sessionId
-            && surface.map(Self.boundEnvelopeString) == surface
-            && destinationId.map(Self.boundEnvelopeString) == destinationId
-            && threadId.map(Self.boundEnvelopeString) == threadId
-        if physicalByteCount > 0,
-              physicalByteCount <= Self.rowByteLimit(kind: kind, payload: payload),
-              envelopeIsCanonical,
-              kind == "llm.call" || !Self.hasOversizedStringLeaf(payload, kind: kind) {
-            self.init(
-                canonicalTurnId: turnId,
-                ts: ts,
-                canonicalKind: kind,
-                canonicalSessionId: sessionId,
-                canonicalSurface: surface,
-                canonicalDestinationId: destinationId,
-                canonicalThreadId: threadId,
-                boundedPayload: payload
-            )
-        } else {
-            self.init(
-                turnId: turnId,
-                ts: ts,
-                kind: kind,
-                sessionId: sessionId,
-                surface: surface,
-                destinationId: destinationId,
-                threadId: threadId,
-                payload: payload,
-                turn: nil
-            )
-        }
+        let boundedTurnID = Self.boundEnvelopeString(turnId)
+        let boundedKind = Self.boundEnvelopeString(kind)
+        let boundedSessionID = sessionId.map(Self.boundEnvelopeString)
+        let boundedSurface = surface.map(Self.boundEnvelopeString)
+        let boundedDestination = destinationId.map(Self.boundEnvelopeString)
+        let boundedThread = threadId.map(Self.boundEnvelopeString)
+        let envelopeIsCanonical = boundedTurnID == turnId && boundedKind == kind && boundedSessionID == sessionId
+            && boundedSurface == surface && boundedDestination == destinationId && boundedThread == threadId
+        let payloadIsCanonical = physicalByteCount > 0 && physicalByteCount <= Self.rowByteLimit(kind: kind, payload: payload)
+            && envelopeIsCanonical && (kind == "llm.call" || !Self.hasOversizedStringLeaf(payload, kind: kind))
+        let bounded = payloadIsCanonical ? payload : Self.boundPayload(payload, turnId: boundedTurnID, ts: ts, kind: boundedKind,
+            sessionId: boundedSessionID, surface: boundedSurface, destinationId: boundedDestination, threadId: boundedThread,
+            boundLeaf: Self.boundSavedString)
+        self.init(canonicalTurnId: boundedTurnID, ts: ts, canonicalKind: boundedKind, canonicalSessionId: boundedSessionID,
+            canonicalSurface: boundedSurface, canonicalDestinationId: boundedDestination, canonicalThreadId: boundedThread, boundedPayload: bounded)
         diagnostic = obj.filter { ["id", "title", "status", "createdAt", "transitionId"].contains($0.key) }
     }
 
     private static func hasOversizedStringLeaf(_ value: JSONValue, kind: String? = nil) -> Bool {
         switch value {
         case .string(let string):
-            return string.count > maxPayloadStringChars
+            return string.count > maxPayloadStringChars && !hasOmissionSuffix(string)
         case .array(let values):
             return values.contains { hasOversizedStringLeaf($0) }
         case .object(let values):
@@ -447,7 +470,6 @@ public struct TurnTraceEvent: Sendable, Equatable {
 
     static let fractionalISO8601 = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
 
-    /// Turn rows use fractional timestamps for chronological replay; standalone diagnostics preserve their six-field receipt envelope.
     public var jsonRow: JSONValue {
         if turnId == "unknown", !diagnostic.isEmpty {
             return .object(diagnostic.merging(["kind": .string(kind), "payload": payload]) { _, current in current })

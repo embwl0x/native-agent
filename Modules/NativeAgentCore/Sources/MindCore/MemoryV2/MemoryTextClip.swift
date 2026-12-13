@@ -1,5 +1,3 @@
-// Clipping changes only presented length, never ranking, selection or decay; hard cuts are reserved for unbreakable tokens.
-
 import Foundation
 import NativeAgentCore
 // Blueprint: | `MemoryTextClip.swift` | `MemoryTextClip`: shared sentence/word-safe display clipping and bounded memory text presentation |
@@ -13,35 +11,39 @@ public let memoryRecallPreviewCap = 200
 
 public enum MemoryTextClip {
 
-    /// Share MemoryDisplayText across USER.md, Context and recall so machine chronology stays in storage rather than leading ordinary prose.
     public static func memoryDisplayText(_ text: String, kind: String? = nil) -> String {
         MemoryDisplayText.display(text, kind: kind)
     }
 
     public static func sentenceClip(_ text: String, cap: Int) -> String {
+        let clipped = sentenceEndClip(text, cap: cap)
+        return clipped.isEmpty ? wordClip(text, cap: cap) : clipped
+    }
+
+    public static func sentenceEndClip(_ text: String, cap: Int) -> String {
         guard cap > 0 else { return "" }
         guard text.count > cap else { return text }
         let limit = text.index(text.startIndex, offsetBy: cap)
-        if let boundary = lastSentenceBoundary(in: text, upTo: limit) {
-            let clipped = String(text[..<boundary])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !clipped.isEmpty { return clipped }
-        }
-        // Pass the full original text so word clipping can inspect the character after the cap.
-        return wordClip(text, cap: cap)
+        guard let boundary = lastSentenceBoundary(in: text, upTo: limit) else { return "" }
+        return String(text[..<boundary]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func wholeSentences(_ text: String, limit: Int) -> String {
+        guard text.count > limit else { return text }
+        let told = sentenceEndClip(text, cap: limit - 2)
+        return told.isEmpty ? "…" : told + " …"
     }
 
     public static func wordClip(_ text: String, cap: Int) -> String {
         guard cap > 0 else { return "" }
         guard text.count > cap else { return text }
         let prefix = String(text.prefix(cap))
-        // The character AFTER the clip decides whether we cut mid-word: if it is whitespace the prefix already ends on a whole word.
         let nextIndex = text.index(text.startIndex, offsetBy: cap)
         if text[nextIndex].isWhitespace {
             return prefix.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         guard let lastSpace = prefix.lastIndex(where: { $0.isWhitespace }) else {
-            return prefix // single unbroken token longer than the cap
+            return prefix
         }
         let clipped = String(prefix[..<lastSpace])
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -49,7 +51,6 @@ public enum MemoryTextClip {
     }
 
 
-    /// Validate sentence ends against full text so clipping cannot turn a decimal point into a terminator; trailing closers must fit.
     private static func lastSentenceBoundary(
         in text: String, upTo limit: String.Index
     ) -> String.Index? {
@@ -63,7 +64,6 @@ public enum MemoryTextClip {
                 while after < text.endIndex, closers.contains(text[after]) {
                     after = text.index(after: after)
                 }
-                // Require closers to fit and check the full text after the terminator so cap-edge decimals cannot masquerade as sentences.
                 if after <= limit,
                    after == text.endIndex || text[after].isWhitespace {
                     boundary = after

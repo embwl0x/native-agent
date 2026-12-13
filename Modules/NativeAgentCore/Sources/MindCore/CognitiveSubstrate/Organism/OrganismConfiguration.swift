@@ -19,5 +19,3 @@ public struct OrganismConfiguration: Sendable, Equatable {
     public static let disabled = OrganismConfiguration(enabled: false)
     public static let enabled = OrganismConfiguration(enabled: true)
 }
-
-// Shared quiet_hours supplies the only diurnal window; without it there is no clock.

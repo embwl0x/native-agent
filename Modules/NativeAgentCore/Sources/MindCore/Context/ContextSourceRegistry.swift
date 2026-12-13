@@ -25,7 +25,6 @@ public enum ContextSourceRegistryError: Error, Equatable, Sendable {
     case duplicateSource(String)
 }
 
-/// Explicit source allowlist. Registering one project file never authorizes a scan of its parent tree or any other path on the Mac.
 public actor ContextSourceRegistry {
     private let healthEvents: ContextHealthEvents
     private var allowedRoots: Set<URL>
@@ -67,8 +66,6 @@ public actor ContextSourceRegistry {
         if registrations.count != previousCount { healthEvents.signal() }
     }
 
-    /// `replaceOwned` declares each owner's complete inventory, including an empty inventory so a removed owner's last source can be retired even when
-    /// discovery starts against a persisted generation.
     public func authoritativeSourceIDsByOwner() -> [String: Set<ContextSourceID>] {
         var result = Dictionary(uniqueKeysWithValues: authoritativeOwners.map {
             ($0, Set<ContextSourceID>())
@@ -97,7 +94,6 @@ public actor ContextSourceRegistry {
 
     public func watchedDirectories() -> [URL] {
         var directories = Set(registrations.values.map { $0.fileURL.deletingLastPathComponent() })
-        // Parent watches catch directory replacement so the child watch can be rearmed after editors or migrations swap whole directories.
         for directory in Array(directories) {
             directories.insert(directory.deletingLastPathComponent())
         }

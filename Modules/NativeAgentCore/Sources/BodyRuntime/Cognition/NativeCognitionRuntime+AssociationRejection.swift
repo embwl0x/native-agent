@@ -17,7 +17,7 @@ extension NativeCognitionRuntime {
         await bootstrap()
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("memory:") {
-            let record = try? await SwiftNativeMemoryV2.resolvedOwner(dataRoot: dataRoot)
+            let record = try? await MemoryStore.resolvedOwner(dataRoot: dataRoot)
                 .authorityRecord(id: String(trimmed.dropFirst(7)))
             if let refusal = Self.rejectionRefusal(for: record) { return (false, refusal) }
         }
@@ -43,7 +43,6 @@ extension NativeCognitionRuntime {
             : "\(source) will not surface for messages about \(terms.joined(separator: ", ")).")
     }
 
-    /// Never suppress user-authorized pinned core, corrections or safety memory; unreadable authority fails closed.
     public static func rejectionRefusal(for record: MemoryRecord?) -> String? {
         guard let record else { return "that memory could not be read, so it cannot be checked; nothing was rejected" }
         let tags = Set((record.tags ?? []).map { $0.lowercased() })

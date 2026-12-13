@@ -1,0 +1,284 @@
+import SwiftUI
+import UIKit
+import PhotosUI
+import NativeAgentShared
+import Synchronization
+// Blueprint: | `ChatModels.swift` | Chat values, runtime controls and Mac transcript projection onto ChatMessage |
+
+struct ChatRuntimeControls: Equatable, Sendable, Codable {
+    var model: String
+    var reasoningEffort: String
+    var serviceTier: String = "default"
+    var fileAccess: String
+    var providerId: String = ""
+
+    static let defaults = ChatRuntimeControls(model: "", reasoningEffort: "high", serviceTier: "default", fileAccess: "auto")
+
+    var normalized: ChatRuntimeControls {
+        ChatRuntimeControls(
+            model: model.trimmingCharacters(in: .whitespacesAndNewlines),
+            reasoningEffort: reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines),
+            serviceTier: serviceTier.trimmingCharacters(in: .whitespacesAndNewlines),
+            fileAccess: fileAccess.trimmingCharacters(in: .whitespacesAndNewlines),
+            providerId: providerId.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    func metadata(transport: String) throws -> [String: String] {
+        let clean = normalized
+        var out: [String: String] = [
+            "clientSurface": "iphone",
+            "source": "ios",
+            "transport": transport,
+            "sourceKey": try NativeAgentICloudBridgeConstants.mobileSourceKey,
+            "routeKey": Self.deviceSourceKey
+        ]
+        if !clean.model.isEmpty { out["model"] = clean.model }
+        if !clean.reasoningEffort.isEmpty { out["reasoningEffort"] = clean.reasoningEffort }
+        if !clean.serviceTier.isEmpty { out["serviceTier"] = clean.serviceTier }
+        out["fileAccess"] = clean.fileAccess
+        if !clean.providerId.isEmpty { out["providerId"] = clean.providerId }
+        return out
+    }
+
+    private static let deviceSourceKeyCache = Mutex<String?>(nil)
+
+    static func makeDeviceSourceKey(deviceName: String) -> String {
+        let name = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? "iphone" : "iphone:\(name)"
+    }
+
+    @MainActor
+    static func primeDeviceSourceKey() {
+        let value = makeDeviceSourceKey(deviceName: UIDevice.current.name)
+        deviceSourceKeyCache.withLock { $0 = value }
+    }
+
+    static var deviceSourceKey: String {
+        deviceSourceKeyCache.withLock { $0 } ?? "iphone"
+    }
+}
+
+enum MacTranscriptRead: Equatable {
+    case unavailable
+    case published([ChatMessage], generation: Int?)
+
+    var messages: [ChatMessage] {
+        guard case .published(let messages, _) = self else { return [] }
+        return messages
+    }
+}
+
+struct ChatAttachmentSummary: Identifiable, Hashable, Sendable {
+    var id: String = UUID().uuidString
+    var name: String
+    var type: String
+    var mime: String?
+    var base64: String?
+    var byteSize: Int?
+    var utterance: SpeechUtterance?
+
+    init(_ attachment: MultimodalAttachment, fallbackName: String) {
+        self.init(
+            id: attachment.id,
+            name: attachment.name ?? fallbackName,
+            type: attachment.type,
+            mime: attachment.mime,
+            base64: attachment.base64,
+            byteSize: attachment.byteSize,
+            utterance: attachment.utterance
+        )
+    }
+
+    init(
+        id: String = UUID().uuidString,
+        name: String,
+        type: String,
+        mime: String? = nil,
+        base64: String? = nil,
+        byteSize: Int? = nil,
+        utterance: SpeechUtterance? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.type = type
+        self.mime = mime
+        self.base64 = base64
+        self.byteSize = byteSize
+        self.utterance = utterance
+    }
+}
+
+extension ToolEvent: @retroactive Identifiable {
+    public var id: String { "\(seq)-\(name)" }
+}
+
+struct ChatMessage: Identifiable, Equatable, Sendable {
+    enum Role: String { case user, assistant }
+    let id: UUID
+    let role: Role
+    var text: String
+    var textExtent: ChatMessageRecord.TextExtent = .complete
+    var isStreaming: Bool = false
+    var attachments: [ChatAttachmentSummary] = []
+    var toolEvents: [ToolEvent] = []
+    var awaitingMacTranscript: Bool = false
+    var runId: String?
+    var turnID: String?
+    var failureDetail: String?
+    var matter: String?
+    var completionState: String? = nil
+
+    var isTerminalReply: Bool {
+        role == .assistant && matter == nil && !isStreaming
+            && (completionState == "completed" || completionState == "incomplete" || completionState == "failed")
+    }
+
+    init(
+        id: UUID = UUID(),
+        role: Role,
+        text: String,
+        isStreaming: Bool = false,
+        attachments: [ChatAttachmentSummary] = [],
+        toolEvents: [ToolEvent] = [],
+        awaitingMacTranscript: Bool = false,
+        runId: String? = nil,
+        failureDetail: String? = nil,
+        matter: String? = nil
+    ) {
+        self.id = id
+        self.role = role
+        self.text = text
+        self.isStreaming = isStreaming
+        self.attachments = attachments
+        self.toolEvents = toolEvents
+        self.awaitingMacTranscript = awaitingMacTranscript
+        self.runId = runId
+        self.failureDetail = failureDetail
+        self.matter = matter
+    }
+
+    nonisolated static func projectChatRecords(_ records: [ChatMessageRecord],
+                                               legacyExcerpt: ChatMessageRecord.TextExtent) throws -> [ChatMessage] {
+        try records.compactMap { rec in
+            let roleStr = rec.role
+            let card = rec.interactionJSON != nil
+            guard roleStr == "user" || roleStr == "assistant" || card else { return nil }
+            let role: ChatMessage.Role = roleStr == "user" ? .user : .assistant
+            let attachments: [ChatAttachmentSummary] = (rec.metadata?.attachments ?? []).map { a in
+                ChatAttachmentSummary(
+                    id: a.id,
+                    name: a.name ?? "attachment",
+                    type: a.type,
+                    mime: a.mime,
+                    base64: a.preview?.png?.base64EncodedString(),
+                    byteSize: a.byteSize.map(Int.init),
+                    utterance: a.utterance
+                )
+            }
+            var message = ChatMessage(id: rec.mobileMessageID, role: role, text: card ? "" : rec.content, attachments: attachments, runId: rec.runId,
+                matter: try rec.cardMatter())
+            if !card { message.textExtent = rec.resolvedTextExtent(legacyExcerpt: legacyExcerpt) }
+            message.toolEvents = rec.toolEvents ?? []
+            if roleStr == "assistant" {
+                message.turnID = rec.metadata?.turnTraceId
+                message.failureDetail = rec.metadata?.error
+                message.completionState = rec.metadata?.failureWork != nil || rec.metadata?.error != nil ? "failed"
+                    : rec.metadata?.partial == true || rec.metadata?.cancelled == true ? "incomplete" : rec.metadata?.completionState
+            }
+            return message
+        }
+    }
+}
+
+extension ChatMessageRecord {
+    nonisolated var mobileMessageID: UUID { UUID(uuidString: id) ?? TranscriptMessageID.derived(id) }
+
+    nonisolated func cardMatter() throws -> String? {
+        try interactionJSON.map { "interaction:" + (try JSONDecoder().decode(CardIdentity.self, from: Data($0.utf8))).id }
+    }
+
+    nonisolated var askedMatter: String? { metadata?.approvalId }
+
+    private struct CardIdentity: Decodable { let id: String }
+}
+
+struct PendingPhotoAttachment: Identifiable, Equatable {
+    let id: String
+    var attachment: MultimodalAttachment
+    var thumbnail: UIImage
+    var pickerItem: PhotosPickerItem? = nil
+
+    static func == (lhs: PendingPhotoAttachment, rhs: PendingPhotoAttachment) -> Bool {
+        lhs.id == rhs.id
+    }
+}
+
+struct ChatSessionTab: Identifiable, Hashable {
+    enum Kind: Hashable {
+        case main
+        case pinned(String)
+        case anchor(String)
+    }
+
+    var id: String
+    var title: String
+    var systemImage: String
+    var sessionID: String?
+    var kind: Kind
+
+    var closableSessionID: String? {
+        if case .pinned(let sessionID) = kind { return sessionID }
+        return nil
+    }
+}
+
+@MainActor
+enum MobileChatSelectionIntent {
+    private(set) static var explicitlySelectedSessionID: String?
+
+    static func followMain() {
+        explicitlySelectedSessionID = nil
+    }
+
+    static func selectSession(_ sessionID: String) {
+        let clean = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        explicitlySelectedSessionID = clean.isEmpty ? nil : clean
+    }
+}
+
+enum ChatSessionTabs {
+    static func make(
+        mainSessionID: String?,
+        mainTitle: String,
+        navigationRows: [ChatSessionNavigation.Row],
+        openedSession: ChatSession?
+    ) -> [ChatSessionTab] {
+        var tabs: [ChatSessionTab] = [
+            ChatSessionTab(
+                id: "ios-main",
+                title: mainTitle.trimmedNonEmpty ?? "iPhone",
+                systemImage: "iphone",
+                sessionID: mainSessionID,
+                kind: .main
+            )
+        ]
+        var seen = Set([mainSessionID].compactMap { $0 })
+        for row in navigationRows {
+            let session = row.session
+            guard seen.insert(session.id).inserted else { continue }
+            tabs.append(ChatSessionTab(
+                id: session.id,
+                title: session.displayTitle,
+                systemImage: row.isAnchor ? "clock" : "pin.fill",
+                sessionID: session.id,
+                kind: row.isPinned ? .pinned(session.id) : .anchor(session.id)
+            ))
+        }
+        if let session = openedSession, seen.insert(session.id).inserted {
+            tabs.append(.init(id: session.id, title: session.displayTitle, systemImage: "clock",
+                sessionID: session.id, kind: .anchor(session.id)))
+        }
+        return tabs
+    }
+}

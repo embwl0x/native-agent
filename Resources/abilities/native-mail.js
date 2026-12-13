@@ -475,7 +475,7 @@ function indexPage(accounts, input, terms) {
         mailbox_total: boxes.reduce((sum, box) => sum + box.total, 0)};
     const hasMore = boxes.some(box => box.count > box.offset + box.consumed);
     result.has_more = hasMore;
-    if (filter !== "1") result.matching_total = boxes.reduce((sum, box) => sum + box.count, 0);
+    result.matching_total = boxes.reduce((sum, box) => sum + box.count, 0);
     if (terms !== null) {
         result.note = "Matched the supplied filters across the whole " + scope + " mailbox; query searches sender and subject, from searches sender "
             + "only. Bodies were not searched.";
@@ -613,13 +613,13 @@ function senders(input) {
             rows = query(index, "SELECT lower(trim(coalesce(a.address, ''))), a.comment, count(*), sum(m.read = 0), max(m.date_received) "
                 + "FROM messages m LEFT JOIN addresses a ON a.ROWID = m.sender LEFT JOIN message_global_data g ON g.ROWID = m.global_message_id "
                 + "WHERE " + filter + " GROUP BY lower(trim(coalesce(a.address, ''))) "
-                + "ORDER BY count(*) DESC, max(m.date_received) DESC, lower(trim(coalesce(a.address, ''))) LIMIT " + limit, bindings, limit);
+                + "ORDER BY count(*) DESC, max(m.date_received) DESC, lower(trim(coalesce(a.address, ''))) LIMIT " + (limit + 1), bindings, limit + 1);
         } catch (error) {
             return fileFailure(error);
         }
-        const list = rows.map(row => ({address: text(row[0]), display_name: text(row[1]), message_count: Number(row[2]), unread_count: Number(row[3] || 0),
+        const list = rows.slice(0, limit).map(row => ({address: text(row[0]), display_name: text(row[1]), message_count: Number(row[2]), unread_count: Number(row[3] || 0),
             newest_date: row[4] === null ? null : zulu(Math.trunc(row[4]))}));
-        return {status: "completed", scope, count: list.length, unread_only: input.unread_only === true, senders: list};
+        return {status: "completed", scope, count: list.length, has_more: rows.length > limit, unread_only: input.unread_only === true, senders: list};
     } catch (error) { return faultEnvelope(error); }
 }
 

@@ -3,7 +3,6 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `ContextSourceEventCoalescer.swift` | Coalesces exact source changes under a held refresh |
 
-/// Debounces bursts from atomic editor saves without adding a polling loop.
 public actor ContextSourceEventCoalescer {
     public typealias DirtyDirectoriesSink = @Sendable (Set<URL>) async -> Void
 
@@ -48,7 +47,6 @@ public actor ContextSourceEventCoalescer {
         let directories = dirtyDirectories
         dirtyDirectories.removeAll()
         guard !directories.isEmpty else { return }
-        // Retain the handler after the debounce fires. A newer burst waits for it and goes next; only shutdown cancels a running build.
         activeFlush = Task {
             if !Task.isCancelled { await handler(directories) }
             activeFlush = nil

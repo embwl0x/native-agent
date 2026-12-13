@@ -1,0 +1,130 @@
+import Foundation
+import NativeAgentShared
+import NativeAgentCore
+import PersistenceCore
+// Blueprint: | `KnowledgeGraphStore.swift` | Canonical graph candidate ranking, entity search and name matching |
+
+public let knowledgeGraphStopwords: Set<String> = [
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "he", "her",
+    "his", "i", "in", "is", "it", "me", "my", "of", "on", "or", "our", "she",
+    "that", "the", "their", "these", "this", "those", "to", "was", "we", "were",
+    "with", "you", "your",
+]
+
+public func knowledgeGraphNameTokens(_ name: String) -> Set<String> {
+    let lowered = name.lowercased()
+    var tokens: Set<String> = []
+    var current = ""
+    var wordChars = CharacterSet.alphanumerics
+    wordChars.insert(charactersIn: "_")
+    for scalar in lowered.unicodeScalars {
+        if wordChars.contains(scalar) {
+            current.unicodeScalars.append(scalar)
+        } else if !current.isEmpty {
+            if !knowledgeGraphStopwords.contains(current) { tokens.insert(current) }
+            current = ""
+        }
+    }
+    if !current.isEmpty && !knowledgeGraphStopwords.contains(current) {
+        tokens.insert(current)
+    }
+    return tokens
+}
+
+public struct KnowledgeGraphStore: Sendable {
+    public let entities: [String: JSONValue]
+    public let entityOrder: [String]
+    public init(
+        entities: [String: JSONValue],
+        entityOrder: [String]
+    ) {
+        self.entities = entities
+        self.entityOrder = entityOrder
+    }
+
+    static let recencyMaximumScore = 0.30
+
+    static func recencyScore(lastSeen: String?, now: Date) -> Double {
+        guard let seen = lastSeen.flatMap(graphSeenDate) else { return 0 }
+        let ageDays = now.timeIntervalSince(seen) / 86_400
+        guard ageDays >= 0 else { return 0 }
+        switch ageDays {
+        case ..<7: return recencyMaximumScore
+        case ..<30: return recencyMaximumScore * 2.0 / 3.0
+        case ..<90: return recencyMaximumScore / 3.0
+        case ..<365: return recencyMaximumScore / 6.0
+        default: return 0
+        }
+    }
+
+    public func searchEntities(_ q: String, now: Date) -> [JSONValue] {
+        let qLower = q.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let qTokens = knowledgeGraphNameTokens(q)
+        if qLower.isEmpty && qTokens.isEmpty { return [] }
+
+        var scored: [(score: Double, index: Int, ent: JSONValue)] = []
+        var idx = 0
+        for id in entityOrder {
+            defer { idx += 1 }
+            guard case .object(let ent)? = entities[id] else { continue }
+            let name = ent["name"]?.stringValue ?? ""
+            let aliases: [String] = {
+                guard case .array(let a)? = ent["aliases"] else { return [] }
+                return a.map { $0.stringValue ?? "" }
+            }()
+            let summary = ent["summary"]?.stringValue ?? ""
+
+            let nameBlob = ([name] + aliases).joined(separator: " ").lowercased()
+            let fullBlob = ([name] + aliases + [summary]).joined(separator: " ").lowercased()
+
+            var nameTokens = knowledgeGraphNameTokens(name)
+            for alias in aliases { nameTokens.formUnion(knowledgeGraphNameTokens(alias)) }
+            let summaryTokens = knowledgeGraphNameTokens(summary)
+            let searchableTokens = nameTokens.union(summaryTokens)
+
+            let exactName = !qLower.isEmpty && nameBlob.contains(qLower)
+            let exactSummary = !qLower.isEmpty && fullBlob.contains(qLower)
+            let overlap = qTokens.intersection(searchableTokens)
+            let nameOverlap = qTokens.intersection(nameTokens)
+            let summaryOverlap = qTokens.intersection(summaryTokens)
+
+            if !(exactName || exactSummary || !overlap.isEmpty) { continue }
+
+            let mentions = min(10, ent["mention_count"]?.intForGraph ?? 0)
+
+            var score = 0.0
+            let named = ([name] + aliases).contains { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) == qLower }
+            if named { score += 4.0 }
+            if exactName {
+                score += 6.0
+            } else if exactSummary {
+                score += 2.5
+            }
+            score += Double(nameOverlap.count) * 2.0
+            for token in nameOverlap where token.count >= 8 {
+                score += min(2.5, Double(token.count) / 8.0)
+            }
+            score += Double(summaryOverlap.count) * 0.75
+            if !qTokens.isEmpty && !searchableTokens.isEmpty {
+                score += Double(overlap.count) / Double(max(qTokens.count, 1))
+            }
+            score += Double(mentions) * 0.03
+            score += Self.recencyScore(
+                lastSeen: ent["last_seen"]?.stringValue, now: now
+            )
+
+            scored.append((score, idx, .object(ent)))
+        }
+
+        scored.sort { a, b in
+            if a.score != b.score { return a.score > b.score }
+            return a.index < b.index
+        }
+        return scored.map { result in
+            guard case .object(var entity) = result.ent else { return result.ent }
+            entity["score"] = .double(result.score)
+            return .object(entity)
+        }
+    }
+
+}

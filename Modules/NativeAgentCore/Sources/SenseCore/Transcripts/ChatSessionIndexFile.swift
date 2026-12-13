@@ -13,7 +13,6 @@ public enum ChatSessionIndexFileError: Error, LocalizedError, Sendable, Equatabl
     case expectedArray(path: String)
     case nonObjectRow(path: String, index: Int)
 
-    /// Remote error descriptions expose only the filename; associated values retain the local path.
     public var errorDescription: String? {
         switch self {
         case .unreadable(let path, let reason):
@@ -35,18 +34,14 @@ public enum ChatSessionIndexFileError: Error, LocalizedError, Sendable, Equatabl
     }
 }
 
-/// Only missing storage creates a new index; unreadable or malformed existing bytes must never be overwritten as empty. Hold the shared lock across read, row
-/// edits, durable commit and dependent effects. Local/off-disk backup and PrivacyMap/chat include this index; export excludes it and phone sync projects
-/// selected rows.
 public enum ChatSessionIndexFile {
-    /// Keep index publication, destination binding and retention under one lock.
     @concurrent public static func ensureSession(
         id: String, title: String, source: String, sourceKey: String, kind: ChatThreadKind,
         dataRoot: URL, context: String,
         commitBinding: @Sendable () async throws -> Void = {}
     ) async throws {
         let path = dataRoot.appendingPathComponent("chat/sessions.json")
-        try await SwiftNativePersistenceCore.withFileLock(path) {
+        try await DurableFiles.withFileLock(path) {
             var rows = try loadObjectRowsForMutation(at: path)
             if rows.contains(where: { $0["id"] == .string(id) }) {
                 try await commitBinding()
@@ -65,7 +60,6 @@ public enum ChatSessionIndexFile {
             do {
                 try await commitBinding()
             } catch {
-                // An unbound row cannot escape the index transaction.
                 rows.removeFirst()
                 try write(rows, to: path)
                 throw error
@@ -77,7 +71,7 @@ public enum ChatSessionIndexFile {
     @concurrent public static func mutate<T: Sendable>(
         at path: URL, _ mutation: @Sendable (inout [[String: JSONValue]]) async throws -> T
     ) async throws -> T {
-        try await SwiftNativePersistenceCore.withFileLock(path) {
+        try await DurableFiles.withFileLock(path) {
             var rows = try loadObjectRowsForMutation(at: path)
             let original = rows
             let result = try await mutation(&rows)
@@ -86,10 +80,9 @@ public enum ChatSessionIndexFile {
         }
     }
 
-    /// Compound transactions may commit before their next effect (retention, binding publication). The existing lock scope remains held across both.
     public static func write(_ rows: [[String: JSONValue]], to path: URL) throws {
         try CredentialFileLock.withLock(path) {
-            try SwiftNativePersistenceCore.writeDataAtomicDurable(
+            try DurableFiles.writeDataAtomicDurable(
                 JSONValue.array(rows.map(JSONValue.object)).serializedData(pretty: true), to: path)
             let key = path.standardizedFileURL.path
             snapshotCache.withLock { $0.removeValue(forKey: key) }
@@ -134,20 +127,14 @@ public enum ChatSessionIndexFile {
     public static func snapshot(at path: URL) throws -> Snapshot {
         let key = path.standardizedFileURL.path
         let before = SnapshotTailOpLog.fileStamp(path)
-        if before == .absent {
-            snapshotCache.withLock { $0.removeValue(forKey: key) }
-            return Snapshot(stamp: .absent, rows: [])
-        }
         if let before, case .present = before, let hit = snapshotCache.withLock({ $0[key] }), hit.stamp == before {
             return hit
         }
-        let rows = try loadObjectRowsForMutation(at: path)
+        guard let rows = try readObjectRows(at: path) else { return Snapshot(stamp: .absent, rows: []) }
         let after = SnapshotTailOpLog.fileStamp(path)
         let certified: SnapshotTailOpLog.FileStamp?
         if let before, case .present = before, after == before {
             certified = before
-        } else if after == .absent, rows.isEmpty {
-            certified = .absent
         } else {
             certified = nil
         }
@@ -165,8 +152,6 @@ public enum ChatSessionIndexFile {
 
     private static let pendingSyncs = Mutex([String: Int]())
 
-    /// An overlapping sync may observe another writer's bytes. Keep its transcript hot until every admitted writer has finished its own index commit; after a
-    /// crash, the persisted exact-version guard takes over.
     public static func beginTranscriptIndexSync(at path: URL) {
         pendingSyncs.withLock { $0[path.standardizedFileURL.path, default: 0] += 1 }
     }
@@ -183,8 +168,6 @@ public enum ChatSessionIndexFile {
         pendingSyncs.withLock { $0[path.standardizedFileURL.path] != nil }
     }
 
-    /// Exact filesystem version acknowledged while holding the transcript lock. Integer seconds/nanoseconds avoid ISO8601 millisecond rounding; inode and size
-    /// also distinguish atomic replacements and same-clock appends.
     public static let acknowledgedTranscriptKey = "acknowledgedTranscriptVersion"
 
     public static func transcriptVersion(at path: URL) -> JSONValue? {
@@ -198,7 +181,6 @@ public enum ChatSessionIndexFile {
         ])
     }
 
-    /// Unknown participants stay unavailable; bind an assistant-led opening only when the whole transcript proves the first user's provenance.
     public static func recordContinuityParticipant(
         in row: inout [String: JSONValue], participant: String?, scope: String?, messageCount: Int,
         verifiedOpening: Bool = false
@@ -212,21 +194,42 @@ public enum ChatSessionIndexFile {
             row["continuityParticipant"] = .null
         }
     }
-    /// The last transcript generation containing conversational speech. Tool receipts still advance transcriptGeneration, but do not announce a new exchange to
-    /// another open workspace.
     public static func recordConversationChange(in row: inout [String: JSONValue], role: String) {
         guard ["user", "assistant"].contains(role), let generation = transcriptGeneration(in: row) else { return }
         row["lastConversationGeneration"] = .int(generation)
     }
-    public static func loadObjectRowsForMutation(
-        at path: URL,
-        fileManager: FileManager = .default
-    ) throws -> [[String: JSONValue]] {
-        guard fileManager.fileExists(atPath: path.path) else { return [] }
+    public static func loadObjectRowsForMutation(at path: URL) throws -> [[String: JSONValue]] {
+        try readObjectRows(at: path) ?? []
+    }
 
+    package static func readSessionsReportingInvalidRows(at path: URL) throws -> (sessions: [ChatSession], hasInvalidRows: Bool) {
+        guard let values = try readArray(at: path) else {
+            throw ChatSessionIndexFileError.unreadable(path: path.path, reason: "The session index does not exist.")
+        }
+        let sessions = values.compactMap { value -> ChatSession? in
+            guard case .object(let row) = value else { return nil }
+            return try? ChatSession(row: row)
+        }
+        return (sessions, sessions.count != values.count)
+    }
+
+    private static func readObjectRows(at path: URL) throws -> [[String: JSONValue]]? {
+        try readArray(at: path).map { values in
+            try values.enumerated().map { index, value in
+                guard case .object(let row) = value else {
+                    throw ChatSessionIndexFileError.nonObjectRow(path: path.path, index: index)
+                }
+                return row
+            }
+        }
+    }
+
+    private static func readArray(at path: URL) throws -> [JSONValue]? {
         let data: Data
         do {
             data = try Data(contentsOf: path)
+        } catch let error as CocoaError where error.isFileAbsent {
+            return nil
         } catch {
             throw ChatSessionIndexFileError.unreadable(
                 path: path.path,
@@ -252,19 +255,9 @@ public enum ChatSessionIndexFile {
             throw ChatSessionIndexFileError.expectedArray(path: path.path)
         }
 
-        var rows: [[String: JSONValue]] = []
-        rows.reserveCapacity(values.count)
-        for (index, value) in values.enumerated() {
-            guard case .object(let row) = value else {
-                throw ChatSessionIndexFileError.nonObjectRow(path: path.path, index: index)
-            }
-            rows.append(row)
-        }
-        return rows
+        return values
     }
 
-    /// Read counts and acknowledgments under index → transcript locks; keep retention in that index transaction on every message. Back up the object-array
-    /// index locally; export excludes it and phone sync projects sessions and pins under PrivacyMap/chat.
     package static func recordMessage(
         sessionId: String, role normalizedRole: String, source: String, sourceKey: String?, kind: ChatThreadKind?, ownedSessionID: String?,
         timestamp: String, syncedAt: String, preview: String, stamp: TranscriptRowStamp,
@@ -273,16 +266,16 @@ public enum ChatSessionIndexFile {
         clock retentionClock: @escaping @Sendable () -> Date
     ) async throws {
         let sessionsPath = dataRoot.appendingPathComponent("chat/sessions.json")
-        try await SwiftNativePersistenceCore.withFileLock(sessionsPath) {
+        try await DurableFiles.withFileLock(sessionsPath) {
             let rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: sessionsPath)
             let needsOpeningProof = !rows.contains {
                 $0["id"] == .string(sessionId) && $0["continuityParticipant"] != nil
             }
-            let snapshot = try await SwiftNativePersistenceCore.withFileLock(messagesPath) {
+            let snapshot = try await DurableFiles.withFileLock(messagesPath) {
                 let count = try countMessages(messagesPath)
                 var verifiedOpening = false
                 if needsOpeningProof, normalizedRole == "user", count > 1, let continuityParticipant {
-                    let (transcript, report) = try await SwiftNativePersistenceCore.readJSONLReporting(messagesPath)
+                    let (transcript, report) = try await DurableFiles.readJSONLReporting(messagesPath)
                     let users = transcript.filter {
                         guard case .object(let fields) = $0 else { return false }
                         return fields["role"] == .string("user")
@@ -310,7 +303,6 @@ public enum ChatSessionIndexFile {
                     remaining.append(row)
                     continue
                 }
-                // If a later append already indexed this same file state (its count reached ours), its preview is the newer one.
                 let indexedLater: Bool = if case .int(let count)? = row["messageCount"] { count >= Int64(messageCount) } else { false }
                 row["updatedAt"] = .string(syncedAt)
                 ChatSessionIndexFile.bumpTranscriptGeneration(in: &row)
@@ -389,7 +381,7 @@ public enum ChatSessionIndexFile {
         sessionIDs: Set<String>, dataRoot: URL
     ) async throws {
         let path = dataRoot.appendingPathComponent("chat/sessions.json")
-        try await SwiftNativePersistenceCore.withFileLock(path) {
+        try await DurableFiles.withFileLock(path) {
             var rows = try loadObjectRowsForMutation(at: path)
             var changed = false
             for index in rows.indices {
@@ -401,17 +393,16 @@ public enum ChatSessionIndexFile {
         }
     }
 
-    /// Acknowledge the rewritten transcript's exact version and count so retention cannot archive an uncommitted generation.
     package static func recordTranscriptRewrite(
         sessionID: String, dataRoot: URL, countMessages: @escaping @Sendable (URL) throws -> Int
     ) async throws {
         let sessionsPath = dataRoot.appendingPathComponent("chat/sessions.json")
-        try await SwiftNativePersistenceCore.withFileLock(sessionsPath) {
+        try await DurableFiles.withFileLock(sessionsPath) {
             var rows = try loadObjectRowsForMutation(at: sessionsPath)
             guard let index = rows.firstIndex(where: { $0["id"] == .string(sessionID) }) else { return }
             bumpTranscriptGeneration(in: &rows[index])
             let messagesPath = dataRoot.appendingPathComponent("chat/messages/\(sessionID).jsonl")
-            let snapshot = try await SwiftNativePersistenceCore.withFileLock(messagesPath) {
+            let snapshot = try await DurableFiles.withFileLock(messagesPath) {
                 (count: try countMessages(messagesPath), version: transcriptVersion(at: messagesPath))
             }
             rows[index]["messageCount"] = .int(Int64(snapshot.count))
@@ -420,7 +411,6 @@ public enum ChatSessionIndexFile {
         }
     }
 
-    /// Caller must hold index and archived transcript locks.
     static func removeArchivedRow(
         _ row: [String: JSONValue], from rows: inout [[String: JSONValue]], at path: URL
     ) throws {
@@ -437,13 +427,11 @@ public enum ChatSessionIndexFile {
         return trimmed.isEmpty || trimmed == "New Chat"
     }
 
-    /// Transcript generations advance on clears and writes; the phone never clears on an absent generation.
     public static let transcriptGenerationKey = "transcriptGeneration"
 
     public static func transcriptGeneration(in row: [String: JSONValue]) -> Int64? {
         switch row[transcriptGenerationKey] {
         case .int(let value): return value
-        // Foreign writers can supply JSON floats; range-check before Int64 conversion to avoid trapping inside the index transaction.
         case .double(let value):
             let truncated = value.rounded(.towardZero)
             guard truncated >= -9_007_199_254_740_992,
@@ -453,7 +441,6 @@ public enum ChatSessionIndexFile {
         }
     }
 
-    /// Advance without wrapping; absent or unreadable starts at 1, and `Int64.max` returns false.
     @discardableResult
     public static func bumpTranscriptGeneration(in row: inout [String: JSONValue]) -> Bool {
         let current = transcriptGeneration(in: row) ?? 0
@@ -462,7 +449,6 @@ public enum ChatSessionIndexFile {
         return true
     }
 
-    /// Check generation exhaustion before deleting bytes: a clear without a newer generation would leave the phone showing stale history.
     public static func isTranscriptGenerationExhausted(in row: [String: JSONValue]) -> Bool {
         transcriptGeneration(in: row) == Int64.max
     }
@@ -476,7 +462,6 @@ public struct ChatSessionRowError: Error, LocalizedError, Sendable, Equatable {
 }
 
 public extension ChatSession {
-    /// Require id, title and createdAt strings; optional fields must be null/absent or exactly typed so malformed rows fail listing.
     init(row o: [String: JSONValue]) throws {
         do {
             let row = try JSONRow(.object(o))

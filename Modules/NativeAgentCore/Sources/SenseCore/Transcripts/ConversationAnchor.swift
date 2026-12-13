@@ -5,12 +5,6 @@ import NativeAgentShared
 
 // Blueprint: | `ConversationAnchor.swift` | `ConversationAnchor`, `mayAnchor`: Direct-user anchor; unknown protection holds retention |
 
-// Keep the user's active conversation reachable across surfaces without merging their sessions. Adapters declare conversation kind; only direct user
-// conversations may anchor, independent of surface names. Existing rows use SessionConversation ownership, so typing in a peer or helper thread never makes it
-// the user's conversation. The most recent accepted activity wins, even when publications arrive out of order.
-
-/// A stateless owner keeps one durable conversation anchor. Off-disk backup, phone navigation and PrivacyMap/chat include it; local backup and export exclude
-/// it.
 public enum ConversationAnchor {
     public static func path(dataRoot: URL) -> URL {
         dataRoot
@@ -20,7 +14,6 @@ public enum ConversationAnchor {
 
     public enum PublishRefusal: String, Sendable, Equatable {
         case emptySessionID
-        /// Shared rooms, peer/helper threads and builder work cannot become the user's direct conversation.
         case notADirectConversation
         case emptySource
         case supersededByNewerAnchor
@@ -32,10 +25,12 @@ public enum ConversationAnchor {
         case refused(PublishRefusal)
     }
 
-    /// Publish only for user activity, declaring the conversation's actual kind; peer, bot and wake turns must never move the user. Same-session activity
-    /// advances ordering. Share the sessions-index lock with retention to avoid inconsistent protection reads and
-    /// opposing lock orders. Publication failure must not fail the user's message; callers log refusals or thrown IO errors and continue. Capture accepted
-    /// activity time before awaiting or detaching: acquiring a lock is not user activity.
+    package struct ReadFailure: LocalizedError {
+        let cause: any Error
+
+        package var errorDescription: String? { cause.localizedDescription }
+    }
+
     @discardableResult
     @concurrent public static func publish(
         sessionId: String,
@@ -56,16 +51,13 @@ public enum ConversationAnchor {
             .appendingPathComponent("sessions.json")
         let anchorPath = path(dataRoot: dataRoot)
 
-        return try await SwiftNativePersistenceCore.withFileLock(sessionsPath) { () async throws -> PublishOutcome in
-            // The row's recorded kind outranks the publisher's claim.
+        return try await DurableFiles.withFileLock(sessionsPath) { () async throws -> PublishOutcome in
             let sessions = try SessionConversation(dataRoot: dataRoot)
             guard (sessions.kind(cleanSession) ?? conversationKind).isPersonConversation else { return .refused(.notADirectConversation) }
             let parent = anchorPath.deletingLastPathComponent()
             try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-            let existing = try readUnlocked(at: anchorPath)
-            // Opening the user's conversation for them never replaces one they chose meanwhile.
+            let existing = try Result { try readUnlocked(at: anchorPath) }.mapError(ReadFailure.init(cause:)).get()
             if onlyWhenNone, existing != nil { return .refused(.alreadyAnchored) }
-            // Preserve activity order even if an older publication was delayed. The numeric stamp retains precision lost by ISO display formatting.
             let committedStamp = NativeTimestampFormat.fractionalZulu(now)
             if let existing,
                let existingAt = existing.activityAt ?? NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(existing.pin.updatedAt),
@@ -77,7 +69,7 @@ public enum ConversationAnchor {
                 source: cleanSource,
                 updatedAt: committedStamp
             )
-            try await SwiftNativePersistenceCore.writeJSON(
+            try await DurableFiles.writeJSON(
                 .object([
                     "sessionId": .string(pin.sessionId),
                     "source": .string(pin.source),
@@ -90,7 +82,6 @@ public enum ConversationAnchor {
         }
     }
 
-    /// Reject pins outside the user's direct conversation. Atomic writes permit unlocked reads; brief staleness corrects on refresh.
     public static func current(dataRoot: URL = defaultDataRoot()) -> ConversationAnchorPin? {
         do { return try readUnlocked(at: path(dataRoot: dataRoot))?.pin }
         catch {
@@ -107,8 +98,6 @@ public enum ConversationAnchor {
         try readUnlocked(at: path(dataRoot: dataRoot))?.pin
     }
 
-    /// Protect the live conversation independently of user pins so unpinning cannot make it archivable. Unknown protection throws: a damaged anchor never means
-    /// no anchor.
     public static func protectedSessionIds(dataRoot: URL = defaultDataRoot()) throws -> Set<String> {
         guard let pin = try readUnlocked(at: path(dataRoot: dataRoot))?.pin else { return [] }
         return [pin.sessionId]
@@ -123,7 +112,6 @@ public enum ConversationAnchor {
         return [anchor] + pinnedSessionIds.filter { $0 != anchor }
     }
 
-    /// Existing pins require a direct-user row; only pre-row publication may rely on the creator's declared kind.
     public static func mayAnchor(_ sessionId: String, dataRoot: URL = defaultDataRoot()) -> Bool {
         mayAnchor(sessionId, sessionsPath: path(dataRoot: dataRoot)
             .deletingLastPathComponent().appendingPathComponent("sessions.json"))
@@ -149,7 +137,6 @@ public enum ConversationAnchor {
         }
         let clean = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { throw unavailable(path, "The saved anchor has an empty sessionId.") }
-        // A failed index read cannot prove the user's conversation lost ownership.
         let root = path.deletingLastPathComponent().deletingLastPathComponent()
         let sessions = try SessionConversation(dataRoot: root)
         guard sessions.kind(clean)?.isPersonConversation == true else { return nil }

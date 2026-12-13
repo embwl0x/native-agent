@@ -4,6 +4,13 @@ import GRDB
 import PersistenceCore
 // Blueprint: | `ContextSQLiteStore+Maintenance.swift` | `ContextSQLiteStore`: feedback, health, pruning and vacuum |
 
+struct ContextStoredFeedbackEvent: Sendable {
+    let ordinal: Int64
+    let event: ContextFeedbackEvent
+}
+
+typealias ContextStoredFeedback = (events: [ContextStoredFeedbackEvent], ordinal: Int64)
+
 extension ContextSQLiteStore {
     public func markSourceDegraded(
         _ sourceID: ContextSourceID,
@@ -30,16 +37,23 @@ extension ContextSQLiteStore {
         }
     }
 
-    public func recordFeedbackEvent(_ event: ContextFeedbackEvent) async throws {
+    func recordFeedbackEvent(_ makeEvent: @Sendable (Int64) -> ContextFeedbackEvent) async throws -> ContextStoredFeedbackEvent {
         try await dbPool.write { db in
+            let previous = try Self.feedbackOrdinal(in: db)
+            guard previous < Int64.max else {
+                throw ContextFlowStoreError.malformedStoredValue("context feedback ordinal exhausted")
+            }
+            let ordinal = previous + 1
+            let event = makeEvent(ordinal)
             try db.execute(
                 sql: """
                 INSERT INTO context_feedback_events (
-                    id, atom_ids_json, signal_json, time_bucket, evidence_ids_json, created_at,
+                    sequence, id, atom_ids_json, signal_json, time_bucket, evidence_ids_json, created_at,
                     session_id, history_message_fingerprint
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 arguments: [
+                    ordinal,
                     event.id,
                     try Self.encodeJSON(event.atomIDs),
                     try Self.encodeJSON(event.signal),
@@ -58,36 +72,40 @@ extension ContextSQLiteStore {
                     LIMIT 1 OFFSET 4095
                 ), 0)
                 """)
+            return ContextStoredFeedbackEvent(ordinal: ordinal, event: event)
         }
     }
 
-    // Restore through the writer so in-flight feedback ordinals cannot be reused.
-    public func recentFeedbackEvents(limit: Int = 4_096) async throws -> [ContextFeedbackEvent] {
+    func retainedFeedback() async throws -> ContextStoredFeedback {
         try await dbPool.write { db in
-            let boundedLimit = max(0, min(limit, 4_096))
             let rows = try Row.fetchAll(
                 db,
                 sql: """
-                SELECT id, atom_ids_json, signal_json, time_bucket, evidence_ids_json,
+                SELECT sequence, id, atom_ids_json, signal_json, time_bucket, evidence_ids_json,
                        session_id, history_message_fingerprint
                 FROM context_feedback_events
-                ORDER BY sequence ASC
-                LIMIT ?
-                """,
-                arguments: [boundedLimit]
+                ORDER BY sequence DESC
+                LIMIT 4096
+                """
             )
-            return try rows.map(Self.decodeFeedbackEvent)
+            let events = try rows.reversed().compactMap { row in
+                try Self.decodeFeedbackEvent(row).map { ContextStoredFeedbackEvent(ordinal: row["sequence"], event: $0) }
+            }
+            return (events, try Self.feedbackOrdinal(in: db))
         }
     }
 
-    public func feedbackEventOrdinalHighWaterMark() async throws -> UInt64 {
-        try await dbPool.write { db in
-            let value = try Int64.fetchOne(
-                db,
-                sql: "SELECT COALESCE(MAX(sequence), 0) FROM context_feedback_events"
-            ) ?? 0
-            return UInt64(max(0, value))
+    private static func feedbackOrdinal(in db: Database) throws -> Int64 {
+        guard let ordinal = try Int64.fetchOne(db, sql: """
+            SELECT MAX(
+                0,
+                COALESCE((SELECT MAX(seq) FROM sqlite_sequence WHERE name = 'context_feedback_events'), 0),
+                COALESCE((SELECT MAX(sequence) FROM context_feedback_events), 0)
+            )
+            """) else {
+            throw ContextFlowStoreError.malformedStoredValue("context feedback ordinal unavailable")
         }
+        return ordinal
     }
 
     func degradedSourceIDs() async throws -> Set<ContextSourceID> {
@@ -166,7 +184,6 @@ extension ContextSQLiteStore {
         }
     }
 
-    /// Reclaim pruned disk pages outside a transaction; callers gate this full-file rewrite.
     public func vacuum() async throws {
         try await dbPool.writeWithoutTransaction { db in
             try db.execute(sql: "VACUUM")

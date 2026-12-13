@@ -8,7 +8,6 @@ public protocol ToolDispatchClient: PreApprovalToolValidating {
     func dispatch(tool: String, input: [String: JSONValue], surface: String, turn: Turn, invocation: ChatToolInvocation) async throws -> JSONValue
     func executeAdmitted(_ admission: consuming SecurityToolAdmission, invocation: ChatToolInvocation) async throws -> JSONValue
     func listAvailableTools(turn: Turn?, surface: String) async throws -> [String]
-    /// Every dispatcher supplies its actual schema contract, including an explicit empty contract, so the model sees only offered tools.
     func listAvailableToolSchemas(turn: Turn?, surface: String) async throws -> [LLMToolSchema]
     func listAvailableToolSchemas(named names: Set<String>, turn: Turn?, surface: String) async throws -> [LLMToolSchema]
 }

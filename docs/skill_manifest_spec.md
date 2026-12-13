@@ -29,18 +29,22 @@ ID, description and code. In a revision, omitted declarations inherit.
 part takes its input from its verb schemas. Literal app calls supply
 dependencies through source analysis; declare indirect calls in `actions`.
 Live calls still check the selected dependency.
-`SwiftToolDispatcher` enforces the shipped verb's effect-class and
+`ToolDispatcher` enforces the shipped verb's effect-class and
 irreversibility floor and keeps its Mac integration switch. `Parts` refuses
 saves that lower the class or remove shipped irreversibility.
 
 `OwnedProgramStore` stages a candidate and binds the seal to its digest,
-fixtures, host revision and dependency shapes. An eligible save of the
-agent's own work under Full Mac can keep its candidate in the same act.
-Below Full Mac, and for a candidate whose origin requires the user's
-decision, the part is staged. Keep and restore of executable code bind the
-exact reviewed digest. The proof and dependency shapes are checked again
-when the part runs. [Authority at the door](ONE_DOOR.md#authority-and-receipts)
-owns the current Trust judgment.
+fixtures, host revision and dependency shapes. An eligible save can keep
+its candidate in the same act when the user saves it or when the agent
+saves its own work under Full Mac. This includes revisions saved with
+`trial:true`. The trial is judged from live runs when the version is kept
+immediately. Below Full Mac, the agent's save stages the part. A candidate
+whose origin requires the user's decision is also staged. If the save
+returns a draft, its `next_call` points to `ability.validate` for rehearsal.
+Keep and restore of executable code bind the exact reviewed digest. The
+proof and dependency shapes are checked again when the part runs.
+[Authority at the door](ONE_DOOR.md#authority-and-receipts) owns the
+current Trust judgment.
 
 ### Save refusals
 
@@ -78,8 +82,14 @@ destination or process. For senses and their Mac observations see [Senses](SENSE
 `OwnedProgramRunner` holds a run's journal. `ability.resume` claims the
 exact retained checkpoint, rechecks admission, and uses the journal to
 reconstruct earlier calls. A preview reads the checkpoint without claiming
-it. Unreadable evidence is a checked failure. The [Stop law](STOP.md) owns
-cancellation and settlement.
+it. Unreadable evidence is a checked failure. Resume settlement updates or closes the queue step
+linked by its saved run ID. A historical step without that link stays open for review.
+The [Stop law](STOP.md) owns cancellation and settlement.
+
+A strict ability that returns `{again: <input>}` after a write with unknown
+or partial effects hands back before the next invocation. This includes
+notebook writes and primitives that omit a call row. The receipt reports
+the uncertain effects, available call evidence, and a reconciliation remedy.
 
 #### Preview read decisions
 
@@ -112,7 +122,9 @@ and a verb declared `read` may make it. `keep:{<name>:<dotted path>}` on a reque
 that carries a granted secret moves the value at that path of the JSON reply into
 the keyring as `secret:<name>`, granted exactly where the carrying secrets go; the
 reply, JSON or event-stream frames of JSON, shows `[secret:<name>]` in its place
-and lists `kept`. The path `set-cookie.<cookie name>` keeps a cookie the reply
+and lists `kept`. Credential extraction and live SSE both read LF, CRLF and
+bare CR line endings. Live SSE dispatches at a blank line. A completed fetch
+body can also end its last frame. The path `set-cookie.<cookie name>` keeps a cookie the reply
 set, which is otherwise never shown; of several sets of one name the last with a
 value is kept. A `keep` request's receipt records no reply body. A path with no text lists `not_kept` and withholds the reply's
 values, returning `body_shape` so the path can be corrected. It never replaces a secret the user granted, and it is removed
@@ -138,6 +150,13 @@ its own end and settles. See [Stop](STOP.md) and the [fetch receipt](EXPERIENCE.
 | `host.network.websocket.open({url,headers?,subprotocols?,timeout_ms?})` | Opens `ws` or `wss` and returns `{id}`. Uses a 15-second TCP connect timeout. WSS requires TLS 1.2 or later. |
 | `host.network.websocket.send({id,text\|base64})`, `host.network.websocket.receive({id,timeout_ms?})`, `host.network.websocket.close({id,code?,reason?})` | Send or receive one message up to 1 MiB, or close the handle. Send and close use the enclosing call budget. |
 
+An SSE open with a body or with a method other than GET or HEAD takes on a receipt
+obligation at the send boundary and settles once when the open finishes. Trust
+classifies every SSE open as an external send, including a bodyless GET or HEAD. The broker saves
+a 401 durably before trying to renew a credential. The terminal receipt keeps
+the first 401 as `credential_rejection` if that save fails, renewal fails, or
+the request is retried.
+
 The broker pins checked addresses and follows no redirects. Non-loopback
 hosts must resolve only to public addresses, and admitted loopback names
 must resolve only to loopback. WebSocket secret insertion keeps the origin
@@ -157,6 +176,9 @@ App reach selects the first AX window by default. `window.index` selects a
 zero-based index from 0 to 199. `window.title_contains` matches the redacted
 title. An active same-run watch can supply reach for its exact window and
 region. App reach into the watched window keeps the watch's masks.
+The query refuses credential apps from the same list used by Activity
+Capture's default exclusions, including Enpass, with `sensitive_app_blocked`.
+Saving a part also checks this restriction for literal queries.
 
 `roles` and `attributes` are string arrays. Attributes are `role`, `subrole`,
 `title`, `description`, `value`, `placeholder`, `help`, `enabled`, `focused`,
@@ -186,8 +208,11 @@ decision in its own transaction.
 view rendering. It has no host effects or notebook access. `PartFaces`
 assembles packets from native readings and the part notebook, checks
 sections and row bindings, then publishes through `LatestRead`. The Face
-draws the checked value. A row's action is a typed door call. Authority
-remains with the action's owner.
+draws the checked value in
+[the one renderer's vocabulary](designs/one-renderer.md#the-vocabulary): rows,
+controls, document, form, chart, canvas (gliding and moving, drawn from `kit.draw` or by
+hand) and leaf blocks, and `columns`. A row's
+action is a typed door call. Authority remains with the action's owner.
 
 ### Part notebook
 
@@ -198,6 +223,18 @@ file. `host.state.get()` and `host.state.set(value)` address the `part`
 packet. `AbilityStore` stores revision and expiry metadata under the empty
 key. `_meta` remains an ordinary notebook key. The part's page can read the
 packet and live keyed entries under `input.notebook`.
+A conversation's pane the user keeps becomes such a part: `face.page` its id
+with `projection:true`. A fixed face keeps its `part` as the pane's packet, its
+controls without a setter bound to `authored.<id>`. A coded face keeps the same
+code, and its `part` is `{controls, reads, keys, title}`: the values the user
+moved, the reads declaration (`{<name>: {action, args?, on?, every?}}`) and the
+setter keys. While the page is on screen, the one live-face feeder
+(`LiveFaces`) reads those reads under the app's own read authority and hands
+the face `input.reads` (`{<name>: {value, at, age, stale} | {error, at, age,
+stale}}`, a failed re-read keeping its last good `value` and `at`, marked stale, a
+stale answer carrying `confirmed`, the last time a read gave it)
+and `input.now`
+in place of the declaration ([the face pane](ONE_DOOR.md)).
 
 | Operation | Result |
 |---|---|
@@ -216,11 +253,16 @@ acknowledgments of notebook writes.
 
 ### Wake signals
 
-`EnginePartWake` reads the active catalog at start, reloads on
+`PartWakeCoordinator` reads the active catalog at start, reloads on
 `AbilityStore.DidChange` and matches source events to declared wakes.
 `NativeAgentEngine` declares each valid five-field `schedule:<cron>` wake as
 `part:<id>:<cron>` through `OneClock`, and withdraws it when the wake is removed.
-A woken ability receives `input.wake` with `signal`, `at` and the source
+The clock hands each owed occurrence straight to `PartWakeCoordinator`. The part's
+queued wake records its claim (an `ability.wake_claim` detail keyed once by
+clock and instant) before its gates and run, and the occurrence stays
+[owed](INTENTIONS.md#the-one-clock) until that claim exists. A repeated offer
+finds the claim and runs nothing. Occurrences that coalesce into one queued
+wake share one claim through the latest of them. A woken ability receives `input.wake` with `signal`, `at` and the source
 payload; an enabled sense receives its event. Source delivery still
 passes the applicable gates. A failed catalog read reports unavailable
 wake evidence.
@@ -237,6 +279,16 @@ Accepted names are `schedule:<cron>`, `file.changed:<path>`, `app.installed`,
 `body.changed:<joint>`. The body joints are `front`, `browser`, `files`,
 `threads` and `somatic`.
 
+`message.arrived:telegram` and `message.arrived:slack` are posted once per message, when
+an authorised message has been durably admitted and prepared and before its turn runs.
+The payload names the conversation (`session_id`), the message (`message_id`, with
+`chat_id`, or `channel_id` and any `thread_ts`), the sender (`user_id`), its words, the turn
+answering it (`turn_id`, the same id its `turn.ended` carries) and that turn's run (`run_id`).
+
+When the agent keeps a part active with `file.changed:<path>`, the save or enable receipt reports
+the [watch reading](INTENTIONS.md#moments) or its refusal. The user's direct keep can proceed
+while the wake source is unavailable.
+
 #### Unasked wake evidence
 
 `AbilityStore` records terminal run origin and wake identity in
@@ -247,7 +299,7 @@ is the [experience detail horizon](runtime-storage-limits.md#experience-details)
 
 ## The turn program
 
-`TurnPart` serves the held `Turn` with `step(state,event)`, which returns
+`TurnProgram` serves the held `Turn` with `step(state,event)`, which returns
 `{state,do:[effects]}`. The stem owns event delivery, streaming, call
 execution and settlement. Events include `message`, `model`, `result`,
 `observation`, `resumed` and `provider_failure`. Each queued effect is
@@ -256,7 +308,18 @@ bound to the event's Ask. Effects include `model.call`, `app`,
 for app calls; replay reconstructs steps from held evidence. See
 [Anatomy of a turn](ANATOMY_OF_A_TURN.md) for arrivals, dispatch and settlement.
 
-`TurnPart` calls optional `hear(h,felt)` on CPU during generation. `h` is
+The step can read `turn.persona()`, `turn.pins()`, `turn.recall()`,
+`turn.context()` and `turn.body()`. A fresh read from one of these reaches
+requests context preparation. Each step records the answers it reads for replay.
+
+The night counts uses by the turn program version that opened each turn.
+It reads the provider-round count from `turn.terminal`, including recorded
+zero-round turns, and freezes the kept version's round histogram with its
+baseline. A terminal trace or an older frozen baseline without round counts
+gives no round samples. A malformed count makes the trace evidence unreadable
+for that trial window.
+
+`TurnProgram` calls optional `hear(h,felt)` on CPU during generation. `h` is
 `{kind:"arrival",who,door,words,trust,steered_by}` with the origin principal,
 `trust` of `trusted` or `untrusted`, and the steering sources. `felt` carries
 `{runtime,notebook}`. `runtime` is null before context opens. The effect-free
@@ -266,11 +329,11 @@ object without `cut`, or no return leaves the stream open. Missing `hear`
 keeps the boundary read. A failed judgment owes repair and leaves the stream
 and step recovery alone.
 
-For the `model.call` effect, `TurnPart` accepts `effect` and optional `id`,
+For the `model.call` effect, `TurnProgram` accepts `effect` and optional `id`,
 `purpose` and `note`. The first call requires `system:{stable,dynamic}` with
 strings and may supply `tools:[names]`. Optional `system.body_anchor` names
 the opening line. When it contains `(body:<joint>)` for the changed joint and
-the body reading has that joint's digest, `TurnPart` associates the line with
+the body reading has that joint's digest, `TurnProgram` associates the line with
 the joint and digest. `system` and `tools` are first-call fields.
 `TurnStem` owns the messages and streaming, so `messages`, `stream`
 and `chunks` fail effect validation on any call. A `note` adds words before
@@ -287,7 +350,7 @@ how that worth reaches Attention.
 
 ### Turn recovery
 
-`TurnPart` handles a fault against the exact failing source. A helper fault
+`TurnProgram` handles a fault against the exact failing source. A helper fault
 can get one fresh lease per source per turn. A repeated helper fault or a
 program fault marks that source failed for the turn. Recovery can select an
 unfailed previous slot or the bundled source under the checked store lock.
@@ -305,10 +368,32 @@ equivalents), with run and lifecycle evidence in `abilities/state.json`.
 the same candidate and admission form. The [restore law](canonical_data_paths.md#restore-law)
 governs restoring saved parts and their data-root life.
 
+If `abilities/state.json` fails its checked read, `abilities.restore_state`
+without arguments returns the readable accounting rows, damaged row names and
+the checked digest. Restore takes `state` and `expected_digest`, keeps
+readable rows unchanged, preserves the original in a sibling
+`state.json.damaged-<unix seconds>` file and names the damaged rows it set aside.
+Use established evidence for any recovered accounting. If the original row
+boundaries cannot be checked, the action refuses the rewrite.
+
+Home and the ability glance read the last run's stored outcome. The glance
+reports an unavailable outcome separately from failure ranking. Home and
+Today show Set aside for a checked open trial and report damage to its
+display fields alongside the control. A malformed open trial or set-aside
+marker is a gap in the night's reading.
+
 ## Inventory
 
 `Parts` projects the checked inventory for `ability.list` and the Tools
 page. `ability.read` opens one part, its retained versions and bounded
-source. `InstalledSkillInventory` reads built-in Markdown guidance from the
-persona's skill bodies, which are discoverable reading material. Guidance
-and executable versions have distinct admission behavior.
+source; the turn program's current and previous versions are both named by
+body digest. A run call is offered there, in `ability.list` and after a keep
+only when the part runs as `authored.<id>` (it publishes no `face.action` or
+`answers` verbs of its own) and its input schema accepts an empty input;
+otherwise the keep receipt names its declared verbs or the input its params
+need. For the turn program, source, version metadata and trial state come
+from one checked catalog snapshot. A retained trial for a different version
+appears as `trial_error` alongside the selected source.
+`InstalledSkillInventory` reads built-in Markdown guidance from the persona's
+skill bodies, which are discoverable reading material. Guidance and executable
+versions have distinct admission behavior.

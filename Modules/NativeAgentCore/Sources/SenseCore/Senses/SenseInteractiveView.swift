@@ -2,7 +2,6 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `SenseInteractiveView.swift` | Retained interactive view and bounded text |
 
-/// Deliver view HTML as bytes, never a file URL; bind its sole event channel to the exact sense version.
 public struct SenseInteractiveView: Codable, Sendable, Hashable {
     public var senseID: String
     public var version: Int

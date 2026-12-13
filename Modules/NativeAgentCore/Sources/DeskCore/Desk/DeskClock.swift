@@ -5,19 +5,14 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `DeskClock.swift` | `DeskClock` enum; `nowISO`, `commitStamp` |
 
-// UTC instants and local calendar days serve different ordering and day-bucket needs.
 
 public enum DeskClock {
-    // DateFormatter resolves only milliseconds; monotonic issuance prevents same-millisecond CAS collisions.
     private static let lastIssuedMs = Mutex<Int64>(0)
 
-    /// Advance by a millisecond when the clock stalls or steps back so issued stamps stay ordered.
     public static func nowISO() -> String {
         isoFromMs(issueMs(floorMs: 0))
     }
 
-    /// Floor on both issued and committed stamps under the flock so concurrent processes preserve commit order.
-    /// A corrupt future stamp trades wall-clock accuracy for that ordering guarantee.
     public static func commitStamp(notBefore lastCommitted: String?) -> String {
         var floorMs: Int64 = 0
         if let lastCommitted, let d = parseISO(lastCommitted) {
@@ -35,7 +30,6 @@ public enum DeskClock {
     }
 
     private static func isoFromMs(_ ms: Int64) -> String {
-        // A 0.1ms bias absorbs Double error while remaining below DateFormatter’s rounding midpoint.
         nowISO(Date(timeIntervalSince1970: (Double(ms) + 0.1) / 1000.0))
     }
 
@@ -57,7 +51,6 @@ public enum DeskClock {
         return parseISO(t) != nil
     }
 
-    /// Normalize local days so timestamp variants cannot inflate distinct-day evidence.
     public static func normalizedDay(_ s: String) -> String? {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
         if NativeTimestampFormat.parseCalendarDay(t) != nil { return t }

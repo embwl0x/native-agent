@@ -2,7 +2,6 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `DeskNonTerminalRecord.swift` | Decode and retain persisted live Desk rows |
 
-/// Retain preterminal status because terminal live rows cannot supply a reopening target.
 struct DeskNonTerminalRecord: Sendable, Equatable {
     var status: DeskStatus
     var blockedReason: String?

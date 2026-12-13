@@ -11,7 +11,6 @@ import os
 
 extension NativeCognitionRuntime {
 
-    /// Dream residue is a replaceable diary-derived cache, never evidence that its themes happened.
     struct DreamThemeFile: Codable, Equatable, Sendable {
         var diary: String
         var stamp: Double
@@ -25,7 +24,6 @@ extension NativeCognitionRuntime {
         }
     }
 
-    /// Retain a diary for two and a half days so its residue can still color the following night.
     nonisolated static let dreamThemeLife: TimeInterval = 60 * 3_600
     nonisolated static let dreamThemeMaxPhrases = 5
     nonisolated static let dreamThemeScoreFloor = 0.62
@@ -34,8 +32,6 @@ extension NativeCognitionRuntime {
         dataRoot.appendingPathComponent("cognition/dream_themes.json")
     }
 
-    /// Use only a warm embedder so turn preparation cannot load it; reuse the message vector within a turn.
-    /// Key both caches by root and embedding epoch so equal-width model changes cannot reuse stale vectors.
     nonisolated static func dreamThemes(
         message: String,
         excluding: Set<String>,
@@ -174,7 +170,6 @@ extension NativeCognitionRuntime {
         return "dream theme extraction is still being read; no residue is claimed for this turn"
     }
 
-    /// Allow one detached extraction at a time; turns consume only published results.
     nonisolated static func requestDreamThemeExtraction(
         dataRoot: URL,
         diary: LivingDiary,
@@ -239,11 +234,10 @@ extension NativeCognitionRuntime {
               written == diary.written else {
             throw PersistenceCoreError.ioFailure("Dream diary changed before its theme cache committed.")
         }
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(JSONEncoder().encode(file), to: cacheURL)
+        try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(file), to: cacheURL)
         return file
     }
 
-    /// Rank only the diary's own theme lines against its gist; no themes means no invented candidates.
     nonisolated static func dreamThemeCandidates(_ markdown: String) -> (phrases: [String], gist: String) {
         var themes: [String] = []
         var gist: [String] = []

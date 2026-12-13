@@ -1,7 +1,6 @@
 import Foundation
 // Blueprint: | `LoopFailureBackoffPolicy.swift` | Bounds failure delay and derives the next available tick |
 
-/// Share the retry curve, while each scheduler or Telegram deadline gate owns its counter and deadline.
 public struct LoopFailureBackoffPolicy: Sendable, Equatable {
     public var baseDelay: TimeInterval
     public var maxDelay: TimeInterval
@@ -22,7 +21,6 @@ public struct LoopFailureBackoffPolicy: Sendable, Equatable {
 
     public static let `default` = LoopFailureBackoffPolicy()
 
-    /// Clamp after jitter as well as before it so maxDelay remains a hard ceiling.
     public func delay(
         forConsecutiveFailures failures: Int,
         jitter: (ClosedRange<Double>) -> Double

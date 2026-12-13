@@ -5,7 +5,7 @@ extension MemoryPatch {
     init(update: JSONValue, embedding: [Float]?, epoch: MemoryEmbeddingEpoch?) {
         self.init(embedding: embedding, embeddingEpoch: epoch?.rawValue)
         guard case .object(let object) = update else { return }
-        content = SwiftNativeMemoryV2.patchText(update)
+        content = MemoryStore.patchText(update)
         status = object["status"]?.stringValue
         lifecycle = object["lifecycle"]?.stringValue
         confidence = object["confidence"]?.numberValue(coercingStrings: false, finiteOnly: false)

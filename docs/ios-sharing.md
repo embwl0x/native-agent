@@ -15,9 +15,14 @@ conversation's durable queue. A paused queue stays paused.
 `SharedChatInbox` writes an atomic file under `ChatShareInbox/` in the
 shared App Group. The phone app handles transport after it imports the file.
 `ChatStore` retains the share UUID and pairing in the queued send and
-checkpoints the import before deleting the handoff. An unreadable handoff is
-reported and moved intact to `ChatShareInbox/Unreadable` if possible.
-`ChatStore` removes and reports an unimported handoff missing a saved pairing.
+saves a versioned acceptance receipt after confirming that the queue
+checkpoint contains the send. `SharedChatInbox` retires the transferred file
+after that receipt is saved. An older receipt needs a matching queued send
+for the original pairing before the file can be retired. If the queue lacks
+that send, the app reports the unconfirmed handoff and leaves the file waiting.
+`SharedChatInbox` moves an
+unreadable handoff intact to `ChatShareInbox/Unreadable` and a handoff
+missing a saved pairing to `ChatShareInbox/Unbound`, and reports the outcome.
 A full queue leaves the handoff waiting. The importer retries when space opens.
 
 | Limit | Value |

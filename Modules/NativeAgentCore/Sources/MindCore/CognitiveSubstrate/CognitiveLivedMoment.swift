@@ -2,17 +2,44 @@ import Foundation
 import NativeAgentShared
 import PersistenceCore
 
-// Blueprint: | `CognitiveLivedMoment.swift` | `CognitiveLivedMoment` journal; `LivedMomentDoor` records before folding |
+// Blueprint: | `CognitiveLivedMoment.swift` | Lived moment input, interpretation part progress and journal ports |
 
-// Record before living; each part folds a moment once in journal order (docs/SUBCONSCIOUS.md, "Lived moments").
-
-/// Each part owns its lived stamp, so no per-part outcome is stored here. A meant row with a fold seq resumes an unfinished fold at opening.
 public enum CognitiveMomentState: String, Codable, Sendable, Equatable {
     case owed
     case meant
-    /// Its attempt reached its end (fold and facts). The payloads are dropped.
     case lived
     case refused
+}
+
+public enum AfterTurnPart: String, Codable, Sendable, CaseIterable, Hashable {
+    case caring, affect, cares, promises, settled, memories
+
+    package static let cognition: [Self] = [.caring, .affect, .cares]
+}
+
+public struct CognitiveMomentPartProgress: Codable, Sendable {
+    public var sequence: UInt64?
+    public var settled = false
+    package var legacy: Bool? = nil
+}
+
+package struct CognitiveFoldStamp: Sendable {
+    let sequence: UInt64
+    let pending: Set<UInt64>?
+
+    package init(sequence: UInt64, pending: Set<UInt64>? = nil) {
+        self.sequence = sequence
+        self.pending = pending
+    }
+
+    func applied(legacy: UInt64?, receipts: Set<UInt64>?) -> Bool {
+        if pending == nil { return (legacy ?? 0) >= sequence }
+        return receipts?.contains(sequence) == true
+    }
+
+    func recording(in receipts: Set<UInt64>?) -> Set<UInt64> {
+        (receipts ?? []).intersection(pending ?? []).union([sequence])
+    }
 }
 
 public struct CognitiveCareWake: Codable, Sendable, Equatable {
@@ -29,7 +56,6 @@ public struct CognitiveCareWake: Codable, Sendable, Equatable {
     var key: String { watch + "|" + careID.uuidString }
 }
 
-/// Capture the settled exchange so interpretation can resume after relaunch.
 public struct CognitiveMomentTurn: Codable, Sendable, Equatable {
     public var sessionId: String
     public var surface: String
@@ -40,19 +66,16 @@ public struct CognitiveMomentTurn: Codable, Sendable, Equatable {
     public var runId: String?
     public var messageId: String?
     public var occurredAt: Date?
-    /// When the turn's reply settled, captured before deferred memory work; nil when the turn failed or stopped before its reply settled.
     public var repliedAt: Date?
     public var took: String?
     public var standingAgentName: String?
     public var envelope: JSONValue?
     public var elevatedSources: [String]?
-    /// Retain the same principal and carried steer as queue.add; missing provenance stays absent.
     public var originPrincipal: String?
+    public var userSpeakerAttested: Bool?
     public var carriedSources: [String]?
     public var fileAccessCeiling: ICloudChatFileAccessPolicy.Ceiling?
     public var careWakes: [CognitiveCareWake]?
-    /// Judged for settlement alone: a turn without an incoming message from someone (the agent's own work, a return, a continuation) that completed an act
-    /// while a moment was open. It has no mind or fact share.
     public var settlesOnly: Bool?
 
     public var isCareWake: Bool {
@@ -64,7 +87,7 @@ public struct CognitiveMomentTurn: Codable, Sendable, Equatable {
                 turnId: String? = nil, runId: String? = nil, messageId: String? = nil,
                 occurredAt: Date? = nil, repliedAt: Date? = nil, took: String? = nil, standingAgentName: String? = nil,
                 envelope: JSONValue? = nil,
-                elevatedSources: [String]? = nil, originPrincipal: String? = nil,
+                elevatedSources: [String]? = nil, originPrincipal: String? = nil, userSpeakerAttested: Bool? = nil,
                 carriedSources: [String]? = nil, careWakes: [CognitiveCareWake]? = nil,
                 fileAccessCeiling: ICloudChatFileAccessPolicy.Ceiling? = nil) {
         self.sessionId = sessionId
@@ -82,13 +105,12 @@ public struct CognitiveMomentTurn: Codable, Sendable, Equatable {
         self.envelope = envelope
         self.elevatedSources = elevatedSources
         self.originPrincipal = originPrincipal
+        self.userSpeakerAttested = userSpeakerAttested
         self.carriedSources = carriedSources
         self.fileAccessCeiling = fileAccessCeiling
         self.careWakes = careWakes
     }
 
-    /// The moment's journal identity. A moment judged for settlement alone is its turn's (session plus turn id): its evidence is the turn's acts,
-    /// and it may have no incoming row. Any other is its incoming message's (session plus message id), so redelivery cannot duplicate it.
     public var momentID: String? {
         if settlesOnly == true {
             guard let turnId, !turnId.isEmpty else { return nil }
@@ -139,9 +161,7 @@ public struct CognitiveDeferredTurnRecord: Codable, Sendable, Equatable {
 public struct CognitiveMomentInput: Codable, Sendable, Equatable {
     public var turn: CognitiveMomentTurn?
     public var deferred: CognitiveDeferredTurnRecord?
-    /// Deliberately disabled cognition has no mind share. Missing ordinary context is unavailable evidence, never that permission.
     public var factsOnly: Bool?
-    /// Set only after every mind/body save completes for this row's fold seq. Absent until every mind/body share has been durably folded.
     public var folded: UInt64?
 
     public init(turn: CognitiveMomentTurn? = nil, deferred: CognitiveDeferredTurnRecord? = nil,
@@ -155,7 +175,6 @@ public struct CognitiveMomentInput: Codable, Sendable, Equatable {
 
 public struct CognitiveLivedMoment: Codable, Sendable {
     public var id: String
-    /// The `DataRootLife` it belongs to. A row from another life is refused.
     public var life: String
     public var kind: String
     public var livedAt: Date
@@ -166,7 +185,7 @@ public struct CognitiveLivedMoment: Codable, Sendable {
     public var bodyEpoch: UInt64
     public var input: CognitiveMomentInput?
     public var recovery: JSONValue?
-    /// The interpretation, as the interpretation owner encoded it (`AfterTurnInterpretation` lives in MemoryV2, above this module).
+    public var partProgress: [AfterTurnPart: CognitiveMomentPartProgress] = [:]
     public var meaning: JSONValue?
 
     public init(id: String, life: String, kind: String, livedAt: Date, acceptedAt: Date,
@@ -186,12 +205,10 @@ public struct CognitiveLivedMoment: Codable, Sendable {
         self.meaning = meaning
     }
 
-    /// A turn's identity is its origin: the session and the incoming message. One chat message minted twice is one moment.
     public static func turnID(sessionId: String, messageId: String) -> String {
         ["turn", sessionId, messageId].map { "\($0.utf8.count):\($0)" }.joined()
     }
 
-    /// A turn judged for settlement alone is identified by itself: the session and the turn.
     public static func settlementID(sessionId: String, turnId: String) -> String {
         ["settles", sessionId, turnId].map { "\($0.utf8.count):\($0)" }.joined()
     }
@@ -208,20 +225,17 @@ public enum LivedMomentPreparationFailure: Error, LocalizedError, Sendable {
 }
 
 public struct LivedMomentDoor: Sendable {
-    /// The data root whose journal this door keeps (never a global default).
     public var saveRecovery: @Sendable (String, JSONValue) async throws -> Void
     public var routeAnswer: @Sendable (String) async throws -> String?
     public var recordAnswer: @Sendable (String, String) async throws -> Void
     public var dataRoot: URL
-    /// Record the settled turn as owed. Returns its identity, or nil when the journal cannot record it (the turn cannot fold).
     public var recordOwed: @Sendable (CognitiveMomentTurn) async -> String?
-    public var prepare: @Sendable (_ moment: String, _ origin: AfterTurnOrigin, _ reply: String) async throws -> AfterTurnContext
-    /// The interpretation came back: written onto the row (`meant`) before any part applies it. True only when the write is durable.
+    public var prepare: @Sendable (_ moment: String, _ origin: AfterTurnOrigin, _ reply: String, _ judging: Set<AfterTurnPart>) async throws
+        -> AfterTurnContext
     public var meant: @Sendable (_ moment: String, _ meaning: JSONValue) async -> Bool
+    public var settlePart: @Sendable (_ moment: String, _ part: AfterTurnPart) async throws -> Void
     public var lived: @Sendable (_ moment: String) async -> Void
     public var refuse: @Sendable (_ moment: String, _ reason: String) async -> Void
-    /// Moments of this life still owed or meant, oldest first. Rows from another life are refused on the way; age never discards owed work. nil means the
-    /// journal is unavailable, never a proven empty queue.
     public var unlived: @Sendable () async -> [CognitiveLivedMoment]?
     public var moment: @Sendable (_ moment: String) async -> CognitiveLivedMoment?
 
@@ -231,8 +245,9 @@ public struct LivedMomentDoor: Sendable {
         routeAnswer: @escaping @Sendable (String) async throws -> String?,
         recordAnswer: @escaping @Sendable (String, String) async throws -> Void,
         recordOwed: @escaping @Sendable (CognitiveMomentTurn) async -> String?,
-        prepare: @escaping @Sendable (String, AfterTurnOrigin, String) async throws -> AfterTurnContext,
+        prepare: @escaping @Sendable (String, AfterTurnOrigin, String, Set<AfterTurnPart>) async throws -> AfterTurnContext,
         meant: @escaping @Sendable (String, JSONValue) async -> Bool,
+        settlePart: @escaping @Sendable (String, AfterTurnPart) async throws -> Void,
         lived: @escaping @Sendable (String) async -> Void,
         refuse: @escaping @Sendable (String, String) async -> Void,
         unlived: @escaping @Sendable () async -> [CognitiveLivedMoment]?,
@@ -245,6 +260,7 @@ public struct LivedMomentDoor: Sendable {
         self.recordOwed = recordOwed
         self.prepare = prepare
         self.meant = meant
+        self.settlePart = settlePart
         self.lived = lived
         self.refuse = refuse
         self.unlived = unlived

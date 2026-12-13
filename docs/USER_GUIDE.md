@@ -8,7 +8,7 @@ and source owner. [Getting started](GETTING_STARTED.md) ·
 ## One body across surfaces
 
 `NativeAgentEngine` owns the running body. Surfaces admit a `Turn`.
-`SwiftNativeChatOrchestrationClient` and `SwiftNativeTurnEngine` serve
+`TurnRunner` and `TurnEngine` serve
 conversation execution. `MacChatTurnRuntime` owns Mac chat admission and
 lifecycle.
 `ExperienceStore` holds the agent's record. A `Happening` carries a change
@@ -22,25 +22,45 @@ The phone reads projections and sends signed requests to the same body.
 ## Chat
 
 `ChatView` presents the selected conversation. Use the composer to send
-text, attach a file, or speak. Use **Stop** to cancel ongoing work. The turn's
-settlement follows the [Stop law](STOP.md). The Mac composer's model, Think,
+text, attach a file, or speak. A dropped, pasted or chosen file sits in the draft
+at once as Preparing; one that could not be read stays in the draft with why until
+the user removes it. Send refuses while a file is preparing or failed and keeps the
+draft, and the main and detached windows and Shotgun share one draft and one send
+at a time. Use **Stop** to cancel ongoing work; it stops the turn on screen, a turn
+that had already finished is left as it is, and nothing wider is stopped. The turn's
+settlement follows the [Stop law](STOP.md). Under a sent message, the Mac says
+**Waiting** while a turn is working and the message is saved and waits for its own,
+and **Stopped partway** once its reply was stopped. A conversation left scrolled up
+opens again in the same window at what was at the top, when that is still loaded and
+shown; otherwise, and for one left at its end, it follows the end. The Mac composer's model, Think,
 and Fast controls save the shared Chat group. [Chat routing](SETTINGS.md#mac--control--providers) ·
 [Chat controls and shortcuts](WHERE_THINGS_ARE.md#chat)
 
 `ChatSlashCommandRegistry` supplies the Mac composer's slash menu. Type
 `/` to discover commands or send `/help` for the complete list in Chat.
-Use **File → New Chat** (⌘N), the chat sidebar's **New** button, or `/new` to
+Use **File → New chat** (⌘N), the chat sidebar's **New** button, or `/new` to
 start another conversation. Use `/context`
 to open the context reading, `/export` for a Markdown copy, or `/clear`
 to request a confirmed clear. `ShellAskBar` submits a question from another
-page with that page's context and provides a way back to the chat it used.
+page with that page's context, follows the turn that received the question
+(the running turn when the question joined it), and provides a way back to the
+chat it used. **Continue from results** on a failed reply is offered and admitted
+only while that failure is still the conversation's latest reply, as Restart is,
+and its words are saved only if nothing newer arrived first. A failure notice that
+was never saved to the conversation offers no Retry.
 
 `ChatSlashCommandRouting` sends absolute paths such as `/tmp/file` as chat
 text and reports unknown commands while preserving the draft. Slash commands
 keep pending attachments. Detached Chat directs command use to the main
-window. `/settings`, `/helpers`, `/agents`, `/today`, `/desk`, `/forget`,
-`/voice`, and `/context` take no arguments. If `/context` cannot open the
+window; HUD chat runs `/new`, `/model`, `/think`, `/fast`, `/persona`, `/remember`,
+`/note`, `/scratch` and `/help` itself and directs the rest to the main window.
+`/new`, `/clear`, `/tools`, `/export`, `/help`, `/settings`, `/helpers`,
+`/agents`, `/today`, `/desk`, `/forget`, `/voice`, and `/context` take no
+arguments. Invalid arguments leave the draft in place. If `/context` cannot open the
 receipt, Chat shows “Context receipt isn't available in this composer.”
+**What I was given** labels the text as the last saved context and shows any
+known save failure. If the app could not save the publication status, the
+warning is available for the current app session.
 `/connect slack` opens Slack setup. `/connect telegram` and `/connect iphone`
 open Connectors, and an unsupported service name reports the setup limit.
 
@@ -65,9 +85,11 @@ and edits.
 Open **Work pane → Make** for the conversation's produced artifacts.
 `WorkPaneMakeView` presents the selected artifact. Use **Memories** for
 saved facts and the graph, and **Personality** for identity and dreams.
-`SwiftNativeMemoryV2` owns durable memory, and `PersonaFacade` serves persona
+`MemoryStore` owns durable memory, and `PersonaFacade` serves persona
 documents.
-Use **Forget this…** in Memories to remove a selected memory. [Memory map](MEMORY_SYSTEM_MAP.md) ·
+Use **Forget this…** in Memories to remove a selected memory and any copies
+that differ only in case or whitespace. Forget hides matching proposals from
+review and history and refuses new matches. [Memory map](MEMORY_SYSTEM_MAP.md) ·
 [Data and deletion](../PRIVACY.md#retention-and-deletion)
 
 ## Capabilities and the agent's door
@@ -112,7 +134,7 @@ Mind choices. `ProvidersFacade` owns account and routing changes.
 ### Meta Model API
 
 Choose **Meta** in the Mac's provider setup and enter its API key in protected
-entry. `ProviderAPIKeyStore` holds the key. `SwiftNativeProviderRouting` checks
+entry. `ProviderAPIKeyStore` holds the key. `ProviderRouter` checks
 Meta's models endpoint, and `FirstPartyModelDiscovery` owns the account's
 discovered model list. Choose from the models and controls that the app shows
 for that account.
@@ -120,8 +142,8 @@ for that account.
 ## Trust and approvals
 
 The composer and **Control → Trust** expose the current standing. Review an
-approval using its conversation card or the Inbox. `SwiftNativeTrustCenter` and
-`SwiftNativeSecurityCenter` own policy admission. The
+approval using its conversation card or the Inbox. `TrustCenter` and
+`SecurityCenter` own policy admission. The
 [authority contract](ONE_DOOR.md#authority-and-receipts) owns when actions
 need a card, including what Full Mac grants.
 
@@ -179,7 +201,7 @@ See [Settings](SETTINGS.md) for the Mac and phone controls and
 
 ## iPhone and iPad
 
-`ChatStore`, `MacBridgeClient`, and `iCloudSyncEngine` connect the phone
+`ChatStore`, `PairedMacClient`, and `iCloudSyncEngine` connect the phone
 interface to the Mac body. See [Mobile companion](mobile_companion.md).
 
 ### Pair with your Mac

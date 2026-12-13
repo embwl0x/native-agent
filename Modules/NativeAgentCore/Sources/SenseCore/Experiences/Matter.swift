@@ -39,14 +39,12 @@ public struct Matter: Sendable, Equatable {
         (self.choices, self.evidence, self.artifacts) = (choices, evidence, artifacts)
     }
 
-    /// The stores a matter's evidence names, so the wire reads them in one place.
     public static let approvals = "workflows/approvals/requests.json"
     public static let delegations = "delegations"
     public static let files = "file"
     public static let conversations = "chat/messages/"
     public static func messages(_ session: String) -> String { conversations + session }
 
-    /// Its birth, the one shape every owner writes (an owner that births inside its own record chain uses this, never its own shape).
     public func born(doors: [Door], steeredBy: [String] = ["unrecorded"]) -> Experience {
         var owes = Dictionary(uniqueKeysWithValues: doors.map { ($0.key, Experience.Obligation(to: $0.address)) })
         if form == .ask { owes["decide"] = .init(to: ForPerson.person) }
@@ -54,8 +52,8 @@ public struct Matter: Sendable, Equatable {
                           face: face(at: NativeTimestampFormat.fractionalZulu(Date())), addressedTo: [ForPerson.person], owes: owes, steeredBy: steeredBy)
     }
 
-    func face(at: String) -> Experience.Face {
+    func face(at: String, open first: String? = nil) -> Experience.Face {
         Experience.Face(words: words, artifacts: artifacts, row: PartFace.Row(id: id, title: title, detail: summary, value: badge, at: at,
-                        symbol: symbol, tone: form.tone, open: open, actions: choices.isEmpty ? nil : choices), from: from, subtitle: subtitle)
+                        symbol: symbol, tone: form.tone, open: first ?? open, actions: choices.isEmpty ? nil : choices), from: from, subtitle: subtitle)
     }
 }

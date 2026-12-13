@@ -33,16 +33,13 @@ public struct ContextSelectionConfiguration: Equatable, Sendable {
     public let maximumDynamicAtoms: Int = 12
     public let maximumAtomsPerSource: Int = 2
     public let maximumAtomsPerKind: Int = 4
-    /// Give memory a larger kind quota so the uniform cap cannot crowd high-scoring memories out of the 12-atom budget.
     public let maximumAtomsPerKindOverrides: [ContextAtomKind: Int] = [.memory: 8, .relationship: 4]
     public let minimumRelevance: Double = 0.05
     public let memorySemanticFloors: [String: Double] = ["bge-large-en-v1.5": 0.55]
-    /// Use the coverage damp's token set and short-message boundary so weak coverage cannot earn a full memory allocation.
+    public let memoryRetoldMarks: [String: Double] = ["bge-large-en-v1.5": 0.9]
     public let shortMessageMemoryRowCap: Int = 6
     public static let memoryStandoutDeviations: Double = 2.0
-    /// Three deviations reduce chance matches for ambient moments to about one memory per ten moments at a population near 70.
     public static let ambientStandoutDeviations: Double = 3.0
-    /// Recently served memories are already in conversation; require one extra standout deviation so a marginal touch cannot repeat every turn.
     public let memoryRestTurns: Int = 3
     public let weights: ContextScoreWeights = ContextScoreWeights()
 
@@ -50,7 +47,6 @@ public struct ContextSelectionConfiguration: Equatable, Sendable {
 
     public init() {}
 
-    /// The unrelated-cosine mark for vectors from `modelID`; nil for a model with no entry (its meaning then scores on the raw cosine).
     public func memorySemanticFloor(forModel modelID: String?) -> Double? {
         modelID.flatMap { memorySemanticFloors[$0] }
     }

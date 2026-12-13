@@ -8,8 +8,6 @@ private enum ReplyRouteReaderPart: TurnPart {
 }
 
 extension Turn {
-    /// The envelope owner binds its reader whenever it sets the envelope.
-    /// Read the supplied turn's current route; never retain a second route snapshot.
     public var traceReplyRoute: (@Sendable (Turn) -> (destinationId: String?, threadId: String?))? {
         get { self[ReplyRouteReaderPart.self] }
         set { self[ReplyRouteReaderPart.self] = newValue }

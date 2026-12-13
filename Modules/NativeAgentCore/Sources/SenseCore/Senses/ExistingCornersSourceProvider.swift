@@ -6,6 +6,7 @@ import NativeAgentCore
 // Blueprint: | `ExistingCornersSourceProvider.swift` | Reads and watches existing corner sources |
 
 public struct ExistingCornersSourceProvider: SenseNativePageSource, SenseSourceWatchingProvider, SenseWatchReporting {
+    package static let fileWatchMemberLimit = 8_000
     private let readMaterial: @Sendable (SenseCorner, String?, SenseReadOperation) async throws -> SenseMaterial
     private let readPage: @Sendable (SenseCorner, String?, SenseReadOperation) async throws -> NativePage
     private let readChanges: (@Sendable (SenseCorner, String?, SenseReadOperation) async throws -> AsyncStream<SenseSourceChange>)?
@@ -33,6 +34,12 @@ public struct ExistingCornersSourceProvider: SenseNativePageSource, SenseSourceW
         try await readPage(corner, address, operation)
     }
 
+    package static func watchPath(_ requested: String, dataRoot: URL) -> URL {
+        let workspace = NativeAgentWorkspaceRoot.resolve(dataRoot: dataRoot)
+        return NativeAgentWorkspaceRoot.fixedAliasURL(
+            NativeAgentWorkspaceRoot.fileCandidate(requested, relativeTo: workspace, workspaceRoot: workspace))
+    }
+
     @concurrent public func changes(for corner: SenseCorner, address: String?, operation: SenseReadOperation) async throws -> AsyncStream<SenseSourceChange> {
         if case .site = corner, let readChanges { return try await readChanges(corner, address, operation) }
         if case .app = corner {
@@ -44,16 +51,15 @@ public struct ExistingCornersSourceProvider: SenseNativePageSource, SenseSourceW
         guard case .fileKind = corner, let address else {
             throw SenseFailure(code: "unsupported", message: "This corner has no event-backed source watch.")
         }
-        // JSON read addresses and wake paths resolve to one identity; membership still requires material's read gates.
-        let path: String
+        let requested: String
         if address.hasPrefix("{") {
             guard case .object(let fields) = try JSONValue.parse(Data(address.utf8)),
                   case .string(let value)? = fields["path"] else {
                 throw SenseFailure(code: "source_unavailable", message: "A file watch needs its requested path.")
             }
-            path = value
-        } else if let url = URL(string: address), url.isFileURL { path = url.path }
-        else { path = NSString(string: address).expandingTildeInPath }
+            requested = value
+        } else { requested = address }
+        let path = NativeAgentWorkspaceRoot.fileSpelling(requested)
         guard path.hasPrefix("/") else {
             throw SenseFailure(code: "source_unavailable", message: "A file watch needs an absolute path.")
         }
@@ -61,7 +67,7 @@ public struct ExistingCornersSourceProvider: SenseNativePageSource, SenseSourceW
         let watch = FileObservation(root: root)
         return AsyncStream(unfolding: {
             await watch.next {
-                try await self.material(for: corner, address: address, operation: operation)
+                try await self.material(for: corner, address: root.path, operation: operation.observing())
             }
         })
     }
@@ -71,13 +77,14 @@ public struct ExistingCornersSourceProvider: SenseNativePageSource, SenseSourceW
         var events: FileChangeEvents
         var watched: Set<URL>
         var emittedIdentity: [String: [Int64]]?
+        var emittedSkippedLinks = 0
         var initial = true
         var closed = false
 
         init(root: URL) {
             self.root = root
             let paths = [root, root.deletingLastPathComponent()]
-            events = FileChangeEvents(paths: paths, emitInitial: false, observingGenerationAt: root)
+            events = FileChangeEvents(paths: paths, emitInitial: false, observingGenerationAt: root, noFollow: true)
             watched = Set(paths)
         }
 
@@ -88,44 +95,80 @@ public struct ExistingCornersSourceProvider: SenseNativePageSource, SenseSourceW
                     initial = false
                     guard await events.waitUntilArmed() else {
                         closed = true
-                        return Task.isCancelled ? nil : .unavailable(.init(code: "source_unavailable", message: "File observation could not be armed for \(root.path)."))
+                        return Task.isCancelled ? nil : .unavailable(armingFailure(events, "File observation could not be armed"))
                     }
                     edge = nil
                 } else {
                     var iterator = events.stream.makeAsyncIterator()
                     guard let change = await iterator.nextChange() else {
                         closed = true
-                        return Task.isCancelled ? nil : .unavailable(.init(code: "source_unavailable",
-                            message: "File observation ended for \(root.path); a part/catalog change can register it again."))
+                        return Task.isCancelled ? nil : .unavailable(armingFailure(events, "File observation ended"))
                     }
                     edge = change
                 }
                 do {
+                    let before = Result { try ExistingCornersSourceProvider.fileGeneration(root) }
                     let material = try await read()
-                    guard case .file(let admittedPath, _, _) = material,
+                    guard case .file(let admittedPath, let bytes, _) = material,
                           URL(fileURLWithPath: admittedPath).standardizedFileURL.path == root.standardizedFileURL.path else {
                         throw SenseFailure(code: "source_unavailable", message: "File observation must retain its requested path.")
                     }
-                    let nextPaths = try ExistingCornersSourceProvider.watchPaths(root)
-                    if Set(nextPaths) != watched {
-                        let next = FileChangeEvents(paths: nextPaths, emitInitial: false, observingGenerationAt: root)
-                        guard await next.waitUntilArmed() else {
-                            next.cancel()
-                            throw SenseFailure(code: "source_unavailable", message: "File membership observation could not be armed for \(root.path).")
-                        }
-                        guard !Task.isCancelled else { next.cancel(); return nil }
-                        events.cancel(); events = next; watched = Set(nextPaths)
+                    let generation = try ExistingCornersSourceProvider.fileGeneration(root)
+                    guard generation.exists, try before.get() == generation, generation.mode & S_IFMT != S_IFLNK,
+                          generation.isDirectory || generation.size == Int64(bytes) else {
+                        throw SenseFailure(code: "source_unavailable", message: "The watched path changed during its read: \(root.path).")
                     }
-                    let identity = try ExistingCornersSourceProvider.fileIdentity(root, observed: edge?.observation?.generation)
-                    if identity != emittedIdentity || edge?.mixed == true {
+                    let parent = root.deletingLastPathComponent()
+                    var membership = try ExistingCornersSourceProvider.fileIdentity(root, generation: generation)
+                    var armedPaths = watched
+                    var replacement: FileChangeEvents?
+                    while true {
+                        guard try ExistingCornersSourceProvider.fileGeneration(root) == generation else {
+                            throw SenseFailure(code: "source_unavailable", message: "The watched path changed during its read: \(root.path).")
+                        }
+                        let paths = Set(membership.files.keys).union([parent])
+                        if paths == armedPaths { break }
+                        let next = FileChangeEvents(paths: Array(paths), emitInitial: false, observingGenerationAt: root, noFollow: true)
+                        guard await next.waitUntilArmed() else {
+                            let failure = armingFailure(next, "File membership observation could not be armed")
+                            next.cancel()
+                            throw failure
+                        }
+                        try Task.checkCancellation()
+                        membership = try ExistingCornersSourceProvider.fileIdentity(root, generation: generation)
+                        replacement = next
+                        armedPaths = paths
+                    }
+                    if let replacement {
+                        events.cancel(); events = replacement; watched = armedPaths
+                    }
+                    guard events.isArmed else {
+                        throw armingFailure(events, "File observation ended during the read")
+                    }
+                    let identity = Dictionary(uniqueKeysWithValues: membership.files.map { ($0.key.path, $0.value) })
+                    if identity != emittedIdentity || membership.skippedLinks != emittedSkippedLinks || edge?.mixed == true {
                         emittedIdentity = identity
-                        return .changed(material, files: identity, edge: edge)
+                        emittedSkippedLinks = membership.skippedLinks
+                        let matchingEdge = edge?.observation?.generation == generation || edge?.mixed == true ? edge : nil
+                        return .changed(material, file: .init(files: identity, isDirectory: generation.isDirectory,
+                            skippedLinks: membership.skippedLinks, events: events), edge: matchingEdge)
                     }
                 } catch {
                     guard !Task.isCancelled else { return nil }
                     if let failure = error as? SenseFailure, failure.code == "source_absent" {
+                        guard (try? ExistingCornersSourceProvider.fileGeneration(root)) == .absent else {
+                            emittedIdentity = nil
+                            return .unavailable(.init(code: "source_unavailable", message: "Watched absence could not be confirmed at \(root.path)."))
+                        }
+                        guard events.isArmed else {
+                            emittedIdentity = nil
+                            return .unavailable(armingFailure(events, "File observation ended while checking absence"))
+                        }
+                        var absenceEdge = edge
+                        if edge?.observation?.generation?.exists == true { absenceEdge?.mixed = true }
                         emittedIdentity = [:]
-                        return .absent(edge: edge)
+                        emittedSkippedLinks = 0
+                        return .absent(edge: absenceEdge, events: events)
                     }
                     emittedIdentity = nil
                     return .unavailable((error as? SenseFailure) ?? .init(code: "source_unavailable", message: error.localizedDescription))
@@ -133,9 +176,12 @@ public struct ExistingCornersSourceProvider: SenseNativePageSource, SenseSourceW
             }
             return nil
         }
+
+        private func armingFailure(_ events: FileChangeEvents, _ detail: String) -> SenseFailure {
+            .init(code: "source_unavailable", message: events.armingFailure?.localizedDescription ?? "\(detail) at \(root.path).")
+        }
     }
 
-    /// Report failure in the news before ending the event stream.
     public static func postWatchFailure(_ error: Error, corner: SenseCorner, address: String, observationID: String?, what: String) async {
         do {
             guard let record = try await SensesHub.shared.registry?.sense(for: corner), record.status == .on else { return }
@@ -148,36 +194,74 @@ public struct ExistingCornersSourceProvider: SenseNativePageSource, SenseSourceW
         }
     }
 
-    private static func watchPaths(_ root: URL) throws -> [URL] {
-        let directory = try root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
-        return [root, root.deletingLastPathComponent()] + (directory ? try packageManifest(root,
-            symlinkMessage: "A watched document package cannot contain symbolic links.",
-            memberFailure: SenseFailure(code: "material_too_large", message: "The document package has too many watched members.")).map(\.url) : [])
+    private static func fileGeneration(_ url: URL) throws -> PhysiologySelfWriteRegistry.FileGeneration {
+        do { return try VerifiedPath.entryMetadata(url).map(PhysiologySelfWriteRegistry.FileGeneration.from) ?? .absent }
+        catch let failure as VerifiedPath.Failure {
+            throw SenseFailure(code: "source_unavailable", message: "File identity is unreadable at \(url.path): \(failure.message).")
+        }
     }
 
-    private static func fileIdentity(_ root: URL, observed: PhysiologySelfWriteRegistry.FileGeneration?) throws -> [String: [Int64]] {
-        func stamp(_ url: URL) throws -> [Int64] {
-            var info = stat()
-            guard unsafe lstat(url.path, &info) == 0 else {
-                throw SenseFailure(code: "source_unavailable", message: "File identity is unreadable at \(url.path) (errno \(errno)).")
+    private static func fileIdentity(_ root: URL, generation: PhysiologySelfWriteRegistry.FileGeneration) throws
+        -> (files: [URL: [Int64]], skippedLinks: Int) {
+        var files = [root: generation.membership]
+        var skippedLinks = 0
+        func unreadable(_ path: URL) -> SenseFailure {
+            SenseFailure(code: "source_unavailable", message: "Could not read the watched folder completely at \(path.path).")
+        }
+        func visit(_ fd: Int32, at path: URL, expected: PhysiologySelfWriteRegistry.FileGeneration) throws {
+            guard let stream = unsafe fdopendir(fd) else {
+                close(fd)
+                throw unreadable(path)
             }
-            return PhysiologySelfWriteRegistry.FileGeneration.from(info).membership
+            defer { unsafe closedir(stream) }
+            guard PhysiologySelfWriteRegistry.FileGeneration.read(fd) == expected else { throw unreadable(path) }
+            while true {
+                try Task.checkCancellation()
+                errno = 0
+                guard let entry = unsafe readdir(stream) else {
+                    guard errno == 0, PhysiologySelfWriteRegistry.FileGeneration.read(fd) == expected else { throw unreadable(path) }
+                    return
+                }
+                var raw = unsafe entry.pointee.d_name
+                let name = withUnsafePointer(to: &raw) {
+                    unsafe $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { unsafe String(validatingCString: $0) }
+                }
+                guard let name else { throw unreadable(path) }
+                guard name != ".", name != ".." else { continue }
+                guard files.count - 1 + skippedLinks < fileWatchMemberLimit else {
+                    throw SenseFailure(code: "material_too_large", message: "The watched folder exceeds \(fileWatchMemberLimit) entries.")
+                }
+                let child = path.appendingPathComponent(name, isDirectory: false)
+                var info = stat()
+                guard unsafe fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw unreadable(child) }
+                let identity = PhysiologySelfWriteRegistry.FileGeneration.from(info)
+                switch identity.mode & S_IFMT {
+                case S_IFLNK:
+                    skippedLinks += 1
+                case S_IFREG, S_IFDIR:
+                    files[child] = identity.membership
+                    if identity.isDirectory {
+                        let directory = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                        guard directory >= 0 else { throw unreadable(child) }
+                        try visit(directory, at: child, expected: identity)
+                    }
+                default:
+                    throw SenseFailure(code: "source_denied", message: "The watched folder contains an unsupported entry at \(child.path).")
+                }
+            }
         }
-        let directory = try root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
-        if !directory, let observed { return observed.exists ? [root.path: observed.membership] : [:] }
-        var result = [root.path: try stamp(root)]
-        if directory {
-            for member in try packageManifest(root) { result[member.url.path] = try stamp(member.url) }
+        if generation.isDirectory {
+            let fd: Int32
+            do { fd = try VerifiedPath.open(root, flags: O_RDONLY | O_DIRECTORY) }
+            catch let failure as VerifiedPath.Failure {
+                throw SenseFailure(code: "source_unavailable", message: "Cannot open the watched folder at \(root.path): \(failure.message).")
+            }
+            try visit(fd, at: root, expected: generation)
         }
-        return result
+        return (files, skippedLinks)
     }
 
-    /// Watching and delivery share the 8,000-member bound, including watched directories; only regular files may be archived.
-    public static func packageManifest(_ root: URL, symlinkMessage: String = "Sense document packages cannot contain symbolic links.",
-                                memberFailure: SenseFailure = SenseFailure(
-                                    code: "input_limit",
-                                    message: "Sense document package exceeds its member limit."
-                                )) throws -> [(url: URL, isFile: Bool)] {
+    public static func packageManifest(_ root: URL) throws -> [(url: URL, isFile: Bool)] {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
         var traversalFailed = false
         guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
@@ -188,12 +272,14 @@ public struct ExistingCornersSourceProvider: SenseNativePageSource, SenseSourceW
         for case let url as URL in enumerator {
             let values = try url.resourceValues(forKeys: keys)
             guard values.isSymbolicLink != true else {
-                throw SenseFailure(code: "source_denied", message: symlinkMessage)
+                throw SenseFailure(code: "source_denied", message: "Sense document packages cannot contain symbolic links.")
             }
             guard values.isRegularFile == true || values.isDirectory == true else {
                 throw SenseFailure(code: "source_denied", message: "Sense document package contains unsupported members.")
             }
-            guard members.count < 8_000 else { throw memberFailure }
+            guard members.count < 8_000 else {
+                throw SenseFailure(code: "input_limit", message: "Sense document package exceeds its member limit.")
+            }
             members.append((url, values.isRegularFile == true))
         }
         guard !traversalFailed else {

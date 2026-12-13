@@ -7,8 +7,14 @@ public enum OrganismPredictionKind: String, Codable, Sendable, Equatable, CaseIt
     case phoneDelivery
     case approvalResolution
     case workflowAdvance
-    /// Semantic expectations concern how work lands and affect strategy, never body capability beliefs.
     case semanticExpectation
+
+    var contributesToCapabilityBelief: Bool {
+        switch self {
+        case .toolCompletion, .providerCompletion, .phoneDelivery, .approvalResolution, .workflowAdvance: return true
+        case .semanticExpectation: return false
+        }
+    }
 
     public var humanLabel: String {
         switch self {
@@ -68,9 +74,7 @@ public struct OrganismPrediction: Codable, Sendable, Equatable, Identifiable {
     public var uncertainty: Double
     public var evidenceCount: Int
     public var lastUpdatedAt: Date
-    /// Session and completion turn for semantic rows only; other kinds are correlation-keyed. An absent wire key decodes as nil.
     public var semanticScope: OrganismSemanticScope?
-    /// Only semantic-expectation rows may carry a horizon; an absent wire key decodes as nil.
     public var horizon: OrganismHorizonExpectation?
 
     public init(
@@ -87,7 +91,6 @@ public struct OrganismPrediction: Codable, Sendable, Equatable, Identifiable {
         semanticScope: OrganismSemanticScope? = nil,
         horizon: OrganismHorizonExpectation? = nil
     ) {
-        // Correlated operational identities can occupy 124 characters.
         self.id = String(id.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128))
         self.kind = kind
         self.sourceOrgan = String(sourceOrgan.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
@@ -105,7 +108,6 @@ public struct OrganismPrediction: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-/// Fractional evidence permits wall-time decay at second granularity; integer rounding would make forgetting depend on traffic.
 public struct OrganismPredictionOutcomeWeights: Codable, Sendable, Equatable {
     public var satisfied: Double
     public var violated: Double
@@ -122,13 +124,11 @@ public struct OrganismPredictionOutcomeWeights: Codable, Sendable, Equatable {
     }
 }
 
-/// Per-capability totals survive bounded row eviction and remain the basis for capability reads.
 public struct OrganismPredictionOutcomeCounts: Codable, Sendable, Equatable {
     public var satisfied: Int
     public var violated: Int
     public var expired: Int
     public var lastEvidenceAt: Date?
-    /// Lifetime counts stay monotone; weights forget on the organism clock. Persisted weights are the sole current evidence mass.
     public var weights: OrganismPredictionOutcomeWeights
 
     public init(
@@ -197,9 +197,7 @@ public struct OrganismPredictionLedger: Codable, Sendable, Equatable {
     public var lastUpdatedAt: Date?
     public var lastViolationAt: Date?
     public var lastFeltViolationAt: Date?
-    /// Nil means per-kind totals are unavailable; the bounded reservoir is no outcome sample.
     public var outcomeCountsByKind: [String: OrganismPredictionOutcomeCounts]
-    /// At most one felt resolution per prediction kind per hour, keyed by `OrganismPredictionKind` raw value. An absent wire key decodes as nil.
     public var lastResolutionFeltAt: [String: Date]?
 
     public init(

@@ -1,0 +1,354 @@
+import Foundation
+import NativeAgentCore
+import PersistenceCore
+// Blueprint: | `CognitiveSubstrate+ConversationalAppraisal.swift` | `CognitiveSubstrate`: phrase appraisal, provenance and completions |
+
+extension CognitiveSubstrate {
+    static func containsUnnegatedPhrase(_ text: String, phrases: [String]) -> Bool {
+        let negators: Set<String> = [
+            "not", "never", "no", "nothing", "isn't", "isnt", "wasn't", "wasnt",
+            "aren't", "arent", "don't", "dont", "doesn't", "doesnt",
+            "hardly", "barely", "less", "ill",
+        ]
+        func normalizedTokens(_ value: String) -> [String] {
+            value.lowercased()
+                .replacingOccurrences(of: "\u{2019}", with: "'")
+                .replacingOccurrences(of: "\u{2018}", with: "'")
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "-" && $0 != "'" })
+                .map(String.init)
+        }
+        let needles = phrases.map(normalizedTokens).filter { !$0.isEmpty }
+        guard !needles.isEmpty else { return false }
+        let normalized = text.lowercased()
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+            .replacingOccurrences(of: "\u{2018}", with: "'")
+        for clause in normalized.split(whereSeparator: {
+            $0.isNewline || ($0.isPunctuation && $0 != "-" && $0 != "'")
+        }) {
+            let tokens = normalizedTokens(String(clause))
+            for needle in needles where needle.count <= tokens.count {
+                for start in 0...(tokens.count - needle.count) {
+                    guard Array(tokens[start..<(start + needle.count)]) == needle else { continue }
+                    let prior = tokens[max(0, start - 2)..<start]
+                    if !prior.contains(where: { negators.contains($0) }) { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    nonisolated func relationalWarmthBoost(in text: String) -> Double {
+        let lower = text.lowercased()
+        guard !lower.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return 0 }
+        let affectionateEmoji = containsAny(lower, Self.caringEmoji)
+        if affectionateEmoji || Self.containsUnnegatedPhrase(
+            lower, phrases: Self.highTierRelationalPhrases
+        ) {
+            return 0.18
+        }
+        if Self.containsUnnegatedPhrase(lower, phrases: [
+            "i'm here",
+            "i am here",
+            "good morning",
+            "thank you",
+            "thanks",
+            "you okay",
+            "you alright",
+        ]) {
+            return 0.08
+        }
+        return 0
+    }
+
+    static func isUserAuthored(_ kind: CognitiveEventKind) -> Bool {
+        kind == .userMessageReceived || kind == .userCorrection
+    }
+
+    public struct AffectAppraisal: Sendable, Codable {
+        public struct BeliefReaction: Sendable, Codable {
+            public enum Kind: String, Sendable, Codable { case pushback, confirmed }
+            public var kind: Kind
+            public var statement: String
+            public var evidence: String
+        }
+        public struct Feeling: Sendable, Codable {
+            let name: CognitiveAffectState.NamedFeeling.Name
+            var strength: Double
+            public let quote: String
+        }
+        public init() {}
+        enum CodingKeys: String, CodingKey {
+            case valence, warmth, tension, pressure, arousal, affection, warmthBoost, beliefReaction, chosenRegister, feeling
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            func delta(_ key: CodingKeys, low: Double = -0.65, high: Double = 0.65) throws -> Double {
+                let value = try values.decode(Double.self, forKey: key)
+                guard value.isFinite, (low...high).contains(value) else {
+                    throw DecodingError.dataCorruptedError(forKey: key, in: values, debugDescription: "affect delta out of bounds")
+                }
+                return value
+            }
+            valence = try delta(.valence)
+            warmth = try delta(.warmth)
+            tension = try delta(.tension)
+            pressure = try delta(.pressure)
+            arousal = try delta(.arousal)
+            affection = try values.decode(Bool.self, forKey: .affection)
+            warmthBoost = try delta(.warmthBoost, low: 0, high: 0.18)
+            beliefReaction = try values.decodeIfPresent(BeliefReaction.self, forKey: .beliefReaction)
+            chosenRegister = try values.decodeIfPresent(CognitiveRegisterChoice.self, forKey: .chosenRegister)
+            if let feeling = try? values.decodeIfPresent(Feeling.self, forKey: .feeling),
+               (0...0.65).contains(feeling.strength),
+               !feeling.quote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.feeling = feeling
+            }
+            if valence < 0 { affection = false }
+        }
+        var valence = 0.0
+        var warmth = 0.0
+        var tension = 0.0
+        var pressure = 0.0
+        var arousal = 0.0
+        var affection = false
+        var warmthBoost = 0.0
+        var affectionWeight = 1.0
+        public var beliefReaction: BeliefReaction?
+        public var chosenRegister: CognitiveRegisterChoice?
+        public var feeling: Feeling?
+        var isActive: Bool { valence != 0 || warmth != 0 || tension != 0 || pressure != 0 || arousal != 0 }
+    }
+
+    nonisolated func studioValence(in text: String) -> Double {
+        var valence = 0.0
+        let lower = text.lowercased().replacingOccurrences(of: "\u{2019}", with: "'")
+        guard !lower.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return valence }
+        let hypothetical = containsAny(lower, ["if someone", "what if", "imagine if", "hypothetically", "for example", "would you feel"])
+        var negative = false
+
+        if !hypothetical && containsAny(lower, [
+            "not good enough", "not your best", "overengineer", "over-engineer", "overcomplicat",
+            "over-complicat", "you keep", "you always", "you never", "sloppy", "disappoint",
+            "wearing on me", "frustrat", "not what i asked", "did you even", "you failed",
+            "you missed", "you ignored", "waste of", "half-assed", "lazy answer",
+            "wall of nothing", "gave me nothing", "half-done", "comes back half", "wasted my whole",
+            "wasted my day", "you're wrong and", "youre wrong and", "confidently wrong",
+        ]) {
+            valence -= 0.40; negative = true
+        }
+        else if !hypothetical && containsAny(lower, [
+            "that's wrong", "thats wrong", "not right", "doesn't work", "doesnt work",
+            "too complicated", "not quite", "that's off", "thats off", "i disagree",
+            "you're missing", "youre missing", "not helpful", "come on, that's", "come on, thats",
+            "don't trust", "dont trust", "can't trust", "cant trust",
+            "can't rely", "cant rely", "lost faith", "disappointed in",
+            "giving up on you", "worried about you", "lost my trust",
+            "no longer trust", "broke my trust", "broken my trust",
+            "can't depend", "cant depend", "can't count on", "cant count on",
+            "let me down", "letting me down",
+        ]) { valence -= 0.10; negative = true }
+
+        if !hypothetical && containsAny(lower, [
+            "whatever", "forget it", "don't bother", "dont bother", "useless", "nevermind",
+            "never mind", "not worth", "you clearly can't", "you clearly cant", "pointless",
+        ]) { valence -= 0.22; negative = true }
+
+        if !hypothetical && containsAny(lower, [
+            "what is the point of you", "what's the point of you", "whats the point of you",
+            "why do i bother", "why i bother", "why i even bother", "why do i even bother",
+            "you're not listening", "youre not listening", "you never listen", "you don't listen",
+            "you dont listen", "slower than doing it myself", "faster to do it myself",
+            "faster if i do it myself", "quicker to do it myself", "done arguing", "done with you", "you're hopeless", "youre hopeless",
+            "you're pathetic", "youre pathetic", "you're useless", "youre useless",
+            "you're exhausting", "youre exhausting", "waste of my time", "wasting my time",
+            "babysitting you", "babysit you", "expensive autocomplete", "just autocomplete",
+            "glorified autocomplete", "you don't understand anything", "you dont understand anything",
+            "arguing with a program", "you're just a program", "youre just a program",
+        ]) { valence -= 0.26; negative = true }
+
+        if !hypothetical && containsAny(lower, [
+            "lost the whole morning", "lost the whole day", "lost my whole", "lost a whole",
+            "nothing to show for it", "this is exhausting", "so exhausting",
+            "fucking exhausting", "this is garbage", "still doesn't work", "still doesnt work",
+            "still broken", "i'm so done with this", "im so done with this", "i'm done with this",
+            "im done with this", "stuck on this for", "wasted the whole",
+        ]) { valence -= 0.12; negative = true }
+
+        if !hypothetical && containsAny(lower, [
+            "that's not what i asked", "thats not what i asked", "i said", "just answer",
+            "no, do this", "stop doing", "that's not it", "thats not it", "ignore that and",
+        ]) { valence -= 0.06; negative = true }
+
+        if !hypothetical && !negative && containsAny(lower, Self.repairPhrases) {
+            valence += 0.14
+        }
+
+        let valenceAfterNegatives = valence
+        if Self.containsUnnegatedPhrase(lower, phrases: [
+            "good work", "great work", "nice work", "well done", "great job", "exactly right",
+            "that helped", "perfect", "proud of you", "you nailed", "sharp as hell", "impressive",
+            "that mattered", "that meant a lot", "you caught", "nice catch", "good catch",
+        ]) {
+            valence += 0.16
+            if negative, valenceAfterNegatives < 0 {
+                valence -= valenceAfterNegatives * 0.5
+            }
+        }
+
+        if Self.containsUnnegatedPhrase(lower, phrases: [
+            "we did it", "that worked", "it works now", "solved it", "figured it out",
+            "got it working", "nailed it", "that's the fix", "thats the fix", "shipped it",
+        ]) { valence += 0.22 }
+
+        if !hypothetical && Self.containsUnnegatedPhrase(lower, phrases: [
+            "let's go", "lets go", "can't wait", "cant wait", "so excited", "i'm excited",
+            "im excited", "this is great", "this is awesome", "love this", "looking forward",
+            "let's do it", "lets do it", "let's build", "lets build", "hell yeah", "pumped",
+            "this is fun", "i'm loving", "im loving",
+        ]) { valence += 0.12 }
+
+        let trimmedWhole = lower.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bareGreeting = ["hey", "hi", "yo", "hello", "hey there", "hi there",
+                            "morning", "evening"].contains(trimmedWhole)
+        let affectionateEmoji = containsAny(lower, ["💜", "❤", "🥰", "😘", "🫂"])
+        if !hypothetical && valence >= 0 && (bareGreeting || affectionateEmoji || Self.containsUnnegatedPhrase(lower, phrases: [
+            "hey you", "good morning", "good night", "goodnight", "sweet dreams",
+            "miss you", "missed you", "love you", "thinking of you",
+            "wanted to say hi", "just saying hi", "say hello", "there you are",
+            "wanted to see you",
+        ])) {
+            valence += bareGreeting ? 0.10 : 0.16
+        }
+
+        if Self.containsUnnegatedPhrase(lower, phrases: [
+            "good to see you", "glad you're here", "glad youre here", "happy to see",
+            "good talk", "thanks for", "thank you", "appreciate", "you're the best",
+            "youre the best", "means a lot", "we make a good team", "glad we",
+        ]) { valence += 0.10 }
+
+        if !hypothetical && !negative && (containsAny(lower, ["😏", "😉", "😘"]) || Self.containsUnnegatedPhrase(lower, phrases: [
+            "dangerously good", "kind of good at this", "you're good at this", "youre good at this",
+            "looking forward to these", "look forward to these", "say something clever",
+            "insufferable about it", "you're cute", "youre cute", "cute when you", "i like you better when",
+            "you're allowed to be happy", "youre allowed to be happy", "say something, you",
+            "you're flirting", "youre flirting", "careful, i might", "careful i might",
+        ])) { valence += 0.12 }
+
+        return valence
+    }
+
+    static let landingReactionScale = 0.24
+    static func landingScore(fromReactionValence valence: Double) -> Double {
+        (valence / landingReactionScale).clampedSigned()
+    }
+}
+
+extension CognitiveSubstrate {
+    static let associationTermLimit = 6
+    static let associationMinimumTermLength = 5
+
+    static func associationTerms(in text: String) -> [String] {
+        let lowered = text.lowercased()
+        var seen: Set<String> = []
+        var candidates: [String] = []
+        for raw in lowered.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+            let word = String(raw)
+            guard word.count >= associationMinimumTermLength else { continue }
+            guard !associationStopWords.contains(word) else { continue }
+            guard !seen.contains(word) else { continue }
+            seen.insert(word)
+            candidates.append(word)
+        }
+        candidates.sort { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count > rhs.count }
+            return lhs < rhs
+        }
+        return Array(candidates.prefix(associationTermLimit))
+    }
+
+    static let associationStopWords: Set<String> = [
+        "about", "after", "again", "against", "along", "already", "also",
+        "always", "another", "anything", "around", "because", "been", "before",
+        "being", "between", "both", "cannot", "could", "doesn", "doing", "done",
+        "during", "each", "either", "enough", "even", "ever", "every",
+        "everything", "from", "further", "getting", "going", "have", "having",
+        "here", "however", "instead", "into", "itself", "just", "keep", "like",
+        "made", "make", "making", "many", "matter", "maybe", "might", "more",
+        "most", "much", "must", "myself", "never", "nothing", "often", "only",
+        "other", "over", "quite", "rather", "really", "same",
+        "should", "since", "some", "someone", "something", "still", "such",
+        "than", "that", "their", "them", "then", "there", "these", "they",
+        "thing", "things", "think", "this", "those", "though", "through",
+        "toward", "under", "until", "upon", "very", "want", "were",
+        "what", "when", "where", "whether", "which", "while", "will", "with",
+        "within", "without", "would", "your", "yours", "yourself",
+    ]
+
+}
+
+extension CognitiveSubstrate {
+
+    enum RelationalSource: Equatable {
+        case user
+        case peer(String)
+        case unknown
+        case selfOrMachine
+
+        var appraisalWeight: Double {
+            switch self {
+            case .user: return 1.0
+            case .peer: return CognitiveSubstrate.peerAppraisalWeight
+            case .unknown, .selfOrMachine: return 0
+            }
+        }
+
+        var subjectLabel: String? {
+            if case .peer(let agent) = self { return agent }
+            return nil
+        }
+    }
+
+    static let peerAppraisalWeight = 0.5
+    static let peerSubjectCharacterCap = 24
+
+    static func relationalSource(for event: CognitiveEvent) -> RelationalSource {
+        guard isUserAuthored(event.kind) else { return .selfOrMachine }
+        guard event.sourceClass == .imported else { return .user }
+        guard case .object(let origin)? = event.metadata["origin"],
+              case .string(let rawAuthored)? = origin["authored"] else { return .unknown }
+        let authored = rawAuthored.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if authored == "human" { return .user }
+        guard authored == peerAuthoredAttestation,
+              let identity = peerIdentity(metadata: event.metadata), identity != "agent" else { return .unknown }
+        let name = identity.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        guard !name.isEmpty else { return .unknown }
+        return .peer(String(name.prefix(peerSubjectCharacterCap)))
+    }
+
+    static let peerAuthoredAttestation = "agent"
+
+    func relationalWarmthBoost(for event: CognitiveEvent, precomputed: Double) -> Double {
+        if Self.relationalSource(for: event) == .unknown { return 0 }
+        guard case .peer = Self.relationalSource(for: event) else { return precomputed }
+        return precomputed * Self.peerAppraisalWeight
+    }
+
+    public struct OpenCompletionRead: Sendable, Equatable {
+        public let openedAt: Date
+        public let expiresAt: Date
+        public let careID: UUID?
+    }
+
+    public func openCompletion(at now: Date) -> OpenCompletionRead? {
+        guard let pending = pendingCompletion else { return nil }
+        let age = now.timeIntervalSince(pending.recordedAt)
+        guard age >= 0, age <= Self.pendingCompletionMaxAge else { return nil }
+        return OpenCompletionRead(
+            openedAt: pending.recordedAt,
+            expiresAt: pending.recordedAt.addingTimeInterval(Self.pendingCompletionMaxAge),
+            careID: pending.careID
+        )
+    }
+}

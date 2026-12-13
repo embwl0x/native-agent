@@ -1,5 +1,6 @@
 import Foundation
 import Synchronization
+import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
@@ -22,6 +23,7 @@ public struct MacControlResult: Sendable, Equatable {
     public let operationState: MacControlOperationState?
     public let verification: MotorVerificationState?
     public let nativePage: NativePage?
+    var pendingExecutionKey: MacControlOperationStore.ExecutionKey?
 
     public init(
         ok: Bool,
@@ -47,6 +49,16 @@ public struct MacControlResult: Sendable, Equatable {
         self.nativePage = nativePage
     }
 
+    private var receiptStatus: JSONValue {
+        let fields = output.objectValue
+        return fields?["status"] ?? .string(!ok ? "failed" : fields?["partial"] == .bool(true) ? "partial" : "completed")
+    }
+
+    var completion: MacControlReceiptCompletion? {
+        guard ok, httpStatus != 202 else { return nil }
+        return receiptStatus.stringValue.flatMap(MacControlReceiptCompletion.init(rawValue:))
+    }
+
     func recording(_ observations: [String: JSONValue]) -> Self {
         guard !observations.isEmpty, case .object(let fields) = output else { return self }
         var result = self
@@ -57,7 +69,7 @@ public struct MacControlResult: Sendable, Equatable {
     public func toJSON(readContent: OwnedProgramRunner.ReadContent?, text: String? = nil, screenAfter: JSONValue? = nil) -> JSONValue {
         let outputFields = output.objectValue ?? [:]
         var fields: [String: JSONValue] = [
-            "status": outputFields["status"] ?? .string(!ok ? "failed" : outputFields["partial"] == .bool(true) ? "partial" : "completed"),
+            "status": receiptStatus,
             "partial": .bool(outputFields["partial"] == .bool(true)),
             "ok": .bool(ok),
             "action": .string(action),
@@ -85,7 +97,6 @@ public struct MacControlResult: Sendable, Equatable {
 public struct MacControlCancellationResult: Sendable, Equatable {
     public let operationId: String
     public let state: MacControlOperationState
-    /// True only once the underlying work has stopped. A mere signal/request returns false and remains `cancel_requested`.
     public let acknowledged: Bool
 
     public init(operationId: String, state: MacControlOperationState, acknowledged: Bool) {
@@ -137,11 +148,9 @@ public enum MacControlError: Error, Sendable, Equatable, LocalizedError {
 
 
 public protocol MacControlClient: MotorActionReadModelProviding, Sendable {
-    /// Native and iOS callers share one body contract so remote dispatch cannot reinterpret actions.
     func dispatch(action: String, body: [String: JSONValue], turn: Turn, context: MacOperationContext) async throws -> MacControlResult
     func cancel(operationId: String) async throws -> MacControlCancellationResult
 
-    /// Explicit approved injection carries capability authority separately from ordinary dispatch.
     func dispatchApprovedInjection(
         action: String,
         body: [String: JSONValue],
@@ -150,8 +159,6 @@ public protocol MacControlClient: MotorActionReadModelProviding, Sendable {
     ) async throws -> MacControlResult
 }
 
-/// Count only admitted nonread effects. An uncounted refused action changed nothing; a counted attempt may have. Inert read preparation does not count as an
-/// act.
 public final class MacMotorCount: MacControlClient {
     private let host: any MacControlClient
     private let count = Mutex(0)
@@ -217,16 +224,12 @@ public let macControlDispatchableActions: Set<String> = Set([
     .union(macControlClipboardActions)
     .union(macControlDocumentReadActions)
 
-/// Live reads share dispatch and motor-count classification; policy admission remains with each action's existing category.
 public var macControlLiveReadActions: Set<String> {
     macControlAccessibilityReadActions.union(macControlClipboardReadActions)
         .union(macControlDocumentReadActions).union(["file/read", "file/list", "spotlight"])
 }
 
-/// AX reads emit no input or actions and remain read tier under the Accessibility category. Active reads may prepare advertised renderer modes and clear a
-/// covering saver with the shared inert wake; passive reads never write flags.
 public let macControlAccessibilityReadActions: Set<String> = [
-    // Fused AX/pixel perception is read tier; Screen Recording is a separate system grant.
     "view",
     "look",
     "attention",
@@ -244,21 +247,17 @@ public let macControlAppNavigationActions: Set<String> = [
     "open_target",
 ]
 
-/// Every synthesized-input or UI-mutation action belongs here so new acts cannot slip through at read tier. Policy, Full Mac, TCC and driver gates apply;
-/// replays also consume their bound capability.
 public let macControlAccessibilityInjectionActions: Set<String> =
     macControlAccessibilityActActions.union(["keystroke", "click"])
 
-/// Yield every cursor, keyboard, focus or screen effect to the user. Scripts belong here because they can drive GUI state.
 public let macControlTakeoverActions: Set<String> = macControlAccessibilityInjectionActions
+    .union(macControlClipboardWriteActions)
     .union(["focus_app", "quit_app", "open_target", "applescript"])
 
 public let macControlClipboardReadActions: Set<String> = [
     "clipboard_read",
 ]
 
-/// Clipboard writes need durable motor ownership and app-control admission because they change the next paste, even without synthesizing input or mutating
-/// another app's UI.
 public let macControlClipboardWriteActions: Set<String> = [
     "clipboard_write",
 ]
@@ -266,8 +265,6 @@ public let macControlClipboardWriteActions: Set<String> = [
 public let macControlClipboardActions: Set<String> =
     macControlClipboardReadActions.union(macControlClipboardWriteActions)
 
-/// Document accumulation may aim the cursor and scroll vertically with observed restoration; presses, keys, AX actions or arbitrary scrolling require injection
-/// authority. Named-file reads also clear file policy.
 public let macControlDocumentReadActions: Set<String> = [
     "read",
 ]
@@ -277,16 +274,16 @@ public func macControlGateCategory(forAction action: String) -> String? {
         || macControlAccessibilityInjectionActions.contains(action)
         || macControlAppNavigationActions.contains(action)
         || macControlClipboardActions.contains(action)
-        || macControlDocumentReadActions.contains(action) { return "accessibility" }
+        || macControlDocumentReadActions.contains(action) { return MacControlCategory.accessibility.rawValue }
     switch action {
-    case "applescript":                                   return "applescript"
-    case "focus_app", "quit_app":                          return "accessibility"
-    case "system", "volume":                              return "system"
+    case "applescript":                                   return MacControlCategory.applescript.rawValue
+    case "focus_app", "quit_app":                          return MacControlCategory.accessibility.rawValue
+    case "system", "volume":                              return MacControlCategory.system.rawValue
     case "file/read", "file/write", "file/list",
-         "file/move", "file/trash":                       return "file_ops"
-    case "notify":                                        return "notifications"
-    case "shell":                                         return "shell"
-    case "spotlight":                                     return "spotlight"
+         "file/move", "file/trash":                       return MacControlCategory.fileOps.rawValue
+    case "notify":                                        return MacControlCategory.notifications.rawValue
+    case "shell":                                         return MacControlCategory.shell.rawValue
+    case "spotlight":                                     return MacControlCategory.spotlight.rawValue
     default:                                              return nil
     }
 }
@@ -295,7 +292,6 @@ public func macControlFilePolicyPathKeys(forAction action: String) -> [String] {
     switch action {
     case "file/read", "file/write", "file/list", "file/trash": return ["path"]
     case "file/move": return ["src", "dst"]
-    // A document read naming a file shares file/read's workspace-root policy and sensitive-path precedence.
     case "read": return ["path"]
     default: return []
     }
@@ -304,7 +300,5 @@ public func macControlFilePolicyPathKeys(forAction action: String) -> [String] {
 
 public protocol MacControlPolicyProvider: Sendable {
     func currentPolicy(turn: Turn) async throws -> MacControlPolicy
-    /// Use one raw-dispatch authorization decision for level, reason and remedy. Nil means no further decision is owed or the supplying door already consumed
-    /// it.
-    func authorize(tool: String, input: [String: JSONValue], turn: Turn) async -> (level: String, reason: String, remedy: JSONValue?)?
+    func authorize(tool: String, input: [String: JSONValue], turn: Turn) async -> (level: PermissionLaw.Verdict, reason: String, remedy: JSONValue?)?
 }

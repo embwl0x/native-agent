@@ -19,7 +19,6 @@ extension OwnedProgramRunner.Journal {
         var row: [String: JSONValue] = ["n": .int(Int64(n)), "line": .int(Int64(line))]
         if strict, !steps.isEmpty { row["step"] = .int(Int64(steps.count)) }
         let job = DispatchedCall(journal: self, kind: kind, id: id, line: line, n: n, given: given, row: row)
-        // Close expect_fail after Stop too, so the script can rethrow its call's failure.
         if strict, kind == "expect_fail_end" { return closeExpectFail(job) }
         if let stopped {
             refusedAfterStop += 1
@@ -80,8 +79,6 @@ extension OwnedProgramRunner.Journal {
                        "reason": .string(reason), "detail": .string(detail)]
             return refuse(reason, detail, stop: true)
         }
-        /// Action failures remain catchable AppErrors; only script failure, an explicit script stop or turn cancellation ends the run. Preserve every
-        /// call's effects.
         func failed(_ reason: String) {
             guard expected != nil else { return }
             if reason == expected { row["expected"] = .bool(true); journal.expectFailMatched = true } else { journal.expectFailOther = reason }
@@ -160,15 +157,15 @@ extension OwnedProgramRunner.Journal {
 
     private func notebook(_ job: DispatchedCall, call: AbilityStore.NotebookCall) -> String {
         do {
-            let listChange: ((JSONValue) -> Void)? = if strict, liveNotebook {
+            let listChange: ((JSONValue) -> Void)? = if strict, liveRun {
                 { self.notebookListChange = $0 }
             } else { nil }
             let value = try AbilityStore.notebook(dataRoot: notebookRoot, id: partID, call: call,
-                expectedVersion: liveNotebook && call.writes ? partVersion : nil,
+                expectedVersion: liveRun && call.writes ? partVersion : nil,
                 writing: { self.notebookChanged = true; self.notebookEffect = .occurred },
                 writeUncertain: { self.notebookChangeKnown = false; self.notebookEffect = .unknown },
                 listChange: listChange)
-            return job.answer(["ok": .bool(true), "value": value])
+            return job.answer(["ok": .bool(true), "value": held(value, n: job.n)])
         } catch {
             return job.answer(["ok": .bool(false), "reason": .string((error as? SenseFailure)?.code ?? "bad_state"),
                 "detail": .string(error.localizedDescription), "stopped": .bool(false), "effects": .string(notebookEffect.rawValue)])
@@ -202,7 +199,7 @@ extension OwnedProgramRunner.Journal {
                     job.row["status"] = .string("answered")
                     job.row["effects"] = .string("none")
                     append(.object(job.row))
-                    return job.answer(["ok": .bool(true), "value": value])
+                    return job.answer(["ok": .bool(true), "value": held(value, n: job.n)])
                 }
             } catch { return job.mark("fixture_mismatch", error.localizedDescription) }
             let bytes = (try? data.serialize(pretty: false)) ?? ""
@@ -215,7 +212,6 @@ extension OwnedProgramRunner.Journal {
 
     private func admitCall(_ job: DispatchedCall) -> String? {
         let kind = job.kind, id = job.id
-        // An expect_fail wraps exactly one call; a second call must not execute.
         if expectFail != nil, expectFailSeen {
             return job.halt("expect_fail_one_call", "app.expect_fail wraps one app call; this second one did not run.",
                         call: kind == "action" ? id : kind)
@@ -255,7 +251,6 @@ extension OwnedProgramRunner.Journal {
                 if !host.scriptKey.isEmpty { input[host.scriptKey] = .bool(true) }
             case .failure(let problem): return job.refused(problem.reason, problem.detail, call: name, tryInstead: problem.tryInstead)
             }
-            // Strict writes must use the version of the page this run read.
             let callArgs: [String: JSONValue] = if case .object(let args)? = input["args"] { args } else { [:] }
             if strict, let action = registeredAction, action.versioned, !action.readOnly(callArgs) {
                 if case .string(let given)? = input["expected_version"], !given.isEmpty {
@@ -283,7 +278,6 @@ extension OwnedProgramRunner.Journal {
             reads += 1
             input = kind == "find" ? ["find": given.first ?? .null] : ["page": given.first ?? .null]
             if kind == "read", given.count > 1, given[1] != .null { input["item"] = given[1] }
-            // Home items can have effects, so scripts may read home but cannot open its items; the door rechecks page classification.
             input[host.scriptKey] = .bool(true)
             if host.opensHomeItem(input) {
                 return job.refused("action_required", "A script never opens a home item, since one can send or change something; "
@@ -304,7 +298,6 @@ extension OwnedProgramRunner.Journal {
         let arguments = if case .object(let args)? = input["args"] { args } else { named }
         let write = kind == "primitive" ? host.primitiveAction(id)?.readOnly(named) != true
             : kind == "action" && registeredAction?.readOnly(arguments) != true
-        // read_only classifies possible behavior and replay policy; effects records what actually happened.
         job.row["read_only"] = .bool(!write)
         let readContent = OwnedProgramRunner.ReadContent()
         var callExecution = execution
@@ -317,11 +310,12 @@ extension OwnedProgramRunner.Journal {
         } else {
             receipt = await actionsInFlight.perform(input, host: host, execution: callExecution)
         }
-        // Returned effects are authoritative even for statically read-only calls.
         let envelope: JSONValue = if kind == "primitive", case .object(let fields) = receipt {
             .object(fields.filter { $0.key != "result" })
         } else { receipt }
-        if case .object(let fields) = envelope { job.row["effects"] = OwnedProgramRunner.effects(fields) }
+        if case .object(let fields) = envelope, let effects = OwnedProgramRunner.effects(fields) {
+            job.row["effects"] = .string(effects.rawValue)
+        }
         var readIdentityFailure: String?
         if strict, !write {
             do {
@@ -336,10 +330,9 @@ extension OwnedProgramRunner.Journal {
                 stopped = ["line": .int(Int64(line)), "reason": .string("read_identity_unavailable"), "detail": .string(detail)]
             }
         }
-        // Primitive result payloads are data; classify outcomes and effects only from the broker envelope.
         let receipted = if case .object(let fields) = receipt {
             fields["status"]?.scalarText != nil
-                && ["none", "occurred", "partial", "unknown"].contains(JSONValue.trimmedScalarTextOrEmpty(fields["effects"]))
+                && ToolFailureError.Effects(rawValue: JSONValue.trimmedScalarTextOrEmpty(fields["effects"])) != nil
                 && (!host.evidence(envelope).successful || fields["result"] != nil)
         } else { false }
         let (outcome, reason, detail): (OwnedProgramRunner.Outcome, String, String)
@@ -357,7 +350,6 @@ extension OwnedProgramRunner.Journal {
             fields["effects"] = job.row["effects"] ?? .string(write ? "occurred" : "none")
             return .object(fields)
         }
-        // The raw result stays in this call's private journal entry (`out`); its row keeps the result's measured identity only.
         do { job.row.merge(try CallLedger.measured(receipt)) { _, new in new } }
         catch {
             job.row["result_bytes"] = .null
@@ -384,7 +376,6 @@ extension OwnedProgramRunner.Journal {
             }
         }
         if isCancelled || actionsInFlight.isCancelled {
-            // Journal the completed call and replay answer before returning after Stop, so resume cannot repeat a landed write.
             stopped = ["n": .int(Int64(n)), "line": .int(Int64(line)), "source": sourceLine(line),
                 "call": .string(name), "reason": .string("cancelled"),
                 "detail": .string("The turn was stopped; this call's actual result was kept.")]
@@ -394,22 +385,21 @@ extension OwnedProgramRunner.Journal {
             job.row["status"] = .string(job.row["captured"] == .bool(true) ? "captured" : outcome == .ok ? "ok" : "preview")
             append(.object(job.row))
             if outcome == .ok, let code = expected { return job.unexpected(code, receipt) }
-            return job.answer(["ok": .bool(true), "value": hand(receipt)])
+            return job.answer(["ok": .bool(true), "value": held(hand(receipt), n: n)])
         case .failed:
             job.row["status"] = .string("failed")
             job.row["reason"] = .string(reason)
             if !detail.isEmpty { job.row["detail"] = .string(detail) }
             if strict, case .object(let fields) = envelope {
-                let effects = OwnedProgramRunner.effects(fields) ?? (fields["status"] == .string("preview") ? .string("none") : nil)
-                if let effects { job.row["effects"] = effects }
+                let effects = OwnedProgramRunner.effects(fields) ?? (fields["status"] == .string("preview") ? ToolFailureError.Effects.none : nil)
+                if let effects { job.row["effects"] = .string(effects.rawValue) }
             }
             job.failed(reason)
             append(.object(job.row))
             return job.answer(["ok": .bool(false), "reason": .string(reason), "detail": .string(detail.isEmpty ? reason : detail),
                            "stopped": .bool(false), "receipt": receipt, "effects": job.row["effects"] ?? .string("unknown"),
                            "call": .string(name)])
-        case .unclear:
-            // Unverified completion keeps the receipt for script judgment and records unknown write effects.
+        case .unclear, .unconfirmed:
             job.row["status"] = .string("unconfirmed")
             job.row["reason"] = .string(reason)
             job.row["detail"] = .string(detail)
@@ -421,7 +411,11 @@ extension OwnedProgramRunner.Journal {
                     "receipt": receipt, "effects": job.row["effects"] ?? .string("unknown"), "call": .string(name)])
             }
             if let code = expected { return job.unexpected(code, receipt) }
-            return job.answer(["ok": .bool(true), "value": hand(receipt)])
+            if outcome == .unconfirmed {
+                return job.answer(["ok": .bool(false), "reason": .string(reason), "detail": .string(detail),
+                    "stopped": .bool(false), "receipt": receipt, "effects": job.row["effects"] ?? .string("unknown"), "call": .string(name)])
+            }
+            return job.answer(["ok": .bool(true), "value": held(hand(receipt), n: n)])
         case .stop:
             let previewed = if case .object(let fields) = receipt { fields["status"] == .string("preview") } else { false }
             job.row["status"] = .string(reason == "cancelled" ? "not_run" : previewed ? "preview" : "refused")
@@ -433,9 +427,6 @@ extension OwnedProgramRunner.Journal {
             if case .object(let fields) = receipt {
                 for key in ["approvalId", "not_run_status", "remedy"] { stop[key] = fields[key] }
             }
-            // An ordinary script's refused call, whatever refused it, throws to its code like any failure: caught, the script goes on and
-            // ends with its own outcome; uncaught, it ends the script here (`complete`). A call a card or the screen still holds for the
-            // user, a preview, Stop and strict runs stop the run at once.
             let said = receipt.objectValue ?? [:]
             let held = host.evidence(receipt).waiting || host.evidence(said["result"] ?? .null).waiting
                 || said["status"] == .string("needs_glass")

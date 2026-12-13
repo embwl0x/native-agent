@@ -3,7 +3,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `AbilityStore+Accounting.swift` | Ability accounting, durable run evidence and learned input projection |
+// Blueprint: | `AbilityStore+Accounting.swift` | Ability accounting, durable run evidence, scheduled wake claims and learned input projection |
 
 extension AbilityStore {
     public enum WakeOrigin: String, Codable, Sendable { case schedule, signal }
@@ -48,6 +48,32 @@ extension AbilityStore {
     private static let runDetailSource = "ability.accounting"
     private static let runDetailKind = "ability.run"
     private static let wakeRunDetailKind = "ability.wake_run"
+    private static let wakeClaimDetailKind = "ability.wake_claim"
+
+    private struct WakeClaim: Codable, Sendable {
+        let clock: String
+        let through: Date
+    }
+
+    public func claimScheduledWake(part: String, clock: String, through: Date) async throws -> Bool {
+        let row = try JSONEncoder().encode(WakeClaim(clock: clock, through: through))
+        let written = try await ExperienceStore.at(dataRoot).note([.init(source: Self.runDetailSource, at: Date(), subject: part,
+            kind: Self.wakeClaimDetailKind, row: row, once: "wake-claim:" + clock + "@" + String(through.timeIntervalSince1970))], durable: true)
+        return written.first.flatMap { $0 } != nil
+    }
+
+    public func scheduledWakeClaimed(part: String, clock: String, at instant: Date) async throws -> Bool {
+        let rows: [ExperienceStore.Detail]
+        do {
+            rows = try await ExperienceStore.at(dataRoot).recordedDetails(.init(sources: [Self.runDetailSource], subjects: [part],
+                kinds: [Self.wakeClaimDetailKind])).items
+        } catch CocoaError.fileReadNoSuchFile { return false }
+        let decoder = JSONDecoder()
+        return try rows.contains { row in
+            let claim = try decoder.decode(WakeClaim.self, from: row.row)
+            return claim.clock == clock && claim.through >= instant
+        }
+    }
 
     @concurrent public static func wakeUsage(dataRoot: URL, part: String? = nil, now: Date = Date()) async throws -> [String: WakeUsage] {
         let kinds = part == nil ? [wakeRunDetailKind] : [wakeRunDetailKind, runDetailKind]
@@ -81,7 +107,6 @@ extension AbilityStore {
         return usage
     }
 
-    /// Terminal accounting survives caller cancellation with its causal act. A run owns this once; projections do not manufacture run evidence.
     @concurrent public func settleRun(id: String, version: String, receipt: JSONValue, input: JSONValue?, dependencySnapshot: JSONValue? = nil,
         turn: Turn?, at: Date = Date()) async -> JSONValue {
         return await settle {
@@ -91,7 +116,6 @@ extension AbilityStore {
             do {
                 let recorded = try Self.withLock {
                     let recorded = try accounting(id: id, turn: turn) {
-                        // Observed contracts are evidence of this invocation, not a replacement for the candidate's sealed inputs.
                         if let snapshot = dependencySnapshot?.objectValue, try readFile(id: id, slot: .current) != nil,
                            let file = try [Slot.current, .previous].compactMap({ try readFile(id: id, slot: $0) }).first(where: { identity(
                                $0) == version }) {
@@ -102,7 +126,6 @@ extension AbilityStore {
                             let changed = snapshot.keys.sorted().filter { action in
                                 guard snapshot[action] != .null else { return false }
                                 let prior = before[action].flatMap { $0 == .null ? nil : $0 } ?? sealed[action]
-                                // No observation is not evidence that a schema changed.
                                 return prior != nil && prior != .null && prior != snapshot[action]
                             }
                             fields["dependencySnapshot"] = .object(snapshot)
@@ -165,7 +188,6 @@ extension AbilityStore {
         try await ExperienceStore.at(dataRoot).note([.init(source: Self.runDetailSource, at: at, subject: id,
             kind: wake == nil ? Self.runDetailKind : Self.wakeRunDetailKind, row: JSONEncoder().encode(detail))])
     }
-    /// The stem alone records terminal evidence, including peer-steered runs; repeated world stops signal reason@step once per upgrade.
     @discardableResult
     public func recordRun(id: String, version: String, receipt: JSONValue, input: JSONValue? = nil, nativeSense: JSONValue? = nil,
         turn: Turn?) throws -> String? {
@@ -174,8 +196,6 @@ extension AbilityStore {
             return (recorded.written, recorded.upgrade)
         }
     }
-    /// A turn's observed rounds count once in the histogram of the exact accounting version that ran.
-    /// Not written when that version is no longer the current or previous file, or has no run evidence.
     public func recordRounds(id: String, version: String, rounds: Int, turn: Turn?) throws {
         guard rounds >= 0 else { throw Self.failure("Accounting rounds must be nonnegative for \(id)@\(version).") }
         try accounting(id: id, turn: turn) {
@@ -196,7 +216,6 @@ extension AbilityStore {
         }
     }
     public static let surpriseKinds: Set<String> = ["corrected", "slog"]
-    /// Exact replay inputs, kept by the accounting owner until the night cursor durably covers them. They outlive trace/detail retention.
     public struct SurpriseWindow: Codable, Sendable, Equatable {
         public struct Fold: Codable, Sendable, Equatable {
             public let part: String
@@ -251,12 +270,11 @@ extension AbilityStore {
                 try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
                 let bytes = try JSONEncoder().encode(window)
                 guard bytes.count <= 8 * 1_024 * 1_024 else { throw Self.failure("Prepared surprise window exceeds its byte bound.") }
-                try SwiftNativePersistenceCore.writeDataAtomicDurable(bytes, to: surpriseWindowURL)
+                try DurableFiles.writeDataAtomicDurable(bytes, to: surpriseWindowURL)
             } catch { throw repairFailure(source: surpriseWindowURL, detail: error.localizedDescription) }
         }
     }
 
-    /// Called only after the durable night row covers this exact window. A failed removal leaves harmless replay inputs, never repeated counts.
     public func finishSurpriseWindow(_ window: SurpriseWindow) throws {
         try Self.withLock {
             guard let pending = try pendingSurpriseWindow() else { return }
@@ -265,8 +283,6 @@ extension AbilityStore {
             catch { throw repairFailure(source: surpriseWindowURL, detail: error.localizedDescription) }
         }
     }
-    /// Fold a frozen, nonoverlapping night window into the exact version attributed at preparation. The counts and completed-through watermark
-    /// commit together. Replaying a covered window writes nothing, even after that version leaves the executable slots.
     public func recordSurprises(id: String, version: String, counts: [String: Int], since: Date, through: Date, turn: Turn?) throws {
         guard since < through, !counts.isEmpty, counts.allSatisfy({ Self.surpriseKinds.contains($0.key) && $0.value > 0 }) else {
             throw Self.failure("A surprise fold needs a forward window and positive counts of corrected or slog.")
@@ -309,25 +325,15 @@ extension AbilityStore {
     public func versionKey(_ file: File) -> String {
         (identity(file) ?? file.bodyDigest) + "@" + String(file.metadata["version"]?.integer ?? 1)
     }
-    public static let trialVerdicts: Set<String> = ["kept", "set_aside", "superseded"]
+    public static let trialVerdicts = Set(TrialVerdict.allCases.map(\.rawValue))
     public static let trialDeciders: Set<String> = ["agent", "person", "stem"]
-    /// A trial lives while its version is current or waiting: it opens when its version is staged, and `reconcile` closes it whenever the files
-    /// hold its version in neither slot. A draft that only waits changes nothing.
     public enum TrialChange: Sendable {
-        /// `version` is the identity the version under trial has once kept; `kept` is the key of the version current when it opened.
         case open(version: String, kept: String, why: String, keptTurns: JSONValue? = nil)
-        /// `version` was staged to set the open trial aside; the trial closes as set aside when that version becomes current.
         case settingAside(version: String, why: String?)
-        /// Read the part's current and waiting files: a trial whose version is in neither closes, as set aside when its marked setting aside is
-        /// current, else superseded, by `by`; a setting aside in neither slot is forgotten.
         case reconcile(by: String)
         case judged(verdict: String, why: String? = nil)
-        /// The kept self's record as the trial of `version` read it the first time, kept on the open trial once: a turn program's turns live in
-        /// traces that forget them past their horizon.
         case baseline(version: String, kept: JSONValue)
     }
-    /// The stem alone writes a part's trial. Opening is refused while one is open; closing moves the open trial into `trials`, oldest first and at
-    /// most inputLimit. Returns the trial as written, nil when the change did not apply (one already open, none open, or another version's).
     @discardableResult
     public func changeTrial(id: String, _ change: TrialChange, turn: Turn?) throws -> JSONValue? {
         switch change {
@@ -404,7 +410,6 @@ extension AbilityStore {
         do { recorded = try write() }
         catch is CancellationError { throw CancellationError() }
         catch {
-            // Ledger failure owes the file repair without replacing the act's own outcome or remedy.
             let failure = error as? ToolFailureError
                 ?? repairFailure(source: root.appendingPathComponent("state.json"), detail: error.localizedDescription)
             RepairOwed.owe(dataRoot, id: "abilities-accounting:" + UUID().uuidString.lowercased(), kind: .run,
@@ -413,7 +418,6 @@ extension AbilityStore {
                            words: failure.message, nextCall: failure.nextCall)
             throw failure
         }
-        // Only a ledger write that happened proves the ledger works again.
         if recorded.written { RepairOwed.settle(dataRoot, operation: "abilities.accounting", evidence: .init(source: "abilities/state.json", id: id)) }
         return recorded.value
     }
@@ -427,7 +431,6 @@ extension AbilityStore {
         upgrade: String?,
         part: Bool) {
         return try Self.withLock {
-            // Native/bundled reads have a registry record but no executable file.
             guard let current = try readFile(id: id, slot: .current) ?? nativeSense.map({
                 try File(id: id, kind: .sense, metadata: ["record": $0, "version": $0.objectValue?["version"] ?? .int(1)], body: "", pathExtension: "js")
             }) else { return (false, nil, false) }
@@ -453,7 +456,6 @@ extension AbilityStore {
             var evidence = versions[selected]?.objectValue ?? [:]
             let outcome = Self.runOutcome(receipt)
             let field = "state.\(id).runs.versions.\(selected)"
-            // Existing evidence was checked by readState; only a new version starts at zero.
             let priorCount = evidence["count"] ?? .int(0)
             let count = try Self.increment(priorCount, field: field + ".count")
             evidence["count"] = .int(count)
@@ -462,7 +464,6 @@ extension AbilityStore {
                 evidence["last"] = .object(["outcome": .string(outcome), "at": .string(at)])
             }
             evidence[outcome] = .int(try Self.increment(evidence[outcome], field: field + "." + outcome))
-            // Each UTC hour counts the same outcome classes as the totals, so a window of the record and its totals read one unit.
             let hour = String(at.prefix(13))
             let horizon = String(NativeTimestampFormat.plainZulu(now.addingTimeInterval(-Self.hoursKept)).prefix(13))
             var hours = try Self.accountingObject(evidence["hours"], field: field + ".hours").filter { $0.key >= horizon }
@@ -470,7 +471,6 @@ extension AbilityStore {
             bucket[outcome] = .int(try Self.increment(bucket[outcome], field: field + ".hours.\(hour).\(outcome)"))
             hours[hour] = .object(bucket)
             evidence["hours"] = .object(hours)
-            // Settlement order cannot move the first observed run forward.
             let firstAt = try Self.runTime(evidence["first_seen"], field: field + ".first_seen")
             if firstAt == nil || firstAt.map({ now < $0 }) == true { evidence["first_seen"] = .string(at) }
             let retainedReceipt: JSONValue = receipt.objectValue.map {
@@ -481,7 +481,6 @@ extension AbilityStore {
             if file.kind == .sense, outcome == "ok", fields["read"] == .bool(true) {
                 evidence["reads"] = .int(try Self.increment(evidence["reads"], field: field + ".reads"))
             }
-            // Only the runner supplies input: fixtures, previews and admission refusals earn no competence.
             if let input {
                 let calls = (fields["calls"]?.arrayValue ?? []).map {
                     JSONValue.object(($0.objectValue ?? [:]).filter { ["call", "line", "status", "effects"].contains($0.key) })
@@ -496,10 +495,8 @@ extension AbilityStore {
                 operation["input_preview"] = .string(String(try Self.inputDescription(input).serialize(pretty: false).prefix(1024)))
                 let result = outcome == "ok" ? "completed" : outcome
                 operation[result] = .int(try Self.increment(operation[result], field: field + ".operations.\(digest)." + result))
-                // The newest run's outcome beside its time: the counters accumulate, so an older success cannot stand for the latest run.
                 operation["at"] = .string(at); operation["last_run"] = .int(count); operation["last"] = .string(result)
                 operations[digest] = .object(operation)
-                // Retain recent scopes, not every distinct input. Version totals above never expire.
                 if operations.count > CapabilityLifecycle.inputLimit {
                     operations = Dictionary(uniqueKeysWithValues: operations.sorted {
                         let lhs = $0.value.objectValue?["last_run"]?.integer ?? 0, rhs = $1.value.objectValue?["last_run"]?.integer ?? 0
@@ -539,12 +536,10 @@ extension AbilityStore {
             if outcome == "ok" { row["lastCleanVersion"] = .string(version) }
             state[id] = .object(row); try writeState(state, changedIDs: [id])
             if file.kind != .turn { turn?.abilityRounds?.ran(id: id, version: selected) }
-            // Rehearsals have no input here and cannot earn or settle repair.
             if let input {
                 let operation = "part." + id
                 let run = "part-run:" + UUID().uuidString.lowercased()
                 let remedy = fields["stopped"]?.objectValue?["remedy"] ?? fields["remedy"]
-                // runOutcome classifies the cause; ledger advice does not exempt a source fault.
                 if outcome == "error", !["repair", "person_decides", "correct_arguments", "inspect"].contains(remedy?.objectValue?["kind"]?.stringValue ?? "") {
                     let source = try path(id: id, slot: file == current ? .current : .previous, pathExtension: file.pathExtension).path
                     let fault = fields["error"]?.objectValue ?? fields["stopped"]?.objectValue ?? fields
@@ -574,10 +569,15 @@ extension AbilityStore {
         guard let at = value.stringValue.flatMap(NativeTimestampFormat.parseISO8601) else { throw failure("Invalid run time at \(field).") }
         return at
     }
+    static let runOutcomes = ["ok", "cut", "network", "error", "refused"]
+
+    package static func retainedRunOutcome(_ run: [String: JSONValue]) -> String? {
+        guard let outcome = run["outcome"]?.stringValue, runOutcomes.contains(outcome) else { return nil }
+        return outcome
+    }
     public static func runOutcome(_ receipt: JSONValue) -> String {
         let fields = receipt.objectValue ?? [:]
         if fields["status"] == .string("ok") { return "ok" }
-        // The ability's returned refusal is its decision, not a thrown source or transport fault with the same reason code.
         if fields["status"] == .string("refused"), fields["returned"]?.objectValue?["status"] == .string("refused") { return "refused" }
         if fields["status"] == .string("timed_out") { return "cut" }
         let fault = fields["error"]?.objectValue ?? fields["stopped"]?.objectValue ?? fields
@@ -600,7 +600,6 @@ extension AbilityStore {
         if fields["status"] == .string("error") && reason.isEmpty { return "error" }
         return "refused"
     }
-    /// Cache accounting only by its exact checked file identity.
     public func states() throws -> [String: JSONValue] {
         try readState()
     }

@@ -12,10 +12,8 @@ public enum DataRootDiskHygiene {
 
     public static let defaultDirectoryThreshold: Int64 = 128 * 1024 * 1024
 
-    /// Bound synchronous scanning to protect responsiveness.
     public static let defaultMaxScannedEntries = 50_000
 
-    /// A depth limit complements the entry budget for deeply nested trees.
     public static let defaultMaxDepth = 7
 
     public static func scan(dataRoot: URL) -> DiskHygieneReport {
@@ -127,7 +125,6 @@ public enum DataRootDiskHygiene {
         let directoryOffenders = directoryBytes
             .filter { rel, bytes in
                 (bytes > defaultDirectoryThreshold && !hasOffendingChild.contains(rel))
-                    // Residue is actionable at any size and belongs to one finding at its root.
                     || isResidue(relativePath: rel)
             }
             .filter { rel, _ in
@@ -150,7 +147,6 @@ public enum DataRootDiskHygiene {
         )
     }
 
-    /// Fold case because typical APFS volumes address differently cased paths as the same directory.
     public static func isResidue(relativePath: String) -> Bool {
         let normalized = relativePath.lowercased()
         return residueRelativePrefixes.contains { $0.lowercased() == normalized }
@@ -163,7 +159,6 @@ public enum DataRootDiskHygiene {
         }
     }
 
-    /// Keep paths relative or basename-only so notifications never expose the absolute path.
     static func relativePath(of entry: URL, under root: URL) -> String {
         NativeAgentWorkspaceRoot.relativePath(entry.standardizedFileURL.path, under: root.standardizedFileURL.path)
             ?? entry.lastPathComponent

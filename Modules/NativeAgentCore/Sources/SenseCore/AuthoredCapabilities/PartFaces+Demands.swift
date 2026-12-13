@@ -41,9 +41,6 @@ extension PartFaces {
         return try PartFace.Keys(packet: source.input).rows[item]?.read != nil
     }
 
-    /// The row or section a page shows under these words: an id (a row's, then a section's) before any title, then a title as the page
-    /// draws it (a row's, then a section's), with where the row opens. A title never outranks an id: a section's own pointer
-    /// (`item: "security"`) must not land on a row that is merely titled Security.
     public func shownItem(page id: String, named words: String) -> (id: String, open: String?)? {
         let snapshot = currentSnapshot(id)
         let sections = (snapshot?.drawnFace?.sections ?? []) + (snapshot?.levers ?? [])
@@ -59,9 +56,6 @@ extension PartFaces {
         return (section.id, nil)
     }
 
-    /// The whole door reading of the section (or, with `rows`, the row) the page shows with this id, read as an open section reads (detail
-    /// and footer included); a row reads with the rows beneath it, under its section's title. A section that holds a document is read by
-    /// its document's reader, never here. Nil when the page shows neither.
     public func shownText(page id: String, item: String, rows: Bool, reading: (@Sendable ([String]) -> Void)? = nil) -> String? {
         let snapshot = currentSnapshot(id)
         let sections = (snapshot?.drawnFace?.sections ?? []) + (snapshot?.levers ?? [])
@@ -83,7 +77,7 @@ extension PartFaces {
         let namespace = id + "/" + item
         guard let read = reads[namespace], read.itemRequest == request else { return }
         read.gate.write {
-            reads[namespace]?.itemRequest = nil
+            reads.removeValue(forKey: namespace)
             itemDemands.removeValue(forKey: namespace)
         }
         inverses = inverses.filter { $0.key.page != namespace }
@@ -109,6 +103,16 @@ extension PartFaces {
     }
     func currentSource(_ id: String) -> Source? { sources[rootPage(id)] }
 
+    public func readItem(page id: String, item: String, cursor: String?, reading: (@Sendable ([String]) -> Void)? = nil,
+                         readUsing: DemandRead? = nil) async throws -> PartFace {
+        let request = FaceReadRequest(id: UUID(), key: item, expectedCall: nil, cursor: cursor)
+        let result: Result<PartFace, Error>
+        do { result = .success(try await presentation(page: id, item: item, request: request, reading: reading, readUsing: readUsing)) }
+        catch { result = .failure(error) }
+        await settle { await self.releaseItem(page: id, item: request.scope, request: request.id) }
+        return try result.get()
+    }
+
     public func presentation(page id: String, item: String, request: FaceReadRequest, reading: (@Sendable ([String]) -> Void)? = nil,
                              readUsing: DemandRead? = nil,
                              stampRevision: Bool = false) async throws -> PartFace {
@@ -120,15 +124,20 @@ extension PartFaces {
         return stampRevision ? face.stampingPageRevision(snapshot.pageRevision) : face
     }
 
-    /// The item or collection reader freezes its evidence before the selected pure projection runs.
     func readPresentation(page id: String, item: String, request: FaceReadRequest, readUsing: DemandRead? = nil,
-                                  stampRevision: Bool) async throws
+                          stampRevision: Bool, refreshing: Bool = false) async throws
         -> PartFaceSnapshot {
         guard !stopped else { throw CancellationError() }
+        try Task.checkCancellation()
         guard request.key == item else {
             throw PartCallError(code: "invalid_page_read", message: "The demand's key must name the item its owner is reading.")
         }
         let namespace = id + "/" + request.scope
+        if refreshing, reads[namespace]?.itemRequest != request.id {
+            throw PartCallError(code: "page_read_released", message: "This page demand is no longer held. Open it again to read it.")
+        }
+        let readGate = gate(namespace)
+        reads[namespace]?.itemRequest = request.id
         let source = currentSource(id)
         let snapshot = currentSnapshot(id)
         let parentRevision = stampRevision ? publishedRevision(id) : nil
@@ -156,8 +165,7 @@ extension PartFaces {
             read.readingSources = sources
             return read
         }
-        return try await gate(namespace).read({
-            reads[namespace]?.itemRequest = request.id
+        return try await readGate.read({
             if let native {
                 if let contains = itemClaims[root], (try await contains(item)) == false {
                     throw PartCallError(code: "item_unavailable", message: "The page owner does not supply that item.")
@@ -209,6 +217,7 @@ extension PartFaces {
                     keyLevers: source.keyLevers ?? []).readingSecretStatus(page: namespace))
             }
         }, publish: { snapshot in
+            guard !stopped, reads[namespace]?.gate === readGate, reads[namespace]?.itemRequest == request.id else { return }
             itemDemands[namespace] = ItemDemand(page: id, item: item, request: request, parentRevision: parentRevision, snapshot: snapshot)
         })
     }

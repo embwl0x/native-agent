@@ -19,7 +19,6 @@ public enum ToolRegistryError: Error, LocalizedError {
 }
 
 
-/// One checked object preserves unknown fields and explicit nulls.
 public struct ToolRecord: Sendable, Equatable, Identifiable {
     public let fields: [String: JSONValue]
 
@@ -30,7 +29,6 @@ public struct ToolRecord: Sendable, Equatable, Identifiable {
     public var updatedAt: String? { fields["updatedAt"]?.stringValue }
     public var phase: String? { fields["phase"]?.stringValue }
     public var lastUsedAt: String? { fields["lastUsedAt"]?.stringValue }
-    /// Selected candidate seal, including manifest/fixtures/dependencies/prior; not source SHA-256.
     public var codeFingerprint: String? { fields["codeFingerprint"]?.stringValue }
     public var activePath: String? { fields["activePath"]?.stringValue }
     public var proposalPath: String? { fields["proposalPath"]?.stringValue }
@@ -41,7 +39,6 @@ public struct ToolRecord: Sendable, Equatable, Identifiable {
         for key in ["id", "name", "status", "createdAt"] {
             guard case .string(let value)? = fields[key], key == "name" || !value.isEmpty else { return nil }
         }
-        // Malformed optional strings are absent; explicit nulls remain null.
         for key in ["updatedAt", "phase", "lastUsedAt", "codeFingerprint",
                     "activePath", "proposalPath", "validationStatus"] {
             switch fields[key] {
@@ -64,7 +61,6 @@ public struct ToolRecord: Sendable, Equatable, Identifiable {
 
     public var language: String? { fields["language"]?.stringValue }
     public var candidateDigest: String? { fields["candidateDigest"]?.stringValue }
-    /// Capture review material with its exact stored identity; a fresh digest cannot substitute for the version displayed.
     public var keepReview: [String: JSONValue]? {
         guard let digest = candidateDigest ?? codeFingerprint, !digest.isEmpty,
               case .object(let review)? = extra("keepReview"),
@@ -89,7 +85,6 @@ public struct ToolRecord: Sendable, Equatable, Identifiable {
         }
         func isBool(_ value: JSONValue) -> Bool { if case .bool = value { return true }; return false }
         guard let description = extra("description"), isString(description) else { return "description" }
-        // Triggers are discovery phrases, not identity: a part found by its description needs none (the seed parts have none).
         let optional: [(String, (JSONValue) -> Bool)] = [
             ("triggers", isStrings),
             ("language", isString), ("entrypoint", isString), ("permissions", isStrings), ("actions", isStrings),
@@ -105,7 +100,7 @@ public struct ToolRecord: Sendable, Equatable, Identifiable {
 }
 
 
-public actor SwiftNativeToolRegistry {
+public actor ToolRegistry {
     private let root: URL
     public init(root: URL = PersistenceCore.defaultDataRoot()) {
         self.root = root
@@ -114,7 +109,6 @@ public actor SwiftNativeToolRegistry {
 
     public func listTools() async throws -> [ToolRecord] {
         let records = try AbilityStore(dataRoot: root).checkedToolRecords()
-        // Stable timestamp ties preserve on-disk order.
         func sortKey(_ r: ToolRecord) -> String {
             (r.updatedAt?.isEmpty == false ? r.updatedAt : nil) ?? r.createdAt
         }
@@ -126,18 +120,15 @@ public actor SwiftNativeToolRegistry {
             return lhs.idx < rhs.idx
         }.map(\.rec)
     }
-
-    public func getTool(id: String) async throws -> ToolRecord? {
-        let all = try await listTools()
-        return all.first { $0.id == id }
-    }
 }
 
-/// Listing and dispatch share the checked record projection; name damage stays row-local while invalid authored fields fail their read.
 extension AbilityStore {
     public func checkedToolRecords() throws -> [ToolRecord] {
-        let items = try Parts(root: dataRoot).rows(kind: .part)
-        // Parts retains name damage as unavailable rows. The remaining checks below still require a complete execution record.
+        try checkedToolRecords(snapshot: nil)
+    }
+
+    package func checkedToolRecords(snapshot: CatalogSnapshot?) throws -> [ToolRecord] {
+        let items = try Parts(root: dataRoot).rows(kind: .part, snapshot: snapshot)
         return try items.enumerated().compactMap { index, item -> ToolRecord? in
             guard let record = ToolRecord(json: .object(item)) else {
                 var id = ""

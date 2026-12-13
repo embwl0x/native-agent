@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 
-// Blueprint: | `CapabilityTrust.swift` | `SwiftNativeCapabilityTrust`: checked capability trust/catalog values, scoring, evaluation and display projections |
+// Blueprint: | `CapabilityTrust.swift` | `CapabilityTrust`: checked capability trust/catalog values, scoring, evaluation and display projections |
 
 
 
@@ -48,7 +48,6 @@ public struct CapabilityCatalogSource: Sendable, Codable, Hashable, Identifiable
     }
 }
 
-// Reject malformed catalog fields rather than projecting damaged rows as healthy metadata.
 extension CapabilityCatalogSource {
     public init(row: JSONValue) throws {
         let row = try JSONRow(row)
@@ -163,7 +162,6 @@ public struct CapabilityTrustScore: Sendable, Equatable {
     }
 }
 
-/// Metadata heuristic, not signature verification or executable permission.
 public func scoreCapabilityRecord(_ record: [String: JSONValue]) -> CapabilityTrustScore {
     var score = 0.45
     var reasons = ["Base local capability record."]
@@ -206,7 +204,6 @@ public func scoreCapabilityRecord(_ record: [String: JSONValue]) -> CapabilityTr
     return CapabilityTrustScore(score: scaled, reasons: reasons)
 }
 
-/// Display score tiers; "trusted" is a heuristic label, not pack admission.
 public func capabilityTrustTier(forScore score: Double) -> String {
     if score >= 0.75 { return "trusted" }
     if score >= 0.50 { return "review" }
@@ -244,7 +241,6 @@ public struct CapabilityRecord: Codable, Sendable, Hashable, Identifiable {
         self.updatedAt = updatedAt
     }
 
-    /// Identity and kind are required; malformed present optional fields also reject the dynamic row.
     public init(catalogRow row: [String: JSONValue]) throws {
         let row = try JSONRow(.object(row))
         self.init(
@@ -259,7 +255,7 @@ public struct CapabilityRecord: Codable, Sendable, Hashable, Identifiable {
 }
 
 
-public actor SwiftNativeCapabilityTrust {
+public actor CapabilityTrust {
     private let dataRoot: URL
     private let clock: @Sendable () -> Date
     private let connectorActionStatuses: @Sendable () async throws -> [String: String]
@@ -275,7 +271,7 @@ public actor SwiftNativeCapabilityTrust {
     }
 
     public func network() async throws -> CapabilityTrustNetwork {
-        let nowISO = SwiftNativeManifestSigner.isoTimestamp(clock())
+        let nowISO = ManifestSigner.isoTimestamp(clock())
         let allRecords = try await capabilityRecordsFull(
             dataRoot: dataRoot,
             nowISO: nowISO,
@@ -323,7 +319,7 @@ public actor SwiftNativeCapabilityTrust {
     }
 
     public func evaluate(capabilityId: String) async throws -> CapabilityTrustEvaluation {
-        let nowISO = SwiftNativeManifestSigner.isoTimestamp(clock())
+        let nowISO = ManifestSigner.isoTimestamp(clock())
         let records = try await capabilityRecordsFull(
             dataRoot: dataRoot,
             nowISO: nowISO,
@@ -366,10 +362,8 @@ extension CapabilityRecord {
         .map(\.2)
     }
 
-    /// Lower only Title Case; retain proper nouns, acronyms and mixed-case words because they may be names.
     public static func sentenceCase(_ title: String) -> String {
         var words = title.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
-        // At least half the later words must be capitalized; mixed-case names do not count against Title Case.
         let later = words.dropFirst().filter { $0.first?.isLetter == true && !smallWords.contains($0) }
         let capitalised = later.filter { $0.first?.isUppercase == true }
         let isTitleCase = !later.isEmpty && capitalised.count * 2 >= later.count

@@ -9,7 +9,6 @@ extension ContextSelector {
         let normalizedMessage: String?
         let identifiers: Set<String>
         let contextualTokens: Set<String>
-        /// Raw current-message tokens are messageCoverage's denominator; queryTokens additionally carries context and can dilute a single source.
         let messageTokens: Set<String>
         let tokenSpecificity: [String: Double]
 
@@ -44,15 +43,13 @@ extension ContextSelector {
             need.evaluationTime.timeIntervalSince(atom.draft.freshness.updatedAt) / 86_400
         )
         let recency = 1 / (1 + (ageDays / 30))
-        let usefulness = need.feedbackUtilityOverrides[atom.draft.id]
+        let usefulness = Self.memoryKinds.contains(atom.draft.kind) ? 0 : need.feedbackUtilityOverrides[atom.draft.id]
             ?? atom.draft.recentUsefulness
         let decay = need.feedbackDecayOverrides[atom.draft.id]
             ?? atom.draft.decayState
         let w = configuration.weights
         let costRatio = Double(atom.draft.body.count) / Double(max(1, need.characterBudget))
         let costPenalty = min(w.characterCostPenaltyCap, costRatio * w.characterCostPenaltyCap)
-        // Current-message coverage excludes carried context and reaches full weight at memory's short-message boundary; tiny queries lean on
-        // semantics/overlap.
         let messageCoverage: Double = {
             guard !context.messageTokens.isEmpty else { return 0 }
             let hit = context.matchedWeight(context.messageTokens, in: lexicalEntry.searchableTokens)
@@ -95,7 +92,6 @@ extension ContextSelector {
     }
 
     private func queryText(_ need: NeedSignal) -> String {
-        // Prior conversation resolves referential follow-ups but supplies no fresh topic evidence after a self-contained request changes subjects.
         let recentTurns = ContextCorrectionScope.isReferentialFollowup(need.message)
             ? need.recentTurns.suffix(2).map { String($0.prefix(600)) }
             : []
@@ -124,8 +120,6 @@ extension ContextSelector {
         identifiers.formUnion(contextualIDs.map { "id:\($0.lowercased())" })
         let trimmedMessage = need.message.trimmingCharacters(in: .whitespacesAndNewlines)
         let queryTokens = Self.tokens(queryText(need))
-        // Normalized inverse document frequency weakens ubiquitous names and boilerplate; only eligible atoms influence ranking, using the resident lexical
-        // index.
         let documentCount = Double(count)
         let normalization = 1 + log(documentCount + 1)
         let specificity = Dictionary(uniqueKeysWithValues: queryTokens.map { token in
@@ -156,7 +150,6 @@ extension ContextSelector {
 
     func relevance(of score: ContextCandidateScoreFeatures?) -> Double {
         guard let score else { return 0 }
-        // Only messageCoverage is weighted in the relevance gate; zero weight removes its contribution.
         return score.lexicalExact + score.tokenOverlap + score.semanticCosine
             + score.sharedIdentifiers + score.activation
             + (configuration.weights.messageCoverage * score.messageCoverage)

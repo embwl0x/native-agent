@@ -14,27 +14,30 @@ public struct MacOperationContext: Sendable {
     public var observationMode: MacObservationMode = .interactive
     public var driver: MacDriverBinding?
     public var background = false
+    package var phoneWriteAppend: Bool?
     var inputStartCounts = (requested: 0, recovery: 0)
     var holdsAcrossCalls = false
-    var axSession: SwiftNativeMacControl.AXSession?
+    var axSession: MacControl.AXSession?
     var axTargets: MacAXTargets?
     var capture: MacSightCaptureBinding?
     var textRestore: MacTextRestore?
     var textDeedStop: URL?
     public var frameSource = "direct"
     public var batchFrames: [String: MacLookFrame]?
+    var batchImages: [String: (id: String, geometry: MacScreenViewGeometry)]?
     var nativeSurfaceApp: String?
     var nativeSurfaceLabel: String?
     var foregroundRequested = false
     var typedJustBefore: String?
     var requiredFrontPid: Int32?
+    var afterOwnStep = false
     var sightedHandWindow: MacAXWindowIdentity?
     var requiredFrontWindow: Int?
     var holdsActSerial = false
     var restoring: MacForegroundSnapshot?
+    package var foregroundRestoreHost: (@Sendable () async throws -> any MacControlClient)?
     public var dataRoot: URL
     var looking = false
-    /// Under Full Mac the agent's eyes see what the user sees: pixels carry no secret masks. The agent's saved receipts keep their own redaction.
     public internal(set) var seesAsPerson = false
     var readDeadline: Date?
     var preparingRenderer = false

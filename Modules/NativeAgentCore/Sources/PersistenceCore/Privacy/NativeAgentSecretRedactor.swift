@@ -3,16 +3,18 @@ import CryptoKit
 import Foundation
 // Blueprint: | `NativeAgentSecretRedactor.swift` | Canonical credential recognition and redaction. |
 
-/// Canonical redaction contract for durable local receipts and activity feeds. Shared credential recognition retains digest-bearing receipt replacements.
 public enum NativeAgentSecretRedactor {
     public static func redactText(_ value: String) -> String {
-        guard TurnSecretRedactor.mayContainCredential(value) else { return value }
         return TurnSecretRedactor.redactText(value, patterns: TurnSecretRedactor.credentialPatterns, replacement: digestReplacement)
     }
 
     public static func redactText(_ value: String, replacement: (String, String) -> String) -> String {
-        guard TurnSecretRedactor.mayContainCredential(value) else { return value }
         return TurnSecretRedactor.redactText(value, patterns: TurnSecretRedactor.credentialPatterns, replacement: replacement)
+    }
+
+    package static func maskFaceText(_ text: String) -> String {
+        let redacted = redactText(text)
+        return containsAuditSecret(redacted) ? "[REDACTED]" : redacted
     }
 
     static func digestReplacement(_ kind: String, _ value: String) -> String {
@@ -21,7 +23,6 @@ public enum NativeAgentSecretRedactor {
         return "[REDACTED_\(kind):\(digest)]"
     }
 
-    /// Exact input names and the deliberately broader audit/card name matches.
     public enum NameUse { case scriptInput, audit, approval }
     private static let scriptInputSecretNames: Set<String> = [
         "api_key", "apikey", "token", "password", "secret", "private_key", "authorization", "cookie", "credential",
@@ -59,31 +60,25 @@ public enum NativeAgentSecretRedactor {
 
     private static let auditSecrets = TextMemo<Bool>(byteBound: 16 << 20) { _ in 1 }
 
-    /// A fact of the text: faces mask the same inputs on every draw, so each distinct text is inspected once.
     public static func containsAuditSecret(_ value: String) -> Bool {
         auditSecrets.value(for: value, compute: inspectsAsAuditSecret)
     }
 
     private static func inspectsAsAuditSecret(_ value: String) -> Bool {
-        guard TurnSecretRedactor.mayContainCredential(value) else { return false }
-        let range = NSRange(location: 0, length: (value as NSString).length)
-        if TurnSecretRedactor.credentialPatterns.contains(where: { $0.1.firstMatch(in: value, range: range) != nil }) { return true }
+        if TurnSecretRedactor.containsCredential(value) { return true }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.contains("-----BEGIN") && trimmed.contains("PRIVATE KEY") { return true }
-        // These rules only distinguish lengths through 25. ASCII uses its byte count; Unicode segmentation is bounded to that prefix.
         let length = trimmed.utf8.allSatisfy { $0 < 128 } ? trimmed.utf8.count : trimmed.prefix(25).count
         if trimmed.prefix(7).lowercased() == "bearer " && length > 24 { return true }
         if trimmed.hasPrefix("sk-") && length > 20 { return true }
         if trimmed.hasPrefix("ghp_") && length > 20 { return true }
         if trimmed.hasPrefix("xoxb-") && length > 20 { return true }
-        // A token starts a word: "desk-park-future-proof" holds no "sk-" key.
         let trimmedRange = NSRange(location: 0, length: (trimmed as NSString).length)
         if auditTokens.firstMatch(in: trimmed, range: trimmedRange) != nil { return true }
         if containsValidJWT(in: trimmed) { return true }
         return false
     }
 
-    /// Audit JWT candidates are bounded base64url triplets with JSON objects for header and payload, so ordinary dotted paths cannot qualify.
     private static func containsValidJWT(in value: String) -> Bool {
         guard value.utf8.contains(46) else { return false }
         let fullRange = NSRange(location: 0, length: (value as NSString).length)
@@ -111,15 +106,11 @@ public enum NativeAgentSecretRedactor {
         catch { preconditionFailure("Invalid credential recognition pattern: \(error)") }
     }
 
-    /// Only the masking producer can construct this value. Projection admission consumes its already checked size without re-encoding or
-    /// treating a masked secret-named field as a new secret. Ordinary part calls still run secretPath over their raw input.
     public struct FaceInput: Sendable {
         public let value: JSONValue
         fileprivate init(_ value: JSONValue) { self.value = value }
     }
 
-    /// The part face producer. Reuse requires exact raw content equality, including at each subtree; there is no expiry or event-based
-    /// invalidation that could reuse a mask after a secret changed. Retain the latest four inputs per part, for at most 64 parts.
     public actor FaceInputs {
         private struct Entry {
             let raw: JSONValue
@@ -209,8 +200,7 @@ public enum NativeAgentSecretRedactor {
             if previous == value, let safe { return safe }
             switch value {
             case .string(let text):
-                let redacted = NativeAgentSecretRedactor.redactText(text)
-                return .string(NativeAgentSecretRedactor.containsAuditSecret(redacted) ? "[REDACTED]" : redacted)
+                return .string(NativeAgentSecretRedactor.maskFaceText(text))
             case .array(let list):
                 let old = previous?.arrayValue, masked = safe?.arrayValue
                 return .array(list.enumerated().map { index, item in

@@ -20,16 +20,12 @@ extension NativeCognitionRuntime {
         guard !organismContinuityRestored else { return }
         persistedOrganismFile = nil
         organismContinuityRestored = true
-        // Persist only after restore; a failed decode freezes saved continuity rather than overwriting it with a fresh body.
         defer { organismContinuityReadable = true }
         let url = organismPersistentStateURL
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         do {
             let stamp = SnapshotTailOpLog.fileStamp(url)
-            let data = try Data(contentsOf: url)
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            let state = try decoder.decode(OrganismPersistentState.self, from: data)
+            let state = try OrganismPersistentState.decodeContinuity(Data(contentsOf: url))
             if let stamp, stamp == SnapshotTailOpLog.fileStamp(url) {
                 persistedOrganismFile = (stamp, SHA256Hex.of(try Self.continuityBytes(state)))
             }
@@ -63,12 +59,9 @@ extension NativeCognitionRuntime {
         return await awaitOrganismContinuityPersistence(through: generation)
     }
 
-    /// One actor-owned drain coalesces durable generations without suspending signal ingestion.
     @discardableResult
     func scheduleOrganismContinuityPersistence(reason: String) -> UInt64? {
-        // Never write through a failed restore; remain memory-only until a clean boot.
         guard !organismRestoreFailedHard else { return nil }
-        // Never save before restore finishes or fresh state could overwrite saved continuity.
         guard organismContinuityReadable else { return nil }
         organismPersistenceRequestedGeneration &+= 1
         organismPersistenceLatestReason = String(reason.prefix(120))
@@ -168,18 +161,16 @@ extension NativeCognitionRuntime {
             }
             if let previous, previous.stamp == stamp, previous.digest == digest { return previous }
             if stamp != .absent && stamp != previous?.stamp {
-                let decoder = JSONDecoder()
-                decoder.dateDecodingStrategy = .iso8601
-                let stored = try decoder.decode(OrganismPersistentState.self, from: Data(contentsOf: url))
+                let stored = try OrganismPersistentState.decodeContinuity(Data(contentsOf: url))
                 guard stamp == SnapshotTailOpLog.fileStamp(url) else {
                     throw PersistenceCoreError.ioFailure("Body continuity changed while reading \(url.path)")
                 }
                 if SHA256Hex.of(try continuityBytes(stored)) == digest {
-                    try SwiftNativePersistenceCore.syncDirectory(url.deletingLastPathComponent())
+                    try DurableFiles.syncDirectory(url.deletingLastPathComponent())
                     return (stamp, digest)
                 }
             }
-            let written = try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: url, trackingRevision: true)
+            let written = try DurableFiles.writeDataAtomicDurable(data, to: url, trackingRevision: true)
             return written.map { ($0, digest) }
         }.value
     }

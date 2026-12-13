@@ -1,12 +1,9 @@
 import Foundation
-import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ConversationHistory.swift` | Exchange pairing, transcript provenance and dream consumption marks |
+// Blueprint: | `ConversationHistory.swift` | Exchange pairing and transcript provenance |
 
 public enum ConversationHistory {
-    /// Rows arrive in conversation order. Ineligible origins block their replies; runless replies use adjacency, and other roles stand alone and break it. The
-    /// agent's own opening (a contact send, a post it started) answers no one and stands as its own exchange: it is lived, not a reply to drop.
     public static func pairExchanges(_ rows: [(conversation: String, run: String?, role: String, eligible: Bool)])
         -> [(row: Int, origin: Int, exchange: Int, firstReply: Bool)] {
         var current: [String: (exchange: Int, origin: Int)] = [:]
@@ -45,12 +42,10 @@ public enum ConversationHistory {
         return paired
     }
 
-    /// Share experience identity across live subjects, dated refs and historical IDs to prevent duplicate intake.
     public static func experienceIdentities(for references: [String], dataRoot: URL?) async throws -> [String: String] {
         try await ExperienceResolver(dataRoot: dataRoot).resolve(for: references, includingSourceRows: false).identities
     }
 
-    /// A mind pass shares transcript reads, including failures, without coupling unrelated claims.
     public actor ExperienceResolver {
         private let dataRoot: URL?
         private var identities: [String: String] = [:]
@@ -120,7 +115,7 @@ public enum ConversationHistory {
                           readFiles.insert(file.standardizedFileURL).inserted else { continue }
                     let key = file.standardizedFileURL
                     let transcript = transcripts[key] ?? Task {
-                        let read = try await SwiftNativePersistenceCore.readJSONLReporting(file)
+                        let read = try await DurableFiles.readJSONLReporting(file)
                         guard read.report.isClean else {
                             throw PersistenceCoreError.ioFailure("experience identity transcript is incomplete: \(session)")
                         }
@@ -213,22 +208,5 @@ public enum ConversationHistory {
     private static func continuityString(_ value: JSONValue?) -> String? {
         guard case .string(let text)? = value else { return nil }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    public static func dreamConsolidationMark(dataRoot: URL) throws -> Date? {
-        let path = dataRoot
-            .appendingPathComponent("dream_diary", isDirectory: true)
-            .appendingPathComponent(".dream_state.json")
-        let data: Data
-        do { data = try Data(contentsOf: path) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
-        let parsed: JSONValue
-        do { parsed = try JSONValue.parse(data) }
-        catch { throw PersistenceCoreError.ioFailure("dreamConsolidationMark could not decode \(path.path): \(error)") }
-        guard case .object(let obj) = parsed,
-              let mark = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(obj["lastDreamedAt"]?.stringValue) else {
-            throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: path.path])
-        }
-        return mark
     }
 }

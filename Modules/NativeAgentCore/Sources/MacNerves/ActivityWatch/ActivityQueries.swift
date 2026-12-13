@@ -5,13 +5,13 @@ import PersistenceCore
 // Blueprint: | `ActivityQueries.swift` | `ActivityQueries.run`: gated activity reads, current-policy re-filtering, bounded rows and honest truncation |
 
 public struct ActivityQueries: Sendable {
-    /// Cap answer rows independently of the caller to bound context use.
     public static let maxRows = ActivityRollups.answerRowCap
 
     public enum QueryError: Error, CustomStringConvertible, Equatable {
         case captureDisabled
         case modelAccessDisabled
         case policyUnavailable(String)
+        case historyCorrupt(detail: String)
         case remoteSurfaceRefused(surface: String)
         case badRange(String)
 
@@ -34,6 +34,8 @@ public struct ActivityQueries: Sendable {
                     activity_policy_unavailable: \(detail). Ask the user to repair the saved activity policy from its retained bytes, \
                     preserving every saved choice; history access remains blocked until it is readable.
                     """
+            case .historyCorrupt(let detail):
+                return "activity_history_corrupt: \(detail)"
             case .remoteSurfaceRefused(let surface):
                 return """
                 activity_surface_denied: Activity history is refused on '\(surface)' without \
@@ -53,8 +55,6 @@ public struct ActivityQueries: Sendable {
     }
 
 
-    /// Only these local surfaces may read history without admitted Full Mac.
-    /// The dispatcher checks actual-origin Full Mac admission first.
     public static func isRefusedSurface(_ surface: String) -> Bool {
         let id = surface.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["chat", "observatory", "workshop", ""].contains(id)
@@ -81,7 +81,6 @@ public struct ActivityQueries: Sendable {
         }
     }
 
-    /// Capture-off forbids answers from previously recorded rows and claims of unseen data.
     @concurrent public func run(_ request: Request, fullMacAdmitted: Bool = false) async throws -> JSONValue {
         let policy: ActivityPolicy
         do {
@@ -90,8 +89,6 @@ public struct ActivityQueries: Sendable {
             throw QueryError.policyUnavailable(error.localizedDescription)
         }
         guard policy.captureEnabled else { throw QueryError.captureDisabled }
-        // The caller must obtain this per-call authority from TrustCenter,
-        // including the actual origin. It does not alter capture or retention.
         guard policy.allowModelAccess || fullMacAdmitted else { throw QueryError.modelAccessDisabled }
         guard request.from.isFinite, request.to.isFinite, request.to > request.from else {
             throw QueryError.badRange("the end of the range must be after its start")
@@ -101,30 +98,39 @@ public struct ActivityQueries: Sendable {
         }
 
         let store = try await ActivitySpanStore.acquire(dataRoot: dataRoot)!
-        // Current exclusions also govern history recorded under older policies.
         let rollups = ActivityRollups(store: store, policy: policy)
+        let rowCap = min(max(3, request.rowCap), Self.maxRows)
         let bundle: ActivityAnswerBundle
         do {
             bundle = try await rollups.answerBundle(
                 from: request.from,
                 to: request.to,
                 timezone: request.timezone,
-                rowCap: min(max(3, request.rowCap), Self.maxRows),
+                rowCap: rowCap,
                 bundleID: request.bundleID
             )
+        } catch let error as ActivitySpanStore.InvalidStoredSpan {
+            throw QueryError.historyCorrupt(
+                detail: "A stored activity span has an invalid \(error.field). Retained history was left unchanged."
+            )
         } catch let error as ActivityRollups.RollupError {
-            throw QueryError.badRange(error.localizedDescription)
+            switch error {
+            case .sourceRowsExceeded:
+                throw QueryError.badRange(error.localizedDescription)
+            case .invalidEventCount:
+                throw QueryError.historyCorrupt(detail: error.localizedDescription)
+            }
         }
-        return Self.encode(bundle, bundleIDFilter: request.bundleID, policy: policy)
+        return Self.encode(bundle, bundleIDFilter: request.bundleID, rowCap: rowCap, policy: policy)
     }
 
 
     static func encode(
         _ bundle: ActivityAnswerBundle,
         bundleIDFilter: String?,
+        rowCap: Int,
         policy: ActivityPolicy
     ) -> JSONValue {
-        // Named subexpressions keep the nested JSON tree within the type-checker budget.
         let topJSON: [JSONValue] = bundle.topApps.rows.map { row in
             var out: [String: JSONValue] = [:]
             out["bundle_id"] = .string(row.bundleId)
@@ -184,41 +190,54 @@ public struct ActivityQueries: Sendable {
         out["top_apps"] = .array(topJSON)
         out["buckets"] = .array(bucketJSON)
         out["exemplars"] = .array(exemplarJSON)
-        // Name every truncated section so an incomplete answer cannot appear complete.
         out["truncated"] = .array(bundle.truncatedSections.map { JSONValue.string($0) })
         out["row_count"] = .int(Int64(topJSON.count + bucketJSON.count + exemplarJSON.count))
-        out["row_cap"] = .int(Int64(Self.maxRows))
+        out["row_cap"] = .int(Int64(rowCap))
         out["recording_limits"] = .object(limits)
         return .object(out)
     }
 
 
-    public static func resolveRange(
-        named name: String, timezone: TimeZone, now: Date
-    ) -> (from: Double, to: Double)? {
-        var calendar = Calendar.current
-        calendar.timeZone = timezone
-        let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let window = NativeTimestampFormat.dateWordWindow(key, now: now, calendar: calendar) {
-            return (window.start.timeIntervalSince1970, (window.contains(now) ? now : window.end).timeIntervalSince1970)
-        }
-        switch key {
-        case "last_hour", "past_hour":
-            return (now.timeIntervalSince1970 - 3600, now.timeIntervalSince1970)
-        case "last_24_hours", "past_24_hours":
-            return (now.timeIntervalSince1970 - 86_400, now.timeIntervalSince1970)
-        case "last_7_days", "past_week", "this_week":
-            return (now.timeIntervalSince1970 - 7 * 86_400, now.timeIntervalSince1970)
-        case "last_30_days", "past_month":
-            return (now.timeIntervalSince1970 - 30 * 86_400, now.timeIntervalSince1970)
-        default:
-            return nil
-        }
+    private enum RollingRange: String, CaseIterable {
+        case lastHour = "last_hour"
+        case lastDay = "last_24_hours"
+        case lastWeek = "last_7_days"
+        case lastMonth = "last_30_days"
+        case pastHour = "past_hour"
+        case pastDay = "past_24_hours"
+        case pastWeek = "past_week"
+        case pastMonth = "past_month"
     }
 
-    public static func parseInstant(_ value: String, timezone: TimeZone) -> Double? {
+    private static let thisWeekAlias = "this_week"
+    package static let namedRanges = NativeTimestampFormat.DateWord.allCases.map(\.rawValue)
+        + [thisWeekAlias] + RollingRange.allCases.map(\.rawValue)
+    package static let defaultRange = NativeTimestampFormat.DateWord.today.rawValue
+
+    public static func resolveRange(
+        named name: String, calendar: Calendar, now: Date
+    ) -> (from: Double, to: Double)? {
+        let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let word = key == thisWeekAlias ? NativeTimestampFormat.DateWord.thisWeek.rawValue : key
+        if let window = NativeTimestampFormat.dateWordWindow(word, now: now, calendar: calendar) {
+            return (window.start.timeIntervalSince1970, (window.contains(now) ? now : window.end).timeIntervalSince1970)
+        }
+        guard let range = RollingRange(rawValue: key) else { return nil }
+        let seconds: TimeInterval
+        switch range {
+        case .lastHour, .pastHour: seconds = 3600
+        case .lastDay, .pastDay: seconds = 86_400
+        case .lastWeek, .pastWeek: seconds = 7 * 86_400
+        case .lastMonth, .pastMonth: seconds = 30 * 86_400
+        }
+        return (now.timeIntervalSince1970 - seconds, now.timeIntervalSince1970)
+    }
+
+    public static func parseInstant(_ value: String, calendar: Calendar, now: Date) -> Double? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let day = NativeTimestampFormat.dateWordWindow(trimmed) { return day.start.timeIntervalSince1970 }
+        if let window = NativeTimestampFormat.dateWordWindow(trimmed, now: now, calendar: calendar) {
+            return window.start.timeIntervalSince1970
+        }
         if let epoch = Double(trimmed), epoch.isFinite,
            epoch >= minimumSupportedEpoch, epoch <= maximumSupportedEpoch { return epoch }
 
@@ -227,7 +246,7 @@ public struct ActivityQueries: Sendable {
         let dayFormatter = DateFormatter()
         dayFormatter.calendar = Calendar(identifier: .gregorian)
         dayFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dayFormatter.timeZone = timezone
+        dayFormatter.timeZone = calendar.timeZone
         dayFormatter.dateFormat = "yyyy-MM-dd"
         dayFormatter.isLenient = false
         if let date = dayFormatter.date(from: trimmed) { return date.timeIntervalSince1970 }
@@ -236,5 +255,5 @@ public struct ActivityQueries: Sendable {
 
     public static let maximumRangeSeconds: Double = 366 * 86_400
     private static let minimumSupportedEpoch: Double = 0
-    private static let maximumSupportedEpoch: Double = 32_503_680_000 // Bound Calendar conversion to supported epochs.
+    private static let maximumSupportedEpoch: Double = 32_503_680_000
 }

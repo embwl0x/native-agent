@@ -1,0 +1,50 @@
+import Foundation
+
+// Blueprint: | `ICloudBridgeConstants.swift` | Bundle-owned iCloud identity and shared wire/storage namespaces |
+
+public enum NativeAgentICloudBridgeConstants {
+    public static var containerID: String {
+        get throws {
+            let value = try configuredValue(infoKey: "NativeAgentICloudContainerID")
+            guard value.hasPrefix("iCloud."), validDottedIdentifier(value), value.split(separator: ".").count >= 3 else {
+                throw ConfigurationFailure(infoKey: "NativeAgentICloudContainerID")
+            }
+            return value
+        }
+    }
+
+    public static var mobileSourceKey: String {
+        get throws { try configuredValue(infoKey: "NativeAgentMobileSourceKey") }
+    }
+
+    public struct ConfigurationFailure: LocalizedError, Sendable {
+        public let infoKey: String
+        public var errorDescription: String? {
+            "NativeAgent build configuration '\(infoKey)' is missing or invalid. Install a build with resolved iCloud identifiers."
+        }
+    }
+
+    private static func configuredValue(infoKey: String) throws -> String {
+        guard let value = Bundle.main.object(forInfoDictionaryKey: infoKey) as? String,
+              !value.isEmpty,
+              value.utf8.allSatisfy({ byte in
+                  (65...90).contains(byte) || (97...122).contains(byte)
+                      || (48...57).contains(byte) || byte == 45 || byte == 46 || byte == 95
+              }) else { throw ConfigurationFailure(infoKey: infoKey) }
+        return value
+    }
+
+    private static func validDottedIdentifier(_ value: String) -> Bool {
+        value.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { part in
+            !part.isEmpty && part.utf8.allSatisfy { byte in
+                (65...90).contains(byte) || (97...122).contains(byte)
+                    || (48...57).contains(byte) || byte == 45
+            }
+        }
+    }
+
+    public enum KVSKey {
+        public static let newMessageInDrive = "new_msg_in_drive"
+    }
+
+}

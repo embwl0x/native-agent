@@ -155,10 +155,8 @@ public func capabilityRecordsFull(
         records.append(rec)
     }
 
-    // All consumers share checked rows so alternate projections cannot bypass validation.
     for record in records { _ = try CapabilityRecord(catalogRow: record) }
 
-    // Stable sorting preserves absent dates/names and equal-key merge order without rewriting evidence.
     let indexed = records.enumerated().map { ($0.offset, $0.element) }
     let sorted = indexed.sorted { lhs, rhs in
         let lk = lhs.1["updatedAt"]?.stringValue ?? lhs.1["name"]?.stringValue

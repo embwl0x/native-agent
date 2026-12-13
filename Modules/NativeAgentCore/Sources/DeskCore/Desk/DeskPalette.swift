@@ -135,7 +135,6 @@ public enum DeskPaletteCommandApplication {
                 expectedUpdatedAt: expectedUpdatedAt
             ))
         case .deferItem:
-            // Opening date choices has not changed the store, so it cannot report success.
             return .beginDefer(handle: handle)
         case .note:
             return .beginNote(handle: handle)

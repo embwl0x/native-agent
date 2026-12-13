@@ -1,11 +1,8 @@
 import Foundation
 // Blueprint: | `OrganismDiurnalClock.swift` | Diurnal clock and derived sleep rhythm reading |
 
-/// Interpret the user's declared day in the Mac's current local zone; never retain a separate zone.
 public struct OrganismDiurnalClock: Sendable, Equatable {
-    /// The declared quiet window in LOCAL wall-clock hours; `start > end` wraps midnight. Only a complete, nondegenerate window supplies a clock.
-    public let quietStartHour: Int
-    public let quietEndHour: Int
+    public let troughHour: Double
 
     public init?(
         quietStartHour: Int,
@@ -13,14 +10,17 @@ public struct OrganismDiurnalClock: Sendable, Equatable {
     ) {
         guard (0...23).contains(quietStartHour), (0...23).contains(quietEndHour),
               quietStartHour != quietEndHour else { return nil }
-        self.quietStartHour = quietStartHour
-        self.quietEndHour = quietEndHour
+        let span = quietStartHour < quietEndHour
+            ? Double(quietEndHour - quietStartHour) : Double(24 - quietStartHour + quietEndHour)
+        troughHour = (Double(quietStartHour) + span / 2).truncatingRemainder(dividingBy: 24)
     }
 
+    public init?(troughHour: Double) {
+        guard troughHour.isFinite, (0..<24).contains(troughHour) else { return nil }
+        self.troughHour = troughHour
+    }
 }
 
-/// The clock publishes local phase (0 midnight, 0.5 noon) and nightliness (1 trough, 0 peak). Consumers add/clamp arousal offset without creating arousal from
-/// silence; curiosity offset is already applied and must not be applied twice.
 public struct OrganismDiurnalRead: Sendable, Equatable, Codable {
     public var timeOfDayPhase: Double
     public var nightliness: Double

@@ -1,5 +1,5 @@
-
 import Foundation
+import NativeAgentShared
 import PersistenceCore
 import DeskCore
 // Blueprint: | `MultimodalTTS.swift` | `MultimodalTTSError`, `SwiftOpenAITTSClient` |
@@ -11,7 +11,6 @@ public enum MultimodalTTSError: Error, Equatable, Sendable, LocalizedError {
     case apiError(status: Int)
     case transport(message: String)
     case emptyText
-    /// A route without a speech model refuses read-aloud without borrowing another provider's voice.
     case routeHasNoSpeech(route: String)
 
     public var errorDescription: String? {
@@ -50,15 +49,11 @@ public final class SwiftOpenAITTSClient: Sendable {
         self.dataRoot = dataRoot
     }
 
-    /// Missing flags use the shipped default; damaged policies throw their cause.
     private func ttsOpenAIAllowed() throws -> Bool {
-        try SwiftNativeTrustCenter(dataRoot: dataRoot).savedPolicyFlag(
-            block: "multimodalPolicy", key: "tts_openai", default: false
-        )
+        try TrustCenter(dataRoot: dataRoot).loadMultimodalPolicyChecked().tts_openai
     }
 
     public func synthesize(text: String, voice: String, format: String) async throws -> (audio: Data, unread: Int) {
-        // Deny before input validation, credential resolution or network work.
         guard try ttsOpenAIAllowed() else { throw MultimodalTTSError.trustDenied }
 
         if text.isEmpty { throw MultimodalTTSError.emptyText }
@@ -70,7 +65,6 @@ public final class SwiftOpenAITTSClient: Sendable {
             throw MultimodalTTSError.notConfigured
         }
 
-        // Count Unicode scalars so truncation matches the provider cap and leaves an explicit unread remainder.
         let truncated = String(String.UnicodeScalarView(text.unicodeScalars.prefix(SwiftOpenAITTSClient.maxInputChars)))
         let unread = max(0, text.unicodeScalars.count - SwiftOpenAITTSClient.maxInputChars)
 

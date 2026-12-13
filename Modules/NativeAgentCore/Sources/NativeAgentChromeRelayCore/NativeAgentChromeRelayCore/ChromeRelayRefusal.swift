@@ -2,7 +2,6 @@ import Darwin
 import Foundation
 // Blueprint: | `ChromeRelayRefusal.swift` | Read and match recorded relay refusals to a browser PID and identity |
 
-/// Refusal evidence is current only for the same living browser process, until a newer relay greeting succeeds.
 public struct ChromeRelayRefusal: Codable, Sendable {
     public enum Scope: String, Codable, Sendable { case browser, listener }
     public let scope: Scope

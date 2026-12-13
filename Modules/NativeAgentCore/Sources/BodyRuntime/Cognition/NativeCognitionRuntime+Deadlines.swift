@@ -10,7 +10,6 @@ import ProviderRouting
 
 struct CoalescingDeadline {
     let id = UUID().uuidString
-    /// Compare captured generation on firing so a superseded arm cannot act.
     private(set) var generation: UInt64 = 0
     var scheduledAt: Date?
     var armed: Bool { scheduledAt != nil }
@@ -28,8 +27,6 @@ struct CoalescingDeadline {
 }
 
 extension NativeCognitionRuntime {
-    /// The microcycle beats each settled pass and each failure under the judge's news window. A wake whose dirt an earlier pass already settled
-    /// decides nothing and writes no beat.
     @discardableResult
     public func runMicrocycle(reason: String) async -> LoopTickOutcome {
         await bootstrap()
@@ -114,10 +111,8 @@ extension NativeCognitionRuntime {
             elapsedNanoseconds / 1_000_000,
             UInt64(Int.max)
         ))
-        // Reproject maintenance only after canonical mutation; reads and elapsed quiet time remain wake-free.
         await caresSourceChanged()
         await rescheduleCognitionMaintenanceDeadline()
-        // Publish after telemetry settles as well as substrate commit so Observatory cannot retain stale counters.
         publishRuntimeChange(reason: "microcycle_settlement:finished")
         await rescheduleResidualRepairDeadline()
     }
@@ -126,7 +121,6 @@ extension NativeCognitionRuntime {
         microcycleTelemetry
     }
 
-    /// Every path (its loop, its deadline) beats here; an asked run beats through `recordClockRun`.
     @discardableResult
     public func runMaintenance(reason: String, runNow: Bool = false) async -> LoopTickOutcome {
         let outcome = await performMaintenance(reason: reason, runNow: runNow)
@@ -145,13 +139,12 @@ extension NativeCognitionRuntime {
             switch try await substrate.runMaintenanceChecked(reason: reason, satisfyWait: runNow) {
             case .ran: maintenanceFailure = nil
             case .disabled:
-                return .skipped(reason: LoopTickOutcome.offPrefix + "cognition disabled")
+                return .off("cognition disabled")
             case .notDue:
                 await rescheduleCognitionMaintenanceDeadline()
                 return .notNeeded("cognitive maintenance not due yet")
             case .busy:
-                // The admitted pass reprojects its next occurrence on settlement.
-                return .skipped(reason: "cognitive maintenance busy with another pass")
+                return .busy("another maintenance pass or microcycle commit is in flight")
             }
             await rescheduleCognitionMaintenanceDeadline()
             publishRuntimeChange(reason: "maintenance:completed")
@@ -183,11 +176,9 @@ extension NativeCognitionRuntime {
         let generation = residualDeadline.invalidate()
         let opportunity = await organismKernel.residualRepairOpportunity()
         guard generation == residualDeadline.generation else { return }
-        // Source reads run only on invalidation or real time boundaries; cooldown and expiry share this deadline.
         considerStudioCanonTending()
         considerHorizonExpectations()
         considerRhythm()
-        // Prediction expiry only rederives pressure and quiet-repair scheduling; it cannot run cognition or call a provider.
         let repairWake = opportunity.nextWakeAt ?? (afterUnappliedPass && opportunity.ready ? nil : opportunity.nextRepairAt)
         guard let deadline = [repairWake, nextCognitiveSourceWake(at: now())]
             .compactMap({ $0 }).min(),
@@ -213,23 +204,24 @@ extension NativeCognitionRuntime {
             repaired = try await organismKernel.runResidualRepairIfDue {
                 await self.residualDeadline.generation == generation
             }
-            guard generation == residualDeadline.generation else { return }
             if repaired {
-                let saved = await persistOrganismContinuity(reason: "residual_pressure_repair")
-                publishRuntimeChange(reason: "residual_repair:completed")
-                beat(.residualRepair, saved ? .init("repaired", "repaired residual pressure and saved it")
-                    : .init("failed", "repaired residual pressure in memory; continuity was not saved"))
-            } else {
+                await settle {
+                    let saved = await self.persistOrganismContinuity(reason: "residual_pressure_repair")
+                    await self.publishRuntimeChange(reason: "residual_repair:completed")
+                    await self.beat(.residualRepair, saved ? .init("repaired", "repaired residual pressure and saved it")
+                        : .init("failed", "repaired residual pressure in memory; continuity was not saved"))
+                }
+            } else if generation == residualDeadline.generation {
                 beat(.residualRepair, .init("nothing", "no bounded field repair was applied"))
             }
         } catch {
             guard generation == residualDeadline.generation, !Task.isCancelled else { return }
             beat(.residualRepair, .init("failed", DreamPart.redact(error.localizedDescription)))
         }
+        guard generation == residualDeadline.generation else { return }
         await rescheduleResidualRepairDeadline(afterUnappliedPass: !repaired)
     }
 
-    /// Invalidate the prior arm before Doctor invokes the same due pass so that generation cannot fire twice.
     public func repairDueResidualForDoctor() async -> Bool {
         await bootstrap()
         guard !isAdmissionClosed else { return false }
@@ -284,7 +276,6 @@ extension NativeCognitionRuntime {
         await reportLoopOutcome(loopId: "cognition_maintenance", outcome: outcome)
     }
 
-    /// Stamp only real completions when reporting out-of-band work.
     func reportLoopOutcome(
         loopId: String,
         outcome: LoopTickOutcome
@@ -293,8 +284,8 @@ extension NativeCognitionRuntime {
         switch outcome {
         case .completed(let detail):
             tick = .completed(result: detail.map { String($0.prefix(200)) })
-        case .skipped(let reason, let healthNeutral):
-            tick = .skipped(reason: String(reason.prefix(180)), healthNeutral: healthNeutral)
+        case .skipped(let reason, let healthNeutral, let kind):
+            tick = .skipped(reason: String(reason.prefix(180)), healthNeutral: healthNeutral, kind: kind)
         case .failed(let error):
             tick = .failed(error: String(error.prefix(180)))
         }

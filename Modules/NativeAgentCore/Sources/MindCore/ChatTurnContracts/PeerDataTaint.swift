@@ -19,7 +19,11 @@ public final class PeerDataTaint: Sendable {
 
     public convenience init(dataRoot: URL, restoring sources: [String], elevated: [String] = []) {
         self.init()
-        let principals = Array(Set(sources.map { Self.principal(dataRoot, $0) })).sorted()
+        let named = sources.contains { $0.hasPrefix("peer:") }
+        let principals = Array(Set(sources.compactMap { source -> String? in
+            guard Self.standsForUnnamedPeer(source) else { return Self.principal(dataRoot, source) }
+            return named ? nil : "another agent"
+        })).sorted()
         state.withLock { $0.sources = principals }
         for peer in elevated { elevate(dataRoot: dataRoot, peer: peer) }
     }
@@ -36,7 +40,6 @@ public final class PeerDataTaint: Sendable {
         return (sources, turn.peerSteering?.elevatedSources ?? [])
     }
 
-    /// Keep empty lists explicit in card payloads.
     public static func carriedRecord(turn: Turn, surface: String = "") -> JSONValue {
         let steer = carried(turn: turn, surface: surface)
         return .object(["sources": .array(steer.sources.map(JSONValue.string)),
@@ -45,8 +48,6 @@ public final class PeerDataTaint: Sendable {
 
     public static let unrecorded = "an agent (this card predates its record of who steered it)"
 
-    /// Restore only the complete current record. Missing provenance is not an
-    /// unsteered run and cannot be repaired by inventing a principal.
     public static func steer(in record: JSONValue?) throws -> (sources: [String], elevated: [String]) {
         func invalid(_ detail: String) -> ToolFailureError {
             ToolFailureError("Carried steering is unavailable: \(detail). The continuation was not restored.", effects: .none,
@@ -94,7 +95,6 @@ public final class PeerDataTaint: Sendable {
         return state.withLock { $0.line }
     }
 
-    /// Only the engine can attest user-owned steering; unset means no attestation.
     public static var ownerTrusts: @Sendable (URL, String) -> Bool {
         get { CapabilityLifecycle.ownerTrusts }
         set { CapabilityLifecycle.ownerTrusts = newValue }
@@ -106,7 +106,6 @@ public final class PeerDataTaint: Sendable {
     }
     private static let hooks = Mutex(Hooks())
 
-    /// One pass's live trust and contact names, read by the trust owner. Lookups do no I/O; nothing survives into the next pass or authorizes an effect.
     public struct TrustRead: Sendable {
         private let principals: [String: String]
         private let trusted: Set<String>
@@ -166,6 +165,9 @@ public final class PeerDataTaint: Sendable {
         return trustedTurn(turn, trust: { readTrust(turn.dataRoot, candidates) })
     }
 
+    public static let routeLabels: Set<String> = ["agent", "peer"]
+    public static func standsForUnnamedPeer(_ source: String) -> Bool { routeLabels.contains(source) || source == "another agent" }
+
     public static func abilitySources(turn: Turn) -> [String] {
         let origin = turn.origin
         var sources = (turn.peerSteering?.checkpointSources ?? [])
@@ -174,8 +176,9 @@ public final class PeerDataTaint: Sendable {
         if turn.originPrincipal.hasPrefix("agent:") || PeerTurnEffectPolicy.isPeerBridge(surface: envelope.surface) {
             let agent = origin?.agent ?? envelope.agent ?? "another agent"
             if agent != "self", !agent.hasPrefix("bot:") {
-                sources.append(attestedPeerID(turn: turn).map { "peer:" + $0 }
-                    ?? (["agent", "peer"].contains(agent) ? "another agent" : agent))
+                if let attested = attestedPeerID(turn: turn) { sources.append("peer:" + attested) }
+                else if !routeLabels.contains(agent) { sources.append(agent) }
+                else if origin?.peerSources?.contains(where: { $0.hasPrefix("peer:") }) != true { sources.append("another agent") }
             }
         }
         return Array(Set(sources.filter(steers))).sorted()
@@ -205,7 +208,6 @@ public final class PeerDataTaint: Sendable {
 
     static func steers(_ source: String) -> Bool { !source.isEmpty && source != "self" && !source.hasPrefix("bot:") }
 
-    /// Resolve every attested locator to its contact so aliases share one principal and one grant.
     public static var principal: @Sendable (URL, String) -> String {
         get { hooks.withLock { $0.principal } }
         set { hooks.withLock { $0.principal = newValue } }
@@ -249,7 +251,6 @@ public final class PeerDataTaint: Sendable {
         return sources.contains { !read.ownerTrusts($0) }
     }
 
-    /// Every steering principal survives carry and resume; trust is never saved.
     public var checkpointSources: [String] {
         return state.withLock { Array(Set($0.sources + $0.elevated)).sorted() }
     }

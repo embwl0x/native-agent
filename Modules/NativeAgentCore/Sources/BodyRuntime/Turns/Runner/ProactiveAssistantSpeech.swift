@@ -1,0 +1,209 @@
+import Foundation
+import NativeAgentShared
+import NativeAgentCore
+import PersistenceCore
+
+// Blueprint: | `ProactiveAssistantSpeech.swift` | `speakProactively`; Locked deduplicated speech and destination reconciliation |
+
+public enum ProactiveSpeechCaller: String, Sendable, CaseIterable, Equatable {
+    case morningBrief = "morning_brief"
+    case reachOut = "reach_out"
+}
+
+public enum ProactiveSpeechOutcome: Sendable, Equatable {
+    case posted(sessionId: String, messageRunId: String)
+    case duplicate(sessionId: String, messageRunId: String)
+}
+
+public enum ProactiveSpeechError: Error, LocalizedError {
+    case duplicateDestinationUnavailable
+    case damagedState
+
+    public var errorDescription: String? {
+        switch self {
+        case .duplicateDestinationUnavailable:
+            return "This message was already claimed. Its original conversation could not be found, so it will not be posted again."
+        case .damagedState:
+            return "Proactive speech state is malformed. Its bytes were preserved; posting could not proceed."
+        }
+    }
+}
+
+struct ProactiveSpeechClaim: Sendable, Equatable {
+    var recentKeys: [String]
+    var destinations: [String: Destination]
+
+    struct Destination: Sendable, Equatable {
+        let sessionId: String
+        let runId: String
+        var jsonValue: JSONValue {
+            .object(["sessionId": .string(sessionId), "runId": .string(runId)])
+        }
+    }
+
+    static let recentKeyCap = 16
+
+    var jsonValue: JSONValue {
+        .object([
+            "recentKeys": .array(recentKeys.map { .string($0) }),
+            "destinations": .object(destinations.mapValues { $0.jsonValue }),
+        ])
+    }
+
+    init(recentKeys: [String], destinations: [String: Destination] = [:]) {
+        self.recentKeys = recentKeys
+        self.destinations = destinations
+    }
+
+    init(_ value: JSONValue) throws {
+        guard case .object(let object) = value,
+              case .array(let keys)? = object["recentKeys"] else { throw ProactiveSpeechError.damagedState }
+        let savedKeys = try keys.map {
+            guard case .string(let key) = $0, !key.isEmpty else { throw ProactiveSpeechError.damagedState }
+            return key
+        }
+        guard Set(savedKeys).count == savedKeys.count,
+              case .object(let rows)? = object["destinations"], Set(rows.keys) == Set(savedKeys) else {
+            throw ProactiveSpeechError.damagedState
+        }
+        self.recentKeys = []
+        self.destinations = [:]
+        for savedKey in savedKeys {
+            guard case .object(let row)? = rows[savedKey], case .string(let sessionId)? = row["sessionId"],
+                  NativeAgentChatSessionID.normalizedPathComponent(sessionId) == sessionId,
+                  case .string(let runId)? = row["runId"], !runId.isEmpty else { throw ProactiveSpeechError.damagedState }
+            let key = Self.storageKey(savedKey, sessionId: sessionId)
+            if savedKey.hasPrefix("chat.post@") {
+                let fields = savedKey.split(separator: ":", maxSplits: 1)
+                guard fields.count == 2, fields[1] == sessionId else { throw ProactiveSpeechError.damagedState }
+            }
+            guard destinations[key] == nil else { throw ProactiveSpeechError.damagedState }
+            recentKeys.append(key)
+            destinations[key] = Destination(sessionId: sessionId, runId: runId)
+        }
+    }
+
+    static func storageKey(_ idempotencyKey: String, sessionId: String) -> String {
+        guard idempotencyKey.hasPrefix("chat.post:") else { return idempotencyKey }
+        return "chat.post@" + Data(idempotencyKey.utf8).base64EncodedString() + ":" + sessionId
+    }
+
+    func appending(key: String, sessionId: String, runId: String) -> ProactiveSpeechClaim {
+        var keys = recentKeys.filter { $0 != key }
+        keys.append(key)
+        if keys.count > Self.recentKeyCap {
+            keys.removeFirst(keys.count - Self.recentKeyCap)
+        }
+        var destinations = destinations.filter { keys.contains($0.key) }
+        destinations[key] = Destination(sessionId: sessionId, runId: runId)
+        return ProactiveSpeechClaim(recentKeys: keys, destinations: destinations)
+    }
+}
+
+enum ProactiveSpeechState {
+    static func rows(_ value: JSONValue) throws -> [String: JSONValue] {
+        guard case .object(let rows) = value else { throw ProactiveSpeechError.damagedState }
+        for row in rows.values { _ = try ProactiveSpeechClaim(row) }
+        return rows
+    }
+
+    static func path(dataRoot: URL) -> URL {
+        dataRoot
+            .appendingPathComponent("chat", isDirectory: true)
+            .appendingPathComponent("proactive_speech.json")
+    }
+
+}
+
+extension TurnRunner {
+
+    public nonisolated static func proactiveSpeechIdempotencyKey(
+        scope: String,
+        content: String
+    ) -> String {
+        let hash = StableHash.fnv1a64(content.trimmingCharacters(in: .whitespacesAndNewlines))
+        return "\(scope.trimmingCharacters(in: .whitespacesAndNewlines))#\(String(hash, radix: 16))"
+    }
+
+    @discardableResult
+    public func speakProactively(
+        content: String,
+        caller: ProactiveSpeechCaller,
+        idempotencyKey: String,
+        sessionId: String,
+        attachments: [MultimodalAttachment] = [],
+        persona: String? = nil,
+        turn: Turn
+    ) async throws -> ProactiveSpeechOutcome {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw ChatOrchestrationError.emptyMessage }
+        let resolvedSession = try Self.resolveSessionId(sessionId)
+        let claimKey = ProactiveSpeechClaim.storageKey(idempotencyKey, sessionId: resolvedSession)
+        let statePath = ProactiveSpeechState.path(dataRoot: dataRoot)
+
+        return try await DurableFiles.withFileLock(statePath) {
+            let existing = try await DurableFiles.readJSON(statePath, ifMissing: .object([:]))
+            var rows = try ProactiveSpeechState.rows(existing)
+            let previous = try rows[caller.rawValue].map { try ProactiveSpeechClaim($0) }
+            let destination: ProactiveSpeechClaim.Destination
+            if let previous, previous.recentKeys.contains(claimKey) {
+                guard let recorded = previous.destinations[claimKey] else {
+                    throw ProactiveSpeechError.duplicateDestinationUnavailable
+                }
+                let committed = try await Self.readProactiveSpeechCommitment(
+                    dataRoot: dataRoot, sessionId: recorded.sessionId
+                ) { object in
+                    guard case .object(let metadata)? = object["metadata"] else { return false }
+                    return object["runId"] == .string(recorded.runId)
+                        && object["source"] == .string(caller.rawValue)
+                        && metadata["proactiveSpeechIdempotencyKey"] == .string(idempotencyKey)
+                }
+                if committed { return .duplicate(sessionId: recorded.sessionId, messageRunId: recorded.runId) }
+                destination = recorded
+            } else {
+                destination = .init(sessionId: resolvedSession, runId: UUID().uuidString)
+                let next = (previous ?? ProactiveSpeechClaim(recentKeys: []))
+                    .appending(key: claimKey, sessionId: destination.sessionId, runId: destination.runId)
+                rows[caller.rawValue] = next.jsonValue
+                try await DurableFiles.writeJSON(.object(rows), to: statePath)
+            }
+            try await appendMessage(
+                sessionId: destination.sessionId,
+                role: "assistant",
+                content: trimmed,
+                runId: destination.runId,
+                attachments: attachments,
+                persona: persona,
+                source: caller.rawValue,
+                mechanicalRow: .attentionNotice,
+                proactiveSpeechIdempotencyKey: idempotencyKey,
+             turn: turn)
+            return .posted(sessionId: destination.sessionId, messageRunId: destination.runId)
+        }
+    }
+
+    private static func readProactiveSpeechCommitment(
+        dataRoot: URL, sessionId: String, matches: @Sendable ([String: JSONValue]) -> Bool
+    ) async throws -> Bool {
+        let path = dataRoot.appendingPathComponent("chat/messages/\(sessionId).jsonl")
+        return try await DurableFiles.withFileLock(path) {
+            do {
+                _ = try FileManager.default.attributesOfItem(atPath: path.path)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                return false
+            }
+            let (rows, report) = try await DurableFiles.readJSONLReporting(path)
+            let committed = rows.contains { row in
+                guard case .object(let object) = row else { return false }
+                return object["role"] == .string("assistant")
+                    && object["sessionId"] == .string(sessionId)
+                    && matches(object)
+            }
+            guard committed || report.isClean else {
+                throw ChatOrchestrationError.underlying("Message commitment could not be determined.")
+            }
+            return committed
+        }
+    }
+
+}

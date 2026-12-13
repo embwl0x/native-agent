@@ -6,7 +6,6 @@ import PersistenceCore
 // Blueprint: | `NativeOAuthFlow+Slack.swift` | `saveSlackToken` verifies via `SlackWebAPI`; SlackCredentials owns revision-checked publication |
 
 extension NativeOAuthFlow {
-    /// Slack exposes a generated bot token after installation; validate it with auth.test before saving.
     public static func saveSlackToken(
         _ rawToken: String,
         appToken rawAppToken: String? = nil,
@@ -18,6 +17,7 @@ extension NativeOAuthFlow {
         let providedToken = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let snapshot: (revision: [JSONValue], token: String)
         do {
+            if requireMention == nil { _ = try TransportAllowlist.slackPolicy(dataRoot: dataRoot) }
             try SlackCredentials.recoverPendingSave(dataRoot: dataRoot)
             snapshot = try SlackCredentials.withSnapshot(dataRoot: dataRoot) {
                 (try slackSaveRevision(dataRoot: dataRoot), providedToken.isEmpty
@@ -60,7 +60,6 @@ extension NativeOAuthFlow {
         let now = NativeTimestampFormat.basicZulu(Date())
         let connectorPath = TransportAllowlist.slackMetadataPath(dataRoot: root)
 
-        // Stage an immutable, verified grant before a durable save intent. Startup finishes that exact intent before admitting the connection.
         do {
             try SlackCredentials.recoverPendingSave(dataRoot: root)
             _ = try await ConnectorOAuthRegistry.mutateConnectorRegistryEntry(
@@ -68,7 +67,7 @@ extension NativeOAuthFlow {
                 provider: "slack",
                 createIfMissing: true,
                 publish: { registry, _ in
-                    try await SwiftNativePersistenceCore.withFileLock(connectorPath) {
+                    try await DurableFiles.withFileLock(connectorPath) {
                         guard try slackSaveRevision(dataRoot: root) == snapshot.revision else {
                             throw PersistenceCoreError.ioFailure("Slack credentials changed while saving. The token was not saved.")
                         }
@@ -105,7 +104,7 @@ extension NativeOAuthFlow {
                 entry["name"] = .string("Slack")
                 entry["kind"] = .string("connector")
                 entry["description"] = .string("Slack workspace messaging connector.")
-                entry["enabled"] = .bool(true)
+                entry["enabled"] = nil
                 entry["registered"] = .bool(true)
                 entry["client_id_present"] = .bool(true)
                 entry["authState"] = .string("connected")
@@ -127,7 +126,6 @@ extension NativeOAuthFlow {
         return token.count > 20 && token.range(of: #"\s"#, options: .regularExpression) == nil
     }
 
-    /// Caller holds registry and connector locks. The registry epoch also detects revocation when there were no credential files to remove.
     private static func slackSaveRevision(dataRoot: URL) throws -> [JSONValue] {
         let registry = try ConnectorOAuthRegistry.readRegistry(at: ConnectorOAuthRegistry.connectorRegistryPath(root: dataRoot))
         let row = registry.first {

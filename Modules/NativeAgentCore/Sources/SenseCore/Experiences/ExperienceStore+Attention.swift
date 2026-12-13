@@ -3,7 +3,7 @@ import GRDB
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `ExperienceStore+Attention.swift` | Committed happenings, causal moment writes and weighing evidence |
+// Blueprint: | `ExperienceStore+Attention.swift` | Committed happenings and causal moment writes |
 
 extension ExperienceStore {
     package func committedHappenings(matching waits: [(kind: Happening.Kind, subject: String, since: String)]) throws -> [Experience] {
@@ -30,36 +30,16 @@ extension ExperienceStore {
         }
     }
 
-    func beginCausalMoment(_ born: Experience, prefix: String, result: String, baseline: String?) throws -> Bool {
+    func beginCausalMoment(_ born: Experience, oncePrefix: String, result: String, baseline: String?) throws -> Bool {
+        let bounds = Happening.causalIDBounds(oncePrefix: oncePrefix)
         let previous = try readRecorded { db in
             try Self.fold(db, matching: """
                 experience.id = (SELECT id FROM experience WHERE kind = ? AND id >= ? AND id < ?
                                  ORDER BY at DESC, rowid DESC LIMIT 1)
-                """, arguments: [Experience.Kind.happening.rawValue, prefix, String(prefix.dropLast()) + ";"]).first
+                """, arguments: [Experience.Kind.happening.rawValue, bounds.lowerBound, bounds.upperBound]).first
         }
         let last = previous?.evidence.first { $0.source == "causal-result" }?.id
         guard result != (last ?? baseline) else { return false }
         return try begin(born, durable: true)
-    }
-
-    package func consumeCausalMoment(_ moment: Experience, thought: String) throws -> Bool {
-        try Task.checkCancellation()
-        guard let route = moment.happening?.destination,
-              let live = try experience(moment.id), live.owes[route]?.phase == .owed else { return false }
-        try append([.obligation(key: route, phase: .accepted, evidence: .init(source: "thought", id: thought))],
-                   to: live.id, durable: true)
-        return true
-    }
-
-    /// Only committed weighing of this watch on this subject consumes its first-news floor.
-    public func weighed(watch: String, subject: String) throws -> Bool {
-        try database().read { db in
-            guard let found = try Bool.fetchOne(db, sql: """
-                SELECT EXISTS (SELECT 1 FROM detail d JOIN experience e ON e.id = d.subject
-                    WHERE d.source = ? AND d.kind = ? AND json_extract(e.born, '$.happening.subject') = ?
-                      AND json_extract(e.born, '$.happening.watch') = ?)
-                """, arguments: [Attention.detailSource, Attention.weighKind, subject, watch]) else { throw CocoaError(.coderReadCorrupt) }
-            return found
-        }
     }
 }

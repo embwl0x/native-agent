@@ -7,10 +7,8 @@ import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
 // Blueprint: | `SensesHub.swift` | Owned installation readiness, watch inventory and exact-version provenance |
-/// Wire at launch so Core readers reach senses without depending on the app; nil means not installed.
 public final class SensesHub: Sendable {
     public static let shared = SensesHub()
-    /// Use installation's own success edge rather than another readiness snapshot.
     public struct DidBecomeReady: NotificationCenter.AsyncMessage {
         public typealias Subject = SensesHub
         public init() {}
@@ -23,7 +21,6 @@ public final class SensesHub: Sendable {
         var installation: (task: Task<Void, Error>, finished: ScopedWaiter)?
     }
     private let state = Mutex(State())
-    // Installation settles on registration success or failure; cancelling a waiter leaves installation and sibling waiters alive.
 
     public func installReadiness(_ task: Task<Void, Error>, finished: ScopedWaiter) {
         state.withLock { state in

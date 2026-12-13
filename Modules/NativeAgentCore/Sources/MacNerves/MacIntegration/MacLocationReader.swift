@@ -12,8 +12,6 @@ public final class MacLocationReader: NSObject, @preconcurrency CLLocationManage
     private var waiters: [UUID: ScopedWaiter] = [:]
     private var results: [UUID: JSONValue] = [:]
     private var requesting = false
-    /// What the kept manager last heard from macOS. A new manager reads notDetermined until its first authorization callback, so a read never judges
-    /// the grant before that; nil until then.
     private var heard: CLAuthorizationStatus?
     private var awaitingAuthorization = false
     public nonisolated static var authorizationStatus: CLAuthorizationStatus {
@@ -60,8 +58,6 @@ public final class MacLocationReader: NSObject, @preconcurrency CLLocationManage
         return result
     }
 
-    /// What a read waiting for a fix waits on: macOS's Location Services, read from its own state. Switched off or refused is dead; allowed is
-    /// alive, since CoreLocation answers every request with a fix or an error; before macOS's first word it cannot say.
     private static let life = CallLife(what: "Location Services") {
         guard CLLocationManager.locationServicesEnabled() else { return .dead("Location Services are switched off on this Mac") }
         switch await MainActor.run(body: { shared.heard }) {

@@ -24,7 +24,6 @@ final class AgentNamed: Sendable {
         cache.value(root, scope + "\u{0}" + name) ?? cache.value(root, name)
     }
 
-    /// A withdrawn verb cannot survive its item's redraw.
     func withdrawn(_ root: URL, _ name: String, scope: String) -> Bool { cache.withdrawn(root, scope + "\u{0}" + name) }
 
     func removeSession(_ key: String) { cache.removeSession(key); drawn.removeSession(key) }

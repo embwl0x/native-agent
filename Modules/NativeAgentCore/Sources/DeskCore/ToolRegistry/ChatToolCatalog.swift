@@ -1,22 +1,24 @@
 import Foundation
+import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `ChatToolCatalog.swift` | `ChatToolCatalogSnapshot`: typed schema and execution policy |
 
 
-/// Core declarations and the app's current Security decision share one row so schema presence cannot imply authority.
 public struct ChatCatalogTool: Identifiable, Codable, Hashable, Sendable {
     public var id: String { name }
     public var name: String
     public var description: String
     public var parametersPreview: String?
     public var dispatchableVia: String?
-    /// Only current request-contract schemas reach the model.
     public var modelVisible: Bool?
     public var effectiveAutonomy: String?
+    package var trustDecision: SecurityToolDecision? {
+        guard let effectiveAutonomy else { return nil }
+        let autonomy = TextNormalization.trimmedLowercased(effectiveAutonomy)
+        return SecurityToolDecision.allCases.first { $0.catalogAutonomy == autonomy }
+    }
     public var availableNow: Bool?
-    /// Runtime categories are the dispatcher's safety contract, independent of presentation tags.
     public var catalogBucket: String?
-    /// Absent presentation tags remain ordinary; display names cannot invent catalog taxonomy.
     public var tags: Set<String>?
 
     public init(
@@ -41,7 +43,6 @@ public struct ChatCatalogTool: Identifiable, Codable, Hashable, Sendable {
         self.tags = tags
     }
 }
-/// Full manifest membership stays distinct from Trust's current execution authority.
 public struct ChatToolCatalogSnapshot: Codable, Hashable, Sendable {
     package func displayBucket(for tool: ChatCatalogTool) -> ChatToolCatalogBucket {
         guard let raw = tool.catalogBucket, let bucket = ChatToolCatalogBucket(rawValue: raw) else {

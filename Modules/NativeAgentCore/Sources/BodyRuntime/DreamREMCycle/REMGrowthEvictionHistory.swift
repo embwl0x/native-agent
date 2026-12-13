@@ -3,27 +3,19 @@ import PersistenceCore
 // Blueprint: | `REMGrowthEvictionHistory.swift` | Retain and reconcile exact displaced Growth passages |
 
 
-// Retain exact evicted writing beside its compressed graph node under the same identity so the summary remains expandable.
-// Keep history outside the persona root so retention cannot return reclaimed prompt weight.
-
-/// Write retention before graph insertion and GROWTH removal; pending history cannot claim eviction.
 public enum REMGrowthEvictionState: String, Sendable, Codable, Equatable {
-    /// Pending means retained only; the source may still be in GROWTH.
     case pending
     case committed
 }
 
 public struct REMGrowthEvictionRecord: Sendable, Codable, Equatable {
-    /// Share the exact source-hash identity between compressed node and retained passage so it serves as the expansion pointer.
     public var id: String
     public var evictedAt: String
     public var summary: String
     public var passage: String
     public var sourceLines: Int
     public var proposalRefs: [REMGrowthEvictionProposalRef]
-    /// Unknown state cannot certify removal; only committed history can.
     public var state: REMGrowthEvictionState
-    /// Mark reconciliation explicitly so inferred interrupted completion cannot masquerade as directly observed splice.
     public var reconciled: Bool?
 
     public init(
@@ -82,8 +74,6 @@ public enum REMGrowthEvictionHistory {
         "(full passage retained: growth_history/evictions.jsonl#\(id))"
     }
 
-    /// Deduplicate by ID and state so failed merges can retry while later commit records still append.
-    /// Any failed retention write must prevent destructive GROWTH splice.
     public static func append(
         _ record: REMGrowthEvictionRecord,
         dataRoot: URL
@@ -91,22 +81,18 @@ public enum REMGrowthEvictionHistory {
         let url = fileURL(dataRoot: dataRoot)
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try await SwiftNativePersistenceCore.withFileLock(url) {
+        try await DurableFiles.withFileLock(url) {
             if try existingKeys(url: url).contains(dedupeKey(record)) { return }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
-            try await SwiftNativePersistenceCore.appendJSONL(JSONValue.parse(encoder.encode(record)), to: url)
+            try await DurableFiles.appendJSONL(JSONValue.parse(encoder.encode(record)), to: url)
         }
     }
 
-    /// Integrity failures block dependent decisions while preserving source bytes for repair.
     public static func loadAll(dataRoot: URL) throws -> [REMGrowthEvictionRecord] {
         try read(fileURL(dataRoot: dataRoot))
     }
 
-    /// Reconcile pending history on every pass before size checks can skip repair.
-    /// A missing passage alone cannot prove eviction; require the matching graph node as independent corroboration.
-    /// Keep present passages and uncorroborated absence pending; mark proven interrupted splices reconciled.
     @discardableResult
     public static func reconcilePending(
         growthBody: String,

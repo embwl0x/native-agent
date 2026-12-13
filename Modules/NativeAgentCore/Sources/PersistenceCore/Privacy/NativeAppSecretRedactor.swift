@@ -4,7 +4,6 @@ import NativeAgentCore
 // Blueprint: | `NativeAppSecretRedactor.swift` | App privacy extends canonical credential redaction. |
 
 public enum NativeAppSecretRedactor {
-    /// App-only boundaries redact Telegram credentials and home paths more strictly than the shared activity-feed contract.
     private static let appOnlyPatterns: [(String, NSRegularExpression)] = {
         let specs: [(String, String, NSRegularExpression.Options)] = [
             ("TELEGRAM_TOKEN", "\\b(?:bot)?[0-9]{6,12}:[A-Za-z0-9_-]{30,}\\b", [.caseInsensitive]),
@@ -45,12 +44,10 @@ public enum NativeAppSecretRedactor {
         }
     }
 
-    /// Pattern-redact strings only; secret-named fields require redactArguments.
     public static func redactValue(_ value: JSONValue) -> JSONValue {
         value.mapStrings(redactText)
     }
 
-    /// Remote errors keep only absolute-path leaves; relative paths and URL schemes remain readable.
     public static func redactedRemoteErrorDetail(_ value: String) -> String {
         guard let regex = try? NSRegularExpression(
             pattern: "(?<![A-Za-z0-9_.~%/-])(?:/[^\\s\"'<>)\\]},;/]+){2,}", options: []

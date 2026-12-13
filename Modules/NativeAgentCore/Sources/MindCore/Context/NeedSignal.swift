@@ -6,7 +6,6 @@ public enum ContextOriginClass: String, Codable, CaseIterable, Sendable {
     case remoteAuthenticated = "remote_authenticated"
     case untrusted
 }
-/// A fail-closed projection of authorization decisions made by the runtime. Selection consumes these decisions; it never grants permissions itself.
 public struct ContextSelectionAuthorization: Codable, Equatable, Sendable {
     public let allowedOrigins: Set<ContextOriginClass>
     public let allowedPrivacy: Set<ContextPrivacy>
@@ -49,10 +48,7 @@ public struct NeedSignal: Codable, Equatable, Sendable {
     public let cognitiveActivation: [ContextAtomID: Double]
     public let feedbackUtilityOverrides: [ContextAtomID: Double]
     public let feedbackDecayOverrides: [ContextAtomID: Double]
-    /// Rank memory by use-history reachability from `ContextFeedbackAtomState`, never a separate history.
     public let memoryReachability: [ContextAtomID: Double]
-    /// Exchanges since the atom was last served in this session's retained transcript (0 = the preceding exchange: a user message plus its reply). A memory
-    /// served this recently rests unless the message singles it out.
     public let servedTurnsAgo: [ContextAtomID: Int]
     public let precoveredSourceIDs: Set<ContextSourceID>
     public let mandatoryAtomIDs: Set<ContextAtomID>
@@ -62,14 +58,12 @@ public struct NeedSignal: Codable, Equatable, Sendable {
     public let secretBearingAtomIDs: Set<ContextAtomID>
     public let queryEmbedding: [Float]?
     public let alternateQueryEmbedding: [Float]?
-    /// Score a follow-up's own words as separate readings; nil or empty when the query is the message itself.
     public let ownWordsQueryEmbeddings: [[Float]]?
     public let queryEmbeddingModelFingerprint: String?
     public let queryEmbeddingModelID: String?
     public let availableGenerationID: Int64?
     public let characterBudget: Int
     public let mandatoryCharacterBudget: Int
-    /// Match expansion pointers to the caller's truncation threshold; zero renders whole bodies, while summaries stay independently expandable.
     public let packetAtomExpandThresholdChars: Int
     public let memoryAtomRowLimit: Int?
     public let selectionTimeBucket: Int64

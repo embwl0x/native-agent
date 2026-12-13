@@ -12,9 +12,8 @@ import ProviderRouting
 extension NativeCognitionRuntime {
     private static let maximumPursuitCandidates = 8
 
-    /// Keep pursuit reads synchronous so a user turn cannot initiate Desk I/O.
     private func currentPursuitIntent(now: Date) -> (activeTask: String, goal: String)? {
-        guard !isAdmissionClosed, pursuitReadRevision == SwiftNativeDeskStore.currentRevision else { return nil }
+        guard !isAdmissionClosed, pursuitReadRevision == DeskStore.currentRevision else { return nil }
         let best = pursuitCandidates
             .filter { $0.isPursuit && !$0.status.isTerminal && $0.step?.causalWait == nil }
             .prefix(Self.maximumPursuitCandidates)
@@ -25,19 +24,20 @@ extension NativeCognitionRuntime {
         return (activeTask: bound(p.why), goal: bound(p.doneLooksLike))
     }
 
-    /// Subscribe before replay to prevent missed commits; exact-path matching keeps data roots isolated.
     func startPursuitObservationIfNeeded() async {
         guard !isAdmissionClosed, pursuitObservationTask == nil else { return }
         startCognitiveSourceObservations()
         let sourceObservations = sourceWakes
         let deskEvents = EventDeadlinePhysiology.storeAndFileEvents(paths: [
             dataRoot.appendingPathComponent("desk/desk_ops.jsonl"),
-            SwiftNativeDeskStore(dataRoot: dataRoot).basePath,
-            SwiftNativeDeskStore(dataRoot: dataRoot).archivePath
+            DeskStore(dataRoot: dataRoot).basePath,
+            DeskStore(dataRoot: dataRoot).archivePath
         ])
         let events = EventDeadlinePhysiology.storeAndFileEvents(paths: [
             dataRoot.appendingPathComponent("workflows/approvals/requests.json")
         ])
+        let trustChanges = EventDeadlinePhysiology.storeAndFileEvents(paths: [TrustCenter.policyURL(dataRoot: dataRoot)])
+        let root = dataRoot
         pursuitObservationTask = Task { [weak self] in
             await withTaskCancellationHandler {
                 await withTaskGroup(of: Void.self) { group in
@@ -54,6 +54,12 @@ extension NativeCognitionRuntime {
                             await self?.pursuitSourceInvalidated()
                         }
                     }
+                    group.addTask { [weak self] in
+                        for await _ in trustChanges {
+                            guard !Task.isCancelled else { return }
+                            if await UnattendedWork.allowed(dataRoot: root) { await self?.reofferQueueMoments(causal: true) }
+                        }
+                    }
                 }
             } onCancel: {
                 sourceObservations.cancelObservations()
@@ -66,26 +72,41 @@ extension NativeCognitionRuntime {
                 await self?.carriedConditionsChanged()
             }
         }
-        // A turn window closing can free the agent: the Desk is read again, what is due for when free comes, and owed moments are judged.
         turnIdleObservationTask = Task { [weak self, root = dataRoot] in
             for await _ in ChatTurnSteering.idleEdges(dataRoot: root) {
                 guard !Task.isCancelled else { return }
                 await self?.startPursuitRefresh()
                 await AdaptiveMemoryPromoter.shared.drainOwedMomentsAtWake()
+                guard !Task.isCancelled else { return }
+                guard !ChatTurnSteering.hasOpenResidentTurn(dataRoot: root) else { continue }
+                await ExperienceStore.at(root).maintainIfDue()
             }
         }
-        await OneClock.at(dataRoot).handle(MyQueueReady.owner) { [weak self] time, occurrence in
-            if let handle = time.payload?.objectValue?["causalHandle"]?.stringValue,
-               let since = time.payload?.objectValue?["since"]?.stringValue {
-                await self?.releaseCausalMoments(.time(handle: handle, since: since, occurrence: occurrence))
-                return
-            }
-            await self?.startPursuitRefresh()
-            if time.id == MyQueueReady.owner + ":owed" { await self?.reofferQueueMoments() }
+        await OneClock.at(dataRoot).handle(MyQueueReady.owner) { [weak self] time, instant in
+            guard let self else { throw CancellationError() }
+            try await self.momentArrived(time, at: instant)
         }
     }
 
-    /// Serialize condition settlement against the live Desk so concurrent completions cannot write stale copies.
+    private func momentArrived(_ time: OneClock.Time, at instant: Date) async throws {
+        let failures = queueFailures, unlanded = queueUnlanded
+        await startPursuitRefresh()
+        while true {
+            guard !isAdmissionClosed, !Task.isCancelled else { throw CancellationError() }
+            if let refresh = pursuitRefreshTask { await refresh.value; continue }
+            if let moments = carriedSayTask { await moments.value; continue }
+            guard let revision = pursuitReadRevision, let read = pursuitCarriedContext?.now, read >= instant else {
+                throw PersistenceCoreError.ioFailure("MY QUEUE could not read the Desk past \(MyQueue.shown(instant)); the occurrence stays owed.")
+            }
+            if revision == DeskStore.currentRevision { break }
+            await startPursuitRefresh()
+        }
+        guard queueFailures == failures, queueUnlanded == unlanded else {
+            throw PersistenceCoreError.ioFailure("MY QUEUE could not record everything due at \(MyQueue.shown(instant)); the occurrence stays owed.")
+        }
+        if time.id == MyQueueReady.owner + ":owed" { await reofferQueueMoments() }
+    }
+
     private func carriedConditionsChanged() async {
         guard pursuitCandidates.contains(where: { !$0.status.isTerminal && $0.blockedOn.contains { $0.hasPrefix("exp:") } }) else { return }
         guard !carriedReleaseRunning else { carriedReleaseAgain = true; return }
@@ -94,7 +115,7 @@ extension NativeCognitionRuntime {
         repeat {
             carriedReleaseAgain = false
             guard !isFlushedForTermination else { return }
-            do { try await MyQueueReady.release(items: SwiftNativeDeskStore(dataRoot: dataRoot).liveState().items, dataRoot: dataRoot) }
+            do { try await MyQueueReady.release(items: DeskStore(dataRoot: dataRoot).liveState().items, dataRoot: dataRoot) }
             catch { ModuleLog(category: "Cognition")("Wait conditions unavailable: %@", error.localizedDescription) }
         } while carriedReleaseAgain
     }
@@ -128,19 +149,17 @@ extension NativeCognitionRuntime {
         await startPursuitRefresh()
     }
 
-    /// Share part wake signal observation; the Desk release note avoids a second arrival ledger.
     public func carriedSignal(_ signal: String, payload: [String: JSONValue]) async {
         guard !isAdmissionClosed, !Task.isCancelled,
               !signal.hasPrefix("schedule:"), !["held", "resumed"].contains(signal) else { return }
         do {
-            // System notes name events, never message text; words enter only through their own tainted door.
-            let peers = EnginePartWake.signalPeers(payload)
+            let peers = PartWakeCoordinator.signalPeers(payload)
             let summary = !peers.isEmpty || signal.hasPrefix("file.changed:")
                 ? "" : (payload["path"]?.stringValue).map { String($0.prefix(160)) } ?? ""
             let root = dataRoot
             if try await MyQueue.releaseSignal(signal, summary: summary, peers: peers,
-                canReleaseTainted: { $0.say == nil && ($0.action == nil || EnginePartWake.habitReadsOnly($0, dataRoot: root)) },
-                store: SwiftNativeDeskStore(dataRoot: root), at: now()) {
+                canReleaseTainted: { $0.say == nil && ($0.action == nil || PartWakeCoordinator.habitReadsOnly($0, dataRoot: root)) },
+                store: DeskStore(dataRoot: root), at: now()) {
                 await startPursuitRefresh()
             }
         } catch {
@@ -148,26 +167,29 @@ extension NativeCognitionRuntime {
         }
     }
 
+    private static func declaration(_ entry: MyQueue.Entry) -> String? {
+        entry.step.causalWait.map { MyQueue.causalPrefix(entry.item.handle, $0) }
+    }
+
     private func finishPursuitRefresh() async {
         let root = dataRoot, clock = now
         var published = false
         var signals: [(String, SomaticSignalKind)] = []
         var changedDeskTargets: Set<String> = []
+        var readied: [MyQueue.Entry] = []
         let snapshot = await pursuitRead.read({
             let task = Task.detached(priority: .utility) {
-                // A commit during replay invalidates the read rather than relabelling it.
-                let revision = SwiftNativeDeskStore.currentRevision
+                let revision = DeskStore.currentRevision
                 let state: DeskState?, readFailure: String?
-                do { state = try await SwiftNativeDeskStore(dataRoot: root).liveState(); readFailure = nil }
+                do { state = try await DeskStore(dataRoot: root).liveState(); readFailure = nil }
                 catch is CancellationError { state = nil; readFailure = nil }
                 catch { state = nil; readFailure = "the Desk could not be read: " + error.localizedDescription }
                 let context: MyQueue.Context?, conditionsFailure: String?
                 do {
                     if let state {
-                        context = try await AgentScreen.queueContext(items: state.items, dataRoot: root, now: clock(), ownTurn: true)
+                        context = try await AgentScreen.queueContext(items: state.items, dataRoot: root, now: clock())
                     } else { context = nil }
                     conditionsFailure = nil
-                    // A clean read is the repair: the debt a failed read opened does not outlive it. Settling appends only where one is open.
                     if state != nil {
                         try? await RepairOwed.settle(ExperienceStore.at(root), operation: "queue.conditions",
                             evidence: .init(source: "desk", id: String(describing: revision)))
@@ -177,7 +199,6 @@ extension NativeCognitionRuntime {
                 } catch {
                     context = nil
                     conditionsFailure = "queue conditions are unavailable: " + error.localizedDescription
-                    // Do not append repeat evidence on every failed refresh or the reader would wake itself.
                     do {
                         if try await RepairOwed.openDebt(ExperienceStore.at(root), operation: "queue.conditions", owner: root.path) == nil {
                             await RepairOwed.owe(root, id: UUID().uuidString, kind: .run, operation: "queue.conditions", owner: root.path,
@@ -191,7 +212,7 @@ extension NativeCognitionRuntime {
             return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
         }, publish: { snapshot in
             pursuitReadRevision = nil
-            guard !isAdmissionClosed, snapshot.revision == SwiftNativeDeskStore.currentRevision,
+            guard !isAdmissionClosed, snapshot.revision == DeskStore.currentRevision,
                   let state = snapshot.state else { return }
             let before = Dictionary(pursuitCandidates.map { ($0.handle, $0) }, uniquingKeysWith: { first, _ in first })
             let watched = Set(state.items.compactMap { item -> String? in
@@ -202,6 +223,17 @@ extension NativeCognitionRuntime {
                 let live = Dictionary(state.items.filter { watched.contains($0.handle) }.map { ($0.handle, $0.updatedAt) },
                     uniquingKeysWith: { first, _ in first })
                 changedDeskTargets = Set(watched.filter { before.isEmpty || before[$0]?.updatedAt != live[$0] })
+            }
+            let declared = state.items.compactMap(MyQueue.causalEntry)
+            causalReplays.formIntersection(declared.compactMap(Self.declaration))
+            let parked: [MyQueue.Entry] = before.isEmpty ? [] : declared.filter { before[$0.item.handle] != nil }
+            if !parked.isEmpty {
+                let was = DeskSequencing.compute(DeskState(items: pursuitCandidates, generatedTs: ""), now: pursuitCarriedContext?.now ?? now())
+                let plan = DeskSequencing.compute(DeskState(items: state.items, generatedTs: ""), now: snapshot.context?.now ?? now())
+                readied = parked.filter { entry in
+                    guard plan.byHandle[entry.item.handle]?.isReady == true, let declaration = Self.declaration(entry) else { return false }
+                    return was.byHandle[entry.item.handle]?.isReady != true || causalReplays.contains(declaration)
+                }
             }
             pursuitCandidates = state.items
             pursuitCarriedContext = snapshot.context
@@ -223,7 +255,28 @@ extension NativeCognitionRuntime {
         })
         if published {
             await carriedConditionsChanged()
+            if !readied.isEmpty {
+                let declarations = Set(readied.compactMap(Self.declaration))
+                do {
+                    try await releaseCommittedCauses(of: readied)
+                    causalReplays.subtract(declarations)
+                    mended(["replay"])
+                } catch {
+                    causalReplays.formUnion(declarations)
+                    if !(error is CancellationError) {
+                        owe("replay", MyQueueReady.owner, "What a ready item waited for could not be looked up: " + error.localizedDescription
+                            + ". The next Desk refresh looks it up again.", underlying: error)
+                    }
+                }
+                let targets = Set(readied.compactMap { entry -> String? in
+                    if case .desk(let handle)? = entry.step.causalWait?.trigger { return handle }
+                    return nil
+                })
+                if !targets.isEmpty { await releaseCausalMoments(.desk(changed: targets), only: declarations) }
+                await reofferQueueMoments(causal: true)
+            }
             if !changedDeskTargets.isEmpty { await releaseCausalMoments(.desk(changed: changedDeskTargets)) }
+            await releaseCausalMoments(.time)
             for (handle, kind) in signals {
                 await ingestOrganismSignal(kind: kind, sourceOrgan: "carry." + handle,
                     metadata: ["predictionCorrelationId": .string(handle)],
@@ -262,7 +315,6 @@ extension NativeCognitionRuntime {
         item.project == MyQueue.project || item.assignee == "agent"
     }
 
-    /// Accept Desk touch stamps with or without fractional seconds.
     static func deskDate(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }

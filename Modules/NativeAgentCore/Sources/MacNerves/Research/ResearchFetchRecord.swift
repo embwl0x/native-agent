@@ -41,7 +41,7 @@ public struct ResearchFetchRecord: Sendable, Equatable {
         }
         if let sourceReceipt { fields["source_receipt"] = sourceReceipt }
         fields.merge(verdict) { _, verdict in verdict }
-        fields["receipt_retention"] = SwiftNativeResearchClient.receiptRetentionStatus(in: retentionDirectory)
+        fields["receipt_retention"] = ResearchClient.receiptRetentionStatus(in: retentionDirectory)
         return .object(fields)
     }
 }

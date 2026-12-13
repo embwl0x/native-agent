@@ -7,7 +7,6 @@ import os
 import PersistenceCore
 // Blueprint: | `AgentACPExecutable.swift` | `AgentACPExecutable` struct; `capture`, `verify` |
 
-/// The executable the user saw. Never resolve PATH again when sending.
 public struct AgentACPExecutable: Codable, Sendable, Equatable {
     public let path: String
     public let device: Int32
@@ -36,7 +35,6 @@ public struct AgentACPExecutable: Codable, Sendable, Equatable {
               info.st_mode & 0o111 != 0, info.st_size <= maximumBytes else { throw AgentACPClient.Failure.unavailable }
         try handle.seek(toOffset: 0)
         var hash = SHA256()
-        // Drain autoreleased chunks to bound memory; the initial size also detects a growing executable.
         var left = Int(info.st_size)
         while left > 0, let bytes = try autoreleasepool(invoking: { try handle.read(upToCount: min(65536, left)) }), !bytes.isEmpty {
             hash.update(data: bytes)
@@ -61,12 +59,10 @@ public struct AgentACPExecutable: Codable, Sendable, Equatable {
         let handle = try Self.openFile(path: path)
         defer { try? handle.close() }
         let current = try Self.capture(path: path, handle: handle)
-        // Mount IDs can change across reboots; approval instead requires exact path, inode and bytes immediately before spawn.
         guard current.path == path, current.inode == inode, current.digest == digest,
               access(path, X_OK) == 0 else { throw AgentACPClient.Failure.executableChanged }
     }
 
-    /// Display reads reuse a hash only while stat is unchanged; launch still verifies in full.
     public var isCurrent: Bool {
         let key = "\(path)\n\(inode)\n\(digest)"
         let before = Self.fileStamp(path)
@@ -84,8 +80,6 @@ public struct AgentACPExecutable: Codable, Sendable, Equatable {
         return SnapshotTailOpLog.FileStamp(info)
     }
 
-    /// Probe without a shell, inherited credentials or conversation commands; all exits stop the whole process tree. Output close, byte limit or grace ends the
-    /// probe; the caller's launch rule owns any wrapper.
     package func reported(environment: [String: String], command: [String]? = nil,
                           errors: Bool = false, grace: Duration = .seconds(3), limit: Int = 512) async throws -> String? {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("acp-version-\(UUID())")
@@ -99,7 +93,6 @@ public struct AgentACPExecutable: Codable, Sendable, Equatable {
                 environment: environment, input: input, output: output,
                 approvedExecutable: self, errorsToOutput: errors)
         } catch AgentACPClient.Failure.unavailable {
-            // A program may not implement a version probe.
             return nil
         }
         let tree = ProcessTreeReaper.snapshot(rootPID: pid)
@@ -114,7 +107,6 @@ public struct AgentACPExecutable: Codable, Sendable, Equatable {
             }
             throw AgentACPClient.Failure.unavailable
         }
-        // Reader completion cancels the ceiling; the ceiling stops descendants holding output open.
         let terminationFailure = Mutex(Optional<String>.none)
         let bytes = await withTaskGroup(of: Data?.self) { group in
             group.addTask {

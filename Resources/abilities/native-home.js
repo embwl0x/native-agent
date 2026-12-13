@@ -41,10 +41,14 @@ function face(input) {
         const first = t.attended[0];
         const outcome = OUTCOME[t.outcome] || [t.outcome || "Open", "attention"];
         const more = t.count - t.attended.length;
-        const detail = [t.attended.slice(1).map(said).join(" · "), more > 0 ? "+" + more + " more" : ""].filter(Boolean).join(" · ");
+        const did = t.did.length && t.did[0].words ? t.did[0] : null;
+        const detail = [did && did.thing, did && t.mattered ? "Mattered" : "", t.attended.slice(1).map(said).join(" · "),
+            more > 0 ? "+" + more + " more" : ""].filter(Boolean).join(" · ");
+        const value = did ? did.words[0].toUpperCase() + did.words.slice(1) + (t.did.length > 1 ? " and " + (t.did.length - 1) + " more" : "")
+            : t.mattered ? "Mattered" : outcome[0];
         mind.push(row({id: t.id, title: first ? said(first) : (t.node || t.kind || "A thought"),
             detail: detail || null,
-            value: t.mattered ? "Mattered" : outcome[0], at: t.at, tone: t.mattered ? "done" : outcome[1]}));
+            value, at: t.at, tone: did || t.mattered ? "done" : outcome[1], open: open(t.id)}));
     }
     const owed = input.owed.rows.map(h => row({id: h.id, title: said(h),
         detail: [KIND[h.kind] || h.kind, h.returns ? "returns to the conversation that started it" : ""].filter(Boolean).join(" · "),
@@ -67,7 +71,7 @@ function face(input) {
     };
     const HELPER = {unread: ["Run queue not read", "attention"], running: ["Running or queued", "attention"], never: ["Never run", "quiet"]};
     const QUEUE_STATE = {
-        ready: "Ready", blocked: "Blocked", deferred: "Deferred", stopped: "Stopped",
+        ready: "Ready", held: "Held", blocked: "Blocked", deferred: "Deferred", stopped: "Stopped", expired: "Expired",
         conditions: "Waiting on conditions", conditions_unavailable: "Conditions unavailable",
         cycle: "Blocked by cycle", waits: "Waiting", unread: "Not read yet", unavailable: "Unavailable"
     };
@@ -139,7 +143,8 @@ function face(input) {
         return (input.gaps[name] || []).map(g => g.failure
             ? {id: name + ":failed:" + g.source, title: g.source + " unavailable", detail: g.failure, tone: "failed"}
             : g.at ? {id: name + ":stale:" + g.source, title: g.source + " is refreshing",
-                detail: "Showing its last reading.", at: g.at, tone: "attention"}
+                detail: name === "queue" && g.source === "owed to me" ? "Some queue readiness is pending." : "Showing its last reading.",
+                at: g.at, tone: "attention"}
             : {id: name + ":unread:" + g.source, title: g.source + " not read yet",
                 detail: "This section is incomplete until its first reading lands.", tone: "attention"});
     }

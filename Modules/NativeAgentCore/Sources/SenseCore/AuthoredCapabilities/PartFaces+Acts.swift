@@ -2,10 +2,9 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `PartFaces+Acts.swift` | Drawn-call admission, protected entry, inverse receipts and effect reconciliation |
+// Blueprint: | `PartFaces+Acts.swift` | Drawn-call admission (an ask's `page.ask` matched to the face as shown), protected entry, inverse receipts and effect reconciliation |
 
 extension PartFaces {
-    /// Secret bytes go directly to the validated Keychain owner, outside an ordinary page call.
     public func saveKeyringForm(page id: String, row: String, action: String, revision: String?,
                                 expecting: PartFace.Call, secret: String) async throws -> FaceActOutcome {
         let (name, field) = try await keyringField(page: id, row: row, action: action, revision: revision, expecting: expecting)
@@ -56,10 +55,6 @@ extension PartFaces {
         return (name, field.id)
     }
 
-    /// The user taps a row's action (or changes its control, `action` "set" with the new `value`) at one of the user's doors. The call
-    /// is read from the page as it stands now, never from the door: a row or action that is gone refuses, and so does an action that runs
-    /// only from other doors. A caller holding the selected call can require it to match before anything runs. The call then runs through
-    /// the user's door; the page reads again after it.
     public func act(page id: String, row: String, action: String, value: String? = nil, values: [String: PartFace.Value]? = nil,
                     formRevision: String? = nil, door: String, device: String? = nil,
                     chat: String? = nil, expecting: PartFace.Call? = nil, renderer: UUID? = nil,
@@ -111,10 +106,15 @@ extension PartFaces {
             return await perform(inverse.call, tap: tap, operation: operation, undoKey: undoKey, run: run)
         }
         if let error = snapshot?.error { throw error }
-        // Where each matching row came from decides who decides its call: the stem's own rows (the page's levers, the key levers, every row
-        // of a page the stem registered) are the user's; a row of any other page (the agent's own) is the agent's, so the tap only asks.
-        // The stem's rows are read first, so a key lever's action that rides a face row runs as the lever it is; a face never takes a
-        // lever's row id or a key lever's action id (`PartFace.bound` refuses both when it draws).
+        if action == PartFace.Ask.action {
+            guard value == nil, values == nil, formRevision == nil, let expecting,
+                  let ask = snapshot?.drawnFace?.ask(at: row, calling: expecting) else {
+                throw PartCallError(code: "stale_row", message: "That is no longer on the \(id) page as it was shown; nothing was sent. Read the page again.")
+            }
+            if let held = ask.held { throw PartCallError(code: "ask_held", message: "Held while " + held + "; this tap was not sent.") }
+            return try await run(expecting, Tap(page: id, row: row, action: action, door: door, device: device, chat: chat, decided: false,
+                                                renderer: renderer))
+        }
         let stem = ((snapshot?.levers ?? []) + (snapshot?.keyLevers ?? [])).flatMap(\.allRows).filter { $0.id == row }
         let face = snapshot?.drawnFace?.allRows.filter { $0.id == row } ?? []
         let parent = rootPage(id)
@@ -199,6 +199,10 @@ extension PartFaces {
         return await perform(call, tap: tap, operation: operation, undoKey: undoKey, run: run)
     }
 
+    public func shown(page id: String) -> PartFace? {
+        ((stopped ? nil : reads[id]?.transient) ?? currentSnapshot(id))?.drawnFace
+    }
+
     private func perform(_ call: PartFace.Call, tap: Tap, operation: UUID?, undoKey: UndoKey, run: Run) async -> FaceActOutcome {
         let id = tap.page, row = tap.row
         let owner = currentSnapshot(id)
@@ -238,7 +242,6 @@ extension PartFaces {
         }
     }
 
-    /// A read settles a field only when its current owner proves the exact submitted value under the same call.
     public func reconcile(page: String, row: String, value: String?, values: [String: PartFace.Value]? = nil,
                           expecting: PartFace.Call) async -> FaceActOutcome {
         let read = await refresh(page: page)

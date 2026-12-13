@@ -4,12 +4,8 @@ import CryptoKit
 import NativeAgentCore
 import PersistenceCore
 import os
-// Blueprint: | `ChatSessionRetention.swift` | Locked archival preserves acknowledged transcript bytes |
+// Blueprint: | `ChatSessionRetention.swift` | Locked archival preserves acknowledged transcript bytes; every reason archives through one checked transcript read |
 
-/// Bounds the hot index without deleting history; `enforce` uses the caller's locked rows. Manual archive owns its locks. Rows append to
-/// `chat/archive/sessions.jsonl`; transcripts move from `chat/messages/` to `chat/archive/messages/`. Lock sessions index, transcript, then archive index;
-/// writers release the transcript lock before index sync. Contended transcripts stay hot for a later pass. Archive history belongs to local/off-disk backups
-/// and PrivacyMap/chat; data export and phone sync exclude raw archive files.
 public enum ChatSessionRetention {
     public static let diskStorageOwner = DiskStorageOwner.retained(id: "chat", roots: ["chat"],
         policy: """
@@ -17,14 +13,12 @@ public enum ChatSessionRetention {
             chat.archive organizes conversations without reclaiming transcript bytes. No history erasure control is provided by this cleanup.
             """)
 
-    // Archived transcripts and their locator rows are durable history. Only explicit deletion may remove them; the active index remains bounded.
     public static func enforce(
         dataRoot: URL,
         rows: [[String: JSONValue]],
         now: Date = Date()
     ) throws -> [[String: JSONValue]] {
         let sessionsPath = DataRootPaths.chatSessionIndex(in: dataRoot)
-        // Pruning and enforcement share the caller's locked index snapshot.
         if FileManager.default.fileExists(atPath: sessionsPath.path) { pruneArchive(dataRoot: dataRoot, now: now, rows: rows) }
         guard !rows.isEmpty else {
             return rows
@@ -46,7 +40,6 @@ public enum ChatSessionRetention {
         var kept: [[String: JSONValue]] = []
         kept.reserveCapacity(rows.count - reasons.count)
         var indexedRows = rows
-        // The caller holds the sessions lock. Checkpoint each removal while archive still holds the transcript lock, before deleting hot history.
         var staleEmptyAborts = 0
         for (index, row) in rows.enumerated() {
             guard let reason = reasons[index] else {
@@ -60,7 +53,6 @@ public enum ChatSessionRetention {
             }
         }
 
-        // Aborted stale-empty archives rejoin active-cap planning as nonempty sessions. The bounded second pass executes only active-cap removals.
         if staleEmptyAborts > 0 {
             let secondReasons = plannedArchiveReasons(
                 rows: kept,
@@ -76,8 +68,6 @@ public enum ChatSessionRetention {
         return indexedRows
     }
 
-    /// Best-effort enforcement for callers whose success path must continue even if retention is temporarily unavailable. Failures are logged, never silently
-    /// swallowed.
     public static func enforceBestEffort(
         dataRoot: URL,
         rows: [[String: JSONValue]],
@@ -91,11 +81,10 @@ public enum ChatSessionRetention {
         }
     }
 
-    /// Manual archive uses retention's index → transcript → archive transaction and writes the same restorable transcript locator.
     @concurrent public static func archiveSession(id: String, dataRoot: URL) async throws -> [String: JSONValue]? {
         guard NativeAgentChatSessionID.normalizedPathComponent(id) != nil else { return nil }
         let index = dataRoot.appendingPathComponent("chat/sessions.json")
-        return try await SwiftNativePersistenceCore.withFileLock(index) {
+        return try await DurableFiles.withFileLock(index) {
             var rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: index)
             guard let row = rows.first(where: { $0["id"] == .string(id) }) else { return nil }
             guard let archived = try archive(row: row, reason: .manual, dataRoot: dataRoot, now: Date(), commitIndexRemoval: {
@@ -146,12 +135,8 @@ public enum ChatSessionRetention {
     ) throws -> Set<String> {
         var protected: Set<String> = []
         protected.formUnion(try macPinnedChatSessionIds(dataRoot: dataRoot))
-        // The live anchor stays protected independently of pins on every surface. Its publisher shares this caller's sessions lock, so the read is atomic.
         protected.formUnion(try ConversationAnchor.protectedSessionIds(dataRoot: dataRoot))
-        // A session a door (Telegram chat, Slack channel/thread) is bound to is where that door's next message lands; archiving it would restart that door with
-        // an empty conversation.
         protected.formUnion(try doorMappedSessionIds(dataRoot: dataRoot))
-        // Contact panes read their owned conversation; archiving it would blank the pane.
         protected.formUnion(try contactSessionIds(dataRoot: dataRoot, rows: rows))
         return protected
     }
@@ -165,13 +150,11 @@ public enum ChatSessionRetention {
         var owners = ["codex", "claude", "omp"]
         let path = dataRoot.appendingPathComponent("agents/peers.json")
         do {
-            // Unknown protection stops retention, as with pins above.
             guard case .array(let peers) = try JSONValue.parse(Data(contentsOf: path)) else {
                 throw PersistenceCoreError.ioFailure("I couldn’t read your agent contacts. I’ve left your conversations in place.")
             }
             for case .object(let peer) in peers { if case .string(let id)? = peer["id"] { owners.append(id) } }
         } catch CocoaError.fileReadNoSuchFile {}
-        // Unknown caller liveness stops retention before any transcript is moved.
         var ids = Set(owners.map { contactSessionPrefix(owner: $0) + ContactCaller.shared(peer: $0) })
         let prefixes = owners.map { ($0, contactSessionPrefix(owner: $0)) }
         for case .string(let id)? in rows.map({ $0["id"] }) {
@@ -192,7 +175,6 @@ public enum ChatSessionRetention {
             let data: Data
             do { data = try Data(contentsOf: path) }
             catch CocoaError.fileReadNoSuchFile { continue }
-            // Unknown protection stops retention, as with pins above.
             guard case .object(let root) = try JSONValue.parse(data),
                   case .object(let entries)? = root[key] else {
                 throw PersistenceCoreError.ioFailure("I couldn’t read the \(door) conversation map. I’ve left your conversations in place.")
@@ -242,56 +224,57 @@ public enum ChatSessionRetention {
             baseArchivedRow["retentionReason"] = .string(reason.rawValue)
         }
 
+        let repair = archiveRepair(sessionId)
         let archived = try CredentialFileLock.tryWithLock(messagesPath) { () throws -> [String: JSONValue]? in
             if reason != .staleEmpty, ChatSessionIndexFile.hasPendingTranscriptIndexSync(at: messagesPath) {
                 return nil
             }
-            if reason == .staleEmpty, transcriptIsNonEmpty(messagesPath) {
+            let bytes: Data
+            do { bytes = try admittedTranscript(messagesPath, row: row) }
+            catch {
+                RepairOwed.owe(dataRoot, id: repair, kind: .run, operation: repair, owner: "chat/messages", words: """
+                    A conversation's index records messages but its transcript is missing, empty or unreadable, so it stays among \
+                    the active conversations instead of being archived without its history.
+                    """)
+                if reason == .manual { throw error }
                 return nil
             }
-            // Archive only the transcript version acknowledged by the session index.
+            if reason == .staleEmpty, transcriptIsNonEmpty(bytes) {
+                return nil
+            }
             if reason == .activeCap, transcriptModifiedDate(messagesPath) != nil {
-                // Pending writers alter bytes before index sync; retain unacknowledged versions until reconciliation confirms them.
                 guard let version = ChatSessionIndexFile.transcriptVersion(at: messagesPath),
                       row[ChatSessionIndexFile.acknowledgedTranscriptKey] == version else {
                     return nil
                 }
             }
-            // Check existence only after locking: a writer may be creating the first row while retention is selecting this session.
             var archivedMessagesPath: URL?
             var archivedRow = baseArchivedRow
             var reused = false
             let hotExists = FileManager.default.fileExists(atPath: messagesPath.path)
-            if hotExists || reason == .manual {
-                let bytes: Data
-                do { bytes = try Data(contentsOf: messagesPath) }
-                catch CocoaError.fileReadNoSuchFile where row["messageCount"] == .int(0) { bytes = Data() }
-                if reason == .manual, let latest = try archiveIndexRows(dataRoot: dataRoot).last(where: { $0["id"] == .string(sessionId) }),
-                   case .string(let relative)? = latest["messagesArchivePath"] {
-                    var comparable = latest
-                    comparable.removeValue(forKey: "messagesArchivePath")
-                    comparable["archivedAt"] = baseArchivedRow["archivedAt"]
-                    let existing = dataRoot.appendingPathComponent(relative)
-                    if comparable == baseArchivedRow, try Data(contentsOf: existing) == bytes {
-                        // Its archive commit survived a failed hot-index removal. Finish that transaction without another copy or archive row.
-                        archivedRow = latest
-                        archivedMessagesPath = existing
-                        reused = true
-                    }
-                }
-                if !reused {
-                    let archiveDir = DataRootPaths.chatDirectory(in: dataRoot)
-                        .appendingPathComponent("archive", isDirectory: true)
-                        .appendingPathComponent("messages", isDirectory: true)
-                    try FileManager.default.createDirectory(at: archiveDir, withIntermediateDirectories: true)
-                    let destination = try uniqueArchivePath(directory: archiveDir, safeSessionId: safeSessionId, now: now)
-                    try ContactThread.replace(bytes, to: destination)
-                    archivedMessagesPath = destination
-                    archivedRow["messagesArchivePath"] = .string(relativePath(destination, under: dataRoot))
+            if reason == .manual, let latest = try archiveIndexRows(dataRoot: dataRoot).last(where: { $0["id"] == .string(sessionId) }),
+               case .string(let relative)? = latest["messagesArchivePath"] {
+                var comparable = latest
+                comparable.removeValue(forKey: "messagesArchivePath")
+                comparable["archivedAt"] = baseArchivedRow["archivedAt"]
+                let existing = dataRoot.appendingPathComponent(relative)
+                if comparable == baseArchivedRow, try Data(contentsOf: existing) == bytes {
+                    archivedRow = latest
+                    archivedMessagesPath = existing
+                    reused = true
                 }
             }
+            if !reused {
+                let archiveDir = DataRootPaths.chatDirectory(in: dataRoot)
+                    .appendingPathComponent("archive", isDirectory: true)
+                    .appendingPathComponent("messages", isDirectory: true)
+                try FileManager.default.createDirectory(at: archiveDir, withIntermediateDirectories: true)
+                let destination = try uniqueArchivePath(directory: archiveDir, safeSessionId: safeSessionId, now: now)
+                try ContactThread.replace(bytes, to: destination)
+                archivedMessagesPath = destination
+                archivedRow["messagesArchivePath"] = .string(relativePath(destination, under: dataRoot))
+            }
 
-            // Lock archive after transcript. On contention, discard the copy and keep the session hot; no removal may precede its durable archive row.
             let indexRowWritten = try CredentialFileLock.tryWithLock(archiveIndex) {
                 if !reused {
                     try dropUnfinishedArchiveAppend(at: archiveIndex)
@@ -306,11 +289,9 @@ public enum ChatSessionRetention {
                 return nil
             }
 
-            // Both archive bytes and its row exist before the active row goes. If interrupted after this checkpoint, the hot copy may survive and be recovered
-            // as an orphan; an active row never loses history.
             try commitIndexRemoval()
-            // The archive is committed now; a leftover live copy that will not delete is a cleanup note, not a failed archive.
-            if archivedMessagesPath != nil && hotExists {
+            RepairOwed.settle(dataRoot, operation: repair, evidence: .init(source: "chat_archive", id: repair))
+            if hotExists {
                 do { try FileManager.default.removeItem(at: messagesPath) }
                 catch { ModuleLog.app("[retention] archived %@ but its live copy remains: %@", sessionId, error.localizedDescription) }
             }
@@ -319,9 +300,22 @@ public enum ChatSessionRetention {
         return archived ?? nil
     }
 
-    /// Under the transcript lock, detect a non-blank JSONL line. Unreadable bytes count as empty, allowing stale-empty sessions to leave the hot tier.
-    private static func transcriptIsNonEmpty(_ path: URL) -> Bool {
-        guard let data = try? Data(contentsOf: path), !data.isEmpty else { return false }
+    private static func archiveRepair(_ sessionId: String) -> String {
+        "chat.archive:" + SHA256.hash(data: Data(sessionId.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func admittedTranscript(_ path: URL, row: [String: JSONValue]) throws -> Data {
+        let bytes: Data
+        do { bytes = try Data(contentsOf: path) } catch CocoaError.fileReadNoSuchFile { bytes = Data() }
+        guard transcriptIsNonEmpty(bytes) || messageCount(row) == 0 else {
+            throw PersistenceCoreError.ioFailure(
+                "The conversation's index records messages but its transcript is missing or empty; it stays in place until its history is repaired.")
+        }
+        return bytes
+    }
+
+    private static func transcriptIsNonEmpty(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
         guard let text = String(data: data, encoding: .utf8) else { return true }
         return text.split(separator: "\n").contains {
             !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -384,8 +378,7 @@ public enum ChatSessionRetention {
         )
         var line = try record.serialize(pretty: false)
         line += "\n"
-        // The caller's index lock serializes torn-line repair and O_APPEND.
-        try SwiftNativePersistenceCore.appendOwnedBytes(Data(line.utf8), to: path, durable: true)
+        try DurableFiles.appendOwnedBytes(Data(line.utf8), to: path, durable: true)
     }
 
     private static func relativePath(_ url: URL, under root: URL) -> String {

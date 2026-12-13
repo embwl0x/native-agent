@@ -19,7 +19,7 @@ extension BackgroundLoopLifetimes {
         guard automaticLifecycleIsCurrent(lifecycle) else { return }
         for id in physiologyRunners.keys.sorted() {
             if let generation = physiologyGenerations[id] {
-                physiologyEventArrived(loopId: id, generation: generation)
+                requestPhysiologyWake(loopId: id, generation: generation)
             }
         }
     }
@@ -47,12 +47,9 @@ extension BackgroundLoopLifetimes {
                 guard !Task.isCancelled else { return }
                 await self?.physiologyEventArrived(loopId: loopId, generation: generation)
             }
-            // Unexpected stream ends update health and restart; cancellation is the normal exit.
             guard !Task.isCancelled else { return }
             await self?.physiologyEventStreamEnded(loopId: loopId, generation: generation)
         }
-        // A retained startup pass reconciles missed events independently of the stream consumer.
-        // After two consecutive listener ends, keep retrying the listener without forcing ticks.
         guard reconcile else { return }
         physiologyStartupTasks[loopId] = Task { [weak self] in
             await self?.reschedulePhysiologyDeadline(loopId: loopId)
@@ -92,17 +89,21 @@ extension BackgroundLoopLifetimes {
     }
 
     private func physiologyEventArrived(loopId: String, generation: UUID) {
-        guard !Task.isCancelled, started,
-              physiologyGenerations[loopId] == generation,
-              physiologyRunners[loopId] != nil
-        else { return }
-        // Only a delivered event proves listener recovery; repeated immediate ends must keep raising the health count.
+        guard !Task.isCancelled, started, physiologyGenerations[loopId] == generation else { return }
         if var health = physiologyListenerHealth[loopId], health.consecutiveEnds != 0 || !health.active {
             health.consecutiveEnds = 0
             health.active = true
             health.lastError = nil
             physiologyListenerHealth[loopId] = health
         }
+        requestPhysiologyWake(loopId: loopId, generation: generation)
+    }
+
+    private func requestPhysiologyWake(loopId: String, generation: UUID) {
+        guard !Task.isCancelled, started,
+              physiologyGenerations[loopId] == generation,
+              physiologyRunners[loopId] != nil
+        else { return }
         retire(physiologyDeadlineTasks.removeValue(forKey: loopId))
         physiologyDeadlines.removeValue(forKey: loopId)
         physiologyDeadlineTokens.removeValue(forKey: loopId)
@@ -136,7 +137,7 @@ extension BackgroundLoopLifetimes {
         physiologyExecutionTasks.removeValue(forKey: loopId)
         if physiologyGenerations[loopId] == generation,
            physiologyPendingEvents.remove(loopId) != nil {
-            physiologyEventArrived(loopId: loopId, generation: generation)
+            requestPhysiologyWake(loopId: loopId, generation: generation)
         }
     }
 
@@ -149,10 +150,9 @@ extension BackgroundLoopLifetimes {
         let outcome = await executeRegisteredTick(
             loopId: loopId, runner: runner, lifecycle: lifecycle
         )
-        // Join active work, then reconcile once: it may have read before this event or left capped work pending.
         if outcome.isCoalescedSkip,
            automaticLifecycleIsCurrent(lifecycle), physiologyGenerations[loopId] == generation {
-            physiologyEventArrived(loopId: loopId, generation: generation)
+            requestPhysiologyWake(loopId: loopId, generation: generation)
         }
     }
 
@@ -176,7 +176,6 @@ extension BackgroundLoopLifetimes {
         physiologyDeadlines[loopId] = deadline
         let delay = min(deadline.timeIntervalSinceNow, 365 * 24 * 60 * 60)
         physiologyDeadlineTasks[loopId] = Task { [weak self] in
-            // Clock and zone changes invalidate the owned sleep so its deadline is projected again.
             if delay > 0 {
                 try? await Task.sleep(for: .seconds(delay))
             }
@@ -205,7 +204,6 @@ extension BackgroundLoopLifetimes {
         else { return }
         physiologyDeadlines.removeValue(forKey: loopId)
         physiologyDeadlineTokens.removeValue(forKey: loopId)
-        // A firing wake is execution, not replaceable sleep; successor projection must not cancel its caller.
         physiologyExecutionTasks[loopId, default: [:]][token] = task
         defer { retirePhysiologyExecution(loopId: loopId, generation: generation, token: token) }
         await firePhysiology(loopId: loopId, generation: generation)
@@ -260,7 +258,6 @@ extension BackgroundLoopLifetimes {
         physiologyListenerHealth.removeValue(forKey: loopId)
         physiologyGenerations.removeValue(forKey: loopId)
         physiologyRunners.removeValue(forKey: loopId)
-        // Replacement registrations must not inherit the prior registration’s self-write stamps.
         PhysiologySelfWriteRegistry.shared.clear(loopId: loopId)
     }
 

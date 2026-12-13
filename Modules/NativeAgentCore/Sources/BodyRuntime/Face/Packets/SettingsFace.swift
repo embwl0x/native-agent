@@ -1,0 +1,213 @@
+import PersistenceCore
+import SenseCore
+import Foundation
+import NativeAgentCore
+import NativeAgentShared
+import DeskCore
+// Blueprint: | `SettingsFace.swift` | Registry, notification policy and search service rows; every control and action calls its owner |
+
+public enum SettingsFaceChange {
+    public struct PlatformDidChange: NotificationCenter.AsyncMessage {
+        public typealias Subject = NSObject
+        public init() {}
+    }
+    struct CognitionDidChange: BodySignal {}
+}
+
+@MainActor
+public protocol SettingsFaceHost: SettingsHost {
+    func settingsFaceExtrasSnapshot() -> any SettingsFaceExtrasSnapshot
+}
+
+public protocol SettingsFaceExtrasSnapshot: Sendable {
+    func sections() -> [PartFace.Section]
+}
+
+func settingSetCall(_ id: String, _ value: PartFace.Value? = nil) -> PartFace.Call {
+    PartFace.Call("setting.set", value.map { ["setting": .string(id), "value": $0] } ?? ["setting": .string(id)])
+}
+
+extension NativeAgentEngine {
+    private struct SettingsSnapshot: Sendable {
+        let settings: [QuietSetting.ReadSnapshot]
+        let search: QuietSetting.Descriptor?
+        let extras: any SettingsFaceExtrasSnapshot
+    }
+
+    @MainActor
+    private func settingsFaceSnapshot() async throws -> SettingsSnapshot {
+        guard hasBody,
+              let host = ports.appTools(SecurityCenter(dataRoot: dataRoot), false, self).quietHost() as? any SettingsFaceHost,
+              host.dataRootOverride == dataRoot else {
+            throw PartCallError(code: "settings_unavailable", message: "Settings are not mounted for this agent. Open the Mac app and read Settings again.")
+        }
+        var settings: [QuietSetting.ReadSnapshot] = []
+        var search: QuietSetting.Descriptor?
+        for setting in try SettingsActions.settings(forPage: "settings", host: host) {
+            try Task.checkCancellation()
+            if setting.id == Self.searchService { search = setting.descriptor; continue }
+            settings.append(try await setting.snapshot(host: host))
+        }
+        return SettingsSnapshot(settings: settings, search: search, extras: host.settingsFaceExtrasSnapshot())
+    }
+
+    @concurrent
+    func settingsFace() async throws -> (PartFace, UInt64) {
+        let epoch = UInt64(Date().timeIntervalSince1970 * 1000)
+        let snapshot = try await settingsFaceSnapshot()
+        async let notificationRead = settingsFaceNotifications()
+        async let searchRead = settingsFaceSearchService(setting: snapshot.search)
+        async let statusRead = settingsFaceStatus()
+        var rows: [PartFace.Row] = []
+        for setting in snapshot.settings {
+            try Task.checkCancellation()
+            rows.append(try await settingsFaceRow(setting))
+        }
+        let (notifications, search, status) = try await (notificationRead, searchRead, statusRead)
+        let extras = snapshot.extras.sections()
+        return (PartFace(title: "Settings", line: "These make up who I am. Everything else I carry is below.", sections: [
+            .init(id: "preferences", title: "Preferences", style: .list,
+                  footer: snapshot.settings.isEmpty ? "The settings registry returned no controls." : nil,
+                  rows: Self.preferenceGroups(rows, search: search)),
+            notifications,
+        ] + status + extras), epoch)
+    }
+
+    private static let notificationsMaster = "notifications.raise_unasked"
+    private static let searchService = "research.search_url"
+
+    private static let preferenceGroupMembers: [(id: String, title: String, settings: [String])] = [
+        ("preferences.reach", "Where I reach you", ["notifications.channel_push", "notifications.channel_telegram",
+                                                    "notifications.channel_in_app", "notifications.delivery_receipts"]),
+        ("preferences.reading", "What I can read", ["settings.image_understanding", "settings.pdf_reading"]),
+        ("preferences.memory", "Memory", ["memories.knowledge_graph", "memories.cross_session", "memories.recur_to_facts",
+                                          "memories.meaning_based", "settings.memory_in_every_reply"]),
+        ("preferences.inner_life", "Inner life", ["settings.inner_life", "settings.inner_life_background", "settings.reflection",
+                                                  "settings.organism_kernel", "settings.wander_hour", "settings.inner_life_capsule",
+                                                  "personality.dreams", "personality.rem_cycle", "personality.self_improvement"]),
+        ("preferences.look", "How I look", ["settings.dark_mode", "settings.haze_color", "settings.view_mode", "settings.sidebar_hidden",
+                                           "settings.window_follows"]),
+        ("preferences.shortcuts", "Shortcuts", ["settings.global_hotkey", "settings.shotgun_shortcut"]),
+    ]
+    private static let advancedSettings = ["settings.daily_reflection_budget"]
+
+    private static func preferenceGroups(_ rows: [PartFace.Row], search: PartFace.Row) -> [PartFace.Row] {
+        let named = Set(preferenceGroupMembers.flatMap { $0.settings } + advancedSettings)
+        let members: ([String]) -> [PartFace.Row] = { ids in ids.flatMap { id in rows.filter { $0.id == id } } }
+        var groups = preferenceGroupMembers.map { (id: $0.id, title: $0.title, rows: members($0.settings)) }
+        groups.append((id: "preferences.other", title: "Other", rows: rows.filter { !named.contains($0.id) }))
+        groups.append((id: "preferences.advanced", title: "Advanced", rows: members(advancedSettings) + [search]))
+        return groups.filter { !$0.rows.isEmpty }.map { group in
+            PartFace.Row(id: group.id, title: group.title, value: groupValue(group.rows),
+                         tone: group.rows.contains { $0.tone == .failed } ? .failed : nil, rows: group.rows)
+        }
+    }
+
+    private static func groupValue(_ rows: [PartFace.Row]) -> String? {
+        let switches = rows.compactMap { $0.control?.on }
+        let on = switches.filter { $0 }.count
+        var words: [String] = []
+        if !switches.isEmpty { words.append(on == switches.count ? "All on" : on == 0 ? "None on" : "\(on) of \(switches.count) on") }
+        words += rows.compactMap { row in
+            row.control?.selected.flatMap { selected in row.control?.options?.first(where: { $0.id == selected })?.label }
+        }
+        let unavailable = rows.filter { $0.tone == .failed }.count
+        if unavailable > 0 { words.append("\(unavailable) unavailable") }
+        return words.isEmpty ? nil : words.joined(separator: " · ")
+    }
+
+    private func settingsFaceNotifications() async throws -> PartFace.Section {
+        let history = PartFace.Row(id: "notifications.history", title: "Notification history",
+                                   detail: "Every note raised, archived and dismissed ones included, under Earlier on Inbox.", open: "page:inbox")
+        let master: Bool
+        do { master = try await trust.inboxEnabled() }
+        catch is CancellationError { throw CancellationError() }
+        catch {
+            return .init(id: "notifications", title: "Notifications", style: .list,
+                         footer: "Notification options are unavailable until this setting can be read.", rows: [
+                .init(id: Self.notificationsMaster, title: "Raise things unasked",
+                      detail: UserFacingError.message(error, action: "read the notification setting"), value: "Unavailable", tone: .failed),
+                history,
+            ])
+        }
+        let rows: [PartFace.Row] = [.init(id: Self.notificationsMaster, title: "Raise things unasked",
+            detail: "When on, observations, file changes, finished Desk tasks and check-ins arrive without being asked.",
+            control: .toggle(master, call: settingSetCall(Self.notificationsMaster)))]
+        return .init(id: "notifications", title: "Notifications", style: .list,
+                     footer: master ? nil : "Nothing is raised unasked while this is off.", rows: rows + [history])
+    }
+
+    private func settingsFaceSearchService(setting: QuietSetting.Descriptor?) async throws -> PartFace.Row {
+        guard let setting else {
+            return .init(id: Self.searchService, title: "Search service", detail: "The settings registry has no search service setting.",
+                         value: "Unavailable", tone: .failed)
+        }
+        let placeholder = "http://localhost:8888, or auto"
+        let find = [PartFace.Action(id: "find", label: "Find", call: settingSetCall(setting.id, .string("auto")))]
+        do {
+            let url = try await configuration.readSearXNG(dataRoot: dataRoot)
+            return .init(id: setting.id, title: setting.label, detail: setting.note,
+                         value: url.isEmpty ? "No search service configured." : nil, actions: find,
+                         control: .field(url, placeholder: placeholder, call: settingSetCall(setting.id)))
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            return .init(id: setting.id, title: setting.label,
+                         detail: UserFacingError.message(error, action: "load the search service"), value: "Unavailable", tone: .failed,
+                         actions: find, control: .field("", placeholder: placeholder, call: settingSetCall(setting.id)))
+        }
+    }
+
+    private func settingsFaceRow(_ snapshot: QuietSetting.ReadSnapshot) async throws -> PartFace.Row {
+        let setting = snapshot.setting
+        let editable = setting.editable
+        let call = settingSetCall(setting.id)
+        let offered = snapshot.choices
+        do {
+            let value = try await snapshot.value(dataRoot: dataRoot)
+            let control: PartFace.Control?
+            if !editable {
+                control = nil
+            } else {
+                switch (setting.kind, value) {
+                case (.boolean, .bool(let on)) where setting.id == "memories.meaning_based":
+                    control = .toggle(on, confirm: on ? "Turn off meaning-based memory? Saved memories are re-indexed."
+                        : "Turn on meaning-based memory? Saved memories are re-indexed.", call: call)
+                case (.boolean, .bool(let on)): control = .toggle(on, call: call)
+                case (.choice, .string(let selected)):
+                    guard let offered else {
+                        throw QuietSettingError.unavailable("\(setting.label) supplied no choices.")
+                    }
+                    guard offered.contains(selected) else {
+                        throw QuietSettingError.unavailable("The saved choice \(selected) is not offered by \(setting.label).")
+                    }
+                    control = .choice(offered.map { .init(id: $0, label: $0) }, selected: selected, call: call)
+                case (.boolean, _), (.choice, _):
+                    throw QuietSettingError.unavailable("\(setting.label) returned a value that does not match its declared type.")
+                default: control = nil
+                }
+            }
+            return .init(id: setting.id, title: setting.label, detail: setting.note,
+                         value: control == nil ? try settingsFaceText(value) : nil,
+                         open: setting.id == "settings.daily_reflection_budget" ? "page:cognition" : nil, control: control)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            var repair = offered
+            if case QuietSettingError.unreadable = error, setting.kind == .boolean { repair = ["on", "off"] }
+            return .init(id: setting.id, title: setting.label,
+                         detail: [setting.note, error.localizedDescription].filter { !$0.isEmpty }.joined(separator: " "),
+                         value: "Unavailable", tone: .failed,
+                         control: editable ? repair.flatMap { choices in
+                             choices.isEmpty ? nil : .choice(choices.map { .init(id: $0, label: $0) }, selected: nil, call: call)
+                         } : nil)
+        }
+    }
+
+    private func settingsFaceText(_ value: JSONValue) throws -> String {
+        switch value {
+        case .string(let text): return text.isEmpty ? "Empty" : text
+        case .null: return "No value supplied"
+        default: return try value.serialize(pretty: false)
+        }
+    }
+}

@@ -2,6 +2,7 @@ import PersistenceCore
 import MindCore
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import DeskCore
 
 // Blueprint: | `NativeCognitionRuntime+Notify.swift` | `NativeCognitionRuntime.innerStateReading`. |
@@ -9,38 +10,40 @@ import DeskCore
 
 extension NativeCognitionRuntime: InnerStateProviding {
 
-    public func moodWarmth() async -> Double {
-        guard let bootstrapTask else { return 0 }
+    public func moodWarmth() async -> Result<Double, WireFailure> {
+        guard let bootstrapTask else {
+            return .failure(.init(code: "mood_unavailable", message: "Cognition has yet to open.", cause: nil, effects: .none))
+        }
         await bootstrapTask.value
-        guard bootstrapFailure == nil else { return 0 }
-        return await substrate.moodWarmth()
+        guard bootstrapFailure == nil else {
+            return .failure(.init(code: "mood_unavailable", message: "Cognition could not restore its saved state.", cause: nil, effects: .none))
+        }
+        return .success(await substrate.moodWarmth())
     }
 
-    /// Inner-state reads must not change feelings: peek substrate state and decay only a frozen body copy, never settle the live kernel.
     public func innerStateReading(
         windowHours: Double,
         detail: CognitiveInnerStateReading.Detail,
-        request: CognitiveCapsuleRequest = .init(surface: "inner_state", userMessage: "", turnKind: .live)
+        request: CognitiveCapsuleRequest = .init(surface: "inner_state", userMessage: "", turnKind: .live),
+        audience: CognitiveInnerStateReading.Audience
     ) async -> CognitiveInnerStateReading {
-        // A read may await an existing bootstrap but cannot start one.
         guard let bootstrapTask else {
-            return .unavailable(at: now(), windowHours: windowHours, detail: detail)
+            return .init(generatedAt: now(), windowHours: windowHours, detail: detail, availability: .notRunning)
         }
         await bootstrapTask.value
-        if bootstrapFailure != nil {
-            return .unavailable(at: now(), windowHours: windowHours, detail: detail)
+        if let bootstrapFailure {
+            return .init(generatedAt: now(), windowHours: windowHours, detail: detail, availability: .bootstrapFailed(bootstrapFailure))
         }
         let at = now()
         let frozen = await organismKernel.frozenRead(at: at)
         let organism = CognitiveInnerStateOrganismReads(
             projection: frozen.snapshot.enabled ? frozen.projection : nil,
             fatigue: frozen.snapshot.enabled ? frozen.snapshot.chemicalState.fatigue : nil,
-            // Use the diurnal value the frozen projection actually applied so words and chemistry describe the same instant.
             diurnal: frozen.snapshot.enabled ? frozen.projection.diurnal : nil,
             toward: frozen.toward,
             expectations: await pendingStakeBearingExpectations(at: at),
             personDayTitle: AgentScreen.names(dataRoot).person + "'s day, as I know it",
-            personDay: rhythm.value?.claims.map {
+            personDay: knownRhythm()?.claims.map {
                 $0.words(person: AgentScreen.names(dataRoot).person, day: at)
                     + ($0.confidence >= 0.7 ? " Sure." : " Fairly sure.")
             } ?? []
@@ -50,6 +53,7 @@ extension NativeCognitionRuntime: InnerStateProviding {
             detail: detail,
             organism: organism,
             request: request,
+            audience: audience,
             at: at
         )
     }

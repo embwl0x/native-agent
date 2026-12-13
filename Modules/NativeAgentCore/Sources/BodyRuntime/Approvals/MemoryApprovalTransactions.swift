@@ -1,0 +1,124 @@
+import Foundation
+import NativeAgentCore
+import PersistenceCore
+import MacNerves
+import MindCore
+import ProviderRouting
+import DeskCore
+import NativeAgentShared
+// Blueprint: | `MemoryApprovalTransactions.swift` | `MemoryApprovalTransactions` enum; `applyResolvedKindBackfill`, `stageKindBackfillIfNeeded` |
+
+public enum MemoryApprovalTransactions {
+    public static func applyResolvedKindBackfill(
+        from rec: ApprovalRecord,
+        dataRoot: URL = PersistenceCore.defaultDataRoot()
+    ) async {
+        guard rec.action == MemoryKindBackfill.action,
+              rec.status == "resolved",
+              let decision = rec.decision else { return }
+        await ApprovalExecutionOwners.perform(rec, inbox: ApprovalInbox(root: dataRoot)) {
+            switch decision {
+            case "approved":
+                let rows: [MemoryKindBackfill.RowProposal]
+                do {
+                    rows = try MemoryKindBackfill.rowProposals(fromPayload: rec.payload)
+                } catch let error as ToolFailureError {
+                    return ApprovalExecution.notDone(error.localizedDescription)
+                }
+                guard !rows.isEmpty else {
+                    return ApprovalExecution.notDone("kind-backfill payload carries no row proposals")
+                }
+                let storage = try await MemoryStore.resolvedStorage(dataRoot: dataRoot)
+                let outcome = try await MemoryKindBackfill.apply(rows, storage: storage)
+                return .init(action: .object([
+                    "op": .string("memory_kind_backfill"),
+                    "applied": .array(outcome.applied.map { .string($0) }),
+                    "skippedStale": .array(outcome.skippedStale.map { .string($0) }),
+                    "failed": .object(outcome.failed.mapValues { .string($0) }),
+                ]), detail: """
+                    kind backfill applied: \(outcome.applied.count) rows stamped, \(outcome.skippedStale.count) stale-skipped, \
+                    \(outcome.failed.count) failed
+                    """)
+            case "denied":
+                return .init(action: .object(["op": .string("memory_kind_backfill_deny")]),
+                    detail: "kind backfill denied — rows untouched")
+            case "canceled":
+                MemoryKindBackfill.clearStamp(dataRoot: dataRoot)
+                return .init(action: .object(["op": .string("memory_kind_backfill_cancel")]),
+                    detail: "kind backfill canceled — next launch may stage a fresh card")
+            default: throw ApprovalInboxError.malformedResponse("invalid kind-backfill decision: \(decision)")
+            }
+        }
+    }
+
+    public static func stageKindBackfillIfNeeded(
+        dataRoot: URL = PersistenceCore.defaultDataRoot(),
+        makeLLMClient: @Sendable () -> any LLMClient
+    ) async {
+        let yolo = await SecurityCenter(dataRoot: dataRoot)
+            .fullMacYoloAuthority(
+                origin: SecurityOriginContext(
+                    surface: "desk",
+                    source: "memory_kind_backfill_stager",
+                    isRemote: false
+                ), turn: nil
+            )
+        if yolo.state == .explicitlyBlocked {
+            return
+        }
+        let storage: MemoryStorage
+        do {
+            storage = try await MemoryStore.resolvedStorage(dataRoot: dataRoot)
+        } catch {
+            nativeLog("[kindBackfill] storage open failed; staging skipped: \(String(describing: error))")
+            return
+        }
+        let inbox = ApprovalInbox(root: dataRoot)
+        let llm = makeLLMClient()
+        let classifier: @Sendable (String, [String]) async throws -> String = { content, taxonomy in
+            if OnDeviceClassification.isAvailable {
+                return try await MemoryKindBackfill.foundationModelsClassifier(
+                    content: content, taxonomy: taxonomy)
+            }
+            let raw = try await llm.complete(
+                prompt: OnDeviceClassification.classifyPrompt(content: content, categories: taxonomy),
+                system: try completionPolicy("kind-classification", section: "system"), model: nil, tools: nil,
+                call: LLMCall(turn: nil, surface: "memory", purpose: "kind_backfill"))
+            return try OnDeviceClassification.matchCategory(reply: raw, categories: taxonomy)
+        }
+        _ = await MemoryKindBackfill.stageIfNeeded(
+            dataRoot: dataRoot,
+            storage: storage,
+            classifier: classifier,
+            createApproval: { body in
+                try await DurableFiles.withFileLock(TrustCenter.policyURL(dataRoot: dataRoot)) {
+                    let yolo = await SecurityCenter(dataRoot: dataRoot)
+                        .fullMacYoloAuthority(origin: SecurityOriginContext(
+                            surface: "desk", source: "memory_kind_backfill_stager", isRemote: false), turn: nil)
+                    try Task.checkCancellation()
+                    if yolo.state == .explicitlyBlocked {
+                        throw NSError(domain: "MemoryKindBackfill", code: 403, userInfo: [
+                            NSLocalizedDescriptionKey: yolo.reason
+                        ])
+                    }
+                    let staged = try await inbox.create(body, turn: nil)
+                    guard yolo.admitted, !Task.isCancelled else { return staged.id }
+                    do {
+                        let admitted = try await inbox.resolve(staged.id, decision: .approved,
+                            provenance: .local(decidedBy: "full_mac_yolo"))
+                        if !Task.isCancelled { await applyResolvedKindBackfill(from: admitted, dataRoot: dataRoot) }
+                    } catch is CancellationError { return staged.id }
+                    return staged.id
+                }
+            },
+            listPendingBackfills: {
+                let yolo = await SecurityCenter(dataRoot: dataRoot)
+                    .fullMacYoloAuthority(origin: SecurityOriginContext(
+                        surface: "desk", source: "memory_kind_backfill_stager", isRemote: false), turn: nil)
+                if yolo.admitted { return [] }
+                return try await inbox.list(
+                    filter: ApprovalFilter(status: "pending", action: MemoryKindBackfill.action)
+                ).map { (id: $0.id, payload: $0.payload) }
+            })
+    }
+}

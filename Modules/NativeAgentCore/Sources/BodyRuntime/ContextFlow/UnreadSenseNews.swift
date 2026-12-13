@@ -4,7 +4,6 @@ import Foundation
 import SenseCore
 // Blueprint: | `UnreadSenseNews.swift` | `UnreadSenseNews`: bounded `news` from `SenseNewsBoard`; verify unread, acknowledge on output |
 
-/// Unread news has its own bounded slot so topical memory selection cannot crowd it out.
 public struct UnreadSenseNews: ContextCompiledProjectionProvider, Sendable {
     public static let maximumItems = 4
     public static let maximumUTF8Bytes = 4_096
@@ -72,10 +71,8 @@ public struct UnreadSenseNews: ContextCompiledProjectionProvider, Sendable {
                   !ContextSecretContentPolicy.containsSecretLikeContent(safeAddress),
                   !ContextSecretContentPolicy.containsSecretLikeContent(safeSummary),
                   !ContextSecretContentPolicy.containsSecretLikeContent(raw) else { continue }
-            // Reserve delta space before the address; ellipses identify clipped prefixes.
             let address = bounded(NativeContextProjectionText.clean(safeAddress), bytes: 320)
             let lead = "\(time) · \(tag) · \(address) · "
-            // Keep each update visible. Divide the remaining space over the short lines instead of letting the newest consume older news.
             let summaryLines = safeSummary.split(separator: "\n").map { NativeContextProjectionText.clean(String($0)) }
             let summaryBudget = max(0, Self.maximumItemUTF8Bytes - lead.utf8.count)
             let lineBudget = max(4, (summaryBudget - max(0, summaryLines.count - 1)) / max(1, summaryLines.count))

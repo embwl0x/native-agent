@@ -28,18 +28,20 @@ actor SenseHelperProcess {
     private var nextID = 0
     private(set) var pending: Pending?
     private(set) var stopped = false
-    var watching = false {
+    var watchSettled = false {
         didSet {
-            if watching != oldValue { NotificationCenter.default.post(SenseNewsBoard.PresentationDidChange()) }
+            if watchSettled != oldValue { NotificationCenter.default.post(SenseNewsBoard.PresentationDidChange()) }
         }
     }
     var lastAppObservation: JSONValue?
+    var lastSkippedFileLinks = 0
     var sourceUnavailable = false
-    private(set) var newsGeneration = 0
     private(set) var sourceAddress: String?
     private var sourceFile: String?
     private var sourceTab: String?
     var observation: Task<Void, Never>?
+    var fileObservationEvents: FileChangeEvents?
+    var fileObservationFailure: SenseFailure?
     var pendingChange: SenseMaterial?
     var observedSource: (any SenseSourceProvider)?
     var observationGeneration = UUID()
@@ -65,25 +67,39 @@ actor SenseHelperProcess {
     }
 
     private var isSite: Bool { if case .site = record.corner { true } else { false } }
+    private var isFile: Bool { if case .fileKind = record.corner { true } else { false } }
+
+    func fileWatchRefusal(_ cause: SenseFailure, path: String? = nil) -> SenseFailure {
+        guard !["file_watch_unavailable", "cancelled"].contains(cause.code) else { return cause }
+        return SenseSourceChange.fileWatchRefusal(at: path ?? sourceFile ?? sourceAddress ?? record.corner.key, cause: cause)
+    }
+
+    private var requiresWatchSubscription: Bool {
+        switch record.corner {
+        case .app, .fileKind: true
+        default: false
+        }
+    }
 
     func startWatching(source: any SenseSourceProvider) async -> SenseOutcome {
-        if watching { return .acted(.null, SenseProvenance(record: record)) }
+        if watchSettled { return .acted(.null, SenseProvenance(record: record)) }
         return await request(.watch, source: source, operation: .init(turn: nil, passive: true))
     }
 
     func requestFollowing(_ request: SenseRequest, source: any SenseSourceProvider,
                           operation: SenseReadOperation) async -> (outcome: SenseOutcome, watchFailure: SenseFailure?, following: Bool) {
-        // Hold across read/watch settlement and actor hops without suppressing cancellation, stalls, crashes or explicit stops.
         idleHolds += 1
         let outcome = await self.request(request, source: source, operation: operation)
         var watchFailure: SenseFailure?
         if case .page = outcome {
-            // Only reads admit following; supervision must never replay actions.
             if case .failed(let failure) = await startWatching(source: source) { watchFailure = failure }
+            else if isFile, !isFollowing() {
+                watchFailure = .init(code: "source_unavailable", message: "The file observation ended before following could be confirmed.")
+            }
         }
         idleHolds -= 1
         Task { await onSettled() }
-        return (outcome, watchFailure, watching && observation != nil)
+        return (outcome, watchFailure, isFollowing())
     }
 
     func request(_ request: SenseRequest, source: any SenseSourceProvider,
@@ -107,7 +123,6 @@ actor SenseHelperProcess {
         }
         if reader == nil { startReader() }
         if isSite, case .read = request {
-            // Bind every served read to its current source/tab so prior subscriptions cannot retain closed tabs or turn sources.
             resetObservation()
         }
         nextID += 1
@@ -116,13 +131,11 @@ actor SenseHelperProcess {
             do {
                 let (stream, events) = AsyncThrowingStream<JSONValue, Error>.makeStream(bufferingPolicy: .bufferingOldest(128))
                 pending = Pending(id: id, events: events)
-                // The worker holds this operation's turn, action dependency and read captures through settlement.
                 let worker = Task<SenseOutcome, Never> {
                     await runRequestWorker(request, source: source, operation: operation, changed: changed, isEvent: isEvent, eventRoute: eventRoute,
                                            perform: perform, id: id, stream: stream)
                 }
                 pending?.worker = worker
-                // Join the worker before terminal recording, release and response; this retained owner must never join itself.
                 let settlement = Task {
                     await settle {
                         let outcome = await worker.value
@@ -169,7 +182,7 @@ actor SenseHelperProcess {
         }
         var wire: JSONValue = .null
         var attachment: Data?
-        if !isEvent {
+        if !isEvent, !(isFile && request == .watch && changed == nil) {
             let material: SenseMaterial
             if let changed { material = changed }
             else { material = try await source.material(for: record.corner, address: address, operation: operation) }
@@ -183,7 +196,7 @@ actor SenseHelperProcess {
             }
             if case .pageSnapshot(.object(let fields)) = material,
                case .int(let tab)? = fields["tabId"] { sourceTab = String(tab) }
-            (wire, attachment) = try await Self.materialWire(material, dataRoot: dataRoot, source: source)
+            (wire, attachment) = try await Self.materialWire(material, dataRoot: dataRoot, source: source, watch: request == .watch)
             if case .read = request, case .fileKind = record.corner, let address,
                !address.hasPrefix("/"), !address.hasPrefix("~"),
                let query = address.split(separator: "?", maxSplits: 1).dropFirst().first,
@@ -237,7 +250,6 @@ actor SenseHelperProcess {
             case "progress":
                 let accepted: Bool
                 if let readAddress = fields["readAddress"] {
-                    // Only supplied snapshots permit local reads without a source round trip.
                     let expected = entryAddress.map(JSONValue.string) ?? .null
                     guard wire != .null,
                           readAddress == expected, fields["n"] == nil else {
@@ -258,6 +270,11 @@ actor SenseHelperProcess {
                 guard let attachment else { throw SenseFailure(code: "bad_input", message: "No file snapshot is bound.") }
                 try reply(fields, type: "source_reply", value: wire, field: "material", attachment: attachment)
             case "publish":
+                guard changed == nil else {
+                    try transport.renewProgress(id)
+                    try reply(fields, type: "publish_reply", value: .null)
+                    continue
+                }
                 let decoded: NativePage
                 do {
                     guard case .object(let supplied)? = fields["page"] else {
@@ -301,7 +318,7 @@ actor SenseHelperProcess {
                 let waitStarted = try transport.suspend(id)
                 do {
                     try await service(fields, source: source, operation: operation, address: isEvent ? address : sourceAddress,
-                                      siteViewEvent: siteViewEvent)
+                                      siteViewEvent: siteViewEvent, watching: request == .watch)
                     if type == "source_read" {
                         let readAddress = if case .string(let a)? = fields["address"] { a } else { entryAddress }
                         if progress.read(address: readAddress) {
@@ -310,7 +327,8 @@ actor SenseHelperProcess {
                     }
                 }
                 catch {
-                    let failure = HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record))
+                    var failure = HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record))
+                    if isFile, type == "source_watch" { failure = fileWatchRefusal(failure) }
                     let replyType = type == "app_read" ? "app_reply" : type.hasPrefix("state_") ? "state_reply" : "source_reply"
                     try send(.object(["type": .string(replyType), "id": fields["id"] ?? .null,
                         "callID": fields["callID"] ?? .null, "failure": try JSONValue.fromEncodable(failure)]))
@@ -333,7 +351,6 @@ actor SenseHelperProcess {
                 let waitStarted = try transport.suspend(id)
                 do {
                     acted = try await perform(verb, address, fields["args"] ?? .object([:]))
-                    // Save returned effects before observing cancellation or writing to a stopped helper.
                     if let acted { pending?.returnedActions.append(acted) }
                     try Task.checkCancellation()
                     try jsonReply(fields, type: "act_reply", value: acted ?? .null)
@@ -385,9 +402,6 @@ actor SenseHelperProcess {
                         }
                         return .acted(acted, SenseProvenance(record: record))
                     }
-                    if request == .watch, changed == nil {
-                        watching = !isSite || observation != nil
-                    }
                     return .acted(.null, SenseProvenance(record: record))
                 }
             default: throw SenseFailure(code: "bad_output", message: "Unknown sense helper message: \(type)")
@@ -401,28 +415,40 @@ actor SenseHelperProcess {
         await terminate(failure: nil, interruption: SenseFailure(code: "cancelled", message: "Sense request cancelled."))
     }
 
-    /// Only joined, cancellation-independent settlement may retain door receipts after interruption without claiming completed interpretation.
     private func finish(_ id: Int, _ outcome: SenseOutcome, startingWatch: Bool, turn: Turn?) -> SenseOutcome {
         guard let current = pending, current.id == id else { return outcome }
         pending = nil
         var outcome = current.interruption.map(SenseOutcome.failed) ?? outcome
-        if case .failed = outcome, startingWatch || (!watching && observation != nil) { beginTermination(failure: nil) }
+        if startingWatch, case .acted = outcome {
+            if isFile, let failure = fileObservationFailure {
+                outcome = .failed(fileWatchRefusal(failure))
+            } else if requiresWatchSubscription, observation == nil {
+                outcome = .failed(SenseFailure(code: "source_unavailable", message: "The sense's watch entry finished without a live subscription."))
+            } else if isFile, fileObservationEvents?.isArmed != true {
+                let detail = fileObservationEvents?.armingFailure?.localizedDescription ?? "The file observation ended during startup."
+                outcome = .failed(fileWatchRefusal(.init(code: "source_unavailable", message: detail)))
+            } else {
+                watchSettled = !isSite || observation != nil
+            }
+        }
+        if case .failed = outcome, startingWatch || (!watchSettled && observation != nil) { beginTermination(failure: nil) }
         if !current.returnedActions.isEmpty {
             var fields: [String: JSONValue]
             switch outcome {
             case .failed(let failure):
                 fields = failure.failureEvidence()
-                // An interrupted helper may have dispatched a call whose outcome is still unknown.
                 fields["effects"] = .string("unknown")
             case .acted(let result, _):
                 fields = if case .object(let value) = result { value } else { ["result": result] }
             case .page: fields = ["status": .string("ok"), "read": .bool(true)]
             }
-            let effects = current.returnedActions.map { action -> JSONValue in
-                guard case .object(let value) = action else { return .string("unknown") }
-                return OwnedProgramRunner.effects(value) ?? .string("unknown")
-            } + (fields["effects"].map { [$0] } ?? [])
-            fields["effects"] = [JSONValue.string("unknown"), .string("partial"), .string("occurred")].first(where: effects.contains) ?? .string("none")
+            var effects = current.returnedActions.map { action -> ToolFailureError.Effects in
+                guard case .object(let value) = action else { return .unknown }
+                return OwnedProgramRunner.effects(value) ?? .unknown
+            }
+            if let reported = OwnedProgramRunner.reportedEffect(fields["effects"]) { effects.append(reported) }
+            let merged = ToolFailureError.Effects.merge(effects) ?? .none
+            fields["effects"] = .string(merged.rawValue)
             fields["returned_actions"] = .array(current.returnedActions)
             outcome = .acted(.object(fields), SenseProvenance(record: record))
         }
@@ -435,7 +461,6 @@ actor SenseHelperProcess {
         do { try AbilityStore(dataRoot: dataRoot).recordRun(id: record.id, version: record.candidateDigest ?? String(record.version), receipt: receipt,
             nativeSense: record.status == .on && record.origin == .builtIn ? JSONValue.fromEncodable(record) : nil, turn: turn) }
         catch {
-            // recordRun owns ledger repair; its failure cannot replace the outcome's truth.
             switch outcome {
             case .acted(let result, let provenance):
                 var fields: [String: JSONValue] = if case .object(let fields) = receipt { fields } else { ["result": result] }
@@ -444,14 +469,16 @@ actor SenseHelperProcess {
             case .failed(var failure):
                 failure.message += " Accounting failed: " + error.localizedDescription
                 outcome = .failed(failure)
-            case .page: break
+            case .page(let page, var provenance):
+                provenance.useCountUnconfirmed = true
+                outcome = .page(page, provenance)
             }
         }
         current.events.finish(); transport.end(id)
         pendingDone.resume()
         pendingDone = ScopedWaiter()
         Task { await onSettled() }
-        if !stopped, watching, pendingChange != nil {
+        if isFollowing(), pendingChange != nil {
             onSourceChange()
         }
         return outcome
@@ -467,10 +494,9 @@ actor SenseHelperProcess {
         return failure
     }
 
-    func isFollowing() -> Bool { !stopped && watching && observation != nil }
+    func isFollowing() -> Bool { !stopped && watchSettled && observation != nil }
 
     func stopIfIdle() async -> Bool {
-        // Event subscriptions remain live work between source edges.
         guard pending == nil, idleHolds == 0, observation == nil else { return false }
         await terminate(failure: nil)
         return true
@@ -493,13 +519,13 @@ actor SenseHelperProcess {
             pending = current
         }
         reader?.cancel(); observation?.cancel()
+        fileObservationEvents = nil
         pendingDone.resume()
         pendingDone = ScopedWaiter()
         transport.stop()
         let termination = Task { [onExit] in
             await settle {
                 if let settlement { _ = await settlement.value }
-                // Reap the process before removing its scratch directory.
                 await onExit(failure)
             }
             return failure
@@ -560,7 +586,7 @@ actor SenseHelperProcess {
     }
 
     private func service(_ fields: [String: JSONValue], source: any SenseSourceProvider, operation: SenseReadOperation,
-                         address boundAddress: String?, siteViewEvent: Bool) async throws {
+                         address boundAddress: String?, siteViewEvent: Bool, watching: Bool) async throws {
         switch fields["type"] {
         case .string("app_read"):
             guard let apps else { throw SenseFailure(code: "unavailable", message: "App reading is not connected.") }
@@ -576,7 +602,6 @@ actor SenseHelperProcess {
             case nil, .null, .string: break
             default: throw SenseFailure(code: "bad_output", message: "Sense source address must be a string or null.")
             }
-            // A site view's event reads the reader or tab that produced that view.
             let address: String? = if !siteViewEvent, case .string(let value)? = fields["address"] { value } else { boundAddress }
             if case .fileKind = record.corner, let address,
                address != boundAddress, address != sourceFile,
@@ -591,7 +616,11 @@ actor SenseHelperProcess {
                 }
             }
             let material = try await source.material(for: corner, address: address, operation: operation)
-            let (wire, attachment) = try await Self.materialWire(material, dataRoot: dataRoot, source: source)
+            if watching, address == boundAddress, let requested = (source as? DoorSource)?.fileWatchAddress(dataRoot: dataRoot),
+               case .file(let path, _, _) = material, URL(fileURLWithPath: path).standardizedFileURL.path != requested {
+                throw SenseFailure(code: "source_denied", message: "The watched path must retain its requested address.")
+            }
+            let (wire, attachment) = try await Self.materialWire(material, dataRoot: dataRoot, source: source, watch: watching)
             try Task.checkCancellation()
             if let attachment { try reply(fields, type: "source_reply", value: wire, field: "material", attachment: attachment) }
             else { try jsonReply(fields, type: "source_reply", value: wire) }
@@ -631,7 +660,31 @@ actor SenseHelperProcess {
                 guard let provider = source as? any SenseSourceWatchingProvider else {
                     throw SenseFailure(code: "unsupported", message: "Sense source does not provide live change events.")
                 }
-                let changes = try await provider.changes(for: record.corner, address: boundAddress, operation: operation.observing())
+                let watchAddress = (source as? DoorSource)?.fileWatchAddress(dataRoot: dataRoot) ?? boundAddress
+                let changes = try await provider.changes(for: record.corner, address: watchAddress, operation: operation.observing())
+                let initialFileChange: SenseSourceChange?
+                if isFile {
+                    var iterator = changes.makeAsyncIterator()
+                    let first = await iterator.next(isolation: self)
+                    try Task.checkCancellation()
+                    guard let first else {
+                        throw fileWatchRefusal(.init(code: "source_unavailable", message: "The file observation ended before its first reading."),
+                            path: watchAddress)
+                    }
+                    switch first {
+                    case .unavailable(let failure): throw fileWatchRefusal(failure, path: watchAddress)
+                    case .changed(.file(let path, _, _), let reading?, _):
+                        sourceFile = path
+                        fileObservationEvents = reading.events
+                    case .absent(_, let events):
+                        sourceFile = watchAddress
+                        fileObservationEvents = events
+                    case .changed:
+                        throw fileWatchRefusal(.init(code: "source_unavailable", message: "The source supplied no checked file reading."),
+                            path: watchAddress)
+                    }
+                    initialFileChange = first
+                } else { initialFileChange = nil }
                 try Task.checkCancellation()
                 guard !stopped else { throw CancellationError() }
                 let appObservation: JSONValue?
@@ -645,8 +698,8 @@ actor SenseHelperProcess {
                 observedSource = source
                 let generation = UUID()
                 observationGeneration = generation
-                // Following outlives the read and must inherit no turn authority.
                 observation = Task.detached(priority: .utility) { [weak self] in
+                    if let initialFileChange { await self?.receiveChange(initialFileChange, generation: generation, initial: true) }
                     for await change in changes {
                         guard !Task.isCancelled else { break }
                         await self?.receiveChange(change, generation: generation)
@@ -699,7 +752,6 @@ actor SenseHelperProcess {
             if fromEntry { throw SenseFailure(code: "news_not_kept", message: "Sense news was not accepted by private news storage.") }
             return
         }
-        newsGeneration &+= 1
     }
 
     private func send(_ message: JSONValue, attachment: Data? = nil) throws {

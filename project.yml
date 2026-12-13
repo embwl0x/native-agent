@@ -81,8 +81,9 @@ targets:
     deploymentTarget: "27.0"
     sources:
       - path: Extensions/NativeAgentWidget
-      - path: Modules/NativeAgentCore/Sources/BodyRuntime/EngineRuntime/NativeAgentWidgetSnapshot.swift
-      - path: Sources/NativeAgentFace/NativeAgentDesignTokens.swift
+      - path: Modules/NativeAgentCore/Sources/BodyRuntime/LivingStatus/NativeAgentWidgetSnapshot.swift
+      - path: Sources/NativeAgentFace/Design/NativeAgentDesignTokens.swift
+      - path: Sources/NativeAgentFace/Design/ShellType.swift
     dependencies:
       - package: NativeAgentShared
     settings:

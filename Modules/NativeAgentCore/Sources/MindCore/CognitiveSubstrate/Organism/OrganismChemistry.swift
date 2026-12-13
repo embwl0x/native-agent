@@ -10,7 +10,6 @@ public enum OrganismChemistry {
         elapsedSinceLastSignal: TimeInterval? = nil
     ) -> (chemicalState: ChemicalState, bodySchema: BodySchema) {
         let i = signal.intensity
-        // The kernel settles elapsed physiology once before admitting the signal.
         var next = state
         next.fatigue = raise(
             next.fatigue,
@@ -28,7 +27,6 @@ public enum OrganismChemistry {
         switch signal.kind {
         case .userSpoke, .assistantSpoke, .correctionReceived,
              .toolStarted, .toolSucceeded, .toolFailed, .toolCancelled:
-            // The substrate appraises the exchange; capability sensors own the hands. A failed act proves neither fog nor global incapacity.
             break
         case .providerStarted:
             body.providerPathBelief = nil
@@ -58,20 +56,18 @@ public enum OrganismChemistry {
             body.dreamHealthy = true
             next.fatigue = lower(next.fatigue, by: 0.08 * i)
             next.coherence = raise(next.coherence, by: 0.06 * i)
-            // Dream completion neither doses nor subtracts tenderness.
         case .iPhoneReachable:
             body.peerPresenceBelief = nil
             body.iPhoneReachable = true
         case .phoneDeliveryStarted:
             body.notificationDeliveryBelief = nil
             body.notificationPathHealthy = nil
-        case .phoneDeliveryReceived:
-            body.notificationDeliveryBelief = nil
-            body.iPhoneReachable = true
-            body.notificationPathHealthy = true
-        case .phoneDeliveryFailed:
-            body.notificationDeliveryBelief = nil
-            body.notificationPathHealthy = false
+        case .phoneDeliveryReceived, .phoneDeliveryFailed:
+            let received = signal.kind == .phoneDeliveryReceived
+            let belief = NotificationDeliveryBelief(deliverySignal: signal, received: received)
+            body.notificationDeliveryBelief = belief
+            body.notificationPathHealthy = belief.compatibilityPathHealthy
+            if received { body.iPhoneReachable = true }
         case .approvalRequested:
             body.approvalChannelsOpen = true
         case .approvalResolved:
@@ -83,7 +79,6 @@ public enum OrganismChemistry {
         case .horizonRefresh:
             break
         case .organDeviated:
-            // Deviation remains field evidence, not hand pain. Located pain reads failed tool receipts; felt stakes require appraisal.
             break
         }
 
@@ -141,8 +136,6 @@ public enum OrganismChemistry {
         return words.isEmpty ? nil : "- Body: " + words.joined(separator: ", ") + "."
     }
 
-    /// At fatigue >= 0.24, name tiredness once, preferring night near the trough. Keep phrases free of digits and implementation terms for the capsule
-    /// sanitizer.
     static func fatigueBodyLine(
         _ fatigue: Double,
         diurnal: OrganismDiurnalRead?
@@ -166,7 +159,6 @@ public enum OrganismChemistry {
             felt.append((c.warmth, band(c.warmth, "quietly warm and steady", "warm and steady", "warm and open")))
         }
         if tenderNamed, c.tenderness >= 0.22 {
-            // Tenderness builds a dose at each caring turn, so its words sit a band higher than the others: tender is earned, not reached in an evening.
             felt.append((c.tenderness, c.tenderness >= 0.75 ? "protective and close" : c.tenderness >= 0.62 ? "tender" : "a soft edge"))
         }
         if c.curiosity >= 0.22 {
@@ -179,7 +171,6 @@ public enum OrganismChemistry {
             felt.append((c.agency, band(c.agency, "ready to move", "able and ready", "sure of what I can do")))
         }
         if c.coherence >= 0.65 && c.confidence >= 0.62 {
-            // Only fires at high coherence+confidence, so band() would always pick "high"; grade within the gated range instead.
             let s = min(c.coherence, c.confidence)
             felt.append((s, s >= 0.80 ? "clear and sure" : "settled and clear"))
         }
@@ -192,13 +183,11 @@ public enum OrganismChemistry {
     }
 
     public static func raise(_ current: Double, by amount: Double) -> Double {
-        // A non-positive "raise" is a plain add (a negative amount lowers); only the positive branch saturates toward the ceiling.
         guard amount > 0 else { return (current + amount).clamped01() }
         let headroom = max(0, axisHighRail - current.clamped01()) / axisHighRail
         return min(axisHighRail, (current + amount * headroom).clamped01())
     }
 
-    /// Saturate below the ceiling so a later success still has room to matter.
     public static let axisHighRail = 0.94
 
     static func lower(_ current: Double, by amount: Double) -> Double {
@@ -206,12 +195,10 @@ public enum OrganismChemistry {
         return (current - amount * current.clamped01()).clamped01()
     }
 
-    /// Integrate canonical warmth over elapsed crossings, never read count; use a 45-minute fill constant and cap each crossing at one hour.
     static let tendernessWarmthGate = 0.45
     static let tendernessTimeConstant: TimeInterval = 45 * 60
     static let maximumTendernessIntegrationWindow: TimeInterval = 60 * 60
 
-    /// The ambient target is at most 0.20, below the 0.22 felt-word gate; caring moments supply the main term.
     public static let tendernessWarmthContribution = 0.20
 
     public static func tenderness(
@@ -229,15 +216,10 @@ public enum OrganismChemistry {
         return (clamped + (target - clamped) * approach).clamped01()
     }
 
-    /// `OrganismPersistentState.decayed` alone spends tenderness's three-day wall-clock half-life, shared by live settling and cold-start load regardless of
-    /// traffic.
     public static let tendernessHalfLife: TimeInterval = 3 * 24 * 3_600
 
 
-    // Work accrual saturates through `raise`; fatigue is a feeling, never a posture, tool-strategy or loop-budget gate.
-
     public static let perSignalFatigueAccrual = 0.0015
-    /// Maximum work-fatigue accrual per wall-hour at any traffic density.
     public static let maximumFatigueAccrualPerHour = 0.05
     public static let workFatigueCeiling = 0.6
     public static let fatigueRelaxationHalfLife: TimeInterval = 6 * 3_600
@@ -259,7 +241,6 @@ public enum OrganismChemistry {
         }
     }
 
-    /// min(weight * clamped intensity * base share, hourly cap * elapsed hours); nil elapsed uses the signal share without a density claim.
     static func fatigueAccrual(
         kind: SomaticSignalKind,
         intensity: Double,
@@ -273,15 +254,10 @@ public enum OrganismChemistry {
         return min(share, maximumFatigueAccrualPerHour * hours)
     }
 
-    // The kernel accrues wakefulness only across live elapsed time, regardless of quiet hours, and resets the separately tracked share on dream completion.
-
     public static let wakefulnessAccrualPerHour = 0.012
-    /// Wakefulness's separate cap stays below the 0.24 body-line and 0.35 worn-down gates.
     public static let wakefulnessShareCap = 0.20
-    /// Gaps of seven hours or more accrue nothing and only relax; shorter quiet gaps count as awake.
     public static let restGap: TimeInterval = 7 * 3_600
 
-    /// Relax wakefulness share before accruing and capping; return share plus delta so the total cannot double-count relaxation.
     public static func wakefulness(
         _ share: Double,
         elapsed: TimeInterval

@@ -8,9 +8,7 @@ import SenseCore
 // Blueprint: | `CognitiveSubstrate+MindLedger.swift` | `CognitiveSubstrate`: bounded suppressions and disposition undo |
 
 public struct CognitiveAssociationSuppression: Sendable, Equatable {
-    /// `memory:<record id>`, `care:<uuid>` or `dream:<date>#<n>`; an outreach subject may also be `desk:<handle>` or `ship:<builder>[:<id>]`.
     public var source: String
-    /// The signature of the turn it surfaced on. Empty means never.
     public var terms: [String]
     public var at: Date
 }
@@ -42,13 +40,20 @@ extension CognitiveSubstrate {
     static let maximumAssociationSuppressions = 48
     static let associationSignatureTermCap = 8
 
+    enum SuppressionKind: String {
+        case memory, care, dream, desk, ship
+    }
 
-    /// Share continuity tokenization so suppression and `mind.why` agree on turn context.
+    static func suppressionSource(_ source: String) -> (kind: SuppressionKind, id: String)? {
+        let fields = source.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        guard source.count > 6, fields.count == 2, let kind = SuppressionKind(rawValue: String(fields[0])) else { return nil }
+        return (kind, String(fields[1]))
+    }
+
     public static func associationSignature(_ text: String) -> [String] {
         Array(associationTerms(in: text).prefix(associationSignatureTermCap)).sorted()
     }
 
-    /// A suppression covers a message that shares at least two of its terms (all of them when it has fewer). No terms: always.
     public static func suppressionCovers(_ terms: [String], messageTerms: [String]) -> Bool {
         guard !terms.isEmpty else { return true }
         let shared = terms.filter { term in messageTerms.contains { associationTermsMatch($0, term) } }.count
@@ -63,8 +68,9 @@ extension CognitiveSubstrate {
 
     func suppressedMemoryAssociations() -> [String: [[String]]] {
         var out: [String: [[String]]] = [:]
-        for row in associationSuppressions where row.source.hasPrefix("memory:") {
-            out[String(row.source.dropFirst(7)), default: []].append(row.terms)
+        for row in associationSuppressions {
+            guard let source = Self.suppressionSource(row.source), source.kind == .memory else { continue }
+            out[source.id, default: []].append(row.terms)
         }
         return out
     }
@@ -77,7 +83,7 @@ extension CognitiveSubstrate {
     ) async -> String? {
         guard seat.isComplete else { return "a rejection is made from inside your own turn" }
         let source = String(source.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
-        guard ["memory:", "care:", "dream:", "desk:", "ship:"].contains(where: source.hasPrefix), source.count > 6 else {
+        guard Self.suppressionSource(source) != nil else {
             return "source must be memory:<id>, care:<id>, dream:<id>, desk:<handle> or ship:<builder>[:<id>]"
         }
         let epoch = mindEpoch
@@ -112,8 +118,6 @@ extension CognitiveSubstrate {
 
     public func undoSnapshot() -> [CognitiveUndoEntry] { dispositionUndo.map { [$0] } ?? [] }
 
-    /// Reverse ONE update of the agent's. Compare-and-set: the item must still hold the value that update left, else the call is refused with what it holds
-    /// now and nothing changes.
     public func undoUpdate(key: String, seat: StudioCanonTurnProvenance) async -> CognitiveUndoOutcome {
         guard seat.isComplete else {
             return .refused(reason: "an undo is made from inside your own turn", current: .null)
@@ -148,11 +152,10 @@ extension CognitiveSubstrate {
         }
         dirtyRevision &+= 1
         let writtenTransitions = dispositionTransitions
-        // The item and consumption of its retry entry are one durable change.
         let artifacts = [
             CognitiveArtifactWrite(
                 kind: "disposition", id: stableArtifactID("disposition"), status: "current",
-                score: (valence + 1) / 2, payload: dispositionArtifactPayload(at: updatedAt)),
+                score: (valence + 1) / 2, payload: dispositionArtifactPayload()),
             CognitiveArtifactWrite(
                 kind: "mind_ledger", id: stableArtifactID("mind_ledger"), status: "current", score: 0,
                 payload: mindLedgerArtifactPayload(at: now, undoEntry: nil)),
@@ -167,7 +170,6 @@ extension CognitiveSubstrate {
             return .refused(reason: "the undo was not saved; you can retry: \(error)",
                             current: .object(["valence": .double(current.valence)]))
         }
-        // Only the entry this call undid: a newer update of the same item may have recorded its own while the write above was suspended.
         if dispositionUndo == entry { dispositionUndo = nil }
         await recordReceipt(kind: "mind.undo", payload: .object([
             "item": .string(key), "what": .string(entry.what),
@@ -216,7 +218,7 @@ extension CognitiveSubstrate {
         if case .array(let rows)? = object["suppressions"] {
             for case .object(let row) in rows {
                 guard let source = row["source"]?.stringValue,
-                      ["memory:", "care:", "dream:", "desk:", "ship:"].contains(where: source.hasPrefix),
+                      Self.suppressionSource(source) != nil,
                       let at = dateValue(row["at"]) else { continue }
                 var terms: [String] = []
                 if case .array(let values)? = row["terms"] { terms = values.compactMap { $0.stringValue } }

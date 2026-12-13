@@ -31,7 +31,6 @@ final class ShareComposeModel {
     var note = ""
     var text = ""
     var attachments: [MultimodalAttachment] = []
-    /// Each shared image, decoded once when it is prepared; the view never decodes on a body pass.
     var previews: [String: UIImage] = [:]
     var loading = true
     var error: String?

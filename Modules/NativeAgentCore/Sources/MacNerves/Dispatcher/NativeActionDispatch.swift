@@ -11,7 +11,7 @@ public enum NativeActionDispatch {
         dataRoot: URL? = nil,
         turn: Turn?, deadlines: OperationDeadlines, fileReadOptions: FileReadOptions = .init()
     ) async throws -> DispatchResult {
-        let dispatcher = SwiftNativeDispatcher(
+        let dispatcher = ConnectorDispatcher(
             dataRoot: dataRoot ?? PersistenceCore.defaultDataRoot(),
             localActions: .nativeReadOnly
         )
@@ -25,7 +25,6 @@ public enum NativeActionDispatch {
         guard tool == "read_file" || tool == "file_excerpt" else {
             var context = DispatchContext.defaultForSurface(surface, turn: turn, deadlines: deadlines)
             context.fileReadOptions = fileReadOptions
-            // Only an explicit isolated root may override the ordinary persona/workspace resolver.
             if let dataRoot {
                 context.dataRoot = dataRoot
                 context.workspaceRoot = NativeAgentWorkspaceRoot.resolve(dataRoot: dataRoot, environment: [:])

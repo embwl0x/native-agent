@@ -28,7 +28,6 @@ public struct OrganismReadout: Sendable, Equatable {
         self.tenderNamed = tenderNamed
     }
 
-    /// A clock alone is not a feeling; unchanged chemistry remains neutral and silent.
     public var isNeutral: Bool {
         bodyLine == nil && chemicalState.isNeutral && bodySchema.compatibilityIsNeutral
     }

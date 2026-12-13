@@ -28,27 +28,22 @@ internal struct ManagedLoopRunner: LoopRunner {
         ifRegistered stillRegistered: @Sendable () async -> Bool, execution: ManagedLoopExecution
     ) async -> LoopTickOutcome {
         guard let token = await gate.acquireOrJoin(startedAt: Date()) else {
-            return .skipped(reason: LoopTickOutcome.coalescedSkipReason)
+            return .skipped(reason: LoopTickOutcome.coalescedSkipReason, kind: .coalesced)
         }
         if !(await stillRegistered()) {
             await gate.finish(token: token)
             await onFinished()
-            return .skipped(
-                reason: LoopTickOutcome.notDueSkipReason,
-                healthNeutral: true
-            )
+            return .skipped(reason: LoopTickOutcome.notDueSkipReason, kind: .notDue)
         }
         let loop = underlying
         let agentExists = agentExists
         let child = Task {
-            // The one gate for the agent's passes: before setup finishes there is no agent, so its pass is not started and records no failure.
             let outcome: LoopTickOutcome
             if loop.needsAgent && !agentExists() {
                 outcome = .notNeeded(LoopTickOutcome.waitingForSetup)
             } else {
                 outcome = await loop.tickOutcome()
             }
-            // Only an uncancelled body that ran may stamp its own writes.
             if !Task.isCancelled && !outcome.isHealthNeutralSkip {
                 PhysiologySelfWriteRegistry.shared.stampAfterTick(loopId: loopId)
             }

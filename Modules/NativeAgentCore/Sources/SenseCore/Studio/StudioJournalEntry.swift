@@ -5,7 +5,6 @@ import PersistenceCore
 import CryptoKit
 // Blueprint: | `StudioJournalEntry.swift` | Strict encounter rows and projected amendments |
 
-/// Shared field checks for current saved Studio records. Missing optional fields are legitimate; a present malformed field rejects the entire owning row.
 struct StudioSavedRow {
     let fields: [String: JSONValue]
     init(_ value: JSONValue) throws {
@@ -43,14 +42,17 @@ struct StudioSavedRow {
 
 public enum StudioOriginKind: String, Sendable, CaseIterable, Equatable {
     case wandering, consult, project
+    public static let argumentValues = allCases.map(\.rawValue)
 }
 
 public enum StudioStance: String, Sendable, CaseIterable, Equatable {
     case open, formed, abstained
+    public static let argumentValues = allCases.map(\.rawValue)
 }
 
 public enum StudioRelationKind: String, Sendable, CaseIterable, Equatable {
     case deepens, contradicts, revises, echoes
+    public static let argumentValues = allCases.map(\.rawValue)
 }
 
 public struct StudioWork: Sendable, Equatable {
@@ -100,7 +102,6 @@ public struct StudioWork: Sendable, Equatable {
     }
 }
 
-/// Free-text reception fields avoid forcing an honest encounter into a vocabulary that cannot describe it.
 public struct StudioReception: Sendable, Equatable {
     public var how: String?
     public var wholeOrPart: String?
@@ -201,7 +202,6 @@ public struct StudioRelation: Sendable, Equatable {
     }
 }
 
-/// One encounter and its written response; no rating, score, confidence, sentiment or canon-status field.
 public struct StudioJournalEntry: Sendable, Equatable {
     public var id: String
     public var encounteredAt: String
@@ -214,9 +214,7 @@ public struct StudioJournalEntry: Sendable, Equatable {
     public var stance: StudioStanceValue
     public var relations: [StudioRelation]
     public var tags: [String]
-    /// Project amendments on every read without rewriting append-only journal bytes.
     public var amendments: [StudioAmendment]
-    /// Incomplete correction history warns every entry: damage cannot identify which response lost a correction. Never persisted.
     public var correctionsUnreadable: Bool = false
 
     public init(
@@ -301,7 +299,6 @@ public struct StudioJournalEntry: Sendable, Equatable {
             obj["amendments"] = .array(amendments.map { $0.toJSON() })
             if let corrected = responseAsCorrected { obj["response_as_corrected"] = .string(corrected) }
         }
-        // Damage is louder than silence: a reader that cannot see this entry's corrections must not be shown the response as if it still stands.
         if correctionsUnreadable {
             obj["corrections_unreadable"] = .bool(true)
             obj["corrections_note"] = .string(
@@ -334,12 +331,10 @@ public struct StudioJournalEntry: Sendable, Equatable {
 }
 
 
-/// Amendments preserve append-only journal bytes. Nil supersedes appends a dated block; passage corrections retain struck-through originals.
 public struct StudioAmendment: Sendable, Equatable {
     public var id: String
     public var entryId: String
     public var amendedAt: String
-    /// Require a reason so a correction cannot silently rewrite history.
     public var reason: String
     public var supersedes: String?
     public var correction: String

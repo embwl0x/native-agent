@@ -8,7 +8,7 @@ public enum MemoryIntegrityCategory: String, Codable, Sendable, Equatable {
     case unknown
 }
 
-public struct MemoryIntegrityReading: Codable, Sendable, Equatable {
+public struct MemoryIntegrityReading: Sendable, Equatable {
     public let category: MemoryIntegrityCategory
     public let metrics: BodyBeliefMetrics
 
@@ -35,14 +35,6 @@ public struct MemoryIntegrityReading: Codable, Sendable, Equatable {
             freshness: evidence.isEmpty ? 0 : 1,
             evidence: evidence
         )
-        self.category = Self.derive(estimate: metrics.estimate, uncertainty: metrics.uncertainty)
-    }
-
-    private enum CodingKeys: String, CodingKey { case category, metrics }
-    public init(from decoder: Decoder) throws {
-        let metrics = try decoder.container(keyedBy: CodingKeys.self)
-            .decode(BodyBeliefMetrics.self, forKey: .metrics)
-        self.metrics = metrics
         self.category = Self.derive(estimate: metrics.estimate, uncertainty: metrics.uncertainty)
     }
 

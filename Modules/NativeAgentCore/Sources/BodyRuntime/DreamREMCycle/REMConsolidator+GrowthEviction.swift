@@ -13,17 +13,15 @@ extension REMConsolidator {
         let growth = personaRoot.appendingPathComponent("GROWTH.md")
         guard FileManager.default.fileExists(atPath: growth.path) else { return 0 }
 
-        // Distill outside the shared GROWTH lock; splice only if the exact slice still stands under it.
         let planned = Self.evictionRange(
             in: try String(contentsOf: growth, encoding: .utf8), proposalRows: proposalRows
         )
-        // Surface distillation failure only after locked repair can settle prior work.
         let distilled: Result<(slice: String, node: KGNode), Error>?
         if let planned {
             do { distilled = .success((planned.slice, try await distillToKGNode(planned.slice))) }
             catch { distilled = .failure(error) }
         } else { distilled = nil }
-        return try await SwiftNativePersistenceCore.withFileLock(growth) {
+        return try await DurableFiles.withFileLock(growth) {
             try await self.evictGrowthUnderLock(growth: growth, proposalRows: proposalRows, distilled: distilled)
         }
     }
@@ -36,10 +34,8 @@ extension REMConsolidator {
         let lessons = Set(approvedRows.map { $0.proposalText.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }.flatMap { REMGrowthWriter.entryParagraphRanges(body, $0) })
             .sorted { $0.lowerBound == $1.lowerBound ? $0.upperBound > $1.upperBound : $0.lowerBound < $1.lowerBound }
-        // Admit eviction by approved source size, before distillation; authored text cannot spend these lessons' retention allowance.
         guard lessons.map({ String(body[$0]) }).joined().count > REMConstants._REM_APPROVED_GROWTH_CHAR_CAP else { return nil }
         guard var range = lessons.first else { return nil }
-        // Keep one recoverable contiguous passage; authored text ends selection and only whitespace may join approved paragraphs.
         for next in lessons.dropFirst() {
             if body[range].count >= REMConstants._REM_GROWTH_EVICT_CHARS { break }
             guard next.lowerBound >= range.upperBound else { continue }
@@ -49,12 +45,10 @@ extension REMConsolidator {
         return (range, String(body[range]))
     }
 
-    /// The caller must hold the GROWTH file lock.
     private func evictGrowthUnderLock(
         growth: URL, proposalRows: [REMProposalRow], distilled: Result<(slice: String, node: KGNode), Error>?
     ) async throws -> Int {
         let body = try String(contentsOf: growth, encoding: .utf8)
-        // Reconcile pending history before the size cap can skip the pass.
         try await REMGrowthEvictionHistory.reconcilePending(
             growthBody: body,
             dataRoot: dataRoot,
@@ -69,7 +63,6 @@ extension REMConsolidator {
         let approvedRows = proposalRows
             .filter { $0.status == "approved" && REMProposalStore.supportsProposalTarget($0.targetDoc) }
         let kgNode = distilled.node
-        // Retain exact source and pending history before graph merge or splice; only a successful splice can certify eviction.
         let historyRecord = REMGrowthEvictionRecord(
             id: kgNode.id,
             evictedAt: kgNode.createdAt,
@@ -80,15 +73,12 @@ extension REMConsolidator {
             state: .pending
         )
         try await REMGrowthEvictionHistory.append(historyRecord, dataRoot: dataRoot)
-        // Check cancellation before either commit so cancellation during distillation leaves graph and GROWTH untouched.
         try Task.checkCancellation()
-        // Retain the passage in the graph before removing it from GROWTH; merge failure aborts.
         try await appendKGNode(kgNode)
 
         var rebuilt = String(body[..<evictableStart])
         rebuilt += String(body[cursor...])
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(Data(rebuilt.utf8), to: growth)
-        // Mark committed only after the splice; failed history writes leave retention pending without overclaiming eviction.
+        try DurableFiles.writeDataAtomicDurable(Data(rebuilt.utf8), to: growth)
         var committed = historyRecord
         committed.state = .committed
         try await REMGrowthEvictionHistory.append(committed, dataRoot: dataRoot)
@@ -137,9 +127,7 @@ extension REMConsolidator {
         }
         let id = Self.growthDistillationID(text)
         return KGNode(
-            // Key by exact source passage so a retry after graph-only success upserts instead of duplicating.
             id: id,
-            // Keep the canonical retained-passage pointer whole after the bounded summary so compressed nodes remain expandable.
             summary: String(summary.prefix(400)) + "\n\n" + REMGrowthEvictionHistory.pointer(id: id),
             sourceLines: text.split(separator: "\n").count,
             createdAt: NativeTimestampFormat.plainZulu(clock())
@@ -153,18 +141,17 @@ extension REMConsolidator {
         return "growth_\(digest)"
     }
 
-    /// Corroborate eviction with the matching graph node; unavailable graph evidence leaves original history pending.
     fileprivate static func growthDistillationNodeExists(id: String, dataRoot: URL) async throws -> Bool {
         let sqliteURL = dataRoot
             .appendingPathComponent("memory", isDirectory: true)
             .appendingPathComponent("memory.sqlite")
-        let indexer = try SwiftNativeKnowledgeGraphIndexer(memorySQLitePath: sqliteURL)
+        let indexer = try KnowledgeGraphIndexer(memorySQLitePath: sqliteURL)
         return try await indexer.growthDistillationExists(id: id)
     }
 
     private func appendKGNode(_ node: KGNode) async throws {
         let kgDir = dataRoot.appendingPathComponent("memory", isDirectory: true)
-        let indexer = try SwiftNativeKnowledgeGraphIndexer(
+        let indexer = try KnowledgeGraphIndexer(
             memorySQLitePath: kgDir.appendingPathComponent("memory.sqlite")
         )
         try await indexer.upsertGrowthDistillation(

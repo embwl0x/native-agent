@@ -15,7 +15,6 @@ extension NativeCognitionRuntime {
             && (explicit || configuration.backgroundMicrocyclesEnabled)
     }
 
-    /// Throttle journal/graph reads because rescheduling can fire repeatedly under load.
     static let studioCanonTendingMinimumInterval: TimeInterval = 30 * 60
 
     func considerStudioCanonTending(runNow: Bool = false, reply: MindClockReply? = nil) {
@@ -49,8 +48,6 @@ extension NativeCognitionRuntime {
         await rescheduleResidualRepairDeadline()
     }
 
-    /// Coalesce source invalidations on the existing deadline.
-    /// Stage proposals only; appendCanonRow requires the agent's seat before any canonical write.
     private func runStudioCanonTending(satisfyWait: Bool = false) async -> MindClockResult {
         guard studioCanonAdmitted(explicit: satisfyWait) else { return .init("stopped", "The tending pass stopped or canon admission closed.") }
         let report: StudioCanonTendingReport
@@ -83,7 +80,8 @@ extension NativeCognitionRuntime {
                 + (failures.isEmpty ? "" : " " + failures.joined(separator: " ")), fields: [
             "proposals": .array(report.stagedApprovalIDs.map(JSONValue.string)),
             "evaluatedWorks": .int(Int64(report.evaluatedWorks)),
-            "graphAvailable": .bool(report.audit.graphAvailable),
+            "graphAvailable": report.audit.map { .bool($0.graphAvailable) } ?? .null,
+            "auditPublished": .bool(report.audit != nil),
             "auditReadFailure": report.auditReadFailure.map(JSONValue.string) ?? .null,
             "auditPersistenceFailure": report.auditPersistenceFailure.map(JSONValue.string) ?? .null,
             "stagingFailure": report.stagingFailure.map(JSONValue.string) ?? .null,
@@ -91,10 +89,8 @@ extension NativeCognitionRuntime {
             "savedCardGaps": .array(report.savedCardGaps.map(JSONValue.string)),
             "satisfy_wait": .bool(satisfyWait)
         ], yield: report.stagedApprovalIDs.count)
-        // Publish committed cards and receipts even if later work fails or is cancelled.
         sourceWakes.canonNextAt = report.nextAt
         if !failures.isEmpty {
-            // Automatic passes lack reply callbacks, so persist exact failures and committed card identities.
             await substrate.recordReceipt(kind: "studio.canon_tending_unavailable", payload: .object(result.fields))
         }
         if !report.stagedApprovalIDs.isEmpty {
@@ -109,20 +105,19 @@ extension NativeCognitionRuntime {
                 ])
             )
         }
-        // Surface uncited relations without repairing them; announce only changes so unresolved mismatches cannot repeat every pass.
-        guard report.audit.graphAvailable else { return result }
-        let verdict = report.audit.isConsistent
+        guard let audit = report.audit, audit.graphAvailable else { return result }
+        let verdict = audit.isConsistent
             ? "consistent"
-            : "inconsistent:\(report.audit.mismatches.count)"
+            : "inconsistent:\(audit.mismatches.count)"
         guard lastStudioRelationAuditVerdict != verdict else { return result }
         lastStudioRelationAuditVerdict = verdict
-        guard !report.audit.isConsistent else { return result }
+        guard !audit.isConsistent else { return result }
         await substrate.recordReceipt(
             kind: "studio.relations_inconsistent",
             payload: .object([
-                "checked": .int(Int64(report.audit.relationsChecked)),
-                "mismatches": .array(report.audit.mismatches.map { $0.toJSON() }),
-                "unresolvedRelations": .int(Int64(report.audit.unresolvedRelations)),
+                "checked": .int(Int64(audit.relationsChecked)),
+                "mismatches": .array(audit.mismatches.map { $0.toJSON() }),
+                "unresolvedRelations": .int(Int64(audit.unresolvedRelations)),
                 "repaired": .bool(false),
                 "health": .string(
                     StudioCanonTending.auditHealthPath(dataRoot: dataRoot).path

@@ -27,7 +27,9 @@ Key ownership boundaries:
   **ToolExecution** own chat turns, model routing, recall/writeback, policy, and
   tool dispatch in process.
 - **BackgroundLoops**, **TriggerScheduler**, **DreamREMCycle**, and
-  **BackgroundWork** own unattended work from the Swift app. The engine assembles the Diagnostics page from the status and Doctor owners.
+  **BackgroundWork** run background work from the Swift app. Work admitted
+  through `UnattendedWork` uses `PermissionLaw` admission. The engine assembles
+  the Diagnostics page from the status and Doctor owners.
 - **PersonaEngine** compiles the selected persona documents and surface guidance.
   **TrustCenter** owns capability-pack admission and the part-installation port.
 - **ToolRegistry**,

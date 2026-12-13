@@ -7,27 +7,35 @@ extension SenseHelperProcess {
     func resetObservation() {
         observationGeneration = UUID()
         observation?.cancel(); observation = nil
-        observedSource = nil; pendingChange = nil; watching = false
+        observedSource = nil; pendingChange = nil; watchSettled = false
+        fileObservationEvents = nil
+        fileObservationFailure = nil
+        lastSkippedFileLinks = 0
     }
 
-    func receiveChange(_ change: SenseSourceChange, generation: UUID) async {
+    func receiveChange(_ change: SenseSourceChange, generation: UUID, initial: Bool = false) async {
         guard !stopped, !Task.isCancelled, generation == observationGeneration else { return }
-        if case .absent = change {
-            // Checked absence supplies no helper bytes; retain the source watch and report absence through sense news.
+        if case .absent(_, let events) = change {
+            fileObservationEvents = events
+            fileObservationFailure = nil
             do {
                 try await postNews(SenseNews(senseID: record.id, version: record.version,
                     address: sourceAddress ?? record.corner.key,
                     summary: "Watched path is absent.", at: Date()))
                 pendingChange = nil
                 sourceUnavailable = false
+                lastSkippedFileLinks = 0
             } catch {
                 await terminate(failure: HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record)))
             }
             return
         }
-        guard case .changed(let material, _, _) = change else {
+        guard case .changed(let material, let file, _) = change else {
             if case .unavailable(let failure) = change {
+                fileObservationEvents = nil
+                fileObservationFailure = failure
                 sourceUnavailable = true
+                if case .fileKind = record.corner, !watchSettled { return }
                 do {
                     try await postNews(SenseNews(senseID: record.id, version: record.version,
                         address: sourceAddress ?? record.corner.key,
@@ -37,6 +45,10 @@ extension SenseHelperProcess {
                 }
             }
             return
+        }
+        if let file {
+            fileObservationEvents = file.events
+            fileObservationFailure = nil
         }
         if sourceUnavailable {
             do {
@@ -52,13 +64,32 @@ extension SenseHelperProcess {
             guard content != lastAppObservation else { return }
             lastAppObservation = content
         }
+        let skippedLinks = file?.skippedLinks ?? 0
+        if skippedLinks != lastSkippedFileLinks {
+            lastSkippedFileLinks = skippedLinks
+            if skippedLinks > 0 {
+                do {
+                    try await postNews(SenseNews(senseID: record.id, version: record.version, address: sourceAddress ?? record.corner.key,
+                        summary: "Skipped symbolic links while watching the folder (\(skippedLinks) total).", at: Date()))
+                } catch {
+                    await terminate(failure: HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record)))
+                    return
+                }
+            }
+        }
+        if initial, file?.isDirectory == true, case .file(let path, _, _) = material {
+            guard skippedLinks == 0, SenseMaterial.packageExtensions.contains(URL(fileURLWithPath: path).pathExtension.lowercased()) else { return }
+        }
         pendingChange = material
-        if pending == nil, watching { onSourceChange() }
+        if pending == nil, isFollowing() { onSourceChange() }
     }
 
     func observationEnded(_ generation: UUID) async {
         guard generation == observationGeneration, !stopped, !Task.isCancelled else { return }
-        observation = nil; observedSource = nil; pendingChange = nil; watching = false
+        let wasFollowing = watchSettled
+        observation = nil; observedSource = nil; pendingChange = nil; watchSettled = false
+        fileObservationEvents = nil
+        if case .fileKind = record.corner, !wasFollowing { return }
         let summary: String
         switch record.corner {
         case .site: summary = "Stopped following this site because its Chrome source events ended."
@@ -78,15 +109,13 @@ extension SenseHelperProcess {
 
     static func appObservation(_ material: SenseMaterial) -> JSONValue? {
         guard case .accessibility(.object(var fields)) = material else { return nil }
-        // Selection-frame changes are bookkeeping and must not become world news.
         fields.removeValue(forKey: "frame_id")
-        // Compare the same app content fields for baseline and events; subscription coverage belongs to the observer.
         fields.removeValue(forKey: "ax_watch_coverage")
         return .object(fields)
     }
 
     func drainChange() async {
-        guard !stopped, watching, pending == nil, pendingChange != nil, let source = observedSource else { return }
+        guard isFollowing(), pending == nil, pendingChange != nil, let source = observedSource else { return }
         let generation = observationGeneration
         do {
             if let registry = SensesHub.shared.registry {
@@ -95,10 +124,9 @@ extension SenseHelperProcess {
                     await stop(); return
                 }
             }
-            guard !stopped, !Task.isCancelled, pending == nil,
-                  watching && observationGeneration == generation, let material = pendingChange else { return }
+            guard isFollowing(), !Task.isCancelled, pending == nil,
+                  observationGeneration == generation, let material = pendingChange else { return }
             pendingChange = nil
-            let previousNews = newsGeneration
             let outcome = await request(.watch, source: source, operation: .init(turn: nil, passive: true), changed: material)
             guard !stopped, !Task.isCancelled, observationGeneration == generation else { return }
             if case .failed(let failure) = outcome {
@@ -108,10 +136,6 @@ extension SenseHelperProcess {
                         Live change could not be read: \(ContextSecretContentPolicy.redactedFragment(failure.code)): \
                         \(ContextSecretContentPolicy.redactedFragment(failure.message))
                         """, at: Date()))
-            } else if case .app = record.corner, newsGeneration == previousNews {
-                try await postNews(SenseNews(senseID: record.id, version: record.version,
-                    address: sourceAddress ?? record.corner.key, summary: "App view changed.", at: Date(),
-                    changeID: UUID().uuidString))
             }
         } catch {
             guard !stopped, !Task.isCancelled, observationGeneration == generation else { return }

@@ -3,6 +3,10 @@ import GRDB
 // Blueprint: | `ActivitySpanStore.swift` | `ActivitySpanStore`: per-root acquisition; retention owes compaction until VACUUM and checkpoints succeed |
 
 public actor ActivitySpanStore {
+    struct InvalidStoredSpan: Error {
+        let field: String
+    }
+
     private actor Stores {
         var stores: [URL: (store: ActivitySpanStore, identity: NSObject)] = [:]
 
@@ -56,7 +60,6 @@ public actor ActivitySpanStore {
         var configuration = Configuration()
         configuration.busyMode = .timeout(2)
         configuration.prepareDatabase { db in
-            // WAL storage requires checkpointing for physical privacy deletion.
             try db.execute(sql: "PRAGMA journal_mode = WAL")
             try db.execute(sql: "PRAGMA journal_size_limit = 4194304; PRAGMA temp_store = MEMORY")
         }
@@ -84,7 +87,6 @@ public actor ActivitySpanStore {
                 """)
         }
 
-        // Activity history must remain owner-only; group or world readability exposes private behavior.
         try? FileManager.default.setAttributes(
             [.posixPermissions: NSNumber(value: Int16(0o600))],
             ofItemAtPath: databaseURL.path
@@ -149,7 +151,6 @@ public actor ActivitySpanStore {
                     arguments: [timestamp, reason.rawValue, id]
                 )
             case .reconcileAbandoned:
-                // A crash provides no evidence of activity after the last observation.
                 try db.execute(
                     sql: """
                     UPDATE activity_span
@@ -163,7 +164,6 @@ public actor ActivitySpanStore {
     }
 
 
-    /// Commit deletion with compaction debt so physical privacy cleanup remains owed across failure or restart.
     @discardableResult
     public func prune(
         olderThan retention: TimeInterval = ActivitySpanStore.defaultRetention,
@@ -185,7 +185,6 @@ public actor ActivitySpanStore {
         if result.compactionOwed {
             try checkpointAndVacuum()
         } else {
-            // Checkpoint the WAL even when no rows expire so ordinary capture also becomes durable.
             try checkpointWAL()
         }
         return result.deleted
@@ -197,7 +196,6 @@ public actor ActivitySpanStore {
     }
 
 
-    /// Query overlap, not starts: a span begun yesterday still contributes its time inside today.
     public func spansOverlapping(
         from: Double,
         to: Double,
@@ -207,10 +205,9 @@ public actor ActivitySpanStore {
     ) throws -> [ActivitySpan] {
         let excluded = policy.map { Array($0.effectiveExcludedBundleIDs) } ?? []
         return try dbQueue.read { db in
-            var predicate = "started_at <= ? AND COALESCE(ended_at, last_seen_at) >= ?"
+            var predicate = "started_at < ? AND COALESCE(ended_at, last_seen_at) > ? AND COALESCE(ended_at, last_seen_at) > started_at"
             var arguments: [DatabaseValueConvertible] = [to, from]
             if let bundleID, !bundleID.isEmpty {
-                // Restrict before LIMIT so unrelated rows cannot displace valid matches and imply an empty answer.
                 predicate += " AND bundle_id = ?"
                 arguments.append(bundleID)
             }
@@ -225,7 +222,6 @@ public actor ActivitySpanStore {
         }
     }
 
-    /// Apply current exclusions before LIMIT so excluded history cannot displace valid answer rows.
     private static func fetchSpans(
         _ db: Database,
         predicate: String,
@@ -253,7 +249,6 @@ public actor ActivitySpanStore {
     }
 
 
-    /// Remove recoverable database and WAL bytes as well as the logical rows.
     @discardableResult
     public func purge(bundleID: String) throws -> Int {
         try deleteAndCompact(sql: "DELETE FROM activity_span WHERE bundle_id = ?", arguments: [bundleID])
@@ -279,46 +274,60 @@ public actor ActivitySpanStore {
         return deleted
     }
 
-    /// Checkpoint, VACUUM, then checkpoint: merge WAL, remove freed pages, then clear the rewrite WAL.
     public func checkpointAndVacuum() throws {
         try dbQueue.writeWithoutTransaction { db in
-            func checkpoint() throws {
-                guard let row = try Row.fetchOne(db, sql: "PRAGMA wal_checkpoint(TRUNCATE)"),
-                      (row[0] as Int) == 0, (row[1] as Int) == (row[2] as Int) else {
-                    throw DatabaseError(resultCode: .SQLITE_BUSY, message: "Activity privacy deletion could not finish clearing the WAL.")
-                }
-            }
-            try checkpoint()
+            try Self.checkpointWAL(db)
             try db.execute(sql: "VACUUM")
-            try checkpoint()
-            // Clear the obligation only after physical cleanup, leaving it owed across a crash or failure.
+            try Self.checkpointWAL(db)
             try db.execute(sql: "DELETE FROM activity_compaction_owed WHERE id = 1")
         }
     }
 
     public func checkpointWAL() throws {
         try dbQueue.writeWithoutTransaction { db in
-            try db.execute(sql: "PRAGMA wal_checkpoint(TRUNCATE)")
+            try Self.checkpointWAL(db)
+        }
+    }
+
+    private static func checkpointWAL(_ db: Database) throws {
+        guard let row = try Row.fetchOne(db, sql: "PRAGMA wal_checkpoint(TRUNCATE)"),
+              (row[0] as Int) == 0, (row[1] as Int) == (row[2] as Int) else {
+            throw DatabaseError(resultCode: .SQLITE_BUSY, message: "Activity history could not finish clearing the WAL.")
         }
     }
 
     private static func span(from row: Row) throws -> ActivitySpan {
+        func decode<T: DatabaseValueConvertible>(_ column: String) throws -> T {
+            do {
+                return try row.decode(T.self, forColumn: column)
+            } catch {
+                throw InvalidStoredSpan(field: column)
+            }
+        }
+
+        func timestamp(_ value: Double, field: String) throws -> Double {
+            guard value.isFinite else { throw InvalidStoredSpan(field: field) }
+            return value
+        }
+
         let storedCount: DatabaseValue = row["event_count"]
         guard case .int64(let integer) = storedCount.storage,
               let count = Int(exactly: integer), count >= 0 else {
-            throw ActivityRollups.RollupError.invalidEventCount(source: "span \(row["id"] as String)")
+            throw InvalidStoredSpan(field: "event_count")
         }
-        return ActivitySpan(
-            id: row["id"],
-            startedAt: row["started_at"],
-            endedAt: row["ended_at"],
-            lastSeenAt: row["last_seen_at"],
-            bundleId: row["bundle_id"],
-            appName: row["app_name"],
-            titleRedacted: row["title_redacted"],
+        let reason = (row["close_reason"] as String?).flatMap(ActivityCloseReason.init(rawValue:))
+        let endedAt: Double? = try decode("ended_at")
+        return try ActivitySpan(
+            id: decode("id"),
+            startedAt: timestamp(decode("started_at"), field: "started_at"),
+            endedAt: endedAt.map { try timestamp($0, field: "ended_at") },
+            lastSeenAt: timestamp(decode("last_seen_at"), field: "last_seen_at"),
+            bundleId: decode("bundle_id"),
+            appName: decode("app_name"),
+            titleRedacted: decode("title_redacted"),
             eventCount: count,
-            closeReason: (row["close_reason"] as String?).flatMap(ActivityCloseReason.init(rawValue:)),
-            tzOffsetMin: row["tz_offset_min"]
+            closeReason: reason,
+            tzOffsetMin: decode("tz_offset_min")
         )
     }
 

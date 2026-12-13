@@ -5,8 +5,6 @@ import NativeAgentShared
 import Synchronization
 // Blueprint: | `AgentACPPipeReader.swift` | Bounded ACP pipe reads, backpressure and closure |
 
-/// Per-process kernel readiness avoids an idle pipe starving other connections on Foundation's shared reader. One consumer preserves wire order and
-/// backpressure without blocking reads or per-chunk tasks.
 final class AgentACPPipeReader: Sendable {
     let closed = ScopedWaiter()
     let chunks: AsyncThrowingStream<Data, Error>

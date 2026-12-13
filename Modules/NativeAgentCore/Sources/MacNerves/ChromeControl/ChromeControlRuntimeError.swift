@@ -5,6 +5,7 @@ import PersistenceCore
 
 public enum ChromeControlRuntimeError: Error, LocalizedError, Sendable, Equatable {
     case disabled
+    case paused(reason: String, remedy: JSONValue)
     case disconnected
     case stopped
     case connectionUnavailable(String)
@@ -12,18 +13,24 @@ public enum ChromeControlRuntimeError: Error, LocalizedError, Sendable, Equatabl
     case invalidResponse
     case requestTimedOut
     case extensionRejected(code: String, message: String)
-    case outcomeUnknown(action: String, reason: String)
+    case outcomeUnknown(action: String, reason: String, remedy: JSONValue? = nil)
     case socketFailure(Int32)
     case socketPathTooLong
     case relayUnavailable
     case unsafeSocketPath
     case conversationContext(String)
 
+    var pauseRemedy: JSONValue? {
+        if case .paused(_, let remedy) = self { return remedy }
+        return nil
+    }
+
     public var remedy: JSONValue? {
         switch self {
         case .disabled:
             return Repair.why(owner: "trust/policy.json / chromeControlPolicy.enabled",
                               tap: "NativeAgent > Trust > Mac > Chrome control")
+        case .paused(_, let remedy), .outcomeUnknown(_, _, .some(let remedy)): return remedy
         case .disconnected:
             return Repair.remedy(owner: "Chrome native messaging / extension attach",
                 nextCall: .object(["tool": .string("app"), "input": .object(["action": .string("chrome.status")])]), tap: nil)
@@ -35,12 +42,11 @@ public enum ChromeControlRuntimeError: Error, LocalizedError, Sendable, Equatabl
         }
     }
 
-    /// Transport-owned evidence. Dispatched mutations use outcomeUnknown; a missing connection cannot have read a page or emitted an action.
     public var failureEffects: ToolFailureError.Effects? {
         switch self {
         case .outcomeUnknown: .unknown
         case .extensionRejected(let code, _) where ["invalid_url", "url_scheme_not_allowed", "navigation_url_blocked"].contains(code): .some(.none)
-        case .disabled, .disconnected, .stopped,
+        case .disabled, .paused, .disconnected, .stopped,
              .connectionUnavailable, .handshakeRejected,
              .socketPathTooLong, .relayUnavailable, .unsafeSocketPath: .some(.none)
         case .invalidResponse, .requestTimedOut, .extensionRejected, .socketFailure, .conversationContext: nil
@@ -50,6 +56,7 @@ public enum ChromeControlRuntimeError: Error, LocalizedError, Sendable, Equatabl
     public var errorDescription: String? {
         switch self {
         case .disabled: return "Chrome control is off in Trust Center."
+        case .paused(let reason, _): return "Pause everything is on. \(reason)"
         case .disconnected: return "The Chrome extension's connection to NativeAgent ended. raw view · Chrome native messaging transport; no page was read."
         case .stopped: return "Chrome control has stopped."
         case .connectionUnavailable(let reason): return reason + " raw view · Chrome native messaging transport; no page was read."
@@ -65,7 +72,7 @@ public enum ChromeControlRuntimeError: Error, LocalizedError, Sendable, Equatabl
             default: ""
             }
             return "Chrome refused the control request (\(code)): \(message)" + next
-        case .outcomeUnknown(let action, let reason):
+        case .outcomeUnknown(let action, let reason, _):
             return """
                 Chrome did not confirm \(action) after dispatch. \(reason) The action may have completed; do not automatically repeat it. Observe the page \
                 before retrying.

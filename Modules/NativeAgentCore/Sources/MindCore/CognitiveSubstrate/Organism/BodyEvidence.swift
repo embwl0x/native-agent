@@ -27,8 +27,6 @@ public struct OrganismLifeReading: Sendable {
     public let handPain: [OrganismHandPain]
 }
 
-/// Secret-free evidence classes shared by the narrow body-read projections. These are correlation references only; payloads, credentials, paths, user text, and
-/// provider output never enter the body belief layer.
 public enum BodyEvidenceClass: String, Codable, Sendable, Equatable, CaseIterable {
     case signedPeerContact
     case apnsAcceptance
@@ -49,10 +47,9 @@ public enum BodyEvidenceClass: String, Codable, Sendable, Equatable, CaseIterabl
     case lowPowerMode
 }
 
-public struct BodyEvidenceReference: Codable, Sendable, Equatable, Identifiable {
+public struct BodyEvidenceReference: Sendable, Equatable, Identifiable {
     public let id: String
     public let evidenceClass: BodyEvidenceClass
-    /// Source-domain time. Retained for provenance, but never used to settle physiology. Freshness is always computed from locally received time.
     public let observedAt: Date
     public let receivedAt: Date
     public let reliability: Double
@@ -71,24 +68,6 @@ public struct BodyEvidenceReference: Codable, Sendable, Equatable, Identifiable 
         self.reliability = reliability.finiteClamped01(fallback: 0)
     }
 
-    private enum CodingKeys: String, CodingKey {
-        case id, evidenceClass, observedAt, receivedAt, reliability
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let rawID = try container.decode(String.self, forKey: .id)
-        guard ProviderPathEvidence.isCanonicalDigest(rawID) else {
-            throw DecodingError.dataCorruptedError(forKey: .id, in: container,
-                debugDescription: "Body evidence requires its canonical SHA-256 identity")
-        }
-        self.id = rawID
-        self.evidenceClass = try container.decode(BodyEvidenceClass.self, forKey: .evidenceClass)
-        self.observedAt = try container.decode(Date.self, forKey: .observedAt)
-        self.receivedAt = try container.decode(Date.self, forKey: .receivedAt)
-        self.reliability = try container.decode(Double.self, forKey: .reliability).finiteClamped01()
-    }
-
     static func digest(_ value: String) -> String {
         let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
         let bounded = clean.isEmpty ? "anonymous" : String(clean.prefix(512))
@@ -98,8 +77,7 @@ public struct BodyEvidenceReference: Codable, Sendable, Equatable, Identifiable 
     }
 }
 
-/// Typed reads are bounded projections, not evidence owners; normalize hostile decoding and reject future local receipts.
-public struct BodyBeliefMetrics: Codable, Sendable, Equatable {
+public struct BodyBeliefMetrics: Sendable, Equatable {
     public let generatedAt: Date
     public let estimate: Double
     public let uncertainty: Double
@@ -130,25 +108,6 @@ public struct BodyBeliefMetrics: Codable, Sendable, Equatable {
         self.observedAt = bounded.map(\.observedAt).max() ?? observedAt
         self.receivedAt = bounded.map(\.receivedAt).max() ?? receivedAt
         self.nextMeaningfulExpiry = nextMeaningfulExpiry
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case generatedAt, estimate, uncertainty, freshness, evidence
-        case observedAt, receivedAt, nextMeaningfulExpiry
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(
-            generatedAt: try container.decode(Date.self, forKey: .generatedAt),
-            estimate: try container.decode(Double.self, forKey: .estimate),
-            uncertainty: try container.decode(Double.self, forKey: .uncertainty),
-            freshness: try container.decode(Double.self, forKey: .freshness),
-            evidence: try container.decodeIfPresent([BodyEvidenceReference].self, forKey: .evidence) ?? [],
-            observedAt: try container.decodeIfPresent(Date.self, forKey: .observedAt),
-            receivedAt: try container.decodeIfPresent(Date.self, forKey: .receivedAt),
-            nextMeaningfulExpiry: try container.decodeIfPresent(Date.self, forKey: .nextMeaningfulExpiry)
-        )
     }
 
     static func boundedEvidence(

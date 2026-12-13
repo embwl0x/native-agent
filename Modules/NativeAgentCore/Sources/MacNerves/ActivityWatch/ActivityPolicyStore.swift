@@ -2,7 +2,6 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `ActivityPolicyStore.swift` | Checked activity policy persistence and owner invalidation |
 
-/// Keep policy beside the span DB so wiping the activity-watch directory removes both.
 public struct ActivityPolicyStore: Sendable {
     public enum StoreError: Error, LocalizedError, Equatable {
         case unavailable(String)
@@ -28,8 +27,6 @@ public struct ActivityPolicyStore: Sendable {
         self.fileURL = fileURL
     }
 
-    /// Missing is the documented safe bootstrap. An existing unreadable,
-    /// non-regular, or malformed authority file is unavailable, not "missing".
     public func loadChecked() throws -> ActivityPolicy {
         let attributes: [FileAttributeKey: Any]
         do {
@@ -58,13 +55,11 @@ public struct ActivityPolicyStore: Sendable {
     }
 
     public func save(_ policy: ActivityPolicy) throws {
-        // A settings mutation may bootstrap a missing file, but it must never
-        // overwrite existing bytes that the owner cannot validate.
         _ = try loadChecked()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(policy)
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: fileURL)
+        try DurableFiles.writeDataAtomicDurable(data, to: fileURL)
         try FileManager.default.setAttributes(
             [.posixPermissions: NSNumber(value: Int16(0o600))],
             ofItemAtPath: fileURL.path

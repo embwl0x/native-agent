@@ -1,10 +1,8 @@
 import Foundation
-import NativeAgentCore
-// Blueprint: | `RepairDebt.swift` | `RepairDebt`: typed repair owed by an experience, with one codec to persisted claim lines |
+import NativeAgentShared
+import PersistenceCore
+// Blueprint: | `RepairDebt.swift` | Repair debt claim codec, shared readout and next-call decoding |
 
-/// The repair one experience owes. Its persisted form is the experience's claim
-/// lines (`owner: …`, `operation: …`, `lever: …`, `next_call: …`, `tap: …`),
-/// read and written only here; each value is kept verbatim, never split.
 public struct RepairDebt: Sendable, Equatable {
     public var owner: String?
     public var operation: String?
@@ -35,6 +33,51 @@ public struct RepairDebt: Sendable, Equatable {
             .compactMap { key, value in value.map { Experience.Claim(claim: key + ": " + $0, evidence: []) } }
     }
 
+    package typealias Call = (value: JSONValue?, words: String, recorded: String?)
+
+    package struct Readout {
+        package let title: String, words: String
+        package let owner: String?, tap: String?, state: String?
+        fileprivate let callClaim: String?
+        package var nextCall: Call? { callClaim.map(RepairDebt.readCall) }
+    }
+
+    package func readout(_ experience: Experience) -> Readout {
+        let operation = self.operation ?? experience.outcome?.domain
+        let state = experience.owes["repair"]?.phase.rawValue
+        let named = [operation, state, owner.map { "(" + $0 + ")" }].compactMap { $0 }.joined(separator: " ")
+        return Readout(title: Self.title(operation), words: experience.face?.words ?? (named.isEmpty ? experience.id : named),
+                       owner: owner, tap: tap, state: state, callClaim: nextCall)
+    }
+
+    private static func title(_ operation: String?) -> String {
+        guard let operation, let head = operation.split(separator: ":").first else { return "A repair with no recorded operation" }
+        func words(_ part: Substring) -> String { part.replacingOccurrences(of: ".", with: " ").replacingOccurrences(of: "_", with: " ") }
+        func wordShaped(_ part: Substring) -> Bool { part.count <= 40 && !part.contains(where: { $0.isNumber || $0 == "/" }) }
+        let parts = Array(operation.split(separator: ":").dropFirst())
+        let subject = parts.indices.filter { index in
+            wordShaped(parts[index]) && !(index + 1 < parts.count && !wordShaped(parts[index + 1]))
+        }.map { words(parts[$0]) }
+        let named = words(head)
+        let title = named.prefix(1).uppercased() + named.dropFirst()
+        return subject.isEmpty ? title : title + ": " + subject.joined(separator: ", ")
+    }
+
+    package static func readCall(_ call: String) -> Call {
+        do {
+            let doorCall = call.hasPrefix("app ")
+            let parsed = try JSONValue.parse(Data((doorCall ? call.dropFirst(4) : call[...]).utf8))
+            let value: JSONValue = doorCall ? .object(["tool": .string("app"), "input": parsed]) : parsed
+            guard let fields = value.objectValue, let tool = fields["tool"]?.nonblankString, let input = fields["input"]?.objectValue else {
+                return (nil, "Repair call unreadable: expected a tool name and object input in the next_call claim.", nil)
+            }
+            let verb = input["action"]?.nonblankString ?? input["page"]?.nonblankString ?? input["find"]?.nonblankString ?? tool
+            return (value, "repair with " + verb, call)
+        } catch {
+            return (nil, "Repair call unreadable: " + error.localizedDescription, nil)
+        }
+    }
+
     public func matches(operation: String, owner: String) -> Bool { self.operation == operation && self.owner == owner }
 
     public func isSettled(by operation: String) -> Bool {
@@ -42,7 +85,6 @@ public struct RepairDebt: Sendable, Equatable {
             || self.operation.map { !$0.contains(":") && operation.hasPrefix($0 + ":") } == true
     }
 
-    /// The claim lines a debt `isSettled(by: operation)` carries: its operation, its lever, or the bare action name.
     static func settlingLines(_ operation: String) -> [String] {
         ["operation: " + operation, "lever: " + operation]
             + (operation.firstIndex(of: ":").map { ["operation: " + String(operation[..<$0])] } ?? [])

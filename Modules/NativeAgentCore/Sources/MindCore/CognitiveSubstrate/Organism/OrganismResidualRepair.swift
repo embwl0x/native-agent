@@ -83,7 +83,6 @@ public enum OrganismResidualRepair {
             totals.surprise += decayed(violated ? max(0.45, prediction.confidence) : max(0.25, prediction.uncertainty))
         }
 
-        // Inspect current tissue and bind exact target ids so delayed source timestamps cannot hide repairable evidence.
         let charged = hasUnrepairedFieldMutation ? Array(field.nodes.values.filter(OrganismDreamRepair.hasRepairableCharge)
             .sorted {
                 if $0.charge != $1.charge { return $0.charge > $1.charge }
@@ -143,8 +142,6 @@ public enum OrganismResidualRepair {
             1,
             components.predictionResidual + components.fieldChargeResidual + fieldUncertainty
         )
-        // Once a bounded repair pass has started for a generation, finish the remaining exact targets even if the aggregate residue drops below the initial
-        // arming threshold. Otherwise the fifth-and-later target could remain permanently charged behind a small residual sum.
         let localRepairPressure = repairState.lastReceipt != nil && hasTargets
             ? max(minimumPressure, measuredLocalRepairPressure)
             : measuredLocalRepairPressure
@@ -153,8 +150,6 @@ public enum OrganismResidualRepair {
             + (hasTargets ? 1 : 0)
             + (derivedCalibration > 0 && ledger.lastUpdatedAt != nil ? 1 : 0))
 
-        // Scheduling follows the trusted ingestion anchor. Source event and persisted field timestamps remain provenance, but a future-dated or delayed source
-        // clock must never delay/accelerate quiet physiology.
         let trustedIngestionAt = lastSignalAt.flatMap { $0 <= now ? $0 : nil }
         let trustedRepairAt = lastRepairAt.flatMap { $0 <= now ? $0 : nil }
         let fallbackEvidenceAt = ([field.lastUpdatedAt]
@@ -172,8 +167,6 @@ public enum OrganismResidualRepair {
             .filter { $0.status == .pending && $0.horizon?.peerJobID == nil && $0.dueAt > now }
             .map(\.dueAt)
             .min()
-        // Below threshold, monotonic residual decay cannot create a crossing; only exact pending prediction expiries are worth scheduling. Heat never disarms
-        // repair.
         let nextWake = [localNext, pendingPredictionDue].compactMap { $0 }.filter { $0 > now }.min()
         return OrganismResidualRepairOpportunity(
             generatedAt: now,

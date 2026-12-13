@@ -29,7 +29,6 @@ public enum SomaticSignalKind: String, Codable, Sendable, Equatable, CaseIterabl
     case approvalResolved
     case appWake
     case appSleep
-    /// Horizon refresh changes prediction rows only, without chemistry, body facts, field associations or intrinsic valence.
     case horizonRefresh
     case organDeviated
 }
@@ -76,8 +75,12 @@ public struct SomaticSignal: Codable, Sendable, Equatable, Identifiable {
             let cleanKey = String(key.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
             guard !cleanKey.isEmpty else { continue }
             var keyBounds = bounds
-            if kind == .horizonRefresh, key == OrganismHorizonRegister.peerJobsKey || key == OrganismHorizonRegister.acknowledgedKey {
-                keyBounds.maximumArrayItems = OrganismHorizonRegister.maximumPeerJobs
+            if kind == .horizonRefresh {
+                if key == OrganismHorizonRegister.metadataKey, case .array(let sources)? = metadata[key] {
+                    keyBounds.maximumArrayItems = sources.count
+                } else if key == OrganismHorizonRegister.peerJobsKey || key == OrganismHorizonRegister.acknowledgedKey {
+                    keyBounds.maximumArrayItems = OrganismHorizonRegister.maximumPeerJobs
+                }
             }
             out[cleanKey] = JSONValueBounding.bounded(
                 metadata[key] ?? .null,

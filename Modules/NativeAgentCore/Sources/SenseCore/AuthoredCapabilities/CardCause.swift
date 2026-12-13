@@ -1,5 +1,5 @@
 import Synchronization
-// Blueprint: | `CardCause.swift` | Reason a request drew an approval card |
+// Blueprint: | `CardCause.swift` | Identity of the approval card that authorized execution |
 
 public final class CardCause: Sendable {
     private let id: Mutex<String?>

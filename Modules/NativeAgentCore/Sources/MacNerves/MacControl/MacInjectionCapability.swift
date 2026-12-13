@@ -4,8 +4,6 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `MacInjectionCapability.swift` | Expiring, body-bound single-use Mac injection authority |
 
-/// Replay authority is body-bound, expiring and single-use; an approval marker alone grants nothing. Ordinary dispatch retains policy, Full Mac, category, TCC
-/// and driver gates.
 public struct MacInjectionCapability: Sendable, Equatable {
     public let approvalID: String
     public let action: String
@@ -30,10 +28,8 @@ public struct MacInjectionCapability: Sendable, Equatable {
         self.nonce = nonce
     }
 
-    /// Allow a dispatcher hop without leaving time to bank authorization.
     public static let defaultTTLSeconds: Double = 120
 
-    /// Minting does not independently verify approval; the caller must supply a resolved decision id.
     public static func mint(
         approvalID: String,
         action: String,
@@ -64,7 +60,6 @@ public struct MacInjectionCapability: Sendable, Equatable {
         case digestUnavailable = "capability_digest_unavailable"
     }
 
-    /// Validation is side-effect free; the execution owner consumes the capability only after it passes.
     public func authorizationFailure(
         action rawAction: String,
         body: [String: JSONValue],
@@ -86,8 +81,6 @@ public struct MacInjectionCapability: Sendable, Equatable {
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
-    /// Exclude injected transport keys so the approved argument digest matches the dispatched body. `__` keys, operation ids and trigger labels describe
-    /// transport rather than the authorized effect.
     public static func bodyDigest(action: String, body: [String: JSONValue]) -> String? {
         var canonicalBody: [String: JSONValue] = [:]
         for (key, value) in body {

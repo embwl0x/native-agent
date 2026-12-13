@@ -25,7 +25,6 @@ public struct TurnTraceGroup: Identifiable, Sendable {
 public enum TurnTraceGrouping {
     public static func group(_ events: [TurnTraceEvent]) -> [TurnTraceGroup] {
         guard !events.isEmpty else { return [] }
-        // Equal timestamps preserve arrival order: live emission order or persisted append order.
         var byTurn: [String: [(index: Int, event: TurnTraceEvent)]] = [:]
         for (i, ev) in events.enumerated() { byTurn[ev.turnId, default: []].append((i, ev)) }
 
@@ -38,7 +37,6 @@ public enum TurnTraceGrouping {
             }
             let sorted = sortedPairs.map(\.event)
             guard let started = sorted.first?.ts, let last = sorted.last?.ts else { continue }
-            // Surface and session are turn-wide; missing rows can borrow the first recorded value.
             let surface = sorted.lazy.compactMap { $0.surface }.first
             let session = sorted.lazy.compactMap { $0.sessionId }.first
             let (tokens, ttft, measurementError) = llmSummary(sorted)
@@ -66,7 +64,6 @@ public enum TurnTraceGrouping {
         var ttft: Int? = nil
         for ev in events where ev.kind == "llm.call" {
             guard case .object(let p) = ev.payload else { continue }
-            // Only the recorder's camelCase keys count; aliases could double-count evidence.
             do {
                 let tokens = try TraceMeasurement.tokens(p)
                 for (key, count) in [("inputTokens", tokens.input), ("outputTokens", tokens.output)] {
@@ -88,7 +85,6 @@ public enum TurnTraceGrouping {
 }
 
 enum TraceMeasurement {
-    /// The recorder's current token vocabulary, shared by grouping and row titles.
     static func tokens(_ payload: [String: JSONValue]) throws -> (input: Int64?, output: Int64?) {
         (input: try value(payload["inputTokens"], field: "inputTokens"),
          output: try value(payload["outputTokens"], field: "outputTokens"))

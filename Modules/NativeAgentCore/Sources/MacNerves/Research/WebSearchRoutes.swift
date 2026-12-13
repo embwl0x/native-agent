@@ -19,7 +19,8 @@ public enum WebSearchRoutes {
             try Task.checkCancellation()
             let response = try await searxng()
             try Task.checkCancellation()
-            if response.enginesFailed {
+            let verdict = response.verdict
+            if case .enginesFailed = verdict {
                 return .object(["status": .string("failed"), "reason": .string("searxng_failed"),
                     "route": .string("searxng"), "elapsed_ms": elapsed(), "result": response.toJSON(),
                     "agent": .string("web"), "untrusted_remote_data": .bool(true),
@@ -30,9 +31,13 @@ public enum WebSearchRoutes {
                 return failure("searxng_unreadable", "The search response was unreadable. Retry this search.")
             }
             result["route"] = .string("searxng")
-            if !response.hasContent { result["message"] = .string(response.gaps.isEmpty
-                ? "No results from SearXNG. Try other words."
-                : "No usable results; the named result gaps do not establish no matches. Repair the reported SearXNG result fields.") }
+            switch verdict {
+            case .empty:
+                result["message"] = .string("No results from SearXNG. Try other words.")
+            case .incomplete where !response.hasContent:
+                result["message"] = .string("No usable results. Search coverage is incomplete. Repair the reported SearXNG result fields.")
+            default: break
+            }
             result["elapsed_ms"] = elapsed()
             return .object(["status": .string("ok"), "result": .object(result)])
         } catch where Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {

@@ -2,10 +2,12 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `TurnCheckpoint.swift` | Persisted checkpoint, turn identity and terminal trace for interrupted work |
+import Synchronization
+// Blueprint: | `TurnCheckpoint.swift` | Persisted checkpoint and turn identity for interrupted work |
 
 public struct TurnCheckpoint: Codable, Sendable, Equatable {
-    /// A declared hidden arrival has no user transcript row. Its input stays with this checkpoint alone.
+    private static let stateDirectoryLock = Mutex(())
+
     public struct HiddenInput: Codable, Sendable, Equatable {
         public var persona: String?
         public let origin: JSONValue?
@@ -26,6 +28,25 @@ public struct TurnCheckpoint: Codable, Sendable, Equatable {
         }
     }
 
+    public struct ReplyChoice: Codable, Sendable, Equatable {
+        public let path: String
+        public var fromTurnImage: Bool
+
+        package init(path: String, fromTurnImage: Bool) {
+            self.path = path
+            self.fromTurnImage = fromTurnImage
+        }
+
+        public init(from decoder: any Decoder) throws {
+            if let path = try? decoder.singleValueContainer().decode(String.self) {
+                self.init(path: path, fromTurnImage: false)
+                return
+            }
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(path: try fields.decode(String.self, forKey: .path), fromTurnImage: try fields.decode(Bool.self, forKey: .fromTurnImage))
+        }
+    }
+
     public let runId: String
     public var lifeID: String?
     public var stoppedReason: String?
@@ -38,24 +59,53 @@ public struct TurnCheckpoint: Codable, Sendable, Equatable {
     public let envelope: [String: JSONValue]
     public let replyRoute: [String: JSONValue]
     public let fileAccess: String
+    public var modelAdmission: ModelAdmission?
     public var fileAccessCeiling: ICloudChatFileAccessPolicy.Ceiling?
     public let capabilityProfile: String?
     public var peerSources: [String]?
     public var answeredPeers: [String]?
-    /// What the agent attached to this reply with `reply.attach`, in order: a resume chooses them again, each behind the attachment fence once more.
-    public var replyChoices: [String]?
+    public var replyChoices: [ReplyChoice]?
     public let commandSignatureVerified: Bool?
     public let declaredRemote: Bool?
     public let helperDefinition: JSONValue?
     public var hiddenInput: HiddenInput?
+    public var replacementUserMessageID: String?
+    public var replacementAssistantMessageID: String?
+    public var careWakes: JSONValue?
+    package var attentionBatchID: String?
+    package var attentionDeliveries: Set<String>?
     public var keptProse = ""
     public var workingCommentaryCharacters = 0
-    /// Persisted sentinel: 1 while a call awaits its receipt, nil otherwise; never a step index.
     public var runningStep: Int?
     public var withdrawsUnstarted: Bool?
     public var deliveryPending = false
-    /// Input events and started-effect identities. Relaunch reruns `step` to reconstruct state and effects; returned effect bodies are not stored.
     public var log: [JSONValue]?
+
+    package func admittedRoute(for turn: Turn) -> ModelAdmission? {
+        guard turn.id == turnId, turn.run == runId else { return nil }
+        return modelAdmission
+    }
+
+    package func canRetire(confirmingProse: Bool = false, savedReply: String? = nil) -> Bool {
+        keptProse.isEmpty || confirmingProse || savedReply?.hasPrefix(keptProse) == true
+    }
+
+    package func attentionArrivals() throws -> [(id: String, runID: String, turnID: String, words: String)] {
+        try (log ?? []).compactMap { entry in
+            guard let arrival = entry.objectValue?["arrival"]?.objectValue, let value = arrival["attentionBatch"] else { return nil }
+            guard let id = value.stringValue, !id.isEmpty, let run = arrival["run"]?.stringValue,
+                  let turn = arrival["turn"]?.stringValue, let words = arrival["words"]?.stringValue else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return (id, run, turn, words)
+        }
+    }
+
+    package func attentionBatchIDs() throws -> Set<String> {
+        let arrivals = Set(try attentionArrivals().map { $0.id })
+        guard (attentionDeliveries ?? []).isSubset(of: arrivals) else { throw CocoaError(.fileReadCorruptFile) }
+        return arrivals.union(attentionBatchID.map { [$0] } ?? [])
+    }
 
     public var hasRedeliveryOwner: Bool {
         guard stoppedReason == nil, helperDefinition == nil,
@@ -63,7 +113,6 @@ public struct TurnCheckpoint: Codable, Sendable, Equatable {
         return AgentBridgeCompletionRoute.Kind(surface: surface)?.hasRedeliveryOwner == true
     }
 
-    /// Retain replies until a capable door acknowledges delivery; absent delivery support must not create an obligation that can never settle.
     public func owedDelivery(status: String) -> (key: String, to: String)? {
         guard hasRedeliveryOwner, status == "completed" || status == "waiting",
               case .string(let surface)? = replyRoute["surface"],
@@ -96,17 +145,21 @@ public struct TurnCheckpoint: Codable, Sendable, Equatable {
     }
 
     public func write(dataRoot: URL) throws {
-        let path = try Self.path(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId)
-        try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-        var record = self
-        record.updatedAt = Date()
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(JSONEncoder().encode(record), to: path)
+        try Self.stateDirectoryLock.withLock { _ in
+            let path = try Self.path(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId)
+            try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var record = self
+            record.updatedAt = Date()
+            try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(record), to: path)
+        }
     }
 
     public static func read(dataRoot: URL, sessionId: String, turnId: String) throws -> Self? {
         let path = try path(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId)
-        guard FileManager.default.fileExists(atPath: path.path) else { return nil }
-        var record = try JSONDecoder().decode(Self.self, from: Data(contentsOf: path))
+        let data: Data
+        do { data = try Data(contentsOf: path) }
+        catch let error as CocoaError where error.isFileAbsent { return nil }
+        var record = try JSONDecoder().decode(Self.self, from: data)
         guard record.sessionId == sessionId, record.turnId == turnId else { throw CocoaError(.fileReadCorruptFile) }
         if try !DataRootLife.isCurrent(record.lifeID, in: dataRoot) { record.stoppedReason = DataRootLife.stoppedReason }
         return record
@@ -114,15 +167,32 @@ public struct TurnCheckpoint: Codable, Sendable, Equatable {
 
     public static func turnIds(dataRoot: URL, sessionId: String) throws -> [String] {
         let directory = try path(dataRoot: dataRoot, sessionId: sessionId, turnId: "checkpoint").deletingLastPathComponent()
-        guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
-        return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        let files: [URL]
+        do { files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
+        catch let error as CocoaError where error.isFileAbsent { return [] }
+        return files
             .filter { $0.lastPathComponent.hasPrefix("turn-") && $0.pathExtension == "json" }
             .map { String($0.deletingPathExtension().lastPathComponent.dropFirst(5)) }
     }
 
+    static func pruneStateIfNoCheckpoints(dataRoot: URL, sessionId: String, prune: () throws -> Bool) throws -> Bool {
+        try stateDirectoryLock.withLock { _ in
+            guard try turnIds(dataRoot: dataRoot, sessionId: sessionId).isEmpty else { return false }
+            return try prune()
+        }
+    }
+
     public func remove(dataRoot: URL) throws {
+        if sessionId == Attention.stream, let current = try Self.read(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId) {
+            guard current.runId == runId, try !Attention.requiresSettlement(current, dataRoot: dataRoot) else {
+                throw PersistenceCoreError.ioFailure("The checkpoint still holds unsettled attention or changed run identity.")
+            }
+        }
         let path = try Self.path(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId)
-        if FileManager.default.fileExists(atPath: path.path) { try FileManager.default.removeItem(at: path) }
+        do { try FileManager.default.removeItem(at: path) }
+        catch let error as CocoaError where error.isFileAbsent {}
+        RepairOwed.settle(dataRoot, operation: AbandonedTurnReconciler.operation(sessionId: sessionId, turnId: turnId),
+            evidence: .init(source: "chat/session_state", id: "retired:" + turnId))
     }
 
 }

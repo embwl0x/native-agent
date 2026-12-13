@@ -1,0 +1,401 @@
+import Foundation
+import NativeAgentShared
+import Synchronization
+
+// Blueprint: | `TurnPresentation.swift` | `TurnPresentationReducer`: bounded lifecycle evidence without payloads; only the agent's acts are steps, each one identity from start to end |
+
+public enum TurnPresentationLifecycleEvent: Sendable, Equatable {
+    case acknowledged
+    case working(action: String?)
+    case tool(id: String, name: String, action: String?)
+    case delegation(delegate: String, action: String?)
+    case retrying(action: String?)
+    case waiting(action: String?)
+    case blocked(reason: String?)
+    case stalled(reason: String?)
+    case completed(summary: String?)
+    case failed(reason: String?)
+    case canceled(reason: String?)
+    case outcomeUnknown(reason: String?)
+    case waitingOnPerson(action: String?)
+}
+
+public struct TurnPresentationActivity: Sendable, Equatable {
+    public enum Outcome: Sendable, Equatable {
+        case ok
+        case refused
+        case failed
+    }
+
+    public let id: Int
+    public let phase: TurnPresentationPhase
+    public internal(set) var detail: String?
+    public let delegateName: String?
+    public internal(set) var outcome: Outcome?
+    public internal(set) var disposition: TurnFace.Step.Disposition?
+    public let unstartedID: String?
+    public let occurredAt: Date
+    public internal(set) var runningCall: String?
+    public internal(set) var title: String?
+    var callID: String?
+
+    init(
+        id: Int,
+        phase: TurnPresentationPhase,
+        detail: String?,
+        delegateName: String?,
+        outcome: Outcome?,
+        disposition: TurnFace.Step.Disposition?,
+        unstartedID: String?,
+        occurredAt: Date,
+        runningCall: String?,
+        callID: String?,
+        title: String? = nil
+    ) {
+        self.id = id
+        self.phase = phase
+        self.detail = detail
+        self.delegateName = delegateName
+        self.outcome = outcome
+        self.disposition = disposition
+        self.unstartedID = unstartedID
+        self.occurredAt = occurredAt
+        self.runningCall = runningCall
+        self.callID = callID
+        self.title = title
+    }
+}
+
+public struct TurnCallWriting: Sendable, Equatable {
+    public let call: String
+    public let bytes: Int
+
+    public init(call: String, bytes: Int) {
+        self.call = call
+        self.bytes = bytes
+    }
+
+    public var line: String {
+        "Writing \(call) · \(ByteCountFormatter.string(fromByteCount: Int64(max(0, bytes)), countStyle: .file))"
+    }
+}
+
+public struct TurnPresentationModelCall: Sendable, Equatable {
+    public typealias Observer = @Sendable (Turn) -> Void
+
+    package enum Reply: Sendable {
+        case conversation
+        case helper
+    }
+
+    private let id: UUID
+    private let provider: String
+    private let model: String
+
+    package init(id: UUID, provider: String, model: String) {
+        self.id = id
+        self.provider = provider
+        self.model = model
+    }
+
+    public var line: String { "\(provider) · \(model)" }
+
+    package final class InFlight: TurnPart, Sendable {
+        package static let unset: InFlight? = nil
+        private let call = Mutex<TurnPresentationModelCall?>(nil)
+
+        package init() {}
+
+        package var current: TurnPresentationModelCall? { call.withLock { $0 } }
+
+        package func start(_ modelCall: TurnPresentationModelCall) {
+            call.withLock { $0 = modelCall }
+        }
+
+        package func end(_ id: UUID) {
+            call.withLock { if $0?.id == id { $0 = nil } }
+        }
+    }
+}
+
+public struct TurnPresentationState: Sendable, Equatable {
+    public internal(set) var phase: TurnPresentationPhase
+    public internal(set) var startedAt: Date
+    public internal(set) var lastMovementAt: Date
+    public internal(set) var endedAt: Date?
+    public internal(set) var currentAction: String?
+    public internal(set) var delegateName: String?
+    public internal(set) var activities: [TurnPresentationActivity]
+    public internal(set) var stepCount = 0
+
+    public internal(set) var streamedTextLength: Int
+    public internal(set) var firstReplyAt: Date? = nil
+    public internal(set) var writing: TurnCallWriting? = nil
+    public internal(set) var lastCallName: String? = nil
+
+    public var isTerminal: Bool { phase.isTerminal }
+
+    public var runningStep: TurnPresentationActivity? {
+        isTerminal ? nil : activities.last { $0.runningCall != nil }
+    }
+
+    public init(startedAt: Date) {
+        phase = .acknowledged
+        self.startedAt = startedAt
+        lastMovementAt = startedAt
+        endedAt = nil
+        currentAction = nil
+        delegateName = nil
+        activities = []
+        streamedTextLength = 0
+    }
+}
+
+public enum TurnPresentationReducer {
+    public typealias AdditionalRedactor = @Sendable (String) -> String
+
+    public static let textLimit = 1_000
+    public static let detailHistoryLimit = 12
+
+    public static func initialState(at instant: Date) -> TurnPresentationState {
+        TurnPresentationState(startedAt: instant)
+    }
+
+    public static func reduce(
+        _ state: TurnPresentationState,
+        lifecycle event: TurnPresentationLifecycleEvent,
+        at instant: Date,
+        additionalRedactor: AdditionalRedactor? = nil
+    ) -> TurnPresentationState {
+        guard !state.isTerminal else { return state }
+
+        let phase: TurnPresentationPhase
+        var action: String? = nil
+        var delegate: String? = nil
+        var resetStreamLength = false
+        var callName: String? = nil
+        var callID: String? = nil
+        switch event {
+        case .acknowledged:
+            guard state.phase == .acknowledged else { return state }
+            phase = .acknowledged
+        case .working(let detail):
+            phase = .working
+            action = detail
+        case .tool(let id, let name, let detail):
+            phase = .tool
+            action = detail ?? ToolActivityPresentation.progress(name)
+            callName = name
+            callID = id
+        case .delegation(let name, let detail):
+            phase = .delegation
+            action = detail
+            delegate = name
+        case .retrying(let detail):
+            phase = .retrying
+            action = detail
+            resetStreamLength = true
+        case .waiting(let detail):
+            phase = .waiting
+            action = detail
+        case .blocked(let reason):
+            phase = .blocked
+            action = reason
+        case .stalled(let reason):
+            phase = .stalled
+            action = reason
+        case .completed(let summary):
+            phase = .completed
+            action = summary
+        case .failed(let reason):
+            phase = .failed
+            action = reason
+        case .canceled(let reason):
+            phase = .canceled
+            action = reason
+        case .outcomeUnknown(let reason):
+            phase = .outcomeUnknown
+            action = reason
+        case .waitingOnPerson(let detail):
+            phase = .waitingOnPerson
+            action = detail
+        }
+        return transition(
+            state,
+            phase: phase,
+            action: action,
+            delegate: delegate,
+            callName: callName,
+            callID: callID,
+            at: instant,
+            resetStreamLength: resetStreamLength,
+            additionalRedactor: additionalRedactor
+        )
+    }
+
+    public static func recordStreamProgress(
+        _ state: TurnPresentationState,
+        accumulatedUTF16Length: Int,
+        at instant: Date
+    ) -> TurnPresentationState {
+        guard !state.isTerminal else { return state }
+        let length = max(0, accumulatedUTF16Length)
+        guard length != state.streamedTextLength else { return state }
+        return transition(
+            state,
+            phase: .working,
+            at: instant,
+            streamedTextLength: length
+        )
+    }
+
+    public static func recordMovement(
+        _ state: TurnPresentationState,
+        writing: TurnCallWriting?,
+        at instant: Date,
+        additionalRedactor: AdditionalRedactor? = nil
+    ) -> TurnPresentationState {
+        guard !state.isTerminal else { return state }
+        var next = state
+        next.lastMovementAt = max(instant, state.lastMovementAt)
+        if next.phase == .acknowledged { next.phase = .working }
+        next.writing = writing.flatMap { call in
+            sanitized(call.call, additionalRedactor: additionalRedactor).map { TurnCallWriting(call: $0, bytes: call.bytes) }
+        }
+        if let writing = next.writing { next.lastCallName = writing.call }
+        return next
+    }
+
+    public static func recordActivity(
+        _ state: TurnPresentationState,
+        phase: TurnPresentationPhase,
+        detail: String?,
+        title: String? = nil,
+        delegateName: String?,
+        outcome: TurnPresentationActivity.Outcome? = nil,
+        callName: String? = nil,
+        callID: String? = nil,
+        endsCall: Bool = false,
+        disposition: TurnFace.Step.Disposition? = nil,
+        unstartedID: String? = nil,
+        at instant: Date,
+        resetStreamLength: Bool = false,
+        additionalRedactor: AdditionalRedactor? = nil
+    ) -> TurnPresentationState {
+        guard !state.isTerminal else { return state }
+        return transition(
+            state,
+            phase: phase,
+            action: detail,
+            title: title,
+            delegate: delegateName,
+            outcome: outcome,
+            callName: callName,
+            callID: callID,
+            endsCall: endsCall,
+            disposition: disposition,
+            unstartedID: unstartedID,
+            at: instant,
+            resetStreamLength: resetStreamLength,
+            additionalRedactor: additionalRedactor
+        )
+    }
+
+    public static func sanitized(
+        _ raw: String?,
+        additionalRedactor: AdditionalRedactor? = nil
+    ) -> String? {
+        guard let raw else { return nil }
+        var redacted = TurnSecretRedactor.redactText(raw)
+        if let additionalRedactor {
+            redacted = additionalRedactor(redacted)
+        }
+        let singleLine = redacted
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        guard !singleLine.isEmpty else { return nil }
+        guard singleLine.count > textLimit else { return singleLine }
+        return String(singleLine.prefix(textLimit - 1)) + "…"
+    }
+
+    private static func transition(
+        _ state: TurnPresentationState,
+        phase: TurnPresentationPhase,
+        action: String? = nil,
+        title: String? = nil,
+        delegate: String? = nil,
+        outcome: TurnPresentationActivity.Outcome? = nil,
+        callName: String? = nil,
+        callID: String? = nil,
+        endsCall: Bool = false,
+        disposition: TurnFace.Step.Disposition? = nil,
+        unstartedID: String? = nil,
+        at instant: Date,
+        streamedTextLength: Int? = nil,
+        resetStreamLength: Bool = false,
+        additionalRedactor: AdditionalRedactor? = nil
+    ) -> TurnPresentationState {
+        let safeAction = sanitized(action ?? callName.map { ToolActivityPresentation.progress($0) }, additionalRedactor: additionalRedactor)
+        let safeDelegate = sanitized(delegate, additionalRedactor: additionalRedactor)
+        let safeTitle = sanitized(title, additionalRedactor: additionalRedactor)
+        let safeCall = sanitized(callName, additionalRedactor: additionalRedactor)
+        let nextTextLength: Int
+        if resetStreamLength {
+            nextTextLength = 0
+        } else if let streamedTextLength {
+            nextTextLength = max(0, streamedTextLength)
+        } else {
+            nextTextLength = state.streamedTextLength
+        }
+
+        guard safeCall != nil || endsCall || unstartedID != nil
+                || phase != state.phase
+                || safeAction != state.currentAction
+                || safeDelegate != state.delegateName
+                || nextTextLength != state.streamedTextLength else {
+            var next = state
+            next.writing = nil
+            return next
+        }
+
+        var next = state
+        let movementAt = max(instant, state.lastMovementAt)
+        if endsCall, let callID, let index = next.activities.firstIndex(where: { $0.callID == callID }) {
+            next.activities[index].detail = safeAction ?? next.activities[index].detail
+            next.activities[index].title = safeTitle ?? next.activities[index].title
+            next.activities[index].outcome = outcome
+            next.activities[index].disposition = disposition
+            next.activities[index].runningCall = nil
+            next.activities[index].callID = nil
+        } else if safeCall != nil || endsCall || unstartedID != nil {
+            next.stepCount += 1
+            next.activities.append(TurnPresentationActivity(
+                id: next.stepCount,
+                phase: phase,
+                detail: safeAction,
+                delegateName: safeDelegate,
+                outcome: outcome,
+                disposition: disposition,
+                unstartedID: unstartedID,
+                occurredAt: movementAt,
+                runningCall: safeCall,
+                callID: safeCall == nil ? nil : callID,
+                title: safeTitle
+            ))
+        }
+        if next.activities.lazy.filter({ $0.runningCall == nil }).count > detailHistoryLimit,
+           let oldestFinished = next.activities.firstIndex(where: { $0.runningCall == nil }) {
+            next.activities.remove(at: oldestFinished)
+        }
+        next.phase = phase
+        next.lastMovementAt = movementAt
+        next.endedAt = phase.isTerminal ? movementAt : nil
+        next.currentAction = safeAction
+        if let safeCall { next.lastCallName = safeCall }
+        next.delegateName = safeDelegate
+        next.streamedTextLength = nextTextLength
+        next.writing = nil
+        if nextTextLength > 0, next.firstReplyAt == nil { next.firstReplyAt = movementAt }
+        return next
+    }
+}

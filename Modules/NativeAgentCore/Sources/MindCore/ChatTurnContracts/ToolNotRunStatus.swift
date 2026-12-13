@@ -2,7 +2,6 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `ToolNotRunStatus.swift` | Tool refusal and approval outcomes projected into result status and detail |
 
-/// Reporting only: these outcomes never grant permission or change admission.
 public enum ToolNotRunStatus: String, Sendable, Equatable {
     case approvalFiled = "approval_filed"
     case approvalUnavailable = "approval_unavailable"

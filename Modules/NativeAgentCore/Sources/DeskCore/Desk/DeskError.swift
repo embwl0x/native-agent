@@ -12,12 +12,12 @@ public enum DeskError: Error, LocalizedError, Sendable, Equatable {
     case directArchiveRequiresGuardedPath(handle: String)
     case queueCreationRequiresQueuePath
     case pursuitCapReached(openCount: Int)
+    case pursuitCareCanceled(handle: String)
     case pursuitFieldMissing(reason: String)
     case pursuitDossierInvalid(reason: String)
     case genericPathCannotCreateAgent(handle: String)
     case notAPursuit(handle: String)
     case vetoRefusedTerminal(handle: String, status: DeskStatus)
-    /// Terminal outcomes, summaries and closure timestamps cannot be overwritten.
     case closeRefusedTerminal(handle: String, status: DeskStatus)
     case workSessionCapReached(scope: String, limit: Int, handle: String)
     case unknownReservation(reservationId: String, handle: String)
@@ -31,12 +31,23 @@ public enum DeskError: Error, LocalizedError, Sendable, Equatable {
     case liveActivityMetadataEmpty(field: String)
     case laneOfUnknown(handle: String, laneOf: String)
     case laneOfSelf(handle: String)
-    /// A malformed base cannot replay from tail alone without losing compacted items.
     case compactionBaseCorrupt(path: String)
-    /// Unreadable bytes remain a retryable I/O error, distinct from a corrupt compaction base.
     case compactionBaseUnreadable(path: String)
+    case compactionRebuildUnavailable
+    case compactionBoundaryUnavailable
     case journalUnavailable(path: String, reason: String)
     case invalidOperation(token: String)
+
+    public static let repairAction = "desk.repair"
+    public static let repairInstruction = "Call desk.repair to recover the readable Desk records."
+    public static let backupInstruction = "The user can quit NativeAgent, move the current desk folder aside, and use Finder to copy data/desk from a verified iCloud Drive → NativeAgent-Backups snapshot into the active data root before reopening NativeAgent."
+
+    public var needsJournalRepair: Bool {
+        switch self {
+        case .compactionBaseCorrupt, .compactionBaseUnreadable, .journalUnavailable: true
+        default: false
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -56,6 +67,8 @@ public enum DeskError: Error, LocalizedError, Sendable, Equatable {
             return "desk: use queue.add to add a step to my queue so its readiness and origin are preserved"
         case .pursuitCapReached(let openCount):
             return "desk: cap reached — \(openCount) open self-pursuits already (max 2); close or abandon one before opening or reopening another"
+        case .pursuitCareCanceled(let handle):
+            return "desk: \(handle), a pursuit of this care, was canceled (the user's veto or let go); a canceled care is not taken up again"
         case .pursuitFieldMissing(let reason):
             return "desk: pursuit refused — \(reason)"
         case .pursuitDossierInvalid(let reason):
@@ -89,7 +102,9 @@ public enum DeskError: Error, LocalizedError, Sendable, Equatable {
         case let .deferUntilUnparseable(handle, value):
             return "desk: cannot defer \(handle) until '\(value)' — expected a yyyy-MM-dd day or a full ISO timestamp"
         case .notifyTriggerUnsupported(let trigger):
-            return "desk: unsupported notification trigger '\(trigger)'; use state_change, blocked, done, or explicit (alone for a one-time announcement)"
+            let names = NotifyPolicy.triggerNames.filter { $0 != NotifyPolicy.explicitTrigger }.joined(separator: ", ")
+            return "desk: unsupported notification trigger '\(trigger)'; use \(names), or " +
+                "\(NotifyPolicy.explicitTrigger) (alone for a one-time announcement)"
         case .liveActivityMetadataEmpty(let field):
             return "desk: \(field) must be non-empty when supplied"
         case let .laneOfUnknown(handle, laneOf):
@@ -97,17 +112,15 @@ public enum DeskError: Error, LocalizedError, Sendable, Equatable {
         case .laneOfSelf(let handle):
             return "desk: \(handle) cannot be its own laneOf parent"
         case .compactionBaseCorrupt(let path):
-            return """
-                desk: compaction base at \(path) exists but does not decode — refusing to replay from the tail alone (that would silently drop \
-                every compacted item)
-                """
+            return "The Desk's compacted state at \(path) could not be decoded. " + Self.repairInstruction
         case .compactionBaseUnreadable(let path):
-            return "desk: compaction base at \(path) exists but its bytes could not be read (transient IO) — retry rather than treating the desk as corrupt"
+            return "The Desk's compacted state at \(path) could not be read. " + Self.repairInstruction
+        case .compactionRebuildUnavailable:
+            return "The Desk's compacted state cannot be read or rebuilt. " + Self.backupInstruction
+        case .compactionBoundaryUnavailable:
+            return "Desk repair cannot determine which journal records were already folded into the compacted state. " + Self.backupInstruction
         case let .journalUnavailable(path, reason):
-            return """
-                desk: journal at \(path) is unavailable: \(reason). Preserve the file and reconcile the named record to the current writer's \
-                shape before replaying.
-                """
+            return "The Desk journal at \(path) is unavailable. \(reason) " + Self.repairInstruction
         case .invalidOperation(let token):
             return "desk: \(token) does not encode a complete current operation; no journal row was written. Repair its arguments at the mutation owner."
         }

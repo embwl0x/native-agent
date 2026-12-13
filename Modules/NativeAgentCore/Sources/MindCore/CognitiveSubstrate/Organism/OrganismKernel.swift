@@ -2,7 +2,7 @@ import Foundation
 import PersistenceCore
 import NativeAgentCore
 import NativeAgentShared
-// Blueprint: | `OrganismKernel.swift` | `OrganismKernel` actor; `configure`, `foldTurn` (the body's whole share of one lived moment, with its watermark) |
+// Blueprint: | `OrganismKernel.swift` | `OrganismKernel` actor; configure the body and fold caring and affect with their own receipts |
 
 public struct OrganismDependencies: Sendable {
     public var now: @Sendable () -> Date
@@ -25,13 +25,11 @@ public actor OrganismKernel {
     private var configuration: OrganismConfiguration { didSet { mutationRevision &+= 1 } }
     private let dependencies: OrganismDependencies
     private var body: OrganismPersistentState { didSet { mutationRevision &+= 1 } }
+    private let bodySampleOrder = LatestRead()
+    private var bodyContinuity = UUID()
     private static let pendingResolutionFeltCap = 8
     private var pendingResolutionFelt: [OrganismResolutionFeltEvent] = [] { didSet { mutationRevision &+= 1 } }
-    /// When the canonical relational crossing last integrated tenderness. In-memory: a gap the process did not observe is missing evidence, so a restart
-    /// resumes integrating from the next crossing rather than claiming the whole downtime as sustained warmth.
     private var tendernessAnchorAt: Date? { didSet { mutationRevision &+= 1 } }
-    /// Track capped wakefulness separately from work fatigue. Process downtime proves neither sleep nor wakefulness, so only observed elapsed time accrues.
-    private var wakefulnessFatigue: Double = 0 { didSet { mutationRevision &+= 1 } }
     private static let minimumRuntimeDecayInterval: TimeInterval = 1
 
     public init(
@@ -53,8 +51,7 @@ public actor OrganismKernel {
 
     public func configure(_ configuration: OrganismConfiguration) async {
         let now = dependencies.now()
-        // Settle owed wall time without moving the anchor backward or spending a forward-settled interval twice.
-        settleElapsedTime(at: now)
+        settleElapsedTime(at: now, applyingPredictionMissEffects: false)
         self.configuration = configuration
         body.savedAt = max(body.savedAt, now)
     }
@@ -75,7 +72,6 @@ public actor OrganismKernel {
         }
     }
 
-    /// Infrastructure signals may update health, predictions and field while feelings follow time alone.
     public func ingest(_ signal: SomaticSignal, movesFeelings: Bool = true, parent: Turn? = nil) async throws {
         guard configuration.enabled else { return }
         if signal.kind == .dreamCompleted, body.dreamCompletions?.contains(signal.id) == true { return }
@@ -105,7 +101,6 @@ public actor OrganismKernel {
         }
         settleElapsedTime(at: ingestedAt, deferringPredictionExpiry:
             OrganismPredictiveBody.resolvingPredictionIDs(signal: bounded, in: body.predictionLedger))
-        // Signal density uses ingest time; a nil first gap receives the per-signal share without claiming elapsed time.
         func derived() -> (updated: (chemicalState: ChemicalState, bodySchema: BodySchema), ledgerBefore: OrganismPredictionLedger,
                            predicted: (ledger: OrganismPredictionLedger, chemicalState: ChemicalState), field: OrganismField) {
             let updated = OrganismChemistry.applying(
@@ -164,51 +159,75 @@ public actor OrganismKernel {
         if let repaired {
             let operations = repaired.apply(to: &body.field)
             OrganismDreamRepair.record(operations, into: &body, at: commitAt, signal: bounded, makeUUID: dependencies.makeUUID)
-            wakefulnessFatigue = 0
+            body.wakefulnessFatigue = 0
             if bounded.kind == .dreamCompleted {
                 if body.dreamCompletions == nil { body.dreamCompletions = [] }
                 body.dreamCompletions?.insert(bounded.id)
             }
         }
         body.signalCount = min(body.signalCount, Int.max - 1) + 1
-        // Quiet physiology follows when the signal reached this organism, not an untrusted/delayed source timestamp. The anchor is monotonic so an out-of-order
-        // event can never make repair run early.
         body.lastSignalAt = max(body.lastSignalAt ?? .distantPast, ingestedAt)
     }
 
-    public func refreshBodySchema(
-        _ read: OrganismBodyRead,
-        canonicalAffect: OrganismLifeReading? = nil
-    ) async {
-        applyBodySchema(
-            read,
-            canonicalAffect: canonicalAffect,
-            at: dependencies.now()
-        )
+    package struct BodySample: Sendable {
+        fileprivate let ticket: LatestRead.Ticket
+        fileprivate let continuity: UUID
+        fileprivate let state: OrganismPersistentState
+        fileprivate let tendernessAnchorAt: Date?
     }
 
-    /// Apply the body sample and produce the turn's fixed-time organism value in one actor admission. Cognition's canonical warmth and pressure cross together;
-    /// the returned read remains mutation-free and advisory.
-    public func refreshBodySchemaAndFrozenRead(
+    package func beginBodySample() -> BodySample {
+        BodySample(ticket: bodySampleOrder.begin(), continuity: bodyContinuity, state: body, tendernessAnchorAt: tendernessAnchorAt)
+    }
+
+    package func refreshBodySchema(
         _ read: OrganismBodyRead,
+        sample: BodySample,
+        canonicalAffect: OrganismLifeReading? = nil,
+        fixedAt: Date
+    ) {
+        _ = publishBodySample(read, ticket: sample.ticket, canonicalAffect: canonicalAffect, at: fixedAt)
+    }
+
+    package func refreshBodySchemaAndFrozenRead(
+        _ read: OrganismBodyRead,
+        sample: BodySample,
         canonicalAffect: OrganismLifeReading? = nil,
         fixedAt: Date
     ) -> OrganismFrozenRead {
-        applyBodySchema(
-            read,
-            canonicalAffect: canonicalAffect,
-            at: fixedAt
-        )
-        return frozenRead(at: fixedAt)
+        let published = publishBodySample(read, ticket: sample.ticket, canonicalAffect: canonicalAffect, at: fixedAt)
+        if published || !configuration.enabled || sample.continuity != bodyContinuity { return frozenRead(at: fixedAt) }
+        var sampled = sample.state.decayed(at: fixedAt, settleBodySchema: false)
+        Self.applyBodySample(read, canonicalAffect: canonicalAffect, at: fixedAt, to: &sampled, tendernessAnchorAt: sample.tendernessAnchorAt)
+        return renderRead(from: sampled, at: fixedAt)
     }
 
-    private func applyBodySchema(
+    private func publishBodySample(
         _ read: OrganismBodyRead,
+        ticket: LatestRead.Ticket,
         canonicalAffect: OrganismLifeReading?,
         at observedAt: Date
+    ) -> Bool {
+        defer { bodySampleOrder.retire(ticket) }
+        guard configuration.enabled else { return false }
+        var published = false
+        bodySampleOrder.publish(ticket) {
+            settleElapsedTime(at: observedAt)
+            let anchor = tendernessAnchorAt
+            Self.applyBodySample(read, canonicalAffect: canonicalAffect, at: observedAt, to: &body, tendernessAnchorAt: anchor)
+            if canonicalAffect != nil { tendernessAnchorAt = max(anchor ?? observedAt, observedAt) }
+            published = true
+        }
+        return published
+    }
+
+    private static func applyBodySample(
+        _ read: OrganismBodyRead,
+        canonicalAffect: OrganismLifeReading?,
+        at observedAt: Date,
+        to body: inout OrganismPersistentState,
+        tendernessAnchorAt: Date?
     ) {
-        guard configuration.enabled else { return }
-        settleElapsedTime(at: observedAt)
         body.bodySchema = OrganismBodySchemaSampler.bodySchema(
             from: read,
             previous: body.bodySchema,
@@ -218,7 +237,6 @@ public actor OrganismKernel {
             let affect = canonicalAffect.affect
             body.chemicalState.warmth = affect.socialWarmth.clampedSigned()
             body.chemicalState.urgency = affect.taskPressure.clamped01()
-            // A refresh sustains current stakes without erasing lived outcomes or dosing again for another read.
             body.chemicalState.vigilance = max(
                 body.chemicalState.vigilance, max(affect.uncertainty, canonicalAffect.careTension)
             ).clamped01()
@@ -228,7 +246,6 @@ public actor OrganismKernel {
                 ChemicalState.neutral.coherence + 0.15 * canonicalAffect.careValence - 0.25 * affect.uncertainty
             ).clamped01()
             body.bodySchema.handPain = canonicalAffect.handPain
-            // Elapsed since the last CROSSING, not since the last read: an Observatory poll at the same instant integrates exactly nothing.
             body.chemicalState.tenderness = OrganismChemistry.tenderness(
                 body.chemicalState.tenderness,
                 underCanonicalWarmth: body.chemicalState.warmth,
@@ -236,7 +253,6 @@ public actor OrganismKernel {
                     max(0, observedAt.timeIntervalSince($0))
                 } ?? 0
             )
-            tendernessAnchorAt = observedAt
         }
     }
 
@@ -246,18 +262,15 @@ public actor OrganismKernel {
         }
         let now = dependencies.now()
         settleElapsedTime(at: now)
-        return projection(chemicalState: body.chemicalState, ledger: body.predictionLedger, bodySchema: body.bodySchema, at: now)
+        return projection(from: body, at: now)
     }
 
-    private func projection(
-        chemicalState: ChemicalState,
-        ledger: OrganismPredictionLedger,
-        bodySchema: BodySchema,
-        at now: Date
-    ) -> OrganismReadout {
+    private func projection(from state: OrganismPersistentState, at now: Date) -> OrganismReadout {
+        var bodySchema = state.bodySchema
+        bodySchema.notificationPathHealthy = bodySchema.notificationDeliveryBelief?.pathHealthy(at: now)
         let anticipated = OrganismProspectiveAffect.modulate(
-            chemicalState,
-            ledger: ledger,
+            state.chemicalState,
+            ledger: state.predictionLedger,
             at: now
         )
         let daily = OrganismCircadian.modulate(
@@ -270,19 +283,17 @@ public actor OrganismKernel {
             chemicalState: daily.state,
             bodySchema: bodySchema,
             diurnal: daily.read,
-            tenderNamed: body.caringEncounter.lastCaringTurnAt.map {
+            tenderNamed: state.caringEncounter.lastCaringTurnAt.map {
                 (0..<OrganismChemistry.tenderNamedWindow).contains(now.timeIntervalSince($0))
             } ?? false,
             prospect: anticipated.prospect
         )
     }
 
-    /// The runtime pushes shared quiet-hour and clock changes before reads; the kernel owns no preference file or polling loop.
     public func configureDiurnalClock(_ clock: OrganismDiurnalClock?) {
         configuration.diurnalClock = clock
     }
 
-    /// Read delivery outcomes from this live ledger; decoding its persisted snapshot would bypass newer resident evidence.
     public func latestPrediction(ofKind kind: OrganismPredictionKind, includingPeerWaits: Bool = true) -> OrganismPrediction? {
         guard configuration.enabled else { return nil }
         return body.predictionLedger.predictions.values
@@ -366,7 +377,6 @@ public actor OrganismKernel {
         return renderRead(from: body, at: now).snapshot
     }
 
-    /// Project from a copy at one time so posture reads cannot settle or rewrite the live kernel.
     public func frozenRead(at fixedAt: Date) -> OrganismFrozenRead {
         let raw = body
         let frozen = configuration.enabled
@@ -378,13 +388,13 @@ public actor OrganismKernel {
     private func renderRead(from state: OrganismPersistentState, at fixedAt: Date) -> OrganismFrozenRead {
         let enabled = configuration.enabled
         let projection = enabled
-            ? self.projection(chemicalState: state.chemicalState, ledger: state.predictionLedger, bodySchema: state.bodySchema, at: fixedAt)
+            ? self.projection(from: state, at: fixedAt)
             : OrganismReadout(generatedAt: fixedAt)
         let snapshot = OrganismSnapshot(
             generatedAt: fixedAt,
             enabled: enabled,
             chemicalState: enabled ? state.chemicalState : .neutral,
-            bodySchema: enabled ? state.bodySchema : .neutral,
+            bodySchema: projection.bodySchema,
             fieldSummary: enabled ? state.field.summary() : .empty,
             predictionSummary: enabled ? state.predictionLedger.summary() : .empty,
             dreamRepairSummary: enabled ? state.dreamRepairState.summary() : .empty,
@@ -413,11 +423,9 @@ public actor OrganismKernel {
         guard configuration.enabled else { return nil }
         let now = dependencies.now()
         settleElapsedTime(at: now)
-        // savedAt uses the settle anchor so restore cannot decay an already settled interval twice.
         return body
     }
 
-    /// Save disabled bodies dormant with their last settled anchor so later enable/restore spends elapsed time exactly once.
     public func exportContinuity() -> OrganismPersistentState {
         if configuration.enabled { settleElapsedTime(at: dependencies.now()) }
         return body
@@ -427,38 +435,40 @@ public actor OrganismKernel {
         body.dreamCompletions?.contains(id) == true
     }
 
-    /// The epoch with the kernel's mutation revision, read in one actor turn: the revision orders publications of the epoch (a reset rollback can lawfully
-    /// return the old epoch at a newer revision).
     public func epochAtRevision() -> (epoch: UInt64, revision: UInt64) {
         (body.epoch, mutationRevision)
     }
 
-    /// Restores whether or not the body's effects are enabled (a disabled body restores dormant), so enabling it later never reloads the file.
     public func restorePersistentState(_ state: OrganismPersistentState) {
         let now = dependencies.now()
-        wakefulnessFatigue = 0
-        body = state.decayed(at: now, fatigueDecayLimit: OrganismPersistentState.maximumDecayHours * 3_600)
-        body.schemaVersion = 1
-        // Keep the future instant already settled through so runtime settlement never spends it twice.
-        body.savedAt = max(now, state.savedAt)
+        var restored = state.decayed(at: now, fatigueDecayLimit: OrganismPersistentState.maximumDecayHours * 3_600)
+        restored.schemaVersion = 1
+        restored.savedAt = max(now, state.savedAt)
+        bodySampleOrder.write {
+            body = restored
+            bodyContinuity = UUID()
+        }
     }
 
     public func settleContinuity() {
         guard configuration.enabled else { return }
         let now = dependencies.now()
         settleElapsedTime(at: now)
-        wakefulnessFatigue = OrganismChemistry.relaxedFatigue(wakefulnessFatigue, elapsed: 6 * 3_600)
-        // Relax the chemistry now. This is not six hours of observed body time: fields, pending predictions and the persisted clock keep their real age.
+        body.wakefulnessFatigue = OrganismChemistry.relaxedFatigue(body.wakefulnessFatigue, elapsed: 6 * 3_600)
         body.chemicalState = OrganismPersistentState.decayedChemistry(
             body.chemicalState, hours: 6, tendernessHours: 6, fatigueElapsed: 6 * 3_600)
         body.savedAt = now
     }
 
     public func clearTransientState() {
-        // Forget chemistry and encounters together; retain the watermark and refuse moments from the old epoch.
-        body = OrganismPersistentState(savedAt: dependencies.now(), epoch: body.epoch &+ 1, lived: body.lived)
-        pendingResolutionFelt.removeAll()
-        wakefulnessFatigue = 0
+        bodySampleOrder.write {
+            let (caringLived, reactionLived) = (body.caringLived, body.reactionLived)
+            body = OrganismPersistentState(savedAt: dependencies.now(), epoch: body.epoch &+ 1)
+            body.caringLived = caringLived
+            body.reactionLived = reactionLived
+            bodyContinuity = UUID()
+            pendingResolutionFelt.removeAll()
+        }
     }
 
     public struct ContinuityMutation: Sendable {
@@ -478,15 +488,16 @@ public actor OrganismKernel {
         return true
     }
 
-    /// Gate enabled body, admission epoch and fold watermark, then atomically apply dose/reaction/correction with proof. Existing encounters extend their
-    /// window; older caring turns cannot create a new encounter.
     public func foldTurn(_ fold: OrganismTurnFold) -> OrganismTurnFoldOutcome {
         guard configuration.enabled else { return .refused }
         guard fold.epoch == body.epoch else { return .forgotten }
-        if body.lived >= fold.seq { return .alreadyLived }
+        let stamp = fold.stamp
+        let dose = stamp.applied(legacy: body.caringLived, receipts: body.caringFoldReceipts) ? nil : fold.caring
+        let reaction = stamp.applied(legacy: body.reactionLived, receipts: body.reactionFoldReceipts) ? nil : fold.reaction
+        guard dose != nil || reaction != nil else { return .alreadyLived }
         settleElapsedTime(at: dependencies.now())
         var caring: OrganismCaringEventOutcome?
-        if let reading = fold.caring {
+        if let reading = dose {
             let opens = body.caringEncounter.opensNewEncounter(at: reading.at, window: fold.caringWindow)
             body.caringEncounter.extend(to: reading.at)
             if opens {
@@ -497,11 +508,14 @@ public actor OrganismKernel {
             } else {
                 caring = .coalesced
             }
+            if stamp.pending == nil { body.caringLived = stamp.sequence }
+            else { body.caringFoldReceipts = stamp.recording(in: body.caringFoldReceipts) }
         }
-        if let reaction = fold.reaction {
+        if let reaction {
             liveAfterTurnReaction(reaction, correctionConfidence: fold.correctionConfidence)
+            if stamp.pending == nil { body.reactionLived = stamp.sequence }
+            else { body.reactionFoldReceipts = stamp.recording(in: body.reactionFoldReceipts) }
         }
-        body.lived = fold.seq
         return .lived(caring: caring)
     }
 
@@ -529,13 +543,18 @@ public actor OrganismKernel {
         body.chemicalState.confidence = OrganismChemistry.raise(body.chemicalState.confidence, by: confidence)
     }
 
-    private func settleElapsedTime(at now: Date, deferringPredictionExpiry deferredIDs: Set<String> = []) {
+    private func settleElapsedTime(
+        at now: Date,
+        deferringPredictionExpiry deferredIDs: Set<String> = [],
+        applyingPredictionMissEffects: Bool = true
+    ) {
         let elapsed = now.timeIntervalSince(body.savedAt)
         guard elapsed >= Self.minimumRuntimeDecayInterval else { return }
-        var next = body.decayed(at: now, settleBodySchema: false, deferringPredictionExpiry: deferredIDs)
-        let awake = OrganismChemistry.wakefulness(wakefulnessFatigue, elapsed: elapsed)
+        var next = body.decayed(at: now, settleBodySchema: false,
+                               deferringPredictionExpiry: deferredIDs, applyingPredictionMissEffects: applyingPredictionMissEffects)
+        let awake = OrganismChemistry.wakefulness(body.wakefulnessFatigue, elapsed: elapsed)
         next.chemicalState.fatigue = (next.chemicalState.fatigue + awake.gain).clamped01()
-        wakefulnessFatigue = awake.share
+        next.wakefulnessFatigue = awake.share
         body = next
     }
 

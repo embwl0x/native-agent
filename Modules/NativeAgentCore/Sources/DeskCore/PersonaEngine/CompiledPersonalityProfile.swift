@@ -11,7 +11,6 @@ public struct CompiledPersonalityProfile: Sendable, Equatable {
     public let traits: PersonalityTraits
     public let updatedAt: String
 
-    /// Round-trip unknown profile keys losslessly without letting them replace typed fields.
     public let extras: [String: JSONValue]
 
     public init(
@@ -32,7 +31,6 @@ public struct CompiledPersonalityProfile: Sendable, Equatable {
         self.extras = extras
     }
 
-    /// Only explicit onboarding or repair input may create identity.
     package static func genesis(name: String, personaKind: String) -> CompiledPersonalityProfile {
         CompiledPersonalityProfile(
             schemaVersion: 2, personaEngineVersion: "2.0", name: name,

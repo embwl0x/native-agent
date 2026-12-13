@@ -14,7 +14,6 @@ internal actor LoopExecutionGate {
     private var worker: Task<LoopTickOutcome, Never>?
     private var activeSince: Date?
     private var idle = ScopedWaiter()
-    /// `finish` only releases the execution that owns this token.
     private var generation: UInt64 = 0
 
     func acquireOrJoin(startedAt: Date) async -> UInt64? {

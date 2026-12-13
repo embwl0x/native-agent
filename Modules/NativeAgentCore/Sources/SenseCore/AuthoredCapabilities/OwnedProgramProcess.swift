@@ -6,8 +6,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `OwnedProgramProcess.swift` | JavaScript host process lifecycle, request framing and response settlement |
 
-/// Interpret pipe messages in the requesting task so host execution retains its Trust.
-// The writer queue owns the dispatch source and its pending pipe bytes.
 final class OwnedProgramProcess: @unchecked Sendable {
     enum Event: Sendable { case frame(PlugFrame), ended(String) }
     let events: AsyncStream<Event>
@@ -23,7 +21,6 @@ final class OwnedProgramProcess: @unchecked Sendable {
         var tree: ProcessTreeSnapshot?
         var onFailure: @Sendable (SenseFailure) -> Void
         var terminalFailure: SenseFailure?
-        /// A sense entry runs with no progress window (SENSES.md); other program kinds keep ONE_DOOR's renewable one.
         var execution: (id: Int, progress: ProgramProgressWindow?)?
         var deadlineTask: Task<Void, Never>?
         var resources: Task<Void, Never>?
@@ -73,7 +70,6 @@ final class OwnedProgramProcess: @unchecked Sendable {
             state.withLock { state in state.stderr.append(data); state.stderr = Data(state.stderr.suffix(4_096)) }
             if data.isEmpty { handle.readabilityHandler = nil }
         }
-        // Retain transport until the child is reaped, even after slot retirement; break the retain only on real exit.
         process.terminationHandler = { [self] process in
             process.terminationHandler = nil
             if process.terminationError != nil { stdout.stop() }
@@ -123,7 +119,6 @@ final class OwnedProgramProcess: @unchecked Sendable {
             errors.fileHandleForReading.readabilityHandler = nil
             writeQueue.sync { closeWriter() }
             sink.finish()
-            // Resource exhaustion must remain distinct from failures requiring repair.
             let cause = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError ?? error as NSError
             let busy = cause.domain == NSPOSIXErrorDomain && [EAGAIN, ENOMEM, EMFILE, ENFILE].contains(Int32(cause.code))
             throw SenseFailure(code: busy ? "spawn_busy" : "spawn_failed", message: """
@@ -135,7 +130,7 @@ final class OwnedProgramProcess: @unchecked Sendable {
         let data = try PlugFrame(header: message, flags: flags, payload: payload).encoded()
         try writeQueue.sync {
             guard !writerClosed else { throw SenseFailure(code: "crashed", message: "Sense helper stdin is closed.") }
-            guard writeBuffer.count - writeOffset + data.count <= PlugFrame.limit + 10 else {
+            guard writeBuffer.count - writeOffset + data.count <= PlugFrame.limit + PlugFrame.prefixWidth else {
                 throw SenseFailure(code: "input_limit", message: "Sense helper exceeded its input queue limit.")
             }
             if writeOffset > 0 { writeBuffer.removeFirst(writeOffset); writeOffset = 0 }
@@ -316,7 +311,6 @@ final class OwnedProgramProcess: @unchecked Sendable {
         guard !state.stopping else { return }
         state.stopping = true
         clearExecutionLocked(&state)
-        // Freeze and kill the identity-checked process tree because helpers may leave compiler/runtime descendants after a crash.
         let snapshot = ProcessTreeReaper.snapshot(rootPID: pid, retaining: state.tree)
         state.tree = ProcessTreeReaper.quiesceAndKill(snapshot)
         if let detail = process.terminationError {

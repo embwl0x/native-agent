@@ -104,16 +104,6 @@ private func handshakeToken(socketPath: String) -> String? {
     return token.isEmpty ? nil : token
 }
 
-private func handshakeFrame(
-    token: String,
-    parentEvidence: ChromeHostIdentity.ParentEvidence
-) throws -> Data {
-    // Launch-time proof remains available after the browser exits.
-    var object: [String: Any] = ["version": 1, "type": "hello", "token": token]
-    for (key, value) in parentEvidence.helloFields { object[key] = value }
-    return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-}
-
 private func readHelloAck(descriptor: Int32) throws -> String {
     let frame: Data
     do {
@@ -123,22 +113,10 @@ private func readHelloAck(descriptor: Int32) throws -> String {
         frame = received
     } catch let error as RelayError { throw error }
     catch { throw RelayError.handshakeRefused("the app acknowledgement could not be read: \(error.localizedDescription)") }
-    let object: [String: Any]
-    do {
-        guard let parsed = try JSONSerialization.jsonObject(with: frame) as? [String: Any] else {
-            throw RelayError.handshakeRefused("the app acknowledgement is not a JSON object.")
-        }
-        object = parsed
-    } catch let error as RelayError { throw error }
-    catch { throw RelayError.handshakeRefused("the app acknowledgement is not valid JSON: \(error.localizedDescription)") }
-    guard object["version"] as? Int == 1,
-          object["type"] as? String == "hello_ack",
-          let generation = object["generation"] as? String, !generation.isEmpty
-    else { throw RelayError.handshakeRefused("the app acknowledgement has an invalid version, type or listener generation.") }
-    return generation
+    do { return try ChromeHostIdentity.RelayHandshake.readAcknowledgment(frame) }
+    catch { throw RelayError.handshakeRefused(error.localizedDescription) }
 }
 
-/// A successful connection admits the greeting; every greeting authenticates that listener.
 private func connectAndGreet(
     socketPath: String,
     parentEvidence: ChromeHostIdentity.ParentEvidence
@@ -146,12 +124,10 @@ private func connectAndGreet(
     var followedCredentialChange = false
     while true {
         let (descriptor, token) = try awaitSocket(path: socketPath)
-        // Connect before requiring credentials so socket failures retain their diagnostics even without a token.
         guard let token else {
             Darwin.close(descriptor)
             throw RelayError.missingCredential
         }
-        // Authenticate the server before disclosing credentials or Chrome traffic.
         do { try ChromeSocketIdentity.checkNativeAgentPeer(descriptor: descriptor) }
         catch {
             Darwin.close(descriptor)
@@ -159,7 +135,7 @@ private func connectAndGreet(
         }
         let framer = NativeMessagingFramer()
         do {
-            let hello = try handshakeFrame(token: token, parentEvidence: parentEvidence)
+            let hello = try ChromeHostIdentity.RelayHandshake.greeting(token: token, parent: parentEvidence)
             do { try framer.writeMessage(hello, toSocket: descriptor, timeout: 5) }
             catch { throw RelayError.greetingWrite(error.localizedDescription) }
             let generation = try readHelloAck(descriptor: descriptor)
@@ -224,7 +200,6 @@ private func pump(
     }
 }
 
-/// Admit only a signed browser launching this host for the registered extension.
 private func refuseUnlessLaunchedByChrome() throws -> ChromeHostIdentity.ParentEvidence {
     let parent = getppid()
     let identifier: String
@@ -257,7 +232,7 @@ private func run() throws {
         do {
             let refusal = ChromeRelayRefusal(scope: scope, check: check, osStatus: signature?.status,
                                             reason: error.localizedDescription, browserPID: browserPID)
-            try SwiftNativePersistenceCore.writeDataAtomicDurable(JSONEncoder().encode(refusal),
+            try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(refusal),
                 to: URL(fileURLWithPath: ChromeRelayRefusal.path(socketPath: socketPath)))
         } catch { diagnostic("Could not save Chrome relay refusal: \(error.localizedDescription)") }
         throw error
@@ -319,11 +294,9 @@ private func run() throws {
     }
 }
 
-/// Nil while the reached app still listens; otherwise identifies its stale socket, with `.some(nil)` when no file remains.
 private func goneListener(path: String, accepted: ChromeHostIdentity.FileIdentity?, appPID: pid_t?) -> ChromeHostIdentity.FileIdentity?? {
     guard let current = ChromeHostIdentity.FileIdentity(path: path) else { return .some(nil) }
     guard current == accepted else { return .some(nil) }
-    // Same file: stale only if its app is exiting or gone and nothing answers.
     guard let appPID else { return nil }
     var info = proc_bsdinfo()
     let expected = Int32(MemoryLayout<proc_bsdinfo>.size)
@@ -360,7 +333,6 @@ private final class ListenerEvents: Sendable {
     }
 }
 
-/// File creation and metadata events reopen a refused dial, including the producer's chmod after listen on the same inode.
 private func awaitSocket(path: String) throws -> (descriptor: Int32, token: String?) {
     let socketURL = URL(fileURLWithPath: path)
     let directory = socketURL.deletingLastPathComponent().resolvingSymlinksInPath().path
@@ -395,12 +367,10 @@ private func awaitSocket(path: String) throws -> (descriptor: Int32, token: Stri
     browser.resume()
     defer { browser.cancel() }
     var waiting = false
-    // Arm before connecting so both bind and the same socket's post-listen metadata event are retained.
     while true {
         guard getppid() == browserPID else { throw RelayError.listenerWatch("The browser parent exited while waiting.") }
         guard access(directory, F_OK) == 0 else { throw RelayError.listenerWatch("The socket directory is unavailable (errno \(errno)).") }
         if let failure = events.failure.withLock({ $0 }) { throw RelayError.listenerWatch(failure) }
-        // The secret precedes bind; reading it after connect could name a successor listener.
         let token = handshakeToken(socketPath: path)
         do { return (try connectUnixSocket(path: path), token) }
         catch RelayError.socketConnection(let code) where code == ENOENT || code == ECONNREFUSED {
@@ -411,6 +381,11 @@ private func awaitSocket(path: String) throws -> (descriptor: Int32, token: Stri
         }
         events.changed.wait()
     }
+}
+
+if CommandLine.arguments.dropFirst().elementsEqual(["--print-allowed-origin"]) {
+    print(ChromeHostIdentity.allowedOrigin)
+    exit(EXIT_SUCCESS)
 }
 
 do {

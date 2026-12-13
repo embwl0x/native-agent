@@ -2,8 +2,6 @@ import Foundation
 // Blueprint: | `ProviderPathBeliefProjector.swift` | Weighted inference over recent provider path evidence |
 
 public enum ProviderPathBeliefProjector {
-    /// A few seconds of clock skew may occur across local evidence producers; anything farther ahead is not evidence about the present and must not manufacture
-    /// maximal freshness or confidence.
     public static let maximumFutureClockSkew: TimeInterval = 5
 
     public static func project(
@@ -71,8 +69,6 @@ public enum ProviderPathBeliefProjector {
             )
         }
 
-        // A weak Beta(1,1) prior keeps one lifecycle observation from masquerading as certainty about the future provider path. Exact success/failure remains
-        // owned by provider lifecycle truth.
         let estimate = ((weightedEstimate + 1) / (totalWeight + 2)).clamped01()
         let lowSupport = 1 / sqrt(totalWeight + 1)
         let disagreement = 4 * estimate * (1 - estimate)

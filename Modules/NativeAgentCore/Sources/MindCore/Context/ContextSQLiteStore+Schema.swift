@@ -4,7 +4,6 @@ import PersistenceCore
 // Blueprint: | `ContextSQLiteStore+Schema.swift` | checked current Context schema and fresh creation |
 
 extension ContextSQLiteStore {
-    /// Opening never converts or resets an unavailable store.
     static func openCurrentSchema(_ pool: DatabasePool) throws {
         try pool.write { db in
             let columns: [String: Set<String>] = [

@@ -3,8 +3,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `OwnedProgramHostProfile.swift` | Host vocabulary, admission and execution profile for authored programs |
 
-/// App calls hand their execution's turn to ordinary gates; primitives check declared reach and protected stores on every call. Live senses use
-/// source-bound adapters without turn authority; hosts cannot publish versions or expand Trust.
 public protocol OwnedProgramHostProfile: Sendable {
     var actionIDs: [String] { get throws }
     func bindingNames() throws -> @Sendable (String) -> [String]
@@ -26,7 +24,6 @@ public protocol OwnedProgramHostProfile: Sendable {
     func decide(_ question: String, data: JSONValue, execution: OwnedProgramExecution) async throws -> JSONValue?
     func checkPrimitive(_ operation: String, arguments: JSONValue, fixture: OwnedProgramFixtures?, execution: OwnedProgramExecution) async -> JSONValue?
     func primitiveAction(_ operation: String) -> OwnedProgramAction?
-    /// Keep partial and unknown effects in terminal receipts; suppress preview effects and propagate preview into nested programs.
     func primitive(_ operation: String, arguments: JSONValue, preview: Bool, execution: OwnedProgramExecution) async throws -> JSONValue
     func reach(_ name: String, execution: OwnedProgramExecution) async throws -> JSONValue
 }

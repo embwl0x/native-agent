@@ -2,12 +2,10 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `MyQueue+Waiting.swift` | Interpret queue conditions, card evidence and readiness |
+// Blueprint: | `MyQueue+Waiting.swift` | Interpret queue conditions, read card and release evidence, and note the release a moment carried |
 
 extension MyQueue {
 
-    /// A door is a surface the user messages from, spelled as that turn's surface. A closed set: an unknown word is refused where it is
-    /// accepted, so a step never waits on a door no message arrives through.
     public enum Door: String, CaseIterable, Equatable, Sendable {
         case chat, ios, telegram, slack
 
@@ -16,7 +14,6 @@ extension MyQueue {
 
     public enum When: Equatable, Sendable {
         case nextTurn, ownTurn
-        /// Inferred repeats require the same free-time quiet as an own turn.
         case quiet
         case userWrites(door: Door?)
         case userHere, userAway
@@ -69,14 +66,12 @@ extension MyQueue {
             timeReading(text).date
         }
 
-        /// Reject incomplete fragments and store absolute ISO moments so readiness uses the same time reading.
         public static func timeReading(_ raw: String) -> (date: Date?, interpretation: String) {
             let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             func read(_ date: Date) -> String {
                 ISO8601DateFormatter().string(from: date) + " (Mac zone " + TimeZone.current.identifier + ")"
             }
             func local(_ date: Date, reading: String) -> (date: Date?, interpretation: String) {
-                // Repeated autumn minutes need an explicit offset because either instant would be a guess.
                 var calendar = Calendar.current
                 calendar.timeZone = .current
                 let clock = calendar.dateComponents([.hour, .minute, .second], from: date)
@@ -124,7 +119,6 @@ extension MyQueue {
                 ? local(date, reading: "the system read " + readings) : (date, "the system read " + readings)
         }
 
-        /// Keep after_card identity on DeskStep.card so readiness uses the same approval.
         public var stored: String {
             switch self {
             case .nextTurn: "next_turn"
@@ -153,39 +147,28 @@ extension MyQueue {
         public var card: String? { if case .afterCard(let id) = self { id } else { nil } }
     }
 
-    /// An after_card step its card's settle released to run on its own: the card had no continued turn to hand it to. A card that continues a
-    /// turn hands its steps to that turn instead (`AgentScreen.resume`), so a card answer never wakes a second turn.
-    private static let legacyCardRelease = "card_released"
-    private static let cardReleasePrefix = legacyCardRelease + ":"
-
-    package static func cardReleaseStatus(_ card: String) -> String { cardReleasePrefix + card }
-
-    static func isCardReleaseStatus(_ status: String?) -> Bool {
-        status == legacyCardRelease || status?.hasPrefix(cardReleasePrefix) == true
-    }
-
     package static func cardIsReleased(_ entry: Entry, card: String, completedCards: Set<String> = []) -> Bool {
-        if entry.step.status == cardReleaseStatus(card) { return true }
-        guard entry.step.status == legacyCardRelease else { return false }
+        if entry.step.status == .cardReleased(card) { return true }
+        guard entry.step.status == .legacyCardReleased else { return false }
         return legacyCardReleaseEvidence(entry, card: card) ?? completedCards.contains(card)
     }
 
     package static func cardNeedingReleaseEvidence(_ entry: Entry) -> String? {
-        guard entry.step.status == legacyCardRelease, case .afterCard(let card)? = when(entry),
+        guard entry.step.status == .legacyCardReleased, case .afterCard(let card)? = when(entry),
               legacyCardReleaseEvidence(entry, card: card) == nil else { return nil }
         return card
     }
 
     private static func legacyCardReleaseEvidence(_ entry: Entry, card: String) -> Bool? {
-        // A retained transition must match this filing and card. When the history was trimmed, check the card's outcome.
         let previous = entry.item.refs.reversed().lazy.compactMap { ref -> DeskStep? in
             if case .step(let step) = ref.kind { return step }
             return nil
         }.drop(while: {
-            $0.status == legacyCardRelease && $0.filedAt == entry.step.filedAt && When($0.when, card: $0.card) == .afterCard(card)
+            $0.status == .legacyCardReleased && $0.filedAt == entry.step.filedAt && When($0.when, card: $0.card) == .afterCard(card)
         }).first
         return previous.map {
-            !isCardReleaseStatus($0.status) && $0.filedAt == entry.step.filedAt && When($0.when, card: $0.card) == .afterCard(card)
+            !$0.statusIsUnreadable && $0.status?.isCardRelease != true && $0.filedAt == entry.step.filedAt
+                && When($0.when, card: $0.card) == .afterCard(card)
         }
     }
 
@@ -204,8 +187,13 @@ extension MyQueue {
         return When(entry.step.when, card: entry.step.card)
     }
 
+    package static func fileWatchSignal(_ step: DeskStep, at now: Date, clearingWait: Bool = false) -> String? {
+        guard clearingWait || step.causalWait == nil, step.canRun,
+              case .signal(let name)? = When(step.when, card: step.card), name.hasPrefix("file.changed:"),
+              Until(step.until).endsAt.map({ now < $0 }) ?? true else { return nil }
+        return name
+    }
 
-    /// Direct one-shot delivery closes itself; rhythms and other conditions remain the agent's decision.
     public enum Until: Equatable, Sendable {
         case once
         case time(Date)
@@ -236,13 +224,19 @@ extension MyQueue {
 
     public static func until(_ entry: Entry) -> Until { Until(entry.step.until) }
 
-    /// Words said as they are at the moment, only for the agent's own steps and promises to the user; a worded end condition needs the agent's
-    /// judgment on every occurrence.
     public static func spoken(_ entry: Entry) -> String? {
         guard entry.step.origin == "self" || entry.owedToPerson, let words = entry.step.say,
               !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         if case .words = until(entry) { return nil }
         return words
+    }
+
+    package static func spokeUnderOccurrence(_ entry: Entry, words: String) -> Bool {
+        guard let filed = DeskClock.parseISO(entry.step.filedAt ?? entry.item.openedAt) else { return false }
+        return entry.item.notes.contains { note in
+            note.author == "agent" && note.text.hasPrefix("Said ") && note.text.hasSuffix(": \"" + words + "\"")
+                && note.carriedOccurrence.flatMap(MyQueueCarried.occurrenceDate).map { $0 >= filed } == true
+        }
     }
 
     public static func isOver(_ entry: Entry, at now: Date) -> Bool {
@@ -252,70 +246,37 @@ extension MyQueue {
 
     public struct Context: Sendable {
         public var now: Date
-        /// Own wakes exclude person- or peer-started turns.
-        /// Approval readiness requires the user's approval and confirmed success.
-        public var ownTurn: Bool
         public var completedCards: Set<String>
-        public var userWrote: @Sendable (_ door: Door?, _ since: Date) throws -> Bool
         public var occurrence: @Sendable (_ step: DeskStep, _ now: Date) -> Date?
         public var presence: @Sendable () -> (here: Bool, since: Date)?
 
-        public init(now: Date, ownTurn: Bool, completedCards: Set<String>,
-                    userWrote: @escaping @Sendable (_ door: Door?, _ since: Date) throws -> Bool,
+        public init(now: Date, completedCards: Set<String>,
                     occurrence: @escaping @Sendable (_ step: DeskStep, _ now: Date) -> Date? = { _, _ in nil },
                     presence: @escaping @Sendable () -> (here: Bool, since: Date)? = { nil }) {
-            self.now = now; self.ownTurn = ownTurn; self.completedCards = completedCards; self.userWrote = userWrote
+            self.now = now; self.completedCards = completedCards
             self.occurrence = occurrence
             self.presence = presence
         }
     }
 
-    public enum Readiness: Sendable {
-        case ready, waiting, unavailable(String)
-    }
-
-    public static func readiness(_ entry: Entry, _ context: Context) -> Readiness {
-        if entry.step.causalWait != nil { return .waiting }
-        guard when(entry) != nil else {
-            return .unavailable("The saved condition '\(entry.step.when)' is unavailable. Repair this step's condition before continuing it.")
-        }
-        do { return try checkedReady(entry, context) ? .ready : .waiting }
-        catch { return .unavailable("Readiness is unavailable: \(error.localizedDescription). Repair the named evidence before continuing this step.") }
-    }
-
-    private static func checkedReady(_ entry: Entry, _ context: Context) throws -> Bool {
-        guard entry.step.status != "stopped", !isOver(entry, at: context.now), let condition = when(entry) else { return false }
-        switch condition {
-        case .nextTurn: return true
-        case .ownTurn, .quiet: return context.ownTurn
-        case .afterCard(let card): return cardIsReleased(entry, card: card, completedCards: context.completedCards)
-        case .at(let date): return context.now >= date
-        case .every: return context.occurrence(entry.step, context.now) != nil
-        case .userHere, .userAway:
-            guard let filed = DeskClock.parseISO(entry.step.filedAt ?? entry.item.openedAt),
-                  let presence = context.presence(), presence.since > filed else { return false }
-            return presence.here == (condition == .userHere)
-        case .news, .signal:
-            return !releaseNotes(for: entry).isEmpty
-        case .userWrites(let door):
-            guard let since = DeskClock.parseISO(entry.step.filedAt ?? entry.item.updatedAt) else { return false }
-            return try context.userWrote(door, since)
-        }
-    }
-
-    /// Bind release evidence to the current condition and consume it on handling; prose cannot carry identity.
     public static func releaseNotes(for entry: Entry) -> [DeskNote] {
         guard let condition = when(entry),
               let filed = DeskClock.parseISO(entry.step.filedAt ?? entry.item.openedAt) else { return [] }
-        let handled = entry.item.notes.filter { $0.author == "agent" && !$0.text.hasPrefix("Said ") }
-            .compactMap { note in
-                if let occurrence = note.carriedOccurrence { return MyQueueCarried.occurrenceDate(occurrence) }
-                return DeskClock.parseISO(note.ts)
-            }.max()
+        let handled = entry.item.notes.compactMap { $0.carriedOccurrence.flatMap(MyQueueCarried.occurrenceDate) }.max()
         let floor = max(filed, handled ?? filed)
         return entry.item.notes.filter {
             $0.author == "system" && $0.releaseCondition == condition.stored
                 && DeskClock.parseISO($0.ts).map { $0 > floor } == true
         }
+    }
+
+    package static func consumeRelease(_ item: DeskItem, once: String, store: DeskStore) async throws {
+        guard let entry = Self.entry(item), let condition = when(entry), let released = MyQueueCarried.occurrenceDate(once) else { return }
+        switch condition {
+        case .news, .signal: break
+        default: return
+        }
+        let text = "Came back to me with what was released " + shown(released) + "."
+        try await store.appendNoteIfAbsent(item.handle, marker: text, text: text, author: "agent", carriedOccurrence: once)
     }
 }

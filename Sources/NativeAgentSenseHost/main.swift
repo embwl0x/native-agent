@@ -67,6 +67,10 @@ while autoreleasepool(invoking: { () -> Bool in
                     defer { JSStringRelease(reason) }
                     if let text = JSStringCopyCFString(nil, reason) { detail = text as String }
                 }
+                if let exception, let error = unsafe JSValue(jsValueRef: exception, in: context),
+                   let line = error.forProperty("line"), line.isNumber {
+                    detail += " (line \(line.toInt32()))"
+                }
                 io.fail(id: id, SenseFailure(code: "invalid_syntax", message: detail))
             }
         case "run":

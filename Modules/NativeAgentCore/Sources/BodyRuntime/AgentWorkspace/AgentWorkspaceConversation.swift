@@ -2,7 +2,6 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `AgentWorkspaceConversation.swift` | `AgentWorkspaceConversation` enum; `project` |
 
-/// Conversation controls retain the navigation owner's selected contact and conversation. Remote text/locators never choose a recipient or replay a send.
 enum AgentWorkspaceConversation {
     static func project(input: [String: JSONValue], title: String, result: JSONValue) -> WorkspacePage {
         guard case .string(let agent)? = input["agent"], !agent.isEmpty else {
@@ -37,7 +36,6 @@ enum AgentWorkspaceConversation {
         detail["details"] = .bool(true)
         actions.append(.init(label: needsAttention ? "Inspect what needs attention" : "Conversation details",
             action: .open(.record(tool: "agent_read", input: detail, title: title))))
-        // A contact with no saved exchange has nothing to refresh or diagnose. Keep the one useful action rather than offering empty reply readers.
         if ["not_opened", "no_history", "unknown_contact"].contains(phase) { actions.removeAll() }
         var items: [AgentWorkspaceItem] = []
         if case .object(var history)? = content["session_history"] {
@@ -63,7 +61,6 @@ enum AgentWorkspaceConversation {
             history.removeValue(forKey: "coverage"); history.removeValue(forKey: "order")
             content["session_history"] = .object(history)
         }
-        // Exact-protocol readers are not the current named conversation. Do not offer a Reply that would silently use another selected thread.
         let advanced = ["conversation_id", "message_id", "task_id"].contains { input[$0] != nil }
         let unknown = ["outcome_unknown", "session_unavailable"].contains(phase)
             || content["status"] == .string("outcome_unknown")
@@ -83,15 +80,12 @@ enum AgentWorkspaceConversation {
             || ["reconnect_required", "needs_setup", "unavailable", "no_outbound_route"].contains(content["status"]?.stringValue ?? phase)) {
             actions.append(.init(label: "Check connections", action: .open(.area("connections"))))
         }
-        // Both actions retain the exact selection; diagnostics must not require protocol IDs from the agent.
         content.removeValue(forKey: "reply_with")
         content.removeValue(forKey: "inspect_receipt")
-        // Keep exact identities in Details so reading replies does not require parsing locators.
         for key in ["agent", "agent_id", "can_reply", "conversation_id", "message_id", "task_id", "read_with", "meaning", "order"] {
             content.removeValue(forKey: key)
         }
         if case .array(let exchanges)? = content["exchanges"] {
-            // A clipped reply keeps its exact reader one click away.
             for (index, exchange) in exchanges.enumerated() {
                 guard case .object(let row) = exchange, row["reply_truncated"] == .bool(true),
                       case .object(let locator)? = row["read_with"], locator["tool"] == .string("agent_read"),

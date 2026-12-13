@@ -13,16 +13,12 @@ public enum LocalToolImage {
     public static let maximumBytes = 8 * 1024 * 1024
 
 
-    /// Bound unanswered pixels to eight images and 32 MiB; conversation release goes to half to avoid repeated prefix rewrites.
     public static let roundImages = 8
     public static let roundBytes = 32 * 1024 * 1024
     public static let roundFull = "This round's images are full (\(roundImages) images or 32 MiB); read it next."
-    /// 1024 JPEG suffices for checking produced images at about one tenth the bytes of 2048 PNG.
     public static let producedThumbnailMaxPixelSize = 1024
-    /// Downscale immediately; refuse sources above the ceiling so a large render stays a file rather than an unbounded look.
     public static let producedSourceMaximumBytes = 32 * 1024 * 1024
 
-    /// Only image readers and producers receive sinks; other tools cannot mint pixels.
     public static let pixelCapableTools: Set<String> = [
         "read_file",
         "screen",
@@ -109,9 +105,6 @@ public enum LocalToolImage {
         return (pixels, width, height)
     }
 
-    /// Bound the whole conversation while retaining up to eight images for comparisons and all paired receipts. Release to half the cap at once: each release
-    /// rewrites the cached prefix from the oldest touched image. Never release pixels the model has not answered; replace released images with an explicit
-    /// reread notice.
     public static func boundConversation(_ messages: inout [LLMMessage], maxBytes: Int = roundBytes) {
         supersede(&messages)
         func size(_ block: LLMContentBlock) -> Int? {
@@ -145,7 +138,6 @@ public enum LocalToolImage {
         }
     }
 
-    /// Source-tag screenshot names so only a newer capture of the same window and region can supersede its pixels.
     public static func screenshotName(of display: String, source: String, at date: Date = Date()) -> String {
         let clock = DateFormatter()
         clock.dateFormat = "HH:mm"
@@ -162,7 +154,6 @@ public enum LocalToolImage {
         Set(messages.flatMap(\.content).compactMap { if case .image(_, _, let name?, _) = $0 { name } else { nil } })
     }
 
-    /// A source keeps its two newest pictures, a before and its after; older ones become a stable label, so a later look rewrites only a recent prefix.
     static func supersede(_ messages: inout [LLMMessage]) {
         func source(_ block: LLMContentBlock) -> (name: String, source: String)? {
             guard case .image(_, _, let name?, _) = block, name.hasPrefix("screenshot of "),
@@ -186,7 +177,6 @@ public enum LocalToolImage {
         }
     }
 
-    /// Keep Responses function outputs separate from images so an image fast path cannot drop tool outputs.
     public static func continuation(_ blocks: [LLMContentBlock]) -> [LLMMessage] {
         let images = blocks.filter { if case .image = $0 { return true }; return false }
         let results = blocks.filter { if case .image = $0 { return false }; return true }
@@ -252,7 +242,6 @@ public enum LocalToolImage {
         "Only you see it. Show it to the user with reply.attach {image: \"\(id)\"}."
     }
 
-    /// Encoded produced pixels need no path authorization; enforce the delivery ceiling here rather than trust the caller.
     public static func deliverPNG(
         _ data: Data, name: String, id: String = Turn.mintID(), width: Int, height: Int, mediaType: String = "image/png", sink: Sink?
     ) -> JSONValue {

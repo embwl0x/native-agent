@@ -33,7 +33,6 @@ extension AgentA2AWire {
         if part["text"] != nil { part["kind"] = .string("text") }
         else if let data = part["data"] {
             part["kind"] = .string("data")
-            // The SDK's 0.3 projection requires object-valued data.
             if case .object = data {} else { part["data"] = .object(["value": data]) }
         }
         else {
@@ -71,7 +70,6 @@ extension AgentA2AWire {
             object["status"] = .object(status)
         }
         if case .array(let parts)? = object["parts"] {
-            // Server data parts already hold protobuf Value, including scalars.
             object["parts"] = .array(try parts.map { part in
                 if case .object(var data) = part, data["kind"] == .string("data") {
                     data.removeValue(forKey: "kind"); return try canonicalPart(.object(data), version: "1.0")

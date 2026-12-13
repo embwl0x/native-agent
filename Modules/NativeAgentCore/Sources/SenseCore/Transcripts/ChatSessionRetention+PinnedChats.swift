@@ -3,14 +3,33 @@ import PersistenceCore
 // Blueprint: | `ChatSessionRetention+PinnedChats.swift` | Durable pins protect navigation and retention |
 
 extension ChatSessionRetention {
-    // Storage: pinned_session_ids.json owns the ordered Mac pin list. Local backup/data export exclude it; off-disk backup includes it. Phone pins project this
-    // same owner through the host. PrivacyMap: chat.
 
-    /// A closed-pin result cannot imply that invalid or already-unpinned requests changed storage.
     public enum CloseResult: Equatable, Sendable {
         case closed(encoded: String)
         case refusedInvalidSessionID
         case refusedAlreadyUnpinned
+    }
+
+    private struct PinState: Codable {
+        var ids: [String]
+        var publicationOwed: Bool
+
+        private enum CodingKeys: String, CodingKey { case ids, publicationOwed }
+
+        init(ids: [String], publicationOwed: Bool) {
+            self.ids = ids
+            self.publicationOwed = publicationOwed
+        }
+
+        init(from decoder: any Decoder) throws {
+            if (try? decoder.unkeyedContainer()) != nil {
+                self.init(ids: try decoder.singleValueContainer().decode([String].self), publicationOwed: false)
+            } else {
+                let values = try decoder.container(keyedBy: CodingKeys.self)
+                self.init(ids: try values.decode([String].self, forKey: .ids),
+                          publicationOwed: try values.decode(Bool.self, forKey: .publicationOwed))
+            }
+        }
     }
 
     public nonisolated static func decode(_ raw: String) throws -> [String] {
@@ -20,25 +39,56 @@ extension ChatSessionRetention {
     }
 
     public static func load(dataRoot: URL = defaultDataRoot()) throws -> [String] {
-        let bytes: Data
-        do { bytes = try Data(contentsOf: macPinnedSessionIdsPath(dataRoot: dataRoot)) }
-        catch CocoaError.fileReadNoSuchFile { return [] }
-        return cleanedSessionIds(try JSONDecoder().decode([String].self, from: bytes))
+        try loadPinState(dataRoot: dataRoot).ids
     }
 
-    /// The durable list is committed before a caller publishes its derived view.
+    private static func loadPinState(dataRoot: URL) throws -> PinState {
+        let bytes: Data
+        do { bytes = try Data(contentsOf: macPinnedSessionIdsPath(dataRoot: dataRoot)) }
+        catch CocoaError.fileReadNoSuchFile { return PinState(ids: [], publicationOwed: false) }
+        var state = try JSONDecoder().decode(PinState.self, from: bytes)
+        state.ids = cleanedSessionIds(state.ids)
+        return state
+    }
+
     @discardableResult
     public static func save(
         _ ids: [String],
         dataRoot: URL = PersistenceCore.defaultDataRoot()
     ) throws -> String {
         let clean = cleanedSessionIds(ids)
-        let data = try JSONEncoder().encode(clean)
-        if try load(dataRoot: dataRoot) != clean {
-            try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: macPinnedSessionIdsPath(dataRoot: dataRoot))
+        var state = try loadPinState(dataRoot: dataRoot)
+        if state.ids != clean {
+            state.ids = clean
+            try writePinState(state, dataRoot: dataRoot)
         }
-        let encoded = String(decoding: data, as: UTF8.self)
-        return encoded
+        return String(decoding: try JSONEncoder().encode(clean), as: UTF8.self)
+    }
+
+    package static func pin(_ id: String, dataRoot: URL) throws -> (changed: Bool, ids: [String], publicationOwed: Bool) {
+        var state = try loadPinState(dataRoot: dataRoot)
+        let ids = cleanedSessionIds(state.ids + [id])
+        let changed = ids != state.ids
+        if changed {
+            state = PinState(ids: ids, publicationOwed: true)
+            try writePinState(state, dataRoot: dataRoot)
+        }
+        return (changed, state.ids, state.publicationOwed)
+    }
+
+    package static func settlePinPublication(_ ids: [String], dataRoot: URL) throws -> Bool {
+        let state = try loadPinState(dataRoot: dataRoot)
+        guard state.ids == ids else { return false }
+        if state.publicationOwed {
+            try writePinState(PinState(ids: ids, publicationOwed: false), dataRoot: dataRoot)
+        }
+        return true
+    }
+
+    private static func writePinState(_ state: PinState, dataRoot: URL) throws {
+        let encoder = JSONEncoder()
+        let data = try state.publicationOwed ? encoder.encode(state) : encoder.encode(state.ids)
+        try DurableFiles.writeDataAtomicDurable(data, to: macPinnedSessionIdsPath(dataRoot: dataRoot))
     }
 
     public static func closePinnedTab(

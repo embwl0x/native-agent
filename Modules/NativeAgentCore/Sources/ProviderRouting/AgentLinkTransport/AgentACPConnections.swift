@@ -7,7 +7,7 @@ private let agentLinkLog = ModuleLog(category: "AgentLinkTransport")
 
 package actor AgentACPConnections {
     package static let shared = AgentACPConnections()
-    package struct Lease: Sendable { let key: String; let generation: UUID; package let client: AgentACPClient }
+    package struct Lease: Sendable { let generation: UUID; package let client: AgentACPClient }
     private struct Entry {
         let client: AgentACPClient
         let peer: String
@@ -49,7 +49,6 @@ package actor AgentACPConnections {
     }
 
     private func releaseIdle(_ key: String, generation: UUID, resumable: Bool) async {
-        // Capability reads and earlier closes suspend this actor: a newly leased or replaced entry is never ours to release.
         guard let pressure = MemoryPressureSense.current,
               pressure == .critical || (resumable && pressure == .warning),
               let entry = entries[key], entry.generation == generation, !entry.busy else { return }
@@ -67,7 +66,7 @@ package actor AgentACPConnections {
                 let generation = UUID()
                 entries[key]?.busy = true
                 entries[key]?.generation = generation
-                return Lease(key: key, generation: generation, client: entry.client)
+                return Lease(generation: generation, client: entry.client)
             }
             entries.removeValue(forKey: key)
             await entry.client.close()
@@ -76,13 +75,24 @@ package actor AgentACPConnections {
         let client = AgentACPClient(dataRoot: dataRoot)
         let entry = Entry(client: client, peer: peer, configuration: configuration, busy: true)
         entries[key] = entry
-        return Lease(key: key, generation: entry.generation, client: client)
+        return Lease(generation: entry.generation, client: client)
+    }
+
+    private func entryKey(_ lease: Lease) -> String? {
+        entries.first { $0.value.generation == lease.generation }?.key
+    }
+
+    package func bind(_ lease: Lease, peer: String, conversation: String) throws {
+        let key = peer + ":" + conversation
+        guard let current = entryKey(lease) else { throw AgentACPClient.Failure.busy }
+        guard current != key else { return }
+        guard entries[key] == nil, let entry = entries.removeValue(forKey: current) else { throw AgentACPClient.Failure.busy }
+        entries[key] = entry
     }
 
     @discardableResult
     package func finish(_ lease: Lease, peer: String, conversation: String?) async -> Bool {
-        guard let entry = entries[lease.key], entry.generation == lease.generation else { return false }
-        entries.removeValue(forKey: lease.key)
+        guard let current = entryKey(lease), let entry = entries.removeValue(forKey: current) else { return false }
         guard let conversation else { await entry.client.close(); return true }
         let key = peer + ":" + conversation
         guard entries[key] == nil else { await entry.client.close(); return false }
@@ -91,7 +101,6 @@ package actor AgentACPConnections {
         return true
     }
 
-    /// A supplied id targets one turn; first sends without an id cancel through their own task/lease.
     package func cancelTurn(peer: String, conversation: String?) async -> Bool {
         let busy = entries.filter { $0.value.busy && $0.key.hasPrefix(peer + ":") }
         guard let conversation, let entry = busy[peer + ":" + conversation] else { return false }

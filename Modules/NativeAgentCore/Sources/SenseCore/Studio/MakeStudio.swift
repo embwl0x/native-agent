@@ -6,8 +6,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `MakeStudio.swift` | Artifact revisions, edit and dismissal settlement, and studio projection |
 
-/// Numbered copies keep each version and the user's comments tied to unchanged bytes. Store refs under make/, apart from the taste journal's studio/ directory
-/// to prevent identity collisions.
 public struct MakeStudio: Sendable {
     public static let tableRef = BoardDocument.tableRef
     public struct Version: Codable, Sendable, Equatable {
@@ -84,7 +82,6 @@ public struct MakeStudio: Sendable {
         return destination
     }
 
-    /// Nil only when the ref has no meta.json; unreadable or damaged meta throws.
     public func readMeta(_ ref: String) throws -> Meta? {
         guard Self.isRef(ref) else { return nil }
         let data: Data
@@ -118,12 +115,32 @@ public struct MakeStudio: Sendable {
         return meta
     }
 
-    public func newestMeta() throws -> Meta? {
-        let refs: [String]
-        do { refs = try FileManager.default.contentsOfDirectory(atPath: root.path) }
+    private func shelfRefs() throws -> [String]? {
+        do { return try FileManager.default.contentsOfDirectory(atPath: root.path).filter(Self.isRef).sorted() }
         catch CocoaError.fileReadNoSuchFile { return nil }
-        return try refs.filter { Self.isRef($0) && $0 != Self.tableRef }.compactMap(readMeta)
-            .max { ($0.versions.last?.created ?? "") < ($1.versions.last?.created ?? "") }
+    }
+
+    private func shelfMember(_ ref: String) throws -> (meta: Meta, latest: Version) {
+        guard let meta = try readMeta(ref), let latest = meta.versions.last else {
+            throw Refusal(reason: "metadata_missing", message: "No retained version metadata was found for \(ref).")
+        }
+        return (meta, latest)
+    }
+
+    public func newestMeta() throws -> Meta? {
+        var newest: (meta: Meta, latest: Version)?
+        var incomplete: Refusal?
+        for ref in (try shelfRefs() ?? []) where ref != Self.tableRef {
+            do {
+                let member = try shelfMember(ref)
+                if newest.map({ $0.latest.created < member.latest.created }) ?? true { newest = member }
+            } catch let issue as Refusal where issue.reason == "metadata_missing" {
+                if incomplete == nil { incomplete = issue }
+            }
+        }
+        if let newest { return newest.meta }
+        if let incomplete { throw incomplete }
+        return nil
     }
 
     public func receipt(_ meta: Meta) -> JSONValue {
@@ -139,23 +156,12 @@ public struct MakeStudio: Sendable {
             })])
     }
 
-    /// Read membership afresh; a ref's unreadable metadata is its own row, never an omitted made thing.
     public func shelfPage(offset: Int) throws -> JSONValue {
-        let refs: [String]
-        let readState: String
-        do {
-            refs = try FileManager.default.contentsOfDirectory(atPath: root.path).filter(Self.isRef)
-            readState = "read"
-        } catch CocoaError.fileReadNoSuchFile {
-            refs = []
-            readState = "not_created"
-        }
+        let refs = try shelfRefs()
         var rows: [(ref: String, created: Date?, value: JSONValue)] = []
-        for ref in refs where ref != Self.tableRef {
+        for ref in refs ?? [] where ref != Self.tableRef {
             do {
-                guard let meta = try readMeta(ref), let latest = meta.versions.last else {
-                    throw Refusal(reason: "metadata_missing", message: "No retained version metadata was found for this ref.")
-                }
+                let (meta, latest) = try shelfMember(ref)
                 guard let created = NativeTimestampFormat.parseISO8601(latest.created) else {
                     throw Refusal(reason: "invalid_metadata", message: "The newest version's created timestamp is not an ISO-8601 date.")
                 }
@@ -195,7 +201,7 @@ public struct MakeStudio: Sendable {
             return .object(row)
         }
         return .object(["status": .string("ok"), "page": .string("make"), "items": .array(items),
-            "read_state": .string(readState),
+            "read_state": .string(refs == nil ? "not_created" : "read"),
             "total": .int(Int64(rows.count)), "count": .int(Int64(end - start)), "offset": .int(Int64(start)),
             "unavailable_count": .int(Int64(rows.filter { $0.created == nil }.count)),
             "has_more": .bool(end < rows.count), "next_offset": end < rows.count ? .int(Int64(end)) : .null,
@@ -209,8 +215,6 @@ public struct MakeStudio: Sendable {
         return title.isEmpty ? nil : title
     }
 
-    /// `personEditOf` lays the user's edit of that version: it is appended only while that version is still the ref's newest, so an edit
-    /// never lands on top of newer work.
     @discardableResult
     public func add(_ file: URL, ref: String? = nil, prompt: String? = nil, model: String? = nil,
                     madeBy: String? = nil, jobID: String? = nil, peerID: String? = nil,
@@ -306,7 +310,7 @@ public struct MakeStudio: Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
-            try SwiftNativePersistenceCore.writeDataAtomicDurable(encoder.encode(meta), to: checkedDestination(meta.ref, file: "meta.json"))
+            try DurableFiles.writeDataAtomicDurable(encoder.encode(meta), to: checkedDestination(meta.ref, file: "meta.json"))
         } catch let writeError {
             do {
                 if try readMeta(meta.ref)?.versions.contains(version) != true {
@@ -325,7 +329,6 @@ public struct MakeStudio: Sendable {
 }
 
 extension MakeStudio {
-    /// Prepare off-main without mutating the image handed to the renderer.
     public struct Preview: Sendable {
         public let file: URL
         public let revision: Int
@@ -345,7 +348,6 @@ extension MakeStudio {
                 ? URL(fileURLWithPath: path, isDirectory: true) : nil
         }
         var target = project?.appendingPathComponent(name)
-        // Preserve an existing destination until the panel confirms replacement.
         if let planned = target, FileManager.default.fileExists(atPath: planned.path)
             || FileManager.default.fileExists(atPath: planned.deletingPathExtension().appendingPathExtension("prompt.txt").path) {
             target = nil
@@ -356,7 +358,6 @@ extension MakeStudio {
     public struct ExportResult: Sendable {
         public enum Output: Sendable {
             case saved(URL)
-            /// A thrown atomic write leaves its final effect unconfirmed.
             case unconfirmed(URL, String)
             case notAttempted(URL)
 
@@ -373,9 +374,7 @@ extension MakeStudio {
         public var message: String { "Work: \(work.message) Prompt: \(prompt.message)" }
     }
 
-    /// One owner prepares both outputs before replacing either, then reports each replacement independently. Two file replacements are not a transaction.
     public static func export(_ file: URL, to target: URL, prompt: String) throws -> ExportResult {
-        // Compare file identity so hard links and symlinks cannot bypass the same-file check.
         func identity(_ url: URL) throws -> (system: NSNumber, file: NSNumber)? {
             let attributes: [FileAttributeKey: Any]
             do { attributes = try FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path) }
@@ -395,7 +394,6 @@ extension MakeStudio {
                 throw Refusal(reason: "export_is_source", message: "An export output is the studio's own file. Pick another place; nothing was exported.")
             }
         }
-        // The save dialog confirmed only the document's name: no prompt means no sidecar, and an existing sidecar is never replaced unasked.
         let writesPrompt = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if writesPrompt, try identity(sidecar) != nil {
             throw Refusal(reason: "export_prompt_exists", message: "\(sidecar.lastPathComponent) is already there. Pick another name or place; nothing was exported.")
@@ -410,7 +408,6 @@ extension MakeStudio {
         return ExportResult(work: .saved(target), prompt: .saved(sidecar))
     }
 
-    /// Share one event-driven index so the visible shelf and auto-open signal cannot disagree.
     @MainActor
     @Observable
     public final class Shelf {
@@ -418,8 +415,8 @@ extension MakeStudio {
         private var refs: [String] = []
         public private(set) var newest: MakeStudio.Meta?
         public private(set) var loaded = false
-        /// Keep last-good membership and metadata visible when the disk read is incomplete.
         public private(set) var fault: String?
+        package private(set) var incomplete: [String: String] = [:]
         private nonisolated let studio: MakeStudio
         private var watcher: FileChangeWatcher?
         private var armed: [URL] = []
@@ -483,7 +480,6 @@ extension MakeStudio {
                     image, imageFailure)
             }
             let (input, unavailable, image, imageFailure) = await withTaskCancellationHandler { await read.value } onCancel: { read.cancel() }
-            // Scope sources per file and revision so concurrent previews cannot publish each other's titles.
             let key = "\(file.path) \(revision)"
             let titleKey = PageFaceKey.makeTitle(file: file, revision: revision)
             let faces = titleProjections[key]?.faces ?? PartFaces(dataRoot: studio.dataRoot, feed: feed, key: { _ in titleKey }, call: project)
@@ -495,7 +491,6 @@ extension MakeStudio {
                     guard !stopped, !Task.isCancelled else { return }
                     await faces.sourceChanged(id: "make-title", epoch: 0, input: input, unavailable: unavailable)
                 })
-                // Only recent previews keep live titles; each retired one stops its part watcher.
                 titleOrder.removeAll { $0 == key }
                 titleOrder.append(key)
                 while titleOrder.count > 4 {
@@ -536,7 +531,6 @@ extension MakeStudio {
             await projection.faces.flush()
         }
 
-        /// Retire shelf reads at engine shutdown so they cannot rearm observers.
         public func shutdown() -> Task<Void, Never> {
             stopped = true
             lifecycle = UUID()
@@ -578,11 +572,12 @@ extension MakeStudio {
                     let previousRefs = refs
                     await latest.read({
                         let read = Task.detached(priority: .utility) {
-                            var refs = previousRefs, faults: [String] = []
+                            var refs = previousRefs, faults: [String] = [], incomplete: [String: String] = [:]
                             if changes.contains(studio.root.standardizedFileURL) {
                                 do {
                                     try FileManager.default.createDirectory(at: studio.root, withIntermediateDirectories: true)
-                                    refs = try FileManager.default.contentsOfDirectory(atPath: studio.root.path).filter(MakeStudio.isRef)
+                                    guard let members = try studio.shelfRefs() else { throw CocoaError(.fileReadNoSuchFile) }
+                                    refs = members
                                 } catch {
                                     faults.append("\(studio.root.path) could not be read: \(error.localizedDescription)")
                                 }
@@ -591,14 +586,19 @@ extension MakeStudio {
                             var result = previous.filter { membership.contains($0.key) }
                             for ref in refs where result[ref] == nil || changes.contains(studio.metadataWatchKey(ref)) {
                                 if Task.isCancelled { break }
-                                do { result[ref] = try studio.readMeta(ref) } catch {
+                                do {
+                                    result[ref] = try (ref == MakeStudio.tableRef ? studio.readMeta(ref) : studio.shelfMember(ref).meta)
+                                } catch let issue as Refusal where issue.reason == "metadata_missing" {
+                                    result[ref] = nil
+                                    incomplete[ref] = issue.message
+                                } catch {
                                     faults.append("\(ref)/meta.json could not be read: \(error.localizedDescription)")
                                 }
                             }
                             let newest = result.values.lazy.filter { $0.ref != MakeStudio.tableRef }.max {
                                 ($0.versions.last?.created ?? "", $0.ref) < ($1.versions.last?.created ?? "", $1.ref)
                             }
-                            return (result, refs, newest, faults.isEmpty ? nil : faults.joined(separator: "; "))
+                            return (result, refs, newest, faults.isEmpty ? nil : faults.joined(separator: "; "), incomplete)
                         }
                         return await withTaskCancellationHandler { await read.value } onCancel: { read.cancel() }
                     }, publish: { fresh in
@@ -607,6 +607,7 @@ extension MakeStudio {
                         refs = fresh.1
                         if newest != fresh.2 { newest = fresh.2 }
                         fault = fresh.3
+                        incomplete = fresh.4
                         loaded = true
                         rearm(studio)
                     })
@@ -626,7 +627,6 @@ extension MakeStudio {
                     self.changed(path)
                 }
             }
-            // Close the registration race once, using the now-armed source.
             pending.formUnion(paths)
             changed(studio.root)
         }

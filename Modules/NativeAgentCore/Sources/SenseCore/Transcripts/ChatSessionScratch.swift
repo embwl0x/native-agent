@@ -3,7 +3,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `ChatSessionScratch.swift` | Locked conversation scratch and one private working-memory slot; off-disk backup only |
 
-/// Share session scratch state across Mac, Telegram and tools; off-disk backup and PrivacyMap/chat include it, local backup/export/phone sync do not.
 public enum ChatSessionScratch {
     private static let workingMemoryKey = "__private_working_memory"
     public static let workingMemoryLimit = 1_200
@@ -35,7 +34,6 @@ public enum ChatSessionScratch {
         return text
     }
 
-    /// Empty explicitly releases the choice; neither elapsed time nor a read clears it.
     @concurrent public static func holdWorkingMemory(dataRoot: URL, sessionID: String, text: String) async throws {
         guard text.count <= workingMemoryLimit else { throw CocoaError(.fileWriteInapplicableStringEncoding) }
         guard try SessionConversation.checkedRow(sessionID, dataRoot: dataRoot) != nil else {
@@ -56,7 +54,7 @@ public enum ChatSessionScratch {
             var root = try contents(dataRoot: dataRoot, sessionID: sessionID)
             guard root[key] != value else { return false }
             root[key] = value
-            try SwiftNativePersistenceCore.writeDataAtomicDurable(try JSONValue.object(root).serializedData(pretty: true), to: path)
+            try DurableFiles.writeDataAtomicDurable(try JSONValue.object(root).serializedData(pretty: true), to: path)
             return true
         }
         guard changed != nil else {

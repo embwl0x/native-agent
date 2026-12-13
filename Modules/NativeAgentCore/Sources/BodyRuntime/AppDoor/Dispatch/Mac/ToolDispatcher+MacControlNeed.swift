@@ -1,0 +1,59 @@
+import Foundation
+import MacNerves
+import NativeAgentCore
+import NativeAgentShared
+import PersistenceCore
+import DeskCore
+import MindCore
+// Blueprint: | `ToolDispatcher+MacControlNeed.swift` | `ToolDispatcher`: `macControlCategoryNeedEnvelope`, `builderFullMacRequired`, `fileOpsNeedEnvelope` |
+
+extension ToolDispatcher {
+    func macControlCategoryNeedEnvelope(invocation: ChatToolInvocation,
+        categories: [String],
+        mode: InlineInteraction.AccessMode,
+        why: String,
+        declineConsequence: String? = nil
+    ) -> JSONValue? {
+        guard !categories.isEmpty, categories.allSatisfy(InlineInteractionRegistry.isMacControlCategory)
+        else { return nil }
+        do {
+            guard try categories.contains(where: {
+                try !InlineInteractionRegistry.macControlCategoryAllowed($0, dataRoot: dataRoot)
+            }) else { return nil }
+        } catch { return ChatToolOutcome.failure(error: error, tool: InlineInteractionWire.toolName) }
+        guard let need = InlineInteractionRegistry.permission(
+            categories, why: why, mode: mode, declineConsequence: declineConsequence
+        ) else { return nil }
+        return InlineInteractionNeed.envelope(invocation: invocation, need)
+    }
+
+    func builderFullMacRequired(invocation: ChatToolInvocation, tool: String, input: [String: JSONValue] = [:]) -> JSONValue {
+        macControlCategoryNeedEnvelope(invocation: invocation,
+            categories: ["file_ops"],
+            mode: AuthoredToolEffects.shellReadOnly(tool, input: input) ? .read : .write,
+            why: "\(tool) runs on your Mac, and file access is off right now.",
+            declineConsequence:
+                "I won't run \(tool), and I'll tell you what I couldn't do without it."
+        ) ?? Self.builderFullMacRequiredEnvelope(tool: tool)
+    }
+
+    func fileOpsNeedEnvelope(invocation: ChatToolInvocation,
+        tool: String,
+        mode: InlineInteraction.AccessMode,
+        path: String?,
+        error: Error
+    ) -> JSONValue? {
+        guard case AutonomyGateError.toolDenied(let reason, _) = error,
+              reason.contains("outside trusted workspace roots")
+        else { return nil }
+        let named = (path?.isEmpty == false) ? path! : "that file"
+        let verb = mode == .read ? "read" : "change"
+        return macControlCategoryNeedEnvelope(invocation: invocation,
+            categories: ["file_ops"],
+            mode: mode,
+            why: "\(named) is outside the folders I can reach, so \(tool) stopped before touching it.",
+            declineConsequence:
+                "I won't \(verb) anything outside your workspace, and I'll tell you what I couldn't do."
+        )
+    }
+}

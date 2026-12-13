@@ -26,7 +26,6 @@ public actor REMConsolidator {
     let llm: any LLMClient
     private let gate: DreamREMGatePolicy
     let clock: @Sendable () -> Date
-    /// Without a stager retain unstamped proposals for the next pass rather than inventing approval.
     private let stageApproval: REMApprovalStager?
 
     public init(
@@ -47,7 +46,6 @@ public actor REMConsolidator {
 
 
     public func runWeeklyREM(force: Bool = false) async throws -> REMReport {
-        // Use wall time for report duration and the injected clock for weekly semantics.
         let runStartedAt = Date()
         try await checkREMEnabled(runStartedAt: runStartedAt)
         let now = clock()
@@ -56,17 +54,14 @@ public actor REMConsolidator {
         }
         defer { runReservation.release() }
 
-        // Only undo a reservation acquired by this invocation; earlier failures still need durable run records.
         var rollback: (@Sendable () async -> Void)?
         do {
             try Task.checkCancellation()
 
-            // Validate tombstone authority before weekly claims or effects so corrupt rejection state cannot be treated as empty.
             let tombStore = REMTombstoneStore(dataRoot: dataRoot)
             _ = try await tombStore.loadAll()
 
             let store = REMProposalStore(dataRoot: dataRoot)
-            // Validate eviction evidence before marker claims or staging so malformed history cannot leave new effects for a retry.
             let growthProposalRows = try store.loadAllStrictly()
             switch try await claimWeeklyREM(force: force, now: now, store: store, runStartedAt: runStartedAt) {
             case .skipped(let report): return report
@@ -80,14 +75,13 @@ public actor REMConsolidator {
             let (evicted, moved) = try await settleREMEffects(store: store, resolver: evidence.resolver,
                 growthProposalRows: growthProposalRows)
             let unavailableSections = evidence.unavailableSections
-            let report = try await assembleREMReport(appendReceipt: appendReceipt, tombSkips: tombSkips,
+            var report = try await assembleREMReport(appendReceipt: appendReceipt, tombSkips: tombSkips,
                 evicted: evicted, moved: moved, kept: kept, evidence: evidence, store: store)
-            // A partial read fails its pass; release only this claim and only before durable proposals.
             if !unavailableSections.isEmpty, let release = rollback {
                 await release()
                 rollback = nil
             }
-            await persistRunReport(
+            report.completionEvidence = await persistRunReport(
                 outcome: report.outcome,
                 reason: unavailableSections.isEmpty ? nil : "dream_evidence_unavailable",
                 report: report,
@@ -136,7 +130,6 @@ public actor REMConsolidator {
     }
 
     private func reserveREMRun(runStartedAt: Date) async throws -> DreamRunReservation? {
-        // Keep concurrent passes excluded even when force bypasses weekly freshness.
         let bodyDir = dataRoot.appendingPathComponent("body", isDirectory: true)
         try? FileManager.default.createDirectory(
             at: bodyDir, withIntermediateDirectories: true)
@@ -176,12 +169,9 @@ public actor REMConsolidator {
     }
 
     private func claimWeeklyREM(force: Bool, now: Date, store: REMProposalStore, runStartedAt: Date) async throws -> WeeklyREMClaim {
-        // Claim weekly exclusion before distillation; it is not completion proof.
-        // Release failed claims only before durable proposals; later work retains IDs and terminal evidence in the run ledger.
         let markerURL = dataRoot
             .appendingPathComponent("body", isDirectory: true)
             .appendingPathComponent("last_weekly_rem_run")
-        // Claims can restore only their locked predecessor; failed exclusion forbids work.
         let claimToken = "\(ISO8601DateFormatter().string(from: now)) \(UUID().uuidString)"
         let reservation = await reserveOncePerPeriod(at: markerURL, stamp: claimToken) { stored in
             if force { return false }
@@ -201,7 +191,6 @@ public actor REMConsolidator {
             FileHandle.standardError.write(Data(
                 "REMConsolidator: weekly REM already claimed within 6 days — skipping\n".utf8
             ))
-            // Catch up unstaged pending approvals even on a fresh-marker skip so existing work cannot wait another week.
             try await stagePendingUnstagedRows(store, resolver: ConversationHistory.ExperienceResolver(dataRoot: dataRoot))
             let report = REMReport(
                 proposalsGenerated: 0,
@@ -227,7 +216,6 @@ public actor REMConsolidator {
     }
 
     private func readREMDreamEvidence() async throws -> REMDreamEvidence {
-        // Unreadable sections stay active for repair; age cannot remove them from the next pass.
         let pendingEntries = try FileBackedDreamDiary(dataRoot: dataRoot).entriesSince(nil)
         var entries: [ReadableDream] = []
         var unavailableSections: [String] = []
@@ -289,7 +277,7 @@ public actor REMConsolidator {
             let msg = "REMConsolidator: distill drops — parseErrors=\(parseErrors.count) "
                 + "evidenceDateDrops=\(evidenceDrops) targetMismatchDrops=\(targetDrops) "
                 + "unverifiedPassageDrops=\(passageDrops) "
-                + "(kept \(distilled.boundProposals) of the LLM's output)\n"
+                + "(bound \(distilled.boundProposals), kept \(distilled.proposals.count) of the LLM's output)\n"
                 + parseErrors.map { "  parse: \($0)\n" }.joined()
             FileHandle.standardError.write(Data(msg.utf8))
         }
@@ -305,18 +293,14 @@ public actor REMConsolidator {
     private func appendREMProposals(_ kept: [REMProposalRow], store: REMProposalStore, rollback: (@Sendable () async -> Void)?) async throws
         -> (REMProposalStore.AppendReceipt, (@Sendable () async -> Void)?) {
         try Task.checkCancellation()
-        let saved: Result<(REMProposalStore.AppendReceipt, (@Sendable () async -> Void)?), Error> = await settle { [rollback] in
-            do {
-                let appendReceipt = try await store.appendPendingWithReceipt(kept)
-                return .success((appendReceipt, appendReceipt.appended > 0 ? nil : rollback))
-            } catch { return .failure(error) }
+        return try await settle { [rollback] in
+            let appendReceipt = try await store.appendPendingWithReceipt(kept)
+            return (appendReceipt, appendReceipt.appended > 0 ? nil : rollback)
         }
-        return try saved.get()
     }
 
     private func settleREMEffects(store: REMProposalStore, resolver: ConversationHistory.ExperienceResolver,
                                   growthProposalRows: [REMProposalRow]) async throws -> (evicted: Int, moved: Int) {
-        // Stage and stamp under the shared owner so retries cannot create duplicate cards; failed stages remain owed.
         try Task.checkCancellation()
         var stagingFailure: (any Error)?
         do { try await stagePendingUnstagedRows(store, resolver: resolver) }
@@ -365,8 +349,11 @@ public actor REMConsolidator {
         report.reflectionMaterial = committed.isEmpty ? [:] : reflectionMaterial
         for row in committed {
             let sources = (row.supportingPassages ?? []).flatMap { passage in
-                passage.sourceRefs + entries.filter { $0.entry.date == passage.dreamDate }
-                    .map { "dream_diary/\($0.entry.filename ?? "\($0.entry.date).md")" }
+                let quote = DreamEntryProvenance.plain(passage.quote.trimmingCharacters(in: .whitespacesAndNewlines))
+                return passage.sourceRefs + entries.filter { entry, _ in
+                    entry.date == passage.dreamDate
+                        && DreamEntryProvenance.plain(DreamPart.redact(entry.content ?? "")).contains(quote)
+                }.map { "dream_diary/\($0.entry.filename ?? "\($0.entry.date).md")" }
             }
             var cause = CognitiveReflectionCause(
                 text: String(decoding: try encoder.encode(row), as: UTF8.self),
@@ -377,36 +364,31 @@ public actor REMConsolidator {
         return report
     }
 
-    /// Write a bounded counter-only run summary so a quiet completed week remains distinguishable from a missed invocation.
+    @discardableResult
     private func persistRunReport(
         outcome: REMRunReportPayload.Outcome,
         reason: String? = nil,
         report: REMReport? = nil,
         error: (any Error)? = nil,
         startedAt: Date
-    ) async {
+    ) async -> Experience.Ref? {
         let payload = REMRunReportPayload(
             outcome: outcome,
             reason: reason,
             report: report
         )
-        let output: String
-        if let data = try? JSONEncoder().encode(payload),
-           let encoded = String(data: data, encoding: .utf8) {
-            output = encoded
-        } else {
-            // Keep an explicit encoding-failure sentinel if the scalar payload ever stops encoding.
-            output = "{\"schemaVersion\":\"rem.run_report.v1\",\"outcome\":\"failed\",\"reason\":\"report_encoding_failed\"}"
-        }
-        await RunLedger.append(
+        let output = (try? JSONEncoder().encode(payload)).map { String(decoding: $0, as: UTF8.self) }
+        let reference = await RunLedger.append(
             kind: "rem_weekly_consolidation",
-            status: outcome.rawValue,
-            output: output,
+            status: output == nil ? REMRunReportPayload.Outcome.failed.rawValue : outcome.rawValue,
+            output: output ?? "{\"schemaVersion\":\"rem.run_report.v1\",\"outcome\":\"failed\",\"reason\":\"report_encoding_failed\"}",
             error: error.map { String(describing: $0) },
             createdAt: startedAt,
             durationSeconds: max(0, Date().timeIntervalSince(startedAt)),
             dataRoot: dataRoot
         )
+        guard outcome == .completed, output != nil else { return nil }
+        return reference
     }
 
     private nonisolated static func runFailureReason(_ error: any Error) -> String {
@@ -422,7 +404,7 @@ public actor REMConsolidator {
 
     private func readGrowthBody() throws -> String {
         let url = personaRoot.appendingPathComponent("GROWTH.md")
-        do { return try SwiftNativePersonaEngine.readPersonaDocument(at: url) }
+        do { return try PersonaEngine.readPersonaDocument(at: url) }
         catch {
             throw PersonaEngineError.rootUnreadable(
                 reason: "cannot read \(url.path): \(error.localizedDescription). Repair or restore this document before continuing."
@@ -437,7 +419,6 @@ public actor REMConsolidator {
     }
 
 
-    /// Repair committed work without generating another proposal set.
     public func repairPendingWork() async throws -> Int {
         guard gate.remEnabled else {
             throw DreamREMCycleError.cycleDisabled(error: "rem_cycle_disabled", detail: DreamREMGatePolicy.remDisabledDetail)
@@ -482,43 +463,48 @@ public actor REMConsolidator {
     }
 
 
-    /// Share pin derivation across REM, decisions and persona invalidation.
     public static func emitREMPinsIndex(dataRoot: URL) throws {
-        // Hold the proposal lock across derivation so an older rebuild cannot publish over a newer approval.
-        try CredentialFileLock.withLock(dataRoot.appendingPathComponent("rem_proposals.jsonl")) {
-            try emitREMPinsIndexLocked(dataRoot: dataRoot)
+        let store = REMProposalStore(dataRoot: dataRoot)
+        try CredentialFileLock.withLock(store.proposalsURL) {
+            try emitREMPinsIndexLocked(store: store)
         }
     }
 
-    private static func emitREMPinsIndexLocked(dataRoot: URL) throws {
-        let pinsURL = dataRoot.appendingPathComponent("rem_pins.json")
-        // Read through the store so approvals compacted into its base remain pinned.
-        let rows = try REMProposalStore(dataRoot: dataRoot).loadAllStrictly()
-        let approved = rows.filter {
-            $0.status == "approved" && REMProposalStore.supportsProposalTarget($0.targetDoc)
-        }
-        // Retain a pin only while its approved lesson remains a standalone live entry.
-        let personaRoot = PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot)
-        var out: [String: [REMPin]] = [:]
-        if !approved.isEmpty {
-            let doc = "GROWTH.md"
-            let url = personaRoot.appendingPathComponent(doc)
-            let document: String
-            do {
-                document = try SwiftNativePersonaEngine.readPersonaDocument(at: url)
-            } catch {
-                throw PersistenceCoreError.ioFailure(
-                    "REM pins could not be derived from \(url.path): \(error.localizedDescription). "
-                        + "Preserve the existing index and repair the document before rebuilding pins.")
-            }
-            let live = approved.filter { Self.pinIsLive($0.proposalText, inDocument: document) }
-            let sorted = live.sorted { $0.createdAt > $1.createdAt }.prefix(3)
-            out[doc] = sorted.map { REMPin(id: $0.id, text: $0.proposalText, createdAt: $0.createdAt) }
-        }
+    private static func emitREMPinsIndexLocked(store: REMProposalStore) throws {
+        let pinsURL = pinsIndexURL(dataRoot: store.dataRoot)
+        let out = try projectREMPins(store: store, growthURL: pinsGrowthURL(dataRoot: store.dataRoot))
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys, .prettyPrinted]
         let data = try enc.encode(out)
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: pinsURL)
+        try DurableFiles.writeDataAtomicDurable(data, to: pinsURL)
+    }
+
+    static func pinsIndexURL(dataRoot: URL) -> URL { dataRoot.appendingPathComponent("rem_pins.json") }
+
+    static func pinsGrowthURL(dataRoot: URL) -> URL {
+        PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot).appendingPathComponent("GROWTH.md")
+    }
+
+    static func projectREMPins(
+        store: REMProposalStore, growthURL: URL, beforeReadingGrowth: () throws -> Void = {}
+    ) throws -> [String: [REMPin]] {
+        let rows = try store.loadAllStrictly()
+        let approved = rows.filter {
+            $0.status == "approved" && REMProposalStore.supportsProposalTarget($0.targetDoc)
+        }
+        guard !approved.isEmpty else { return [:] }
+        try beforeReadingGrowth()
+        let document: String
+        do {
+            document = try PersonaEngine.readPersonaDocument(at: growthURL)
+        } catch {
+            throw PersistenceCoreError.ioFailure(
+                "REM pins could not be derived from \(growthURL.path): \(error.localizedDescription). "
+                    + "Preserve the existing index and repair the document before rebuilding pins.")
+        }
+        let live = approved.filter { Self.pinIsLive($0.proposalText, inDocument: document) }
+        let sorted = live.sorted { $0.createdAt > $1.createdAt }.prefix(3)
+        return [growthURL.lastPathComponent: sorted.map { REMPin(id: $0.id, text: $0.proposalText, createdAt: $0.createdAt) }]
     }
 
     static func pinIsLive(_ text: String, inDocument document: String) -> Bool {

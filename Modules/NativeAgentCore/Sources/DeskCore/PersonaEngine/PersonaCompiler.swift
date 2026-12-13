@@ -5,7 +5,6 @@ import PersistenceCore
 import NativeAgentShared
 // Blueprint: | `PersonaCompiler.swift` | Read and compile canonical persona documents and profile |
 
-/// Backups and export include the persona root; phone sync excludes it, under PrivacyMap/persona.
 public actor PersonaCompiler {
     private struct ResolvedCompilation {
         let packet: PersonalityPacket
@@ -14,19 +13,17 @@ public actor PersonaCompiler {
         let documents: [PersonaContextDocumentSource]
     }
 
-    internal let engine: SwiftNativePersonaEngine
+    internal let engine: PersonaEngine
 
-    /// Keep canonical ordering; optional MEMORY has no runtime writer and surface guidance follows AGENTS.
     private static let canonicalDocOrder: [String] = [
         "SOUL", "VOICE", "USER", "GROWTH", "MEMORY", "AGENTS",
     ]
 
-    public init(engine: SwiftNativePersonaEngine = SwiftNativePersonaEngine()) {
+    public init(engine: PersonaEngine = PersonaEngine()) {
         self.engine = engine
     }
 
 
-    /// Require canonical identity and exact saved persona selection; unavailable source fails compilation.
     public func compile(
         surface: String,
         personaOverride: String? = nil,
@@ -68,7 +65,6 @@ public actor PersonaCompiler {
                 documents.append(override)
             } else {
                 if id != "MEMORY" {
-                    // Genesis requires checked absence; failed reads cannot select templates or another source.
                     _ = try await engine.createMissingRequiredDocument(id: id)
                 }
                 if let canonical = try readDoc(root: root, id: id, order: order, required: id != "MEMORY") {
@@ -98,7 +94,6 @@ public actor PersonaCompiler {
             documents: activeDocs, surface: surface, userMemoryCore: userMemoryCore
         )
 
-        // Fingerprint sorted document IDs, contents and surface so selection and source edits invalidate compiled identity.
         let fingerprint = Self.fingerprint(documents: activeDocs, surface: surface)
 
         let packet = PersonalityPacket(
@@ -152,7 +147,6 @@ public actor PersonaCompiler {
         return contextSourceSnapshot(resolved)
     }
 
-    /// Read common documents once so every refreshed surface uses the same immutable persona input.
     public func contextSourceSnapshots(
         surfaces: [String],
         personaOverrides: [String: String] = [:]
@@ -209,13 +203,18 @@ public actor PersonaCompiler {
         )
     }
 
-    /// Existing identity always requires checked reading; only onboarding creates it.
     public nonisolated static func compileProfile(
         dataRoot: URL = PersistenceCore.defaultDataRoot()
     ) throws -> CompiledPersonalityProfile {
         let profileURL = dataRoot
             .appendingPathComponent("memory", isDirectory: true)
             .appendingPathComponent("profile.json")
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: profileURL.path)
+        } catch {
+            throw PersonaEngineError.profileUnavailable(path: profileURL.path, reason: error.localizedDescription,
+                absent: (error as? CocoaError)?.isFileAbsent == true)
+        }
         do {
             let data = try Data(contentsOf: profileURL)
             guard let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -227,12 +226,11 @@ public actor PersonaCompiler {
         }
     }
 
-    /// Require both saved identities for routing words; consumers cannot invent sender or recipient.
     public nonisolated static func configuredNames(dataRoot: URL) throws -> (agent: String, user: String) {
         let profile = try compileProfile(dataRoot: dataRoot)
         guard case .string(let supplied)? = profile.extras["userName"],
               !supplied.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw PersonaEngineError.underlying("memory/profile.json.userName must be nonempty text. Repair that field before starting the helper.")
+            throw PersonaEngineError.underlying("The saved userName must be nonempty text. \(profileRepairInstruction)")
         }
         return (agentDisplayName(profile: profile), supplied.trimmingCharacters(in: .whitespacesAndNewlines))
     }
@@ -254,10 +252,8 @@ public actor PersonaCompiler {
     }
 
 
-    /// A custom persona must override at least one canonical marker document.
     private static let personaMarkerDocs: Set<String> = ["SOUL", "VOICE", "GROWTH", "USER", "AGENTS"]
 
-    /// Only absent selection uses the canonical root; a missing custom persona cannot select another.
     private static func resolveActivePersona(
         root: URL,
         personaOverride: String?
@@ -310,12 +306,12 @@ public actor PersonaCompiler {
 
     private func readDoc(root: URL, id: String, order: Int, surfaceOverride: Bool = false, required: Bool = false) throws -> PersonaContextDocumentSource? {
         let url = root.appendingPathComponent("\(id).md")
-        if try SwiftNativePersonaEngine.personaDocumentIsMissing(at: url) {
+        if try PersonaEngine.personaDocumentIsMissing(at: url) {
             if required { throw PersonaEngineError.missingRequiredDocument(path: url.path) }
             return nil
         }
         let content: String
-        do { content = try SwiftNativePersonaEngine.readPersonaDocument(at: url) }
+        do { content = try PersonaEngine.readPersonaDocument(at: url) }
         catch {
             throw PersonaEngineError.rootUnreadable(
                 reason: "cannot read \(url.path): \(error.localizedDescription). Repair or restore this document before continuing."

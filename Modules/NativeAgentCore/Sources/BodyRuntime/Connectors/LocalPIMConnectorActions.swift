@@ -18,7 +18,6 @@ public enum LocalPIMConnectorActions {
         }
     }
 
-    /// Pure parsing must not construct a store or prompt for access.
     public static func argumentRefusal(tool: String, input: [String: JSONValue]) -> JSONValue? {
         do throws(CalendarArgumentError) {
             switch tool {
@@ -35,18 +34,12 @@ public enum LocalPIMConnectorActions {
         }
     }
 
-    public static func authorizationStatusPayload(localId: String, wizardStatus: String) -> [String: JSONValue] {
-        let state: String = switch wizardStatus {
-        case "granted", "authorized": "ready"
-        case "not_determined": "probe_needed"
-        case "limited", "denied", "restricted": "needs_permission"
-        default: "unknown"
-        }
+    public static func authorizationStatusPayload(localId: String, authorization: EventKitAuthorization) -> [String: JSONValue] {
         switch localId {
         case "local_calendar":
-            return statusPayload(source: "calendar", state: state, authorization: wizardStatus)
+            return statusPayload(source: "calendar", authorization: authorization)
         case "local_reminders":
-            return statusPayload(source: "reminders", state: state, authorization: wizardStatus)
+            return statusPayload(source: "reminders", authorization: authorization)
         default:
             return [:]
         }
@@ -87,47 +80,47 @@ public enum LocalPIMConnectorActions {
         LocalPIMStore.authorizationState(for: .reminder)
     }
 
-    private static func statusPayload(source: String, state: String, authorization: String) -> [String: JSONValue] {
-        switch state {
-        case "ready":
+    private static func statusPayload(source: String, authorization: EventKitAuthorization) -> [String: JSONValue] {
+        let state = JSONValue.string(authorization.readState)
+        switch authorization {
+        case .granted:
             return [
-                "status": .string("ready"),
+                "status": state,
                 "detail": .string("NativeAgent has read access to local \(source) data through EventKit."),
             ]
-        case "probe_needed":
+        case .notDetermined:
             return [
-                "status": .string("probe_needed"),
+                "status": state,
                 "detail": .string("NativeAgent can request local \(source) access directly from macOS."),
                 "remedy": .object(["kind": .string("inspect"),
                     "instruction": .string("Read the \(source) grant in Mac Integration when access is needed.")]),
             ]
-        case "needs_permission":
-            let upgrade = source == "calendar" && authorization == "limited" ? SystemPermissionPreflight.remedy(source, mode: .read) : nil
+        case .limited, .denied, .restricted:
+            let upgrade = source == "calendar" && authorization == .limited ? SystemPermissionPreflight.remedy(source, mode: .read) : nil
             return [
-                "status": .string("needs_permission"),
+                "status": state,
                 "detail": .string("macOS has not granted NativeAgent read access to local \(source) data."),
                 "remedy": upgrade ?? withheldGrantRemedy(source, authorization: authorization) ?? .object(["kind": .string("inspect"),
                     "instruction": .string("Read the \(source) grant in Mac Integration for its current access level.")]),
             ]
-        default:
+        case .unknown:
             return [
-                "status": .string(state),
+                "status": state,
                 "detail": .string("NativeAgent could not determine local \(source) access."),
             ]
         }
     }
 
-    private static func withheldGrantRemedy(_ source: String, authorization: String) -> JSONValue? {
-        guard ["denied", "restricted"].contains(authorization),
+    private static func withheldGrantRemedy(_ source: String, authorization: EventKitAuthorization) -> JSONValue? {
+        guard authorization == .denied || authorization == .restricted,
               let capability = SystemPermissionPreflight.cardSettingsCapability(source) else { return nil }
         return Repair.why(owner: "macOS \(capability.displayName) grant", tap: SystemPermissionPreflight.settingsPath(capability))
     }
 
     static func permissionEnvelope(actionId: String, source: String, status: String, mode: InlineInteraction.AccessMode? = nil,
                                    handsBack: Bool) -> JSONValue {
-        // A skill never opens a macOS prompt or asks for a grant: it hands back to the agent.
         if handsBack { return SkillRunContext.handBack("macOS \(source.capitalized) permission") }
-        let authorization = source == "calendar" ? currentCalendarAuthorizationStatus() : currentReminderAuthorizationStatus()
+        let authorization = currentEventKitAuthorization(for: source == "calendar" ? .event : .reminder)
         let withheld = withheldGrantRemedy(source, authorization: authorization)
         let message = withheld == nil ? "NativeAgent needs \(source.capitalized). Allow it on the permission card."
             : "NativeAgent needs \(source.capitalized) access. The user controls this grant in System Settings."
@@ -148,6 +141,9 @@ public enum LocalPIMConnectorActions {
         }
         return value
     }
+
+    nonisolated static let isoFields: Set<String> = ["now", "rangeStart", "rangeEnd", "start", "end", "startAt", "endAt",
+        "modifiedAt", "modified_at", "dueAt", "dueDate", "completedAt"]
 
     nonisolated static func iso(_ date: Date) -> String {
         let formatter = ISO8601DateFormatter()

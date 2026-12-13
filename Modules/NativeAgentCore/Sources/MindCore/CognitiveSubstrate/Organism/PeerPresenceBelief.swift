@@ -8,7 +8,7 @@ public enum PeerPresenceCategory: String, Codable, Sendable, Equatable {
     case unavailable
 }
 
-public struct PeerPresenceBelief: Codable, Sendable, Equatable {
+public struct PeerPresenceBelief: Sendable, Equatable {
     public let category: PeerPresenceCategory
     public let metrics: BodyBeliefMetrics
     public let sourceUnavailable: String?
@@ -44,25 +44,6 @@ public struct PeerPresenceBelief: Codable, Sendable, Equatable {
             evidence: bounded,
             nextMeaningfulExpiry: receivedAt?.addingTimeInterval(boundedStale)
         )
-        self.category = sourceUnavailable == nil ? Self.derive(metrics: metrics) : .unavailable
-    }
-
-    private enum CodingKeys: String, CodingKey { case category, metrics, sourceUnavailable }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let sourceUnavailable = try container.decodeIfPresent(String.self, forKey: .sourceUnavailable)
-        self.sourceUnavailable = sourceUnavailable
-        let decoded = try container.decode(BodyBeliefMetrics.self, forKey: .metrics)
-        let metrics = BodyBeliefMetrics(
-            generatedAt: decoded.generatedAt,
-            estimate: decoded.estimate,
-            uncertainty: decoded.uncertainty,
-            freshness: decoded.freshness,
-            evidence: decoded.evidence.filter { $0.evidenceClass == .signedPeerContact },
-            nextMeaningfulExpiry: decoded.nextMeaningfulExpiry
-        )
-        self.metrics = metrics
         self.category = sourceUnavailable == nil ? Self.derive(metrics: metrics) : .unavailable
     }
 

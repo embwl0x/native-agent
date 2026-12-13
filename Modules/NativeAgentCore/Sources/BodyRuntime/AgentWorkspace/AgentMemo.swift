@@ -32,7 +32,6 @@ package final class AgentMemo: @unchecked Sendable {
         }
     }
 
-    /// A registered Home keeps its source watches alive even while every window and the phone are closed.
     func holdWorld(_ root: URL) {
         lock.withLock { _ in heldRoots[root.standardizedFileURL.path + "\u{0}", default: 0] += 1 }
     }
@@ -158,7 +157,6 @@ package final class AgentMemo: @unchecked Sendable {
                                 let value: Result<T, Error>
                                 do {
                                     let read = try await compute()
-                                    // A read whose watch did not arm would be kept as current with nothing to say it changed.
                                     let unarmed = watcher.unarmedPaths
                                     guard unarmed.isEmpty else {
                                         throw AgentScreen.NameFailure("Cannot observe changes at " + unarmed.map(\.path).joined(separator: ", "))
@@ -173,7 +171,6 @@ package final class AgentMemo: @unchecked Sendable {
                                 if lock.withLock({ _ in !stopped && observations[key]?.id == id }), !Task.isCancelled {
                                     NotificationCenter.default.post(AgentWorkspaceScreenPreview.DidChange())
                                 }
-                                // Read canonical content even while directory entries change; then rebind the watch's reach.
                                 if paths() != watched { break }
                             }
                         } onCancel: { watcher.cancel() }
@@ -188,7 +185,6 @@ package final class AgentMemo: @unchecked Sendable {
         }
     }
 
-    /// Pin the rendered glance so every iteration of a turn receives identical bytes.
     func glance(_ key: String) -> String?? { lock.withLock { _ in glances[key] } }
     func keepGlance(_ key: String, _ text: String?) {
         lock.withLock { _ in
@@ -199,7 +195,6 @@ package final class AgentMemo: @unchecked Sendable {
 
     let seenLock = Mutex(())
 
-    /// Compare age-free rows within `within` seconds so unchanged Home output can reuse its last full observation.
     private var homes: [String: (rows: String, at: Double)] = [:]
     func shownHome(_ key: String, rows: String, now: Double, within: Double) -> Double? {
         lock.withLock { _ in

@@ -30,8 +30,6 @@ extension NotificationCenter {
 }
 
 public enum EventDeadlinePhysiology {
-    /// Suppress self-write echoes only while every path matches the loop's completed generation.
-    /// Without a loop ID deliver all events; system clock notifications always bypass suppression.
     public static func storeAndFileEvents(
         paths: [URL],
         stores: Set<StoreChange.Store> = [],
@@ -43,7 +41,6 @@ public enum EventDeadlinePhysiology {
             PhysiologySelfWriteRegistry.shared.register(loopId: loopId, paths: Array(normalized))
         }
         let pair = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        // Evaluate suppression at delivery because delayed filesystem events must be compared with the consumer's current read.
         let deliver: @Sendable () -> Void = { [continuation = pair.continuation] in
             if let loopId, PhysiologySelfWriteRegistry.shared.isSelfWriteEcho(loopId: loopId) { return }
             continuation.yield(())
@@ -74,10 +71,8 @@ public enum EventDeadlinePhysiology {
     }
 
     public typealias DirectoryFiles = @Sendable (URL) throws -> [URL]
-    /// A file shared with unrelated state can supply the exact value the page reads; nil uses filesystem identity.
     public typealias FileReading = @Sendable (URL) throws -> JSONValue?
 
-    /// Arm invalidations before the initial read so racing writes remain buffered.
     @MainActor
     public static func refreshOnChanges(
         paths: [URL],
@@ -100,7 +95,6 @@ public enum EventDeadlinePhysiology {
             }
             await refresh()
         }
-        // Arm before reading so a racing write remains buffered for replay.
         await refresh()
         guard !Task.isCancelled else {
             await debouncer.cancel()
@@ -162,8 +156,6 @@ public enum EventDeadlinePhysiology {
         })
     }
 
-    /// Directory metadata is not a page's input. Watch the owner's selected entries and traversal directories, including in-place edits.
-    /// An unreadable identity cannot suppress its owner's read, which reports the source failure.
     private actor ReadFiles {
         private struct File: Equatable {
             let mode: mode_t
@@ -242,7 +234,6 @@ public enum EventDeadlinePhysiology {
                 defer { previous = current }
                 if !initial, current != previous { changed.yield("file") }
             } catch {
-                // A chain that cannot be read keeps every watch already armed and adds the link parents seen so far, so a repair reaches its owner.
                 if !selected.isSubset(of: watched) { arm(selected.union(watched)) }
                 previous = nil
                 changed.yield("file")
@@ -282,7 +273,6 @@ public enum EventDeadlinePhysiology {
                 if let known = parents[parent] {
                     start = known
                 } else {
-                    // The kernel's symlink traversal limit also bounds expanding cycles such as link -> link/child.
                     var linksLeft = Int(MAXSYMLINKS)
                     let parentComponents = parent.split(separator: "/").map(String.init)
                     let resolved = try walk(ArraySlice(parentComponents), from: "/", isDirectory: true, linksLeft: &linksLeft, into: &selected)
@@ -298,7 +288,6 @@ public enum EventDeadlinePhysiology {
             }
         }
 
-        /// Resolve `components` from `start`, following links; every link's parent is watched, so a change to the link reaches its owner.
         private static func walk(_ components: ArraySlice<String>, from start: String, isDirectory startDirectory: Bool, linksLeft: inout Int,
                                  into selected: inout Set<URL>) throws -> (path: String, isDirectory: Bool) {
             var remaining = components

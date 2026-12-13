@@ -1,0 +1,34 @@
+import Foundation
+import NativeAgentCore
+import PersistenceCore
+// Blueprint: | `MacFourVerbs.swift` | MacFourVerbs host, observation binding and four-verb contracts |
+
+
+public struct MacFourVerbs: Sendable {
+    let host: any MacControlClient
+    let flowRoot: URL?
+    let flowSession: String?
+    let clock = SystemMacFourVerbsClock()
+    let supplementalSource: (any MacFourVerbsSupplementalPerceptionSource)?
+    let namedLocationRoots: [URL]
+    let effectObserverSource: any MacAXEffectObserverSource
+    let appActivationSource: any MacAppActivationObserverSource
+    package var sawWindow: (@Sendable (String, String?, [String]) -> Void)?
+
+    public init(
+        host: any MacControlClient,
+        supplementalSource: (any MacFourVerbsSupplementalPerceptionSource)? = nil,
+        namedLocationRoots: [URL]? = nil,
+        effectObserverSource: any MacAXEffectObserverSource = defaultMacAXEffectObserverSource(),
+        appActivationSource: any MacAppActivationObserverSource = defaultMacAppActivationObserverSource(),
+        flowRoot: URL? = nil, flowSession: String? = nil
+    ) {
+        self.host = host
+        self.flowRoot = flowRoot; self.flowSession = flowSession
+        self.supplementalSource = supplementalSource
+        self.namedLocationRoots = namedLocationRoots ?? Self.commonHomeLocationRoots()
+        self.effectObserverSource = effectObserverSource
+        self.appActivationSource = appActivationSource
+    }
+
+}

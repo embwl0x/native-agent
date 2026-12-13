@@ -8,5 +8,5 @@ Content: %@
 Category:
 <!-- end -->
 <!-- system -->
-# Background Personality Context
+# Memory Kind Classification
 <!-- end -->

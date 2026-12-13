@@ -24,7 +24,6 @@ public enum AgentACPProcess {
         guard let owner = OwnedProcessGroup.owner(pid), owner.identity == snapshot?.groupOwnerID else {
             return "ACP process group \(pid) has no retained child owner. Termination is unconfirmed; no process was signalled."
         }
-        // Cancellation ends this optional grace, not the group's settlement.
         try? await Task.sleep(for: grace)
         guard owner.send(SIGTERM) else { return owner.failure }
         try? await Task.sleep(for: .milliseconds(500))

@@ -10,7 +10,6 @@ import Darwin
 import AppKit
 // Blueprint: | `AgentRoomCache.swift` | Session-scoped room bindings with bounded lasting item names and current-draw verbs |
 
-/// Stable item numbers retain their targets; verbs come only from the current draw. Scope contextual verbs and window positions to their conversation.
 final class AgentRoomCache<Value: Sendable>: Sendable {
     private typealias Rooms = [String: (at: Date, values: [String: Value], order: [String], dropped: [String])]
     private let rooms = Mutex<Rooms>([:])
@@ -68,7 +67,6 @@ final class AgentRoomCache<Value: Sendable>: Sendable {
         }
     }
 
-    /// An item name ends in a number; a verb ends in a word, keeping the namespaces distinct.
     private static func isItem(_ name: String) -> Bool { name.split(separator: ".").last.map { Int($0) != nil } ?? false }
 
     func removeSession(_ key: String) {

@@ -2,7 +2,6 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `DreamEntry.swift` | Encode durable diary entries and retain unknown fields |
 
-/// Round-trip unknown diary fields through extras while keeping canonical wire keys.
 public struct DreamEntry: Sendable, Codable, Equatable, Identifiable {
     public var date: String
     public var filename: String?

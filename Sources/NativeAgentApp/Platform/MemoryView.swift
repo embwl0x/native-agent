@@ -1,0 +1,38 @@
+import Foundation
+import BodyRuntime
+import SwiftUI
+import NativeAgentShared
+import MindCore
+import PersistenceCore
+
+// Blueprint: | `MemoryView.swift` | Canonical Spotlight reindex operation and checked outcome words |
+
+extension MemoryIndexer.ReindexOutcome {
+    var userMessage: String {
+        switch self {
+        case .indexed(let count):
+            return "Spotlight reindexed \(count) memories"
+        case .changedDuringReindex:
+            return "Memories changed while indexing. Reindex again from the latest saved state."
+        case .failed(let message, _):
+            return "Spotlight reindex failed: \(message)"
+        }
+    }
+
+    var agentMessage: String {
+        if case .failed(_, let cause) = self { return UserFacingError.forAgent(userMessage, cause: cause) }
+        return userMessage
+    }
+}
+
+struct MemorySpotlightReindexOperation {
+    static func run(dataRoot: URL) async -> MemoryIndexer.ReindexOutcome {
+        do {
+            return try await MemoryIndexer.reindex(
+                dataRoot: dataRoot, client: MemoryIndexer.liveClient(dataRoot: dataRoot)
+            )
+        } catch {
+            return .failed(message: UserFacingError.cause(error, action: "reindex Spotlight"), cause: error.localizedDescription)
+        }
+    }
+}

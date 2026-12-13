@@ -4,13 +4,10 @@ import NativeAgentShared
 
 public enum TurnSummaryComputer {
 
-    /// About 200 summaries at 250 bytes each fit comfortably below the snapshot byte cap.
     public static let maxTurns = 200
 
-    /// Stay well below the phone's 4 MB read limit; drop oldest turns until the encoded payload fits.
     public static let maxBytes = 256 * 1024
 
-    /// Allowlist kind keys so freeform emitter content cannot enter phone snapshots; bucket unknown kinds as other.
     public static let allowedKinds: Set<String> = [
         "assembly.stage", "stream.tick", "llm.call",
         "tool.dispatch", "file.touch", "thinking.delta", "memory.commit",
@@ -65,7 +62,6 @@ public enum TurnSummaryComputer {
         return bounded.data
     }
 
-    /// Measure the same sorted-key, ISO8601 encoding the snapshot writes.
     public static func makeEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601

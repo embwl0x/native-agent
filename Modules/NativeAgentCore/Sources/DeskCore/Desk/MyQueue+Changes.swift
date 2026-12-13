@@ -2,6 +2,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
+import SenseCore
 // Blueprint: | `MyQueue+Changes.swift` | Commit queue capture, release, updates and closure |
 
 extension MyQueue {
@@ -16,21 +17,20 @@ extension MyQueue {
         return signal == pattern || signal.hasPrefix(pattern + ":")
     }
 
-    /// Revalidate under the canonical lock so earlier closure or refiling wins.
     public static func releaseSignal(
         _ signal: String, summary: String, peers: [String] = [],
         canReleaseTainted: @Sendable (DeskStep) -> Bool = { $0.action == nil && $0.say == nil },
-        store: SwiftNativeDeskStore, at now: Date
+        store: DeskStore, at now: Date
     ) async throws -> Bool {
         guard !signal.hasPrefix("schedule:"), !["held", "resumed"].contains(signal) else { return false }
-        return try await SwiftNativePersistenceCore.withFileLock(store.opsPath) {
+        return try await DurableFiles.withFileLock(store.opsPath) {
             let feed = try await store.readFeedUnlocked()
-            let state = try store.inCurrentLife(SwiftNativeDeskStore.compact(base: feed.base, feed.ops))
+            let state = try store.inCurrentLife(DeskStore.compact(base: feed.base, feed.ops))
             let untrusted = peers.filter { !CapabilityLifecycle.ownerTrusts(store.dataRoot, $0) }
             let safeSummary = untrusted.isEmpty ? summary : ""
             var ops: [DeskOp] = []
             for entry in entries(state) {
-                guard case .signal(let pattern)? = when(entry), entry.step.status != "stopped",
+                guard case .signal(let pattern)? = when(entry), entry.step.canRun,
                       !isOver(entry, at: now), signalMatches(signal, pattern: pattern, dataRoot: store.dataRoot) else { continue }
                 if !untrusted.isEmpty {
                     guard canReleaseTainted(entry.step) else { continue }
@@ -51,14 +51,13 @@ extension MyQueue {
         }
     }
 
-    /// Revalidate the weighed snapshot and topic under the lock that appends the release. Each news line that touches the step is its own release.
-    public static func releaseNews(_ expected: Entry, summary: String, store: SwiftNativeDeskStore, at now: Date) async throws -> Bool {
-        try await SwiftNativePersistenceCore.withFileLock(store.opsPath) {
+    public static func releaseNews(_ expected: Entry, summary: String, store: DeskStore, at now: Date) async throws -> Bool {
+        try await DurableFiles.withFileLock(store.opsPath) {
             let feed = try await store.readFeedUnlocked()
-            let state = try store.inCurrentLife(SwiftNativeDeskStore.compact(base: feed.base, feed.ops))
+            let state = try store.inCurrentLife(DeskStore.compact(base: feed.base, feed.ops))
             guard let item = state.items.first(where: { $0.handle == expected.item.handle }), let entry = Self.entry(item),
                   entry.step.when == expected.step.when, entry.step.filedAt == expected.step.filedAt,
-                  case .news(let topic)? = when(entry), entry.step.status != "stopped", !isOver(entry, at: now) else { return false }
+                  case .news(let topic)? = when(entry), entry.step.canRun, !isOver(entry, at: now) else { return false }
             let op = DeskOp(handle: item.handle,
                 body: .appendNote(text: "Released: news: " + summary, author: "system", releaseCondition: When.news(topic).stored))
             try await store.commitUnlocked([op], feed: feed)
@@ -81,9 +80,9 @@ extension MyQueue {
         public let change: Change
     }
 
-    public static func capture(_ filings: [PromiseFiling], store: SwiftNativeDeskStore) async throws
+    public static func capture(_ filings: [PromiseFiling], store: DeskStore) async throws
         -> [Result<PromiseLanding, Error>] {
-        try await SwiftNativePersistenceCore.withFileLock(store.opsPath) {
+        try await DurableFiles.withFileLock(store.opsPath) {
             let current = try await store.liveState().items.filter(carries)
             var results: [Result<PromiseLanding, Error>] = []
             for filing in filings {
@@ -104,6 +103,11 @@ extension MyQueue {
                             step.elevated = filing.step.elevated
                             step.fileAccessCeiling = filing.step.fileAccessCeiling
                             step.preserveOrigin(of: previous)
+                            if entry(item) == nil {
+                                step.origin = filing.step.origin
+                                step.session = filing.step.session
+                                step.replyRoute = filing.step.replyRoute
+                            }
                         }
                         if let entry = entry(item) {
                             let updated = try await update(entry, step: step, store: store)
@@ -125,16 +129,15 @@ extension MyQueue {
         }
     }
 
-    /// Refiling preserves origin and peer steering; inferred repeats cannot overwrite conditions or unlink cards.
-    public static func add(_ step: DeskStep, store: SwiftNativeDeskStore) async throws -> (entry: Entry, change: Change) {
+    public static func add(_ step: DeskStep, store: DeskStore) async throws -> (entry: Entry, change: Change) {
         try await store.addQueueStep(step)
     }
 
-    package static func addResume(_ step: DeskStep, run: String, store: SwiftNativeDeskStore) async throws {
+    package static func addResume(_ step: DeskStep, run: String, store: DeskStore) async throws {
         _ = try await store.addQueueStep(step, resumeRun: run)
     }
 
-    public static func update(_ entry: Entry, step: DeskStep, store: SwiftNativeDeskStore) async throws -> Entry {
+    public static func update(_ entry: Entry, step: DeskStep, store: DeskStore) async throws -> Entry {
         try await store.addQueueStep(step, replacing: entry).entry
     }
 
@@ -145,43 +148,103 @@ extension MyQueue {
 
     public enum Closure: Sendable, Equatable { case requested, finishedHabit }
 
-    /// Close only the unchanged snapshot. A saved once-habit settlement may itself commit the ending.
     @discardableResult
-    public static func finish(_ entry: Entry, dropped: Bool, why: String, store: SwiftNativeDeskStore) async throws -> Closure {
-        try await SwiftNativePersistenceCore.withFileLock(store.opsPath) {
+    public static func finish(_ entry: Entry, dropped: Bool, why: String, store: DeskStore) async throws -> Closure {
+        try await DurableFiles.withFileLock(store.opsPath) {
             guard let current = try await Self.entry(entry.item.handle, store: store),
                   current.item.updatedAt == entry.item.updatedAt else { throw Superseded() }
-            let debts = try await MyQueueCarried.owedSettlements(dataRoot: store.dataRoot).filter {
-                $0.item.objectValue?["handle"] == .string(entry.item.handle)
-            }
-            guard !debts.isEmpty else {
-                try await close(current, dropped: dropped, why: why, store: store)
-                return .requested
-            }
-            for debt in debts { try await MyQueueCarried.finish(debt, store: store, closingStep: true) }
-            guard let remaining = try await Self.entry(entry.item.handle, store: store) else { return .finishedHabit }
-            try await close(remaining, dropped: dropped, why: why, store: store)
-            return .requested
+            guard let result = try await store.finishItem(current.item.handle, expectedUpdatedAt: current.item.updatedAt,
+                outcomeSummary: why, canceled: dropped, releasingCheckpointFor: current) else { throw Superseded() }
+            return result.finishedHabit ? .finishedHabit : .requested
         }
     }
 
-    static func close(_ entry: Entry, dropped: Bool, why: String, store: SwiftNativeDeskStore) async throws {
-        let run = resumeRun(findingKey: entry.item.findingKey)
-        let abandonment = try (dropped ? run : nil).map { try PartRunStore.ClaimOwnership($0, root: store.dataRoot) }
-        guard try await store.closeItemIfUnchanged(entry.item.handle, expectedUpdatedAt: entry.item.updatedAt,
-                                                   outcomeSummary: why, canceled: dropped) != nil else {
-            throw Superseded()
+    private static func carriedSettlements(for entry: Entry, store: DeskStore) async throws -> [MyQueueCarried.Settlement] {
+        try await MyQueueCarried.owedSettlements(dataRoot: store.dataRoot).filter {
+            $0.item.objectValue?["handle"] == .string(entry.item.handle)
         }
-        if let run {
-            let result: Result<Void, RunCleanupFailure> = await settle {
+    }
+
+    package static func canOfferCardHandoff(_ entry: Entry, store: DeskStore) async throws -> Bool {
+        try await DurableFiles.withFileLock(store.opsPath) {
+            guard let current = try await Self.entry(entry.item.handle, store: store),
+                  current.item.updatedAt == entry.item.updatedAt else { throw Superseded() }
+            return try await carriedSettlements(for: current, store: store).isEmpty
+        }
+    }
+
+    package static func acknowledgeCardHandoff(_ entries: [Entry], dataRoot: URL) async {
+        guard !entries.isEmpty else { return }
+        await settle {
+            let store = DeskStore(dataRoot: dataRoot)
+            for entry in entries {
+                do { try await finish(entry, dropped: false, why: "Taken by the card's continued turn.", store: store) }
+                catch is Superseded { continue }
+                catch {
+                    let id = "queue.card-handoff:" + entry.item.handle + ":" + entry.item.updatedAt
+                    await RepairOwed.owe(dataRoot, id: id, kind: .run, operation: id, owner: entry.name,
+                        words: "The card continued, but queue settlement needs repair: " + error.localizedDescription,
+                        lever: "Review the continued turn and settle the saved step without repeating the work.").value
+                }
+            }
+        }
+    }
+
+    static func finish(
+        _ requested: [DeskOp], items: [DeskItem], feed: DeskFeed, store: DeskStore,
+        atomicBatch: Bool = false, releasingCheckpointFor checkpointEntry: Entry? = nil
+    ) async throws -> (ops: [DeskOp], finishedHabit: Bool) {
+        let handles = Set(items.compactMap { entry($0)?.item.handle })
+        let debts = handles.isEmpty ? [] : try await MyQueueCarried.owedSettlements(dataRoot: store.dataRoot).filter {
+            guard let handle = $0.item.objectValue?["handle"]?.stringValue, !handle.isEmpty else {
+                throw PersistenceCoreError.ioFailure("The intention's settlement snapshot is unreadable.")
+            }
+            return handles.contains(handle)
+        }
+        var endings: [String: String] = [:]
+        if !debts.isEmpty {
+            let savedEntries = try debts.map { try $0.savedEntry() }
+            let state = try await store.liveState()
+            for (debt, saved) in zip(debts, savedEntries) {
+                let handle = saved.item.handle
+                try await store.recordCarriedNotes(debt.notes, for: saved.item, once: debt.fingerprint)
+                if endings[handle] == nil {
+                    endings[handle] = debt.ending(for: saved, current: state.items.first { $0.handle == handle }.flatMap(entry))
+                }
+            }
+        }
+        let ops = requested.map { op in
+            guard let reason = endings[op.handle] else { return op }
+            var op = op
+            op.body = .closeItem(outcomeSummary: reason, status: .done)
+            return op
+        }
+        let latest = debts.isEmpty ? feed : try await store.readFeedUnlocked()
+        let run = resumeRun(findingKey: checkpointEntry?.item.findingKey)
+        let checkpointClose = checkpointEntry.flatMap { entry in ops.first { $0.handle == entry.item.handle } }
+        let dropped = if case .closeItem(_, .canceled)? = checkpointClose?.body { true } else { false }
+        let abandonment = try (dropped ? run : nil).map { try PartRunStore.ClaimOwnership($0, root: store.dataRoot) }
+        let committed = try await store.commitUnlocked(ops, feed: latest, atomicBatch: atomicBatch).ops
+        guard run != nil || !debts.isEmpty else { return (committed, !endings.isEmpty) }
+        try await settle {
+            var cleanupFailure: RunCleanupFailure?
+            if let entry = checkpointEntry, let run {
                 do {
                     if let abandonment { try abandonment.abandon() }
                     else { try PartRunStore.discard(run, root: store.dataRoot) }
-                    return .success(())
-                } catch { return .failure(RunCleanupFailure(entry: entry, dropped: dropped, runID: run, underlying: error)) }
+                } catch {
+                    cleanupFailure = RunCleanupFailure(entry: entry, dropped: dropped, runID: run, underlying: error)
+                }
             }
-            try result.get()
+            do { try await MyQueueCarried.markFinished(debts, keepProof: true, dataRoot: store.dataRoot) }
+            catch {
+                if let cleanupFailure { throw cleanupFailure }
+                throw ToolFailureError("The close committed, but MY QUEUE could not finish settlement: \(error.localizedDescription)",
+                    effects: .occurred, owner: "MY QUEUE", instruction: "Read the Desk to reconcile the recorded ending.")
+            }
+            if let cleanupFailure { throw cleanupFailure }
         }
+        return (committed, !endings.isEmpty)
     }
 
     public struct RunCleanupFailure: Error, LocalizedError, Sendable {
@@ -192,21 +255,31 @@ extension MyQueue {
         public var errorDescription: String? { underlying.localizedDescription }
     }
 
-    package static func releaseFinishedRun(findingKey: String?, dropped: Bool, store: SwiftNativeDeskStore) throws {
+    package static func releaseFinishedRun(findingKey: String?, dropped: Bool, store: DeskStore) throws {
         if let run = resumeRun(findingKey: findingKey) {
             if dropped { try abandonDroppedRun(run, store: store) }
             else { try PartRunStore.discard(run, root: store.dataRoot) }
         }
     }
 
-    /// An explicit repeat of a drop can settle a retained checkpoint after the close has already landed.
     @discardableResult
-    package static func abandonDroppedRun(_ run: String, store: SwiftNativeDeskStore) throws -> Bool {
+    package static func abandonDroppedRun(_ run: String, store: DeskStore) throws -> Bool {
         try PartRunStore.ClaimOwnership(run, root: store.dataRoot).abandon()
     }
 
-    /// Stopped runs retain landed holds while their resume step waits for an own turn.
-    public static func skillRunPrefix(skill: String, run: String) -> String { "Resume \(skill) run \(run):" }
+    package static func settleResumeStep(_ run: String, waitingWords: String?, store: DeskStore) async throws {
+        let state = try await store.liveState()
+        for entry in entries(state) where resumeRun(findingKey: entry.item.findingKey) == run {
+            if let waitingWords {
+                guard entry.step.words != waitingWords else { continue }
+                var step = entry.step
+                step.words = waitingWords
+                _ = try await update(entry, step: step, store: store)
+            } else {
+                try await finish(entry, dropped: false, why: "resumed", store: store)
+            }
+        }
+    }
 
     package static func resumeRun(findingKey: String?) -> String? {
         guard let findingKey, findingKey.range(of: #"^ability\.resume:run-[0-9a-f]{8}$"#, options: .regularExpression) != nil else { return nil }
@@ -214,11 +287,11 @@ extension MyQueue {
     }
 
     public static func skillRunWords(skill: String, run: String, question: String, held: [String]) -> String {
-        skillRunPrefix(skill: skill, run: run) + " \(question) (held by run \(run)"
+        "Resume \(skill) run \(run): \(question) (held by run \(run)"
             + (held.isEmpty ? "" : ": " + held.joined(separator: ", ")) + ")"
     }
 
-    public static func entry(_ handle: String, store: SwiftNativeDeskStore) async throws -> Entry? {
+    public static func entry(_ handle: String, store: DeskStore) async throws -> Entry? {
         try await store.liveState().items.first { $0.handle == handle }.flatMap(entry)
     }
 }

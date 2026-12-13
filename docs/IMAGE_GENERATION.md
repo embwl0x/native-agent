@@ -18,7 +18,7 @@ For an edit on the Codex route, inspect the reference and pass its path.
 {"action":"image.generate","args":{"prompt":"Change only the base to violet","action":"edit","referenced_image_paths":["/absolute/path/from/previous/result.png"]}}
 ```
 
-Each edit needs its own references. `SwiftToolDispatcher` checks their path
+Each edit needs its own references. `ToolDispatcher` checks their path
 authority, preserves their order and admits up to four local PNG, JPEG or
 WebP files. `CodexImageReference` checks an 8 MiB and 40-megapixel limit per
 file. The dispatcher checks 20 MiB for the batch.
@@ -29,7 +29,7 @@ supplied format fails before routing.
 ## Route and controls
 
 `ImageGenerationAdmission` checks the saved image policy or the invoking
-turn's admitted Full Mac authority. `SwiftToolDispatcher` reads the checked
+turn's admitted Full Mac authority. `ToolDispatcher` reads the checked
 Work routing snapshot. `FirstPartyModelCatalog` maps OpenAI to `openai_api`
 and Codex or OpenAI OAuth Direct to `codex`. When the saved Work choice has
 no drawing route and the ChatGPT sign-in file exists, the dispatcher selects
@@ -57,7 +57,7 @@ route.
 
 ## Results and settlement
 
-`SwiftToolDispatcher` settles produced files through the [Stop law](STOP.md).
+`ToolDispatcher` settles produced files through the [Stop law](STOP.md).
 The receipt's `images` lists committed paths under
 `<dataRoot>/generated_images` with inspected raster format, dimensions,
 byte count and alpha-channel evidence. Alpha alone establishes channel
@@ -74,14 +74,17 @@ The Codex client gathers outputs from the exact thread's image directory.
 Its evidence identifies `transport=codex_builtin`, `sourceTool=image_gen.imagegen`
 and `codexThreadId`. Image-model identity and quality fulfillment remain
 unknown. `CodexFinalReply` reads reply text solely from the declared
-final-message file. `SwiftCodexImageGenerationClient` records `finalReplyError`
-in the run's `output.json` even when no raster passes inspection. The
-`providerToolReceipts` repeat that evidence for each verified raster.
+final-message file. The run's `output.json` records `finalReplyError` even
+when no raster passes inspection. If the output write fails, collection
+continues and `failures` includes `stage: worker_output_write`, the path, and
+the cause. `providerToolReceipts` carry final-reply evidence for each verified
+raster. A no-image receipt retains that failure's reason and `output_path`
+even when the terminal receipt write also fails.
 
-On a successful generation `SwiftToolDispatcher` calls `make-generated`,
+On a successful generation `ToolDispatcher` calls `make-generated`,
 which invokes `make.add` for each image. A supplied Make ref lets Try again
 append to that piece. A stopped or partial generation skips Make registration.
-If the part fails, `SwiftToolDispatcher` returns `make_registration_failed`
+If the part fails, `ToolDispatcher` returns `make_registration_failed`
 with the generated paths. Per-image `make.add` failures appear in
 `make_failed` with their path and error, alongside `make_ref` if any image
 registered.

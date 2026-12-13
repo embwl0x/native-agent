@@ -38,7 +38,6 @@ public enum InstalledSkillInventory {
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
-    /// Keep bundled originals outside the writable ability store.
     private static func entry(_ id: String, file: URL, includingSource: Bool) throws -> SkillRecord {
         let body = try body(at: file)
         return SkillRecord(id: id, name: id, description: body.split(separator: "\n").first.map(String.init) ?? id,

@@ -3,7 +3,6 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `SenseAppReadCapture.swift` | Call-owned capture of sense reads and their provenance |
 
-/// Reuse the app read's frozen, redacted AX and recognized text; senses receive neither pixels nor a new capture.
 public final class SenseAppReadCapture: Sendable {
     private let trees = Mutex<[String: JSONValue]>([:])
     private let requestedBundle: String?

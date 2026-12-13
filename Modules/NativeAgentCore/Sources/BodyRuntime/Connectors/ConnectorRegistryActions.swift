@@ -19,18 +19,17 @@ public struct ConnectorRegistryProjectionPort: Sendable {
 public enum ConnectorRegistryActions {
     public static func disconnectSlack(root: URL) async throws {
         try SlackCredentials.recoverPendingSave(dataRoot: root)
-        // A credential effect alone is not confirmation of the registry change.
         _ = try await ConnectorOAuthRegistry.mutateConnectorRegistryEntry(
             root: root, provider: "slack", createIfMissing: false,
             publish: { _, write in
                 try await SlackCredentials.revoke(dataRoot: root, publishRegistry: write)
             }) { entry in
             entry[ConnectorOAuthRegistry.decisionField] = ConnectorOAuthRegistry.ConnectionDecision.disconnected.value
-            entry["enabled"] = .bool(false)
+            entry["enabled"] = nil
             entry["authState"] = .string("not_connected")
             entry[SlackCredentials.generationField] = .string(UUID().uuidString)
             entry["healthStatus"] = .string("planned")
-            entry["updatedAt"] = .string(SwiftNativeManifestSigner.isoTimestamp(Date()))
+            entry["updatedAt"] = .string(ManifestSigner.isoTimestamp(Date()))
         }
     }
 
@@ -67,20 +66,16 @@ public enum ConnectorRegistryActions {
                 ])
             }
         }
-        let resultEntry = try await ConnectorOAuthRegistry.mutateConnectorRegistryEntry(
-            root: root,
-            provider: normalizedID,
-            createIfMissing: false,
-            publish: { _, write in
-                if normalizedID == "slack" {
-                    try await SlackCredentials.setSocketModeEnabled(enabled, dataRoot: root, publishRegistry: write)
-                } else {
-                    try await write()
-                }
+        let resultEntry: [String: JSONValue]
+        if normalizedID == "slack" {
+            resultEntry = try await SlackCredentials.setSocketModeEnabled(enabled, dataRoot: root)
+        } else {
+            resultEntry = try await ConnectorOAuthRegistry.mutateConnectorRegistryEntry(
+                root: root, provider: normalizedID, createIfMissing: false
+            ) { entry in
+                entry["enabled"] = .bool(enabled)
+                entry["updatedAt"] = .string(ManifestSigner.isoTimestamp(Date()))
             }
-        ) { entry in
-            entry["enabled"] = .bool(enabled)
-            entry["updatedAt"] = .string(SwiftNativeManifestSigner.isoTimestamp(Date()))
         }
         let overlay = projection.overlay(resultEntry, root)
         return .object(overlay)
@@ -92,7 +87,6 @@ public enum ConnectorRegistryActions {
         permissions: [String],
         root: URL
     ) async throws -> (added: WorkspaceRecord, refreshed: [WorkspaceRecord], verified: Bool) {
-        // Match the canonical Connectors reader path and serialize workspace publication under flock.
         let cleanedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanedName.isEmpty else {
             throw workspaceValidationError("Enter a workspace name.")
@@ -107,7 +101,7 @@ public enum ConnectorRegistryActions {
             throw workspaceValidationError("Workspace paths cannot use symlinks.")
         }
 
-        let wsPath = root.appendingPathComponent("connectors/workspaces.json")
+        let wsPath = workspaceRegistryPath(root: root)
         let now = ISO8601DateFormatter().string(from: Date())
         let record = WorkspaceRecord(
             id: UUID().uuidString,
@@ -116,7 +110,7 @@ public enum ConnectorRegistryActions {
             permissions: permissions,
             createdAt: now
         )
-        let added = try await SwiftNativePersistenceCore.withFileLock(wsPath) {
+        let added = try await DurableFiles.withFileLock(wsPath) {
             let fm = FileManager.default
             try fm.createDirectory(at: wsPath.deletingLastPathComponent(), withIntermediateDirectories: true)
             var rows: [[String: Any]] = []
@@ -151,7 +145,7 @@ public enum ConnectorRegistryActions {
             let row = try JSONSerialization.jsonObject(with: rowData, options: []) as? [String: Any] ?? [:]
             rows.append(row)
             let out = try JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys, .prettyPrinted])
-            try SwiftNativePersistenceCore.writeDataAtomicDurable(out, to: wsPath)
+            try DurableFiles.writeDataAtomicDurable(out, to: wsPath)
             return record
         }
         let refreshed = try await listWorkspaces(root: root)
@@ -162,9 +156,17 @@ public enum ConnectorRegistryActions {
         NSError(domain: "NativeAgentWorkspace", code: 422, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
+    static func workspaceRegistryPath(root: URL) -> URL {
+        root.appendingPathComponent("connectors/workspaces.json")
+    }
+
     public static func listWorkspaces(root: URL) async throws -> [WorkspaceRecord] {
-        let path = root.appendingPathComponent("connectors/workspaces.json")
-        let raw = try await SwiftNativePersistenceCore.readJSON(path, ifMissing: .array([]))
+        let path = workspaceRegistryPath(root: root)
+        let raw = try await DurableFiles.readJSON(path, ifMissing: .array([]))
+        return try decodeWorkspaces(raw, at: path)
+    }
+
+    static func decodeWorkspaces(_ raw: JSONValue, at path: URL) throws -> [WorkspaceRecord] {
         guard case .array = raw else {
             throw PersistenceCoreError.ioFailure("\(path.path) is not a list of workspaces; repair it before using workspaces")
         }

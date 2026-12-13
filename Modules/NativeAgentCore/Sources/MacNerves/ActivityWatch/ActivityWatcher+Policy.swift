@@ -31,13 +31,11 @@ extension ActivityWatcher {
 
         switch (wasEnabled || installed, policy.captureEnabled) {
         case (_, false):
-            // Close under the disabled policy before removing event sources.
             if installed {
                 enqueuePolicy()
                 Task { [weak self] in await self?.stopForPolicyDisable(generation: generation) }
             }
         case (false, true):
-            // Cold startup must read the latest policy before its first activation.
             if stopPending {
                 enqueuePolicy()
             } else {
@@ -52,7 +50,6 @@ extension ActivityWatcher {
         }
     }
 
-    /// Fence capture without overwriting consent; restart only after the prior pump actually settles.
     public func policyUnavailable() async {
         withLock { _policyAvailable = false }
         _ = await requestStop()
@@ -61,21 +58,14 @@ extension ActivityWatcher {
     static func safelyPolled(
         _ polled: ActivityPolicy, current: ActivityPolicy, currentlyEnabled: Bool
     ) -> ActivityPolicy? {
-        // Only the direct Trust Center path may enable capture; an external write that enables it while it is off is not consent.
         if polled.captureEnabled { guard currentlyEnabled, current.captureEnabled else { return nil } }
 
-        // Disabling is always allowed, and it tightens like any other external change: an edit that turns capture off cannot also widen
-        // what the next enable would allow.
         var safe = polled
-        // Keep all existing exclusions when applying an external policy.
         safe.excludedBundleIDs = polled.excludedBundleIDs.union(current.excludedBundleIDs)
         safe.captureTitles = polled.captureTitles && current.captureTitles
         safe.browserTitlesEnabled = polled.browserTitlesEnabled && current.browserTitlesEnabled
-        // Model-provider access requires separate explicit consent; external changes may only turn it off.
         safe.allowModelAccess = polled.allowModelAccess && current.allowModelAccess
-        // This flag enables privacy, so an external change may only turn it on.
         safe.appNameOnlyMode = polled.appNameOnlyMode || current.appNameOnlyMode
-        // External changes may shorten retention, never lengthen it.
         safe.retentionDays = min(polled.retentionDays, current.retentionDays)
         return safe
     }
@@ -83,13 +73,11 @@ extension ActivityWatcher {
     private func enqueuePolicy() {
         enqueueCapture { [weak self] in
             guard let self else { return }
-            // A queued UI update must not restore a superseded policy.
             let policy = self.withLock { self._lastKnownPolicy }
             self.emit(self.engine.updatePolicy(policy, at: self.safeNow()))
         }
     }
 
-    /// Hold the controller’s policy slot until the applied exclusion and all older writes precede its purge.
     public func purgeExcluded(bundleID: String) async throws -> Int {
         try await withCheckedThrowingContinuation { completion in
             let handoff = enqueueCapture {
@@ -99,7 +87,6 @@ extension ActivityWatcher {
             }
             if handoff.accepted { return }
 
-            // Join the old pump before direct purging so no accepted write can outlive deletion.
             Task {
                 await handoff.drainingPump?.value
                 do { completion.resume(returning: try await store.purge(bundleID: bundleID)) }
@@ -108,7 +95,6 @@ extension ActivityWatcher {
         }
     }
 
-    /// Close, wipe and reseed share the same capture/pump order as ordinary writes.
     public func wipeAll() async throws -> Int {
         try await withCheckedThrowingContinuation { completion in
             let handoff = enqueueCapture {

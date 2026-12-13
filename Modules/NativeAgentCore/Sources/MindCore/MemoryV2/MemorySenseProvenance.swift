@@ -5,7 +5,6 @@ import PersistenceCore
 import SenseCore
 // Blueprint: | `MemorySenseProvenance.swift` | `MemorySenseProvenance`, `MemoryStorage.markVersionWrong`: warnings and sense-version metadata |
 
-/// Descriptive provenance only: warning does not erase or retire the memory.
 public enum MemorySenseProvenance {
     public static let warning = "from a sense version later found wrong"
     public static func warning(in metadata: JSONValue?) -> String? {

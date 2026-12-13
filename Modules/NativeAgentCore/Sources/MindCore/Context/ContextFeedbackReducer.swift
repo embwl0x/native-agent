@@ -1,31 +1,17 @@
 import Foundation
 import NativeAgentCore
-// Blueprint: | `ContextFeedbackReducer.swift` | `ContextFeedbackReducer`: rebuildable utility and use reachability |
-
-// Feedback is rebuildable: canonical sources supply authority/privacy, and durable learning leaves Context only as a proposal.
+// Blueprint: | `ContextFeedbackReducer.swift` | `ContextFeedbackReducer`: rebuildable utility and use reachability; a use is a deliberate pursuit (expansion), never a selection |
 
 public enum ContextCorrectionEffect: String, Codable, Sendable {
-    case confirms
     case contradicts
 }
 
-public enum ContextTurnOutcome: String, Codable, Sendable {
-    case completed
-    case confirmed
-    case contradicted
-    case abandoned
-}
-
 public enum ContextFeedbackSignal: Codable, Equatable, Sendable {
-    /// Emitted once at confirmed delivery, never at preparation.
     case selection
     case expansion
     case correction(ContextCorrectionEffect)
-    case retry
-    case outcome(ContextTurnOutcome)
 }
 
-/// Explicit time buckets make the same canonical seed and event log rebuild the same state.
 public struct ContextFeedbackEvent: Codable, Equatable, Sendable {
     public let id: String
     public let atomIDs: [ContextAtomID]
@@ -132,7 +118,6 @@ public struct ContextFeedbackReducer: Sendable {
             working[seed.atomID] = MutableState(seed: seed, configuration: configuration)
         }
 
-        // Preserve SQLite append order within a bucket: digest IDs cannot identify the most recent use.
         let ordered = events.enumerated().sorted {
             if $0.element.timeBucket != $1.element.timeBucket { return $0.element.timeBucket < $1.element.timeBucket }
             return $0.offset < $1.offset
@@ -150,14 +135,13 @@ public struct ContextFeedbackReducer: Sendable {
                     throw ContextFeedbackError.unknownAtom(atomID)
                 }
                 try state.apply(event, configuration: configuration)
-                if event.signal == .selection {
+                if event.signal == .expansion {
                     state.uses.append(event.timeBucket)
                 }
                 working[atomID] = state
             }
         }
 
-        // Decay ends at the later of now and the latest applied event: a clock moved back never ends before an event already applied.
         let finalBucket = [timeBucket, ordered.last?.timeBucket].compactMap { $0 }.max()
         if let finalBucket {
             for atomID in working.keys.sorted() {
@@ -231,32 +215,10 @@ private extension ContextFeedbackReducer {
                 retrievalUtility += configuration.expansionUtilityDelta
                 temporaryActivation += 0.12
                 decay += 0.035
-            case .correction(.confirms):
-                outcomeUtility += 0.28
-                temporaryActivation += 0.45
-                decay += 0.15
             case .correction(.contradicts):
                 outcomeUtility -= 0.45
                 temporaryActivation -= 0.75
                 decay -= 0.30
-            case .retry:
-                outcomeUtility -= 0.12
-                temporaryActivation -= 0.20
-                decay -= 0.10
-            case .outcome(.completed):
-                break
-            case .outcome(.confirmed):
-                outcomeUtility += 0.16
-                temporaryActivation += 0.18
-                decay += 0.08
-            case .outcome(.contradicted):
-                outcomeUtility -= 0.30
-                temporaryActivation -= 0.45
-                decay -= 0.22
-            case .outcome(.abandoned):
-                outcomeUtility -= 0.14
-                temporaryActivation -= 0.18
-                decay -= 0.12
             }
             retrievalUtility = ContextFeedbackSeed.clamp(
                 retrievalUtility,

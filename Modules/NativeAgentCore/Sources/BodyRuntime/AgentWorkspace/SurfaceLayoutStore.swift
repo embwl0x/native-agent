@@ -15,7 +15,6 @@ public enum SurfaceLayoutStore {
                 "required": .array(required.map(JSONValue.string)), "additionalProperties": .bool(false)])
         }
         let text = ToolSchema.strSchema()
-        // A page of the agent's own is a block on the surfaces that take one; whether it is one now is checked at the write.
         let page = object(["name": .object(["type": .string("string"),
                 "pattern": .string("^" + SurfaceLayout.pagePrefix + "[a-z][a-z0-9-]{1,31}$")]),
             "hidden": ToolSchema.boolSchema(), "expanded": .object(["type": .string("null")])], required: ["name", "hidden"])
@@ -47,7 +46,6 @@ public enum SurfaceLayoutStore {
 
     public static var profile: String? { UserDefaults.standard.string(forKey: "nativeagent.viewMode") }
 
-    /// Return the checked version with the layout so subsequent writes can detect concurrent edits.
     public static func read(dataRoot: URL) -> JSONValue {
         withLoaded(dataRoot) { state in
             if let failure = state.availability.failure { return failureResult(failure) }
@@ -66,7 +64,6 @@ public enum SurfaceLayoutStore {
         }
     }
 
-    /// Partial writes retain omitted fields; check content and version so hand edits conflict too. Keep replaced bytes in layout.previous.json.
     public static func write(_ document: JSONValue, expectedVersion: String, dataRoot: URL, undoing receipt: JSONValue? = nil) -> JSONValue {
         guard case .object(let parts) = document else {
             return refused("invalid_layout", "layout is an object: layout.read's layout, or only the surfaces, profiles or phone it changes.")
@@ -78,7 +75,6 @@ public enum SurfaceLayoutStore {
             do {
                 return try CredentialFileLock.withLock(file) {
                     refresh(&state)
-                    // A file that does not read is fixed by hand, never written over.
                     if let failure = state.availability.failure { return failureResult(failure) }
                     let layout = try state.availability.get()
                     let currentVersion = try version(layout)
@@ -103,7 +99,6 @@ public enum SurfaceLayoutStore {
                     do { given = try validated(.object(merged)) }
                     catch { return refused("invalid_layout",
                         "layout doesn't match a layout's shape: \(error). Start from layout.read's layout and change only what you mean to.") }
-                    // A page of the agent's own is placed only while it is one: each page block the write adds names an active part's page now.
                     let placed = SurfaceLayout.pageSurfaces.sorted().flatMap { surface -> [String] in
                         let before = Set((layout.surfaces[surface] ?? []).map(\.name))
                         return (given.surfaces[surface] ?? []).filter { !before.contains($0.name) }.compactMap { SurfaceLayout.ownPage(surface, $0.name) }
@@ -120,7 +115,6 @@ public enum SurfaceLayoutStore {
                                     """, next: .object(["tool": .string("app"), "input": .object([:])]))
                         }
                     }
-                    // Previous-content recognition only labels the receipt; it never admits a stale write.
                     let givenContent = try content(given)
                     let restored: Int?
                     if let old = try? validated(file: previous(state.root)), try content(old) == givenContent {
@@ -156,7 +150,6 @@ public enum SurfaceLayoutStore {
         }
     }
 
-    /// User fold changes follow the same versioned writer as agent edits.
     @discardableResult
     public static func setExpanded(_ open: Bool, surface: String, block: String, dataRoot: URL) -> Result<SurfaceLayout, SurfaceLayoutFailure> {
         withLoaded(dataRoot) { state in
@@ -179,7 +172,6 @@ public enum SurfaceLayoutStore {
         }
     }
 
-    /// Retain replaced bytes before publishing the next version.
     private static func commit(_ next: SurfaceLayout, over state: inout Loaded, source: String) throws -> SurfaceLayout {
         var saved = next
         let current = try state.availability.get()
@@ -203,7 +195,7 @@ public enum SurfaceLayoutStore {
                 code: "layout_backup_read_failed", instruction: "Restore read access to the layout before changing it.", recovery: .reconcile)
         }
         let backup = previous(state.root)
-        do { try SwiftNativePersistenceCore.writeDataAtomicDurable(replaced, to: backup) }
+        do { try DurableFiles.writeDataAtomicDurable(replaced, to: backup) }
         catch {
             throw ToolFailureError(
                 "Backup write failed at \(backup.path): \(error.localizedDescription). The backup may have changed; layout replacement was not attempted.",
@@ -222,7 +214,6 @@ public enum SurfaceLayoutStore {
                     recovery: .reconcile)
         }
         state.availability = .available(saved)
-        // The next read checks the committed file, including any intervening hand edit.
         state.stamp = nil
         return saved
     }
@@ -266,7 +257,6 @@ public enum SurfaceLayoutStore {
 
     private static func validated(_ document: JSONValue) throws -> SurfaceLayout {
         var layout = try document.decodedExactly(as: SurfaceLayout.self)
-        // Versions start at one. Int.max is readable but exhausted: commit reports that boundary before touching either saved file.
         guard layout.layoutVersion > 0 else {
             throw JSONValue.ShapeError(description: "layoutVersion must be a positive integer")
         }
@@ -309,7 +299,6 @@ public enum SurfaceLayoutStore {
         return layout
     }
 
-    /// A saved file reads in the current vocabulary (`dropRemoved`); writes through the agent's door are checked against it strictly.
     private static func validated(file: URL) throws -> SurfaceLayout {
         var saved = try readDocument(file).decodedExactly(as: SurfaceLayout.self)
         saved.dropRemoved()
@@ -323,14 +312,12 @@ public enum SurfaceLayoutStore {
         return .object(fields)
     }
 
-    /// Exclude author and time from the content digest so identical layouts compare equally.
     private static func content(_ layout: SurfaceLayout) throws -> JSONValue {
         var bare = layout
         (bare.layoutVersion, bare.seededFrom, bare.updatedAt, bare.source, bare.digest) = (0, "", "", "", "")
         return try JSONValue.fromEncodable(bare)
     }
 
-    /// Include visible content in the version so hand edits invalidate stale writes.
     private static func version(_ layout: SurfaceLayout) throws -> String { try "\(layout.layoutVersion)@" + content(layout).digest }
 
     private static func withLoaded<T: Sendable>(_ root: URL, _ body: @Sendable (inout Loaded) -> T) -> T {
@@ -372,15 +359,12 @@ public enum SurfaceLayoutStore {
     }
 
     private static func seed(_ file: URL, from build: String) throws {
-        // Read the persisted Helpers rail preference so its chosen value survives layout seeding.
         let helpersOff = UserDefaults.standard.object(forKey: "uiBotsShelfPreview") as? Bool == false
         var fresh = SurfaceLayout.seed(from: build, at: ISO8601DateFormatter().string(from: Date()), hidden: helpersOff ? ["rail.bots"] : [])
         fresh.digest = try content(fresh).digest
         try CredentialFileLock.withLock(file) {
             guard let identity = entryStamp(file) else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
             if identity != .absent {
-                // Seed identity is structural: an untouched seed can contain a block the current vocabulary has removed.
-                // Authored documents still pass the current vocabulary check when scan reads the selected file.
                 let saved = try readDocument(file).decodedExactly(as: SurfaceLayout.self)
                 guard saved.layoutVersion == 1, saved.source == "seed",
                       saved.digest == (try content(saved).digest), saved.digest != fresh.digest else { return }
@@ -392,10 +376,9 @@ public enum SurfaceLayoutStore {
     private static func write(_ layout: SurfaceLayout, to file: URL) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(encoder.encode(layout), to: file)
+        try DurableFiles.writeDataAtomicDurable(encoder.encode(layout), to: file)
     }
 
-    /// Entry absence is checked without following links: a dangling link is not a missing layout.
     private static func entryStamp(_ file: URL) -> SnapshotTailOpLog.FileStamp? {
         var info = stat()
         guard unsafe lstat(file.path, &info) == 0 else { return errno == ENOENT ? .absent : nil }

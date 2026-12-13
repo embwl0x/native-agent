@@ -111,13 +111,11 @@ private actor FaceLogWriter {
         defer { flock(descriptor, LOCK_UN) }
         try write(line, at: date)
         guard try size() > Self.bound else { return }
-        // Converting to exclusive releases the shared lock first, so two writers past the bound queue instead of deadlocking.
         try lock(LOCK_EX, "wrote its line but could not lock its link record to turn it over")
         guard try size() > Self.bound else { return }
         try turnOver()
     }
 
-    /// Copy then truncate, not rename: both processes append through O_APPEND descriptors on this inode and keep writing at its new end.
     private func turnOver() throws {
         let kept = keepPrevious()
         guard ftruncate(handle.fileDescriptor, 0) == 0 else {
@@ -129,7 +127,6 @@ private actor FaceLogWriter {
         }
     }
 
-    /// The bound is the law and the previous file is what the turn-over can keep, so a failure here is named, not thrown.
     private func keepPrevious() -> String? {
         if unlink(previous.path) != 0 {
             let code = errno
@@ -195,7 +192,6 @@ extension FaceLinkLog {
             let detail: String
             switch receipt {
             case .applied(let script), .painted(let script), .rejected(let script, _): detail = " script=\(script)"
-            case .viewport(let blocks): detail = " blocks=\(blocks.count)"
             case .complete, .rebase, .revealed: detail = ""
             }
             return "transcriptReceipt reader=\(reader) receipt=\(name(receipt))" + detail

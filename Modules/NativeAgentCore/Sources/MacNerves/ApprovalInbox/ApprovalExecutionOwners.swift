@@ -54,7 +54,8 @@ public final class ApprovalExecutionOwners: Sendable {
         _ = state.withLock { $0.active.remove(key) }
     }
 
-    @concurrent public static func settleExecution(_ id: String, inbox: SwiftNativeApprovalInbox, settlement: Settlement) async -> Result<ApprovalRecord, Error> {
+    @concurrent public static func settleExecution(_ id: String, inbox: ApprovalInbox,
+        settlement: Settlement, repairLever: String? = nil) async -> Result<ApprovalRecord, Error> {
         let dataRoot = inbox.root
         return await settle {
             shared.retain(settlement, root: dataRoot, approvalID: id)
@@ -66,12 +67,19 @@ public final class ApprovalExecutionOwners: Sendable {
                 await RepairOwed.settle(dataRoot, operation: "approval.receipt:" + id,
                     evidence: .init(source: "workflows/approvals/requests.json", id: id)).value
                 return .success(record)
-            } catch { return .failure(error) }
+            } catch {
+                if let repairLever {
+                    await RepairOwed.owe(dataRoot, id: "approval.receipt:" + id, kind: .run,
+                        operation: "approval.receipt:" + id, owner: "Approval " + id,
+                        words: error.localizedDescription, lever: repairLever).value
+                }
+                return .failure(error)
+            }
         }
     }
 
     @discardableResult
-    public static func perform(_ record: ApprovalRecord, inbox: SwiftNativeApprovalInbox,
+    public static func perform(_ record: ApprovalRecord, inbox: ApprovalInbox,
         isolation: isolated (any Actor)? = #isolation,
         operation: () async throws -> Settlement?
     ) async -> Bool {

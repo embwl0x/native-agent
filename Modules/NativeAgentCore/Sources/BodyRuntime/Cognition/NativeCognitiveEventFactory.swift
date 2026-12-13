@@ -24,8 +24,6 @@ enum NativeCognitiveEventFactory {
         let inboxAction = (payload["actionId"] ?? payload["action"] ?? "").lowercased()
         let isCorrection = lowerAction.hasPrefix("reject")
             || lowerAction.hasPrefix("cancel")
-            // The phone's taps all arrive as faceAction; a row's no (a card's reject, a dismissal, a veto, Forget on a memory) is the user's
-            // correction. Forgetting a kept secret corrects nothing.
             || (lowerAction == "faceaction" && (["reject", "deny", "dismiss", "veto"].contains(inboxAction)
                 || (inboxAction == "forget" && payload["page"] == "memories")))
         let isProviderFailure = lowerAction.contains("provider") && isError
@@ -60,7 +58,6 @@ enum NativeCognitiveEventFactory {
         )
     }
 
-    /// Observe the domain owner's payload-free read model without taking its authority; unknown external reality remains pending.
     static func motorActionState(
         _ model: MotorActionReadModel,
         now: Date = Date()
@@ -77,7 +74,6 @@ enum NativeCognitiveEventFactory {
                 kind = .toolFailed
                 importance = 0.8
             case .notStarted, .pending, .unverified, .unknown:
-                // Transport terminality cannot prove success while domain effect evidence remains pending.
                 kind = .toolStarted
                 importance = 0.62
             }
@@ -139,7 +135,6 @@ enum NativeCognitiveEventFactory {
         )
     }
 
-    /// Persist only closed domain/state vocabulary and opaque identity; free-form expectations and owner timestamps are unnecessary.
     static func motorActionTrace(
         _ model: MotorActionReadModel,
         now: Date = Date()

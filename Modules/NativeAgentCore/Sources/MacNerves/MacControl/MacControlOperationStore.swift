@@ -6,8 +6,6 @@ import Synchronization
 
 // Blueprint: | `MacControlOperationStore.swift` | `MacControlOperationStore`: Payload-free lifecycle, recovery admission and cancellation |
 
-/// Keep operation lifecycle payload-free so shell text, file data and app contents cannot enter durable replay records. Domain audit evidence retains its own
-/// bounds.
 public enum MacControlOperationState: String, Codable, Sendable, CaseIterable {
     case accepted
     case started
@@ -30,19 +28,39 @@ public enum MacControlOperationState: String, Codable, Sendable, CaseIterable {
     }
 }
 
+enum MacControlOperationStopCause: String, Sendable {
+    case deadline = "deadline_effect_unknown"
+    case cancelled = "cancel_effect_unknown"
+}
+
 public struct MacControlOperationRecord: Codable, Sendable, Equatable {
     public let operationId: String
     public let action: String
-    /// Hash canonical action/body without operation identity to bind idempotency to exact intent without retaining user payload.
     public let requestDigest: String
     public var state: MacControlOperationState
     public let acceptedAt: Date
+    fileprivate var admissionID: UUID?
     public var startedAt: Date?
     public var cancelRequestedAt: Date?
     public var terminalAt: Date?
     public var verification: MotorVerificationState
     public var expectedNextEvidence: String?
     public var outcomeCode: String?
+    public fileprivate(set) var notificationIdentifier: String?
+    fileprivate var receiptCompletion: MacControlReceiptCompletion?
+
+    var reportingStopCause: MacControlOperationStopCause? {
+        outcomeCode.flatMap(MacControlOperationStopCause.init(rawValue:))
+    }
+
+    package var hasUnconfirmedNotification: Bool {
+        action == MacControlWorkbenchAction.notify.rawValue && state == .outcomeUnknown && outcomeCode == "notification_unconfirmed"
+    }
+
+    var confirmedCompletion: MacControlReceiptCompletion? {
+        guard state == .completed, terminalAt != nil, verification != .failed else { return nil }
+        return receiptCompletion
+    }
 
     public init(
         operationId: String,
@@ -120,11 +138,8 @@ public enum MacControlOperationStoreError: Error, Sendable, Equatable, Localized
     }
 }
 
-/// Durable compare-and-set owner shared by Core Mac Control and the app bridge. Every mutation rereads under the cross-process flock, so a second process or a
-/// second actor instance cannot race a duplicate side effect into existence.
 public actor MacControlOperationStore: MotorActionReadModelProviding {
     public static let maxRetainedOperations = 500
-    // Shared by every client of this canonical path, not by one actor instance. Absence means launch recovery has not completed, never permission to act.
     private enum Recovery: Sendable { case ready, unavailable(String) }
     private static let recovery = Mutex<[URL: Recovery]>([:])
 
@@ -142,7 +157,14 @@ public actor MacControlOperationStore: MotorActionReadModelProviding {
     }
 
     private let path: URL
-    nonisolated var registryIdentity: URL { path }
+    struct ExecutionKey: Hashable, Sendable {
+        let store: URL
+        let admissionID: UUID
+    }
+
+    nonisolated func executionKey(for record: MacControlOperationRecord) -> ExecutionKey? {
+        record.admissionID.map { ExecutionKey(store: path, admissionID: $0) }
+    }
     private let now: @Sendable () -> Date
 
     public init(
@@ -216,7 +238,7 @@ public actor MacControlOperationStore: MotorActionReadModelProviding {
                 return existing.state.isTerminal ? .replay(existing) : .duplicateActive(existing)
             }
             let acceptedAt = now()
-            let record = MacControlOperationRecord(
+            var record = MacControlOperationRecord(
                 operationId: operationId,
                 action: Self.clip(action, limit: 128),
                 requestDigest: requestDigest,
@@ -225,6 +247,7 @@ public actor MacControlOperationStore: MotorActionReadModelProviding {
                 verification: .notStarted,
                 expectedNextEvidence: "Mac Control execution start"
             )
+            record.admissionID = UUID()
             snapshot.operations.insert(record, at: 0)
             Self.bound(&snapshot.operations)
             return .accepted(record)
@@ -238,23 +261,26 @@ public actor MacControlOperationStore: MotorActionReadModelProviding {
         verification: MotorVerificationState? = nil,
         expectedNextEvidence: String? = nil,
         outcomeCode: String? = nil,
+        receiptCompletion: MacControlReceiptCompletion? = nil,
+        admissionID: UUID? = nil,
+        notificationIdentifier: String? = nil,
         acknowledgePreStartCancellation: Bool = false,
         settlingActualExit: Bool = false
     ) async throws -> MacControlOperationRecord {
         let requestingCancellation = next == .cancelRequested
         return try await mutate(ifChanged: requestingCancellation) { snapshot in
-            guard let index = snapshot.operations.firstIndex(where: { $0.operationId == operationId }) else {
+            guard let index = snapshot.operations.firstIndex(where: {
+                $0.operationId == operationId && (admissionID == nil || $0.admissionID == admissionID)
+            }) else {
                 throw MacControlOperationStoreError.operationNotFound
             }
             let current = snapshot.operations[index]
-            // Cancellation returns the current outcome if the body has already settled or owns an outcome-unknown reporting record.
             if requestingCancellation, current.state.isTerminal { return current }
             if acknowledgePreStartCancellation, current.state == .cancelAcknowledged,
                current.startedAt == nil { return current }
             let cancelledBeforeStart = acknowledgePreStartCancellation
                 && current.state == .cancelRequested && current.startedAt == nil
             let next = cancelledBeforeStart ? MacControlOperationState.cancelAcknowledged : next
-            // Only the original body's actual-exit settlement can replace a reporting wait's unknown effect. Restart uncertainty stays final.
             let settlesWait = settlingActualExit && current.state == .outcomeUnknown
                 && current.terminalAt == nil
                 && [.completed, .failed, .timedOut, .cancelAcknowledged, .outcomeUnknown].contains(next)
@@ -265,6 +291,8 @@ public actor MacControlOperationStore: MotorActionReadModelProviding {
             var updated = current
             let timestamp = now()
             updated.state = next
+            updated.receiptCompletion = next == .completed ? receiptCompletion : nil
+            updated.notificationIdentifier = next == .outcomeUnknown ? notificationIdentifier : nil
             if next == .started { updated.startedAt = timestamp }
             if next == .cancelRequested { updated.cancelRequestedAt = timestamp }
             if next.isTerminal { updated.terminalAt = timestamp }
@@ -283,25 +311,30 @@ public actor MacControlOperationStore: MotorActionReadModelProviding {
         }
     }
 
-    /// A reporting deadline never settles or retires the body's real result.
-    func responseUnavailable(operationId: String, timedOut: Bool) async throws -> MacControlOperationRecord {
+    func responseUnavailable(operationId: String, admissionID: UUID, cause: MacControlOperationStopCause) async throws -> MacControlOperationRecord {
         try await mutate { snapshot in
-            guard let index = snapshot.operations.firstIndex(where: { $0.operationId == operationId }) else {
+            guard let index = snapshot.operations.firstIndex(where: { $0.operationId == operationId && $0.admissionID == admissionID }) else {
                 throw MacControlOperationStoreError.operationNotFound
             }
             if snapshot.operations[index].state.isTerminal { return snapshot.operations[index] }
             snapshot.operations[index].state = .outcomeUnknown
             snapshot.operations[index].verification = .unverified
             snapshot.operations[index].expectedNextEvidence = "Original body exit and separate effect observation; do not replay"
-            snapshot.operations[index].outcomeCode = timedOut ? "deadline_effect_unknown" : "cancel_effect_unknown"
-            // No terminalAt: the body still owns exactly one terminal settlement.
+            snapshot.operations[index].outcomeCode = cause.rawValue
             return snapshot.operations[index]
         }
     }
 
-    public func record(operationId: String) async throws -> MacControlOperationRecord? {
+    func settleStopped(operationId: String, admissionID: UUID, cause: MacControlOperationStopCause?) async throws -> MacControlOperationRecord {
+        let timedOut = cause == .deadline
+        return try await transition(operationId: operationId, to: timedOut ? .timedOut : .cancelAcknowledged,
+            verification: .failed, outcomeCode: timedOut ? "deadline_exceeded_after_stop" : "cancelled_before_effect_completion",
+            admissionID: admissionID, settlingActualExit: true)
+    }
+
+    public func record(operationId: String, admissionID: UUID? = nil) async throws -> MacControlOperationRecord? {
         let snapshot = try await load()
-        return snapshot.operations.first { $0.operationId == operationId }
+        return snapshot.operations.first { $0.operationId == operationId && (admissionID == nil || $0.admissionID == admissionID) }
     }
 
     @discardableResult
@@ -312,9 +345,6 @@ public actor MacControlOperationStore: MotorActionReadModelProviding {
                 let timestamp = now()
                 for index in snapshot.operations.indices where !snapshot.operations[index].state.isTerminal || snapshot.operations[index].terminalAt == nil {
                     let priorState = snapshot.operations[index].state
-                    // `accepted` is durably recorded before execution begins, so an interruption there proves no effect started. Once the operation reached
-                    // `started` (or cancellation raced it), a restart cannot honestly infer whether the external effect happened. Preserve that ambiguity and
-                    // forbid blind replay.
                     let effectMayHaveStarted = priorState == .started
                         || priorState == .cancelRequested || priorState == .outcomeUnknown
                     snapshot.operations[index].state = effectMayHaveStarted
@@ -332,7 +362,6 @@ public actor MacControlOperationStore: MotorActionReadModelProviding {
                 }
                 return recovered
             }
-            // Only whole-owner launch recovery can open admission.
             Self.recovery.withLock { $0[path] = .ready }
             return count
         } catch {
@@ -380,13 +409,13 @@ public actor MacControlOperationStore: MotorActionReadModelProviding {
         ifChanged: Bool = false,
         _ body: @Sendable (inout Snapshot) throws -> T
     ) async throws -> T {
-        try await SwiftNativePersistenceCore.withFileLock(path) { [path] in
+        try await DurableFiles.withFileLock(path) { [path] in
             var snapshot = try await self.load()
             let previous: [MacControlOperationRecord]? = ifChanged ? snapshot.operations : nil
             let result = try body(&snapshot)
             if let previous, snapshot.operations == previous { return result }
             let encoded = try JSONEncoder.nativeAgent.encode(snapshot)
-            try SwiftNativePersistenceCore.atomicWrite(encoded, to: path)
+            try DurableFiles.atomicWrite(encoded, to: path)
             return result
         }
     }
@@ -420,7 +449,6 @@ public actor MacControlOperationStore: MotorActionReadModelProviding {
 
     private static func bound(_ operations: inout [MacControlOperationRecord]) {
         guard operations.count > maxRetainedOperations else { return }
-        // Never evict an active operation. Keep newest terminal rows up to the cap in addition to every active row.
         let active = operations.filter { !$0.state.isTerminal || $0.terminalAt == nil }
         let terminalBudget = max(0, maxRetainedOperations - active.count)
         operations = active + Array(operations.filter { $0.state.isTerminal && $0.terminalAt != nil }.prefix(terminalBudget))

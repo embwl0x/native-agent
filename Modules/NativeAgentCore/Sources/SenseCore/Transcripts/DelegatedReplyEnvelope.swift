@@ -2,7 +2,6 @@ import Foundation
 import NativeAgentCore
 // Blueprint: | `DelegatedReplyEnvelope.swift` | Delegated reply marking, parsing and transcript projection |
 
-/// Syntax shared by delegated-reply presentation and search. Callers decide whether recorded provenance admits interpreting a row as an envelope.
 public struct DelegatedReplyEnvelope: Sendable {
     public let text: String
     public let header: Substring

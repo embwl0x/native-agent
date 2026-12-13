@@ -14,11 +14,9 @@ extension ContextPreparation {
         if let feedbackRestoreFailure { throw ContextFlowStoreError.malformedStoredValue(feedbackRestoreFailure) }
         let bucket = try Self.feedbackTimeBucket()
         if let cachedFeedback, cachedFeedback.generationID == generation.generation.id,
-           cachedFeedback.feedbackOrdinal == feedbackOrdinal,
            cachedFeedback.timeBucket == bucket {
             return cachedFeedback.snapshot
         }
-        // The reducer requires one seed per atom ID.
         var seenSeedIDs: Set<ContextAtomID> = []
         let seeds = generation.atoms.compactMap { atom -> ContextFeedbackSeed? in
             guard seenSeedIDs.insert(atom.draft.id).inserted else { return nil }
@@ -30,7 +28,8 @@ extension ContextPreparation {
             )
         }
         let validIDs = Set(seeds.map(\.atomID))
-        let applicable = feedbackEvents.compactMap { event -> ContextFeedbackEvent? in
+        let applicable = feedbackEvents.compactMap { stored -> ContextFeedbackEvent? in
+            let event = stored.event
             let retained = event.atomIDs.filter(validIDs.contains)
             guard !retained.isEmpty else { return nil }
             return ContextFeedbackEvent(
@@ -45,7 +44,7 @@ extension ContextPreparation {
         }
         do {
             let snapshot = try feedbackReducer.rebuild(seeds: seeds, events: applicable, through: bucket)
-            cachedFeedback = (generation.generation.id, feedbackOrdinal, bucket, snapshot)
+            cachedFeedback = (generation.generation.id, bucket, snapshot)
             return snapshot
         } catch {
             lastError = "Context feedback could not be reduced; repair its saved events before preparing another turn: \(error)"
@@ -54,21 +53,19 @@ extension ContextPreparation {
         }
     }
 
-    /// Rest needs proof that this delivery is in this conversation's retained exchanges. Older events still train global reachability, never local rest.
     func servedTurnsAgo(sessionID: String?, recentExchanges: [[String]]) -> [ContextAtomID: Int] {
         guard let sessionID else { return [:] }
         var distances: [String: Int] = [:]
         for (distance, words) in recentExchanges.reversed().enumerated() {
             for text in words {
                 let fingerprint = ContextStableID.digest(parts: [text])
-                // Repeated words ("Continue") cannot say which exchange a delivery rode: take the oldest, so rest never suppresses a
-                // memory on a later repeat it was not delivered in.
-                distances[fingerprint] = distance
+                distances[fingerprint] = min(distances[fingerprint] ?? distance, distance)
             }
         }
         var result: [ContextAtomID: Int] = [:]
-        let deliveries = feedbackEvents.reversed().filter { $0.signal == .selection && $0.sessionID == sessionID }
-        for event in deliveries {
+        for stored in feedbackEvents.reversed() {
+            let event = stored.event
+            guard event.signal == .selection, event.sessionID == sessionID else { continue }
             guard let fingerprint = event.historyMessageFingerprint, let distance = distances[fingerprint] else { continue }
             for id in event.atomIDs { result[id] = min(result[id] ?? distance, distance) }
         }
@@ -85,31 +82,34 @@ extension ContextPreparation {
     ) async {
         let ids = Array(Set(atomIDs)).sorted()
         guard !ids.isEmpty else { return }
-        feedbackOrdinal &+= 1
         do {
             let bucket = try Self.feedbackTimeBucket()
-            let event = ContextFeedbackEvent(
-                id: ContextStableID.digest(parts: [
-                    "context-feedback-v1",
-                    String(generationID),
-                    String(feedbackOrdinal),
-                    Self.feedbackSignalName(signal),
-                ] + ids.map(\.rawValue) + evidenceIDs.sorted()),
-                atomIDs: ids,
-                signal: signal,
-                timeBucket: bucket,
-                evidenceIDs: evidenceIDs,
-                sessionID: sessionID,
-                historyMessageFingerprint: historyMessageFingerprint
-            )
-            try await store.recordFeedbackEvent(event)
-            feedbackEvents.append(event)
-            cachedFeedback = nil
-            if feedbackEvents.count > 4_096 {
-                feedbackEvents.removeFirst(feedbackEvents.count - 4_096)
+            let saved = try await store.recordFeedbackEvent { ordinal in
+                ContextFeedbackEvent(
+                    id: ContextStableID.digest(parts: [
+                        "context-feedback-v2",
+                        String(generationID),
+                        String(ordinal),
+                        Self.feedbackSignalName(signal),
+                    ] + ids.map(\.rawValue) + evidenceIDs.sorted()),
+                    atomIDs: ids,
+                    signal: signal,
+                    timeBucket: bucket,
+                    evidenceIDs: evidenceIDs,
+                    sessionID: sessionID,
+                    historyMessageFingerprint: historyMessageFingerprint
+                )
+            }
+            guard saved.ordinal > feedbackRestoredThrough else { return }
+            feedbackReadOrder.write {
+                let index = feedbackEvents.lastIndex { $0.ordinal < saved.ordinal }.map { $0 + 1 } ?? 0
+                feedbackEvents.insert(saved, at: index)
+                if feedbackEvents.count > 4_096 {
+                    feedbackEvents.removeFirst(feedbackEvents.count - 4_096)
+                }
+                cachedFeedback = nil
             }
         } catch {
-            // Context feedback is advisory, but a failed write must not look like a healthy restart that merely learned nothing.
             lastError = "context feedback persistence failed: \(error)"
             diagnostics("[context-flow] \(lastError ?? "context feedback persistence failed")")
             return
@@ -118,27 +118,27 @@ extension ContextPreparation {
 
     func restoreFeedbackEvents() async {
         let lifecycleID = self.lifecycleID
-        cachedFeedback = nil
-        feedbackRestoreFailure = "Context feedback restoration is in progress."
-        do {
-            let restored = try await store.recentFeedbackEvents(limit: 4_096)
-            guard isCurrent(lifecycleID) else { return }
-            // Event IDs are ordinal-scoped. Retaining the current high-water mark prevents a relaunch from overwriting a retained event.
-            let ordinal = try await store.feedbackEventOrdinalHighWaterMark()
-            guard isCurrent(lifecycleID) else { return }
-            feedbackEvents = restored
-            feedbackOrdinal = ordinal
-            cachedFeedback = nil
-            feedbackRestoreFailure = nil
-        } catch {
-            guard isCurrent(lifecycleID) else { return }
-            lastError = "context feedback restore failed: \(error)"
-            feedbackRestoreFailure = lastError
-            diagnostics("[context-flow] \(lastError ?? "context feedback restore failed")")
-        }
+        _ = await feedbackReadOrder.readPublishing({ () -> Result<ContextStoredFeedback, any Error> in
+            do { return .success(try await store.retainedFeedback()) }
+            catch { return .failure(error) }
+        }, publishIf: { result in
+            guard isCurrent(lifecycleID) else { return false }
+            switch result {
+            case .success(let restored):
+                guard restored.ordinal >= (feedbackEvents.last?.ordinal ?? feedbackRestoredThrough) else { return false }
+                feedbackEvents = restored.events
+                feedbackRestoredThrough = restored.ordinal
+                cachedFeedback = nil
+                feedbackRestoreFailure = nil
+            case .failure(let error):
+                lastError = "context feedback restore failed: \(error)"
+                feedbackRestoreFailure = lastError
+                diagnostics("[context-flow] \(lastError ?? "context feedback restore failed")")
+            }
+            return true
+        })
     }
 
-    /// Test-session feedback must not train the ranker.
     static func isTestSession(_ sessionID: String?) -> Bool {
         guard let id = sessionID?.lowercased() else { return false }
         return ["bench", "walk", "drive", "test"].contains { id.contains($0) }
@@ -155,13 +155,7 @@ extension ContextPreparation {
         switch signal {
         case .selection: "selection"
         case .expansion: "expansion"
-        case .correction(.confirms): "correction.confirms"
         case .correction(.contradicts): "correction.contradicts"
-        case .retry: "retry"
-        case .outcome(.completed): "outcome.completed"
-        case .outcome(.confirmed): "outcome.confirmed"
-        case .outcome(.contradicted): "outcome.contradicted"
-        case .outcome(.abandoned): "outcome.abandoned"
         }
     }
 

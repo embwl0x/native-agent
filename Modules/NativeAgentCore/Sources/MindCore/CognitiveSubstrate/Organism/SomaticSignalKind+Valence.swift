@@ -1,7 +1,6 @@
 import Foundation
 // Blueprint: | `SomaticSignalKind+Valence.swift` | `SomaticSignalKind`: shared intrinsic valence for adaptation and field defaults |
 
-/// The event adapter and organism field share this intrinsic-valence table.
 extension SomaticSignalKind {
     var canonicalValence: Double {
         switch self {
@@ -15,7 +14,6 @@ extension SomaticSignalKind {
             return 0.15
         case .approvalResolved:
             return 0.4
-        // No intrinsic valence (chat felt-meaning owned by the substrate; or a neutral lifecycle marker).
         case .userSpoke, .assistantSpoke, .appSleep, .toolStarted, .toolCancelled,
              .providerStarted, .providerCancelled, .phoneDeliveryStarted,
              .deskItemCreated, .deskItemCancelled, .approvalRequested,

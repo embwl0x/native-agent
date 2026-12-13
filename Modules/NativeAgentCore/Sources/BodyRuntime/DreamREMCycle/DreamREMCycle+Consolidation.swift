@@ -6,14 +6,11 @@ import PersistenceCore
 // Blueprint: | `DreamREMCycle+Consolidation.swift` | Validate REM support and generate checked proposals |
 
 
-/// Bind verbatim support to its dream entry and source evidence so approval can inspect actual writing rather than a paraphrased claim.
 public struct REMSupportingPassage: Sendable, Codable, Equatable {
     public var dreamDate: String
     public var quote: String
-    /// Unestablished lived dates remain unavailable rather than supporting recurrence.
     public var livedDates: [String]
     public var sourceRefs: [String]
-    /// Only the claim-bound writer can attest support; unrelated citations cannot.
     public var claimBound: Bool
 
     public init(
@@ -31,12 +28,10 @@ public struct REMSupportingPassage: Sendable, Codable, Equatable {
     }
 }
 
-/// Repeated dreams of one occasion are dwelling, never recurrence or noise.
 public enum REMSupportKind: String, Sendable, Codable, Equatable {
     case recurring
     case dweltOn = "dwelt_on"
     case provenanceUnavailable = "provenance_unavailable"
-    /// Correction graduation cites its canonical memory so approval can graduate the actual retained source.
     case standing
 }
 
@@ -58,16 +53,13 @@ extension REMConsolidator {
         let quote: String
     }
 
-    /// Use an object reply because it supports reliable model output and future fields.
     private struct LLMProposalReply: Decodable, Sendable {
         let proposals: [LLMProposalDTO]
         private enum CodingKeys: String, CodingKey { case proposals }
-        /// A model sometimes answers with the list alone; the list is the same reply.
         init(from decoder: Decoder) throws {
             if let keyed = try? decoder.container(keyedBy: CodingKeys.self) {
                 proposals = try keyed.decode([LLMProposalDTO].self, forKey: .proposals)
             } else {
-                // The list alone must hold proposals: an empty array found anywhere inside a malformed reply is not one.
                 let list = try [LLMProposalDTO](from: decoder)
                 guard !list.isEmpty else {
                     throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "An empty list is not a proposal reply."))
@@ -131,7 +123,6 @@ extension REMConsolidator {
         var excerptRefs = Set<String>()
         for ((entry, sections), shown) in zip(readableDreams, redactedEntries) {
             guard let content = entry.content, let shownContent = shown.content else { continue }
-            // Refuse damaged-section bypasses rather than turning unreadable evidence into fewer claims.
             if let gap = sections.compactMap(\.unavailable).first {
                 throw PersistenceCoreError.ioFailure("dream_diary/\(entry.filename ?? entry.date): \(gap)")
             }
@@ -222,7 +213,6 @@ extension REMConsolidator {
 
     private static func readREMReply(llm: any LLMClient, prompt: String, system: String?, model: String?, surface: String) async throws -> LLMProposalReply {
         let call = LLMCall(turn: nil, surface: surface, purpose: "rem")
-        // A reply that cannot be read is asked for again at once, told what was wrong; only three unreadable replies are a failure.
         var request = prompt
         var asks = 0
         while true {
@@ -232,7 +222,7 @@ extension REMConsolidator {
             catch {
                 let fault = "decode failure: " + DreamPart.redact(String(describing: error))
                 guard asks < 3 else {
-                    throw DreamREMCycleError.remDecodeFailure("REM distillation could not decode the model's reply (1 failure(s)): " + fault)
+                    throw DreamREMCycleError.remDecodeFailure("REM distillation could not decode the model's reply (\(asks) failed replies): " + fault)
                 }
                 request = prompt + "\n\nYour last reply could not be read (" + String(fault.prefix(300))
                     + "). Reply again with one JSON object of the form {\"proposals\": [...]} and nothing else."
@@ -256,7 +246,6 @@ extension REMConsolidator {
             }
             var bound = bindSupport(p, evidence: evidence, identities: identities, diagnostics: &diagnostics)
             if let replaced = p.replaced {
-                // Retain exact source bytes and actual file identity; the model's claim alone cannot establish displaced content.
                 if replaced.source == "GROWTH.md", !replaced.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                    REMGrowthWriter.containsEntryParagraph(growthBody, replaced.text) {
                     bound.replaced = replaced
@@ -277,7 +266,6 @@ extension REMConsolidator {
         return diagnostics
     }
 
-    /// Use only matching same-night entries' sources for claim support.
     private static func bindSupport(_ proposal: REMProposalRow,
         evidence: SupportEvidence,
         identities: [String: String], diagnostics: inout Distillation) -> REMProposalRow {

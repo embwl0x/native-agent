@@ -12,7 +12,6 @@ struct CognitiveSourceWakes: Sendable {
     var horizonObservation: Task<Void, Never>?
     var peopleObservation: Task<Void, Never>?
     var clockObservation: Task<Void, Never>?
-    /// Serializes opportunity admission across the presence source's suspensions.
     var hourReading: ScopedWaiter?
     var careObservation: Task<Void, Never>?
     var careMoments: Set<String> = []
@@ -40,15 +39,10 @@ extension NativeCognitionRuntime {
         Date(timeIntervalSinceReferenceDate: date.timeIntervalSinceReferenceDate.nextUp)
     }
     private nonisolated static func canonInputPaths(at root: URL) throws -> [URL] {
-        let journal = root.appendingPathComponent("studio/journal")
-        let members: [URL]
-        do { members = try FileManager.default.contentsOfDirectory(at: journal, includingPropertiesForKeys: nil) }
-        catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile { members = [] }
-        let archives = members.filter { $0.lastPathComponent.hasPrefix("journal_archive_") }
-        return ["memory/memory.sqlite", "memory/memory.sqlite-wal", "workflows/approvals/requests.json",
-                "studio/canon/canon.jsonl", "studio/canon/recall_hits.json",
-                "studio/journal/journal.jsonl", "studio/journal/amendments.jsonl"]
-            .map { root.appendingPathComponent($0) } + archives
+        let studio = StudioStore(dataRoot: root)
+        let archives = try studio.journalArchivePaths()
+        return ["memory/memory.sqlite", "memory/memory.sqlite-wal", "workflows/approvals/requests.json"].map { root.appendingPathComponent($0) }
+            + [studio.canonPath, studio.canonRecallHitsPath, studio.journalPath, studio.journalAmendmentsPath] + archives
     }
 
     private nonisolated static func canonInputStamps(at root: URL) -> [URL: SnapshotTailOpLog.FileStamp]? {
@@ -67,8 +61,7 @@ extension NativeCognitionRuntime {
 
     private nonisolated static func canonSourceEvents(at root: URL) -> AsyncStream<Void> {
         let pair = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        // Observe membership before enumeration so archives created during watch binding remain buffered.
-        let directory = FileChangeWatcher(paths: [root.appendingPathComponent("studio/journal")]) {
+        let directory = FileChangeWatcher(paths: [StudioStore(dataRoot: root).journalDirectory]) {
             [continuation = pair.continuation] _ in continuation.yield(())
         }
         let relay: Task<Void, Never>?
@@ -93,12 +86,11 @@ extension NativeCognitionRuntime {
 
     func startCognitiveSourceObservations() {
         guard !isAdmissionClosed, sourceWakes.clockObservation == nil else { return }
-        // Arming at launch is not a hold: only a reflection pass that was held back counts toward stuck, so relaunches cannot read as one.
         OrganJudge.beat(Self.reflectionOrgan, .nothing, note: "armed; waiting for dream or replay evidence")
         startRhythmObservation()
         let root = dataRoot
         let memory = ["memory/memory.sqlite", "memory/memory.sqlite-wal"].map { root.appendingPathComponent($0) }
-        let desk = [SwiftNativeDeskStore(dataRoot: root).opsPath, SwiftNativeDeskStore(dataRoot: root).basePath]
+        let desk = [DeskStore(dataRoot: root).opsPath, DeskStore(dataRoot: root).basePath]
         let preferences = root.appendingPathComponent("user_prefs.json")
         let approvals = root.appendingPathComponent("workflows/approvals/requests.json")
         let canonEvents: @Sendable () -> AsyncStream<Void> = {
@@ -160,7 +152,6 @@ extension NativeCognitionRuntime {
         }
     }
 
-    /// Keep registration and termination checks in one nonsuspending actor segment, including after observation awaits.
     private func admittedSourceEvents(_ make: @Sendable () -> AsyncStream<Void>) -> AsyncStream<Void>? {
         guard !isAdmissionClosed, !Task.isCancelled else { return nil }
         return make()
@@ -203,9 +194,6 @@ extension NativeCognitionRuntime {
         await EngineDaySense.post(dataRoot: dataRoot)
     }
 
-    /// Every new judged movement of a care (a story entry, by whoever judged it: after-turn, reflection, the night, the hour) amends the agent's
-    /// thoughts about that care since its previous movement. A movement that lifts the care's pressure up through its bar is a `self` happening,
-    /// unless a thought of the agent's own made it (a thought's own acts are attended inside it): a care speaks once per rise, not once per turn.
     func caresSourceChanged() async {
         guard !isAdmissionClosed, !Task.isCancelled, let cares = await substrate.careStories() else { return }
         var seen: Set<String> = []
@@ -219,7 +207,6 @@ extension NativeCognitionRuntime {
                         lever: "Repair this care's recorded timestamp before reading its movement.")
                     continue
                 }
-                // Two movements in the same millisecond are two moments: the second gets its own key, the first keeps the key it always had.
                 let base = "care:\(care.id.uuidString):\(Int64(milliseconds))"
                 var once = base, occurrence = 1
                 while seen.contains(once) { occurrence += 1; once = base + "#\(occurrence)" }
@@ -231,7 +218,7 @@ extension NativeCognitionRuntime {
         sourceWakes.careMoments.formIntersection(seen)
         for (care, index, once) in moved {
             do {
-                try await careMoved(care, at: index, once: once)
+                guard try await careMoved(care, at: index, once: once) else { continue }
                 sourceWakes.careMoments.insert(once)
                 RepairOwed.settle(dataRoot, operation: "attention.amend:" + once, evidence: .init(source: "care", id: once))
             } catch is CancellationError {
@@ -244,7 +231,7 @@ extension NativeCognitionRuntime {
         }
     }
 
-    private func careMoved(_ care: CognitiveCare, at index: Int, once: String) async throws {
+    private func careMoved(_ care: CognitiveCare, at index: Int, once: String) async throws -> Bool {
         guard let moment = care.story.dropFirst(index).first else {
             throw PersistenceCoreError.ioFailure("The care movement is missing: " + once)
         }
@@ -260,17 +247,36 @@ extension NativeCognitionRuntime {
                 throw PersistenceCoreError.ioFailure("The care movement happening has not been committed: " + happening.id)
             }
         }
-        guard moment.moved != 0 else { return }
-        let previous = care.story.prefix(index).last?.at
-        let node = try await substrate.attentionNode(care: care.id, subject: subject, words: words).key
-        for thought in try await Attention.thoughts(dataRoot: dataRoot, now: now()) where thought.thought?.node == node
-            && !thought.claims.contains(where: { $0.claim == Thought.careMoved }) {
-            guard let settled = NativeTimestampFormat.parseISO8601FractionalFirst(thought.at) else {
-                throw PersistenceCoreError.ioFailure("The thought has an invalid settlement timestamp: " + thought.id)
-            }
-            guard settled <= moment.at, previous.map({ settled > $0 }) ?? true else { continue }
-            try await Attention.amend(thought: thought.id, dataRoot: dataRoot)
+        let exchange = moment.source.dropFirst("exchange:".count)
+        guard moment.moved != 0 || moment.closedGap == true || moment.stanceChange != nil,
+              moment.source.hasPrefix("exchange:"), let slash = exchange.firstIndex(of: "/"),
+              exchange[..<slash] == Attention.stream else { return true }
+        let judged = TurnRunner.transcriptRef(Attention.stream, String(exchange[exchange.index(after: slash)...]))
+        let nodes = try await substrate.attentionNodeKeys(survivingAs: care.id)
+        let unsettled = try await Attention.openBatches(on: Attention.stream, dataRoot: dataRoot).contains { state in
+            nodes.contains((try? MindStream.thoughtRun(state.batch).thought.node) ?? "")
         }
+        var resolved = !unsettled
+        let store = ExperienceStore.at(dataRoot)
+        for thought in try await Attention.thoughts(dataRoot: dataRoot, now: now())
+            where nodes.contains(thought.thought?.node ?? "") && !Thought.movedCare(thought.claims) {
+            guard let run = thought.thought?.run else { continue }
+            let answer = try await store.recordedExperiences(id: Experience.answer(run: run), limit: 1)
+            guard answer.unreadable.isEmpty else { continue }
+            guard let causes = answer.items.first?.cause else {
+                if thought.outcome?.thought?.settlesReadRepair == true { resolved = false }
+                continue
+            }
+            for heard in causes {
+                let read = try await store.recordedExperiences(id: heard, limit: 1)
+                guard read.unreadable.isEmpty else { break }
+                guard let evidence = read.items.first?.evidence else { resolved = false; continue }
+                guard evidence.contains(judged) else { continue }
+                try await Attention.amend(thought: thought.id, evidence: [.init(source: "care", id: once), judged], dataRoot: dataRoot)
+                return true
+            }
+        }
+        return resolved
     }
 
     func nextCognitiveSourceWake(at: Date) -> Date? {

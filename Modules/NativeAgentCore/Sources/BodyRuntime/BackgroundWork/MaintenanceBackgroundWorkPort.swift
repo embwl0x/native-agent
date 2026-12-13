@@ -7,9 +7,8 @@ public protocol MaintenanceBackgroundWorkPort: BackgroundWorkNotificationPort {
     func backupDeadline(dataRoot: URL, input: JSONValue) async throws -> Double?
     func backupTrigger(dataRoot: URL, input: JSONValue) async throws -> BackupTrigger
     func diskStorageOwners(dataRoot: URL) -> [DiskStorageOwner]
-    func runAutoDoctor(checks: SwiftNativeDoctorChecks, dataRoot: URL) async throws -> [CheckResult]
-    var unavailableSkipPrefix: String { get }
+    func runAutoDoctor(checks: DoctorChecks, dataRoot: URL) async throws -> [CheckResult]
     func offDiskBackupParent() -> URL
-    func offDiskAutomaticBackups(in parent: URL) throws -> [(url: URL, date: Date)]
+    func offDiskCopies(in parent: URL) throws -> OffDiskCopyReading
     func createOffDiskBackup(reason: String, dataRoot: URL, parent: URL, now: Date) async throws -> URL
 }

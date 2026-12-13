@@ -4,7 +4,6 @@ import Foundation
 @MainActor
 public protocol FaceClient: AnyObject {
     var face: FaceFeed { get }
-    /// Send one act and await the agent's typed reply. A decision or readback is an act; its answer is the reply, never a face slot.
     func act(_ act: FaceAct) async throws -> FaceActReply
 }
 

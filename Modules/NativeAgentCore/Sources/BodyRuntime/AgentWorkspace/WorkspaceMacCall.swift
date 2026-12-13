@@ -4,7 +4,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `WorkspaceMacCall.swift` | Refuse workspace reads of the agent's own app and supply the receipt |
 
-/// Workspace calls refuse the agent's own app pages at execution time.
 public enum WorkspaceMacCall {
 
     public static let refusal: JSONValue = .object(["ok": .bool(false), "status": .string("unavailable"), "error": .string("own_app"),

@@ -6,6 +6,7 @@ import NativeAgentShared
 
 public enum MyQueue {
     public static let project = "my queue"
+    package static let clockOwner = "moment"
     private static let causalMoment = "queue-cause:"
 
     package static func isCausalMoment(_ happening: Happening?) -> Bool {
@@ -19,9 +20,20 @@ public enum MyQueue {
 
     package static func causalEntry(_ item: DeskItem) -> Entry? {
         guard !item.status.isTerminal,
-              let step = item.step, step.causalWait != nil, step.status != "stopped",
-              item.isPursuit || entry(item) != nil else { return nil }
+              let step = item.step, step.causalWait != nil, step.canRun,
+              item.isPursuit || carries(item) else { return nil }
         return Entry(item: item, step: step)
+    }
+
+    package static func timeDeclaration(for entry: Entry) -> OneClock.Time? {
+        guard let wait = entry.step.causalWait, case .at(let date) = wait.trigger else { return nil }
+        return .init(id: clockOwner + ":causal:" + entry.item.handle, next: date, declarationStamp: wait.since)
+    }
+
+    package static func firedTimeCause(_ entry: Entry, dataRoot: URL) async throws -> String? {
+        guard let declaration = timeDeclaration(for: entry),
+              try await OneClock.at(dataRoot).hasDeliveredOneShot(declaration) else { return nil }
+        return declaration.declarationStamp
     }
 
     package static func deskResult(_ item: DeskItem) throws -> String {
@@ -50,22 +62,23 @@ public enum MyQueue {
     }
 
     package static func setCausalWait(_ trigger: DeskStep.CausalWait.Trigger?, on id: String, peers: [String],
-                                      fileAccess: ICloudChatFileAccessPolicy.Ceiling, store: SwiftNativeDeskStore)
+                                      fileAccess: ICloudChatFileAccessPolicy.Ceiling, store: DeskStore, checking expected: DeskItem?)
         async throws -> (Entry, Change) {
-        try await SwiftNativePersistenceCore.withFileLock(store.opsPath) {
+        try await DurableFiles.withFileLock(store.opsPath) {
             let feed = try await store.readFeedUnlocked()
-            let state = try store.inCurrentLife(SwiftNativeDeskStore.compact(base: feed.base, feed.ops))
+            let state = try store.inCurrentLife(DeskStore.compact(base: feed.base, feed.ops))
             func named(_ id: String) -> DeskItem? {
-                let alias = id.hasPrefix("desk.") ? String(id.dropFirst(5)) : id
+                let alias = DeskState.exactNumber(id)
                 return state.items.first { $0.handle == id || $0.alias == alias }
             }
-            guard let item = named(id), !item.status.isTerminal,
-                  item.isPursuit || entry(item) != nil else {
-                throw ToolFailureError("Use the exact id of an open pursuit or carried step.", argumentPath: "$.id", effects: .none)
+            if trigger == nil, named(id) != expected { throw Superseded() }
+            guard let item = named(id), !item.status.isTerminal, item.isPursuit || carries(item) else {
+                throw ToolFailureError("Name an open pursuit, queue step, or Desk item assigned to the agent or to no one, by its exact id.",
+                                       argumentPath: "$.id", effects: .none)
             }
             let previous = item.step
-            guard previous?.status != "stopped" else { throw Superseded() }
-            var step = previous ?? DeskStep(words: item.pursuit?.doneLooksLike ?? item.title, when: "own_turn", origin: "self")
+            guard previous?.status != .stopped else { throw Superseded() }
+            var step = previous ?? DeskStep(words: item.pursuit?.doneLooksLike ?? "", when: "own_turn", origin: "self")
             var resolved = trigger
             var baseline: String?
             switch trigger {
@@ -86,7 +99,7 @@ public enum MyQueue {
                 return (Entry(item: item, step: step), .reused)
             }
             guard trigger != nil || previous != nil else {
-                throw ToolFailureError("This pursuit has no declared wait.", argumentPath: "$.wait_for", effects: .none)
+                throw ToolFailureError("This item has no declared wait.", argumentPath: "$.wait_for", effects: .none)
             }
             if case .at(let date)? = resolved, date <= Date() {
                 throw ToolFailureError("Declare a future ISO 8601 instant.", argumentPath: "$.wait_for.at", effects: .none)
@@ -98,19 +111,25 @@ public enum MyQueue {
             step.lifeID = try DataRootLife.current(in: store.dataRoot)
             step.peers = Array(Set(step.peers + peers)).sorted()
             step.fileAccessCeiling = step.fileAccessCeiling.map { $0.intersecting(fileAccess) } ?? fileAccess
-            let op = DeskOp(handle: item.handle, body: .addRef(ref: DeskRef(kind: .step(step))))
-            try SwiftNativeDeskStore.validateHierarchyTransition(op, in: state)
-            try SwiftNativeDeskStore.validatePursuitInvariants(op, in: state, viaGenericPath: false)
-            let written = try await store.commitUnlocked([op], feed: feed)
+            var ops = [DeskOp(handle: item.handle, body: .addRef(ref: DeskRef(kind: .step(step))))]
+            if resolved != nil, item.status == .blocked {
+                ops.append(DeskOp(handle: item.handle, body: .setStatus(status: .next, blockedReason: nil, waitingOn: nil,
+                    progress: item.progress, assignee: item.assignee, laneOf: item.laneOf)))
+            }
+            for op in ops {
+                try DeskStore.validateHierarchyTransition(op, in: state)
+                try DeskStore.validatePursuitInvariants(op, in: state, viaGenericPath: false)
+            }
+            let written = try await store.commitUnlocked(ops, feed: feed)
             guard let saved = written.state.items.first(where: { $0.handle == item.handle }),
                   let savedStep = saved.step else { throw Superseded() }
             return (Entry(item: saved, step: savedStep), .updated)
         }
     }
 
-    /// The agent carries queue intentions and work assigned to the agent. Pursuits have their own admission.
     public static func carries(_ item: DeskItem) -> Bool {
-        !item.isPursuit && !item.status.isTerminal && (item.project == project || item.assignee == "agent")
+        !item.isPursuit && !item.status.isTerminal
+            && (item.project == project || item.assignee == "agent" || item.assignee?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
     }
 
     public static func promiseCaptureID(moment: String, candidate: Int) -> String { "promise:" + moment + ":" + String(candidate) }
@@ -119,7 +138,6 @@ public enum MyQueue {
         public let item: DeskItem
         public let step: DeskStep
         public var name: String { "desk." + item.alias }
-        /// Peer steering applies only when the step resumes; reading the Desk cannot activate it.
         public var peerBorn: Bool { !(step.peers.isEmpty && step.elevated.isEmpty) }
         public var owedToPerson: Bool { step.owedToPerson }
         public var itemWaits: [String] {
@@ -131,7 +149,6 @@ public enum MyQueue {
         }
     }
 
-    /// The newest step ref owns readiness after a refile or condition change.
     public static func entry(_ item: DeskItem) -> Entry? {
         guard carries(item) else { return nil }
         guard let step = item.step, item.project == project || !step.promiseCaptures.isEmpty else { return nil }
@@ -142,7 +159,9 @@ public enum MyQueue {
         state.items.compactMap(entry).sorted { $0.item.updatedAt > $1.item.updatedAt }
     }
 
-    public static func readout(_ entry: Entry, in state: DeskState, plan: DeskSequencing.ItemPlan?) -> JSONValue {
+    public static func readout(_ entry: Entry, in state: DeskState, plan: DeskSequencing.ItemPlan?, next: Date? = nil,
+                               at now: Date = Date()) -> JSONValue {
+        func clip(_ text: String) -> String { text.count > 200 ? String(text.prefix(199)) + "…" : text }
         var waits: [String] = []
         if let plan {
             waits = plan.effectiveBlockers.map { handle in
@@ -154,15 +173,39 @@ public enum MyQueue {
             waits.append("Desk dependency readiness unavailable")
         }
         waits += entry.itemWaits
-        if entry.step.status == "stopped" { waits.append("stopped; reconcile before acting") }
+        if entry.step.status == .stopped { waits.append("stopped; reconcile before acting") }
+        if entry.step.statusIsUnreadable { waits.append("saved step status unreadable; repair before acting") }
         if let wait = entry.step.causalWait { waits.append("waiting for " + wait.trigger.words) }
         else if when(entry) == nil { waits.append("condition unavailable; repair " + entry.step.when) }
+        let shown = waits.prefix(5).map(clip) + (waits.count > 5 ? ["+\(waits.count - 5) more; desk.read {handle} lists them"] : [])
         var fields: [String: JSONValue] = [
             "name": .string(entry.name), "words": .string(entry.step.words),
             "filed_at": .string(entry.step.filedAt ?? entry.item.openedAt),
-            "when": .string(entry.step.when), "waits_on": .array(waits.map(JSONValue.string)),
+            "when": .string(clip(entry.step.when)), "waits_on": .array(shown.map(JSONValue.string)),
         ]
         if let wait = entry.step.causalWait { fields["wait_for"] = wait.trigger.json }
+        else if let back = comesBack(entry, next: next, at: now) { fields["comes_back"] = .string(clip(back)) }
+        switch until(entry) {
+        case .time(let ends): fields["ends"] = .string(Self.shown(ends))
+        case .words(let done): fields["ends"] = .string(clip("when " + done))
+        case .once, .standing: break
+        }
         return .object(fields)
+    }
+
+    private static func comesBack(_ entry: Entry, next: Date?, at now: Date) -> String? {
+        guard let condition = when(entry) else { return nil }
+        switch condition {
+        case .nextTurn: return entry.owedToPerson ? "the user's next turn in its conversation" : "my next turn"
+        case .ownTurn, .quiet: return "my free time"
+        case .userWrites(let door): return "the user's next message" + (door.map { " on " + $0.rawValue } ?? "")
+        case .userHere: return "the user arriving"
+        case .userAway: return "the user stepping away"
+        case .news(let words): return (releaseNotes(for: entry).isEmpty ? "news about " : "released by news about ") + words
+        case .signal(let name): return (releaseNotes(for: entry).isEmpty ? "the signal " : "released by the signal ") + name
+        case .afterCard(let card): return cardIsReleased(entry, card: card) ? "card " + card + " settled" : "card " + card + " settling"
+        case .at(let date): return date > now ? shown(date) : "its time came " + shown(date)
+        case .every: return next.map { shown($0) } ?? "the next time on its rhythm"
+        }
     }
 }

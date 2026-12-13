@@ -4,7 +4,6 @@ import Foundation
 
 public struct DreamNight: Sendable, Equatable {
     public struct Dream: Sendable, Equatable {
-        /// Use section time for later dreams; the first section relies on file time.
         public var dreamtAgainAt: String?
         public var title: String?
         public var mood: String?
@@ -15,6 +14,20 @@ public struct DreamNight: Sendable, Equatable {
     public static let firstHeading = "# Dream — "
     public static let againHeading = "## Dreamt again — "
 
+    static func lines(in content: String) -> [String] {
+        content.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+    }
+
+    static func againStamp(in line: String) -> String? {
+        guard line.hasPrefix(againHeading) else { return nil }
+        return line.dropFirst(againHeading.count).trimmingCharacters(in: .whitespaces)
+    }
+
+    static func hasReservedHeading(_ line: String) -> Bool {
+        let unindented = String(line.drop(while: \.isWhitespace))
+        return unindented.hasPrefix(firstHeading) || againStamp(in: unindented) != nil
+    }
+
     public let dreams: [Dream]
 
     public var latest: Dream? { dreams.last }
@@ -22,18 +35,17 @@ public struct DreamNight: Sendable, Equatable {
     public init(_ content: String) {
         var dreams: [Dream] = []
         var current: Dream?
-        for rawLine in content.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix(Self.againHeading) {
+        for rawLine in Self.lines(in: content) {
+            if let stamp = Self.againStamp(in: rawLine) {
                 if let current { dreams.append(current) }
-                let stamp = line.dropFirst(Self.againHeading.count).trimmingCharacters(in: .whitespaces)
                 current = Dream(dreamtAgainAt: stamp.isEmpty ? nil : stamp, firstLine: "")
                 continue
             }
-            if line.hasPrefix(Self.firstHeading), current == nil {
+            if rawLine.hasPrefix(Self.firstHeading), current == nil {
                 current = Dream(firstLine: "")
                 continue
             }
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.isEmpty || line.hasPrefix("#") || line == "---" { continue }
             var dream = current ?? Dream(firstLine: "")
             if dream.firstLine.isEmpty {

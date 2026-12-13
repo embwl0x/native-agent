@@ -1,11 +1,10 @@
 import Foundation
 import PersistenceCore
 import MindCore
-// Blueprint: | `FileBackedDreamDiary+PendingWork.swift` | Publish and recover checked diary bytes |
+// Blueprint: | `FileBackedDreamDiary+PendingWork.swift` | Read settled dream completion from saved work journals |
 
 extension FileBackedDreamDiary {
-    /// Publication and its original completion input belong to the same section journal, independent of tone and body effects.
-    public static func savedCompletion(dataRoot: URL, since: Date, through: Date) throws -> CognitiveSleepDreamReading.Completion? {
+    public static func savedSettledCompletion(dataRoot: URL, since: Date, through: Date) throws -> CognitiveSleepDreamReading.Completion? {
         let files: [URL]
         do {
             files = try FileManager.default.contentsOfDirectory(at: DreamPendingWork.directory(dataRoot), includingPropertiesForKeys: nil)
@@ -21,8 +20,8 @@ extension FileBackedDreamDiary {
                 guard file.lastPathComponent == work.id.uuidString + ".json" else {
                     throw PersistenceCoreError.ioFailure("dream work identity differs from its path")
                 }
-                guard work.publication == nil, work.completedSteps?["publication"] == "done",
-                      let completion = work.completion, completion.occurredAt >= since, completion.occurredAt <= through else { continue }
+                guard let completion = work.settledCompletion, completion.occurredAt >= since,
+                      completion.occurredAt <= through else { continue }
                 if latest.map({ $0.occurredAt < completion.occurredAt }) ?? true {
                     latest = .init(id: work.id, occurredAt: completion.occurredAt)
                 }

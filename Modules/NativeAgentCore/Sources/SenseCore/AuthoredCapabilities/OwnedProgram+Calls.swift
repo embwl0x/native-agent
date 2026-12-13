@@ -25,7 +25,6 @@ extension OwnedProgram {
                 }
             }
 
-            /// Refuse only proven mismatches; unknown values retain point-of-call validation rather than dummy values.
             public func problem(schema: JSONValue, path: String = "args") -> String? {
                 if case .unknown = self { return nil }
                 if let value { return value.schemaProblem(schema: schema, path: path).map(\.words) }
@@ -71,13 +70,10 @@ extension OwnedProgram {
         }
         public struct Literal: Codable, Equatable, Sendable {
             public let id: String
-            /// Preserve primitive dispatch's case and whitespace sensitivity before app-door canonicalization.
             public let spelling: String
             public let primitive: Bool
-            /// Indirect calls must declare dependencies because only literal door requests and direct app members can derive them.
             public let inferred: Bool
             public let line: Int
-            /// Nil means the argument list is computed, so its fields cannot be inferred.
             public let given: [Argument]?
         }
         public static let optionKeys = ["preview", "expected_version", "because"]
@@ -303,8 +299,6 @@ extension OwnedProgram {
             } else if members.count == 1, members[0].contains(".") {
                 add(members[0], inferred: true, line: line, given: call.given)
             } else if !OwnedProgram.verbs.contains(members[0]), members[0] != "call", !members[0].contains(".") {
-                // Every form the prelude binds names the id its members join to: the full-segment chain (app.undo(), app.desk.read(),
-                // app.studio.intake.read()) and a namespace's bracket member, whose dots the namespace dispatches (app.studio["intake.read"]()).
                 add(members.joined(separator: "."), inferred: true, line: line, given: call.given)
             } else {
                 result.refusals.append("""
@@ -334,7 +328,6 @@ extension OwnedProgram {
             }
             if let operation {
                 var arguments = call.given.map { Array($0.dropFirst(members == ["call"] ? 1 : 0)) }
-                // The host prelude consumes root before files.* dispatch, so root is not a door field.
                 let filePrimitive = OwnedProgramRunner.hostFilePrimitives.contains(operation)
                 if operation.hasPrefix("files."), !filePrimitive, var list = arguments,
                    case .object(var fields)? = list.first, fields["root"] != nil {

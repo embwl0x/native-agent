@@ -5,14 +5,18 @@ import PersistenceCore
 
 // Blueprint: | `MacControlGate.swift` | `MacControlGate`; Origin-aware Full Mac and resolved-path policy. |
 
+private typealias Field = MacControlPolicyWireSnapshot.CodingKeys
+private let categoryFields: [String: Field] = [
+    "applescript": .applesScriptAllowed, "jxa": .jxaAllowed, "shortcuts": .shortcutsAllowed,
+    "accessibility": .accessibilityAllowed, "system": .systemControlAllowed, "file_ops": .fileOpsAllowed,
+    "shell": .shellAllowed, "notifications": .notificationsAllowed, "spotlight": .spotlightAllowed,
+]
 
 public struct MacControlPolicy: Sendable, Equatable {
-    /// Call-scoped origin admission, projected only by the checked Full Mac owner. Never serialized as a saved policy field.
     public var fullMacAdmitted = false
     public var enabled: Bool
     public var remoteFromIOSAllowed: Bool
     public var categoryAllowed: [String: Bool]
-    /// Without retained file policy this gate is inactive; effect owners still enforce their boundaries.
     public var trustPolicy: [String: JSONValue]?
     public var workspaceRoots: [String]
 
@@ -31,17 +35,49 @@ public struct MacControlPolicy: Sendable, Equatable {
     }
 
     public static let `default`: MacControlPolicy = {
-        let mac = SwiftNativeTrustCenter.defaultMacControlPolicy
-        return MacControlPolicy(enabled: mac["enabled"] == .bool(true),
-            remoteFromIOSAllowed: mac["remote_from_ios_allowed"] == .bool(true),
-            categoryAllowed: mac.filter { $0.key.hasSuffix("_allowed") && $0.key != "remote_from_ios_allowed" }
+        let mac = TrustCenter.defaultMacControlPolicy
+        let keys = Set(categoryFields.values.map(\.rawValue))
+        return MacControlPolicy(enabled: mac[Field.enabled.rawValue] == .bool(true),
+            remoteFromIOSAllowed: mac[Field.remoteFromIosAllowed.rawValue] == .bool(true),
+            categoryAllowed: mac.filter { keys.contains($0.key) }
                 .mapValues { $0 == .bool(true) })
     }()
 }
 
 
-public func categoryPolicyKey(_ category: String) -> String {
-    category == "system" ? "system_control_allowed" : "\(category)_allowed"
+package enum MacControlCategory: String, Sendable {
+    case shell, accessibility, applescript, jxa, system, notifications, spotlight
+    case fileOps = "file_ops"
+
+    package var policyKey: String {
+        switch self {
+        case .shell: Field.shellAllowed.rawValue
+        case .fileOps: Field.fileOpsAllowed.rawValue
+        case .accessibility: Field.accessibilityAllowed.rawValue
+        case .applescript: Field.applesScriptAllowed.rawValue
+        case .jxa: Field.jxaAllowed.rawValue
+        case .system: Field.systemControlAllowed.rawValue
+        case .notifications: Field.notificationsAllowed.rawValue
+        case .spotlight: Field.spotlightAllowed.rawValue
+        }
+    }
+
+    package var controls: (grantName: String, settingsPath: String?) {
+        switch self {
+        case .shell: ("terminal commands", "Shell commands > Shell commands")
+        case .fileOps: ("file access", "Kinds of control > File operations")
+        case .accessibility: ("screen control", "Kinds of control > Accessibility")
+        case .applescript: ("AppleScript", "Kinds of control > AppleScript")
+        case .jxa: ("JavaScript automation", "Kinds of control > JavaScript for Automation (JXA)")
+        case .system: ("system control", nil)
+        case .notifications: ("notifications", "Kinds of control > Notifications")
+        case .spotlight: ("Spotlight search", "Kinds of control > Spotlight search")
+        }
+    }
+}
+
+public func categoryPolicyKey(_ category: String) -> String? {
+    categoryFields[category]?.rawValue
 }
 
 
@@ -61,11 +97,10 @@ public enum MacControlGate {
 
     public static func continuationCaptureRefusal(dataRoot: URL) async -> String? {
         do {
-            let snapshot = try await SwiftNativeTrustCenter(dataRoot: dataRoot).loadAuthorizationSnapshotChecked()
-            let authority = SwiftNativeSecurityCenter.fullMacYoloAuthority(snapshot: snapshot)
+            let snapshot = try await TrustCenter(dataRoot: dataRoot).loadAuthorizationSnapshotChecked()
+            let authority = SecurityCenter.fullMacYoloAuthority(snapshot: snapshot)
             let policy = policyForAdmittedFullMac(
                 MacControlPolicy.fromTrustPolicyObject(snapshot.policy, dataRoot: dataRoot), admitted: authority.state == .admitted)
-            // Admitted, never merely saved: Pause everything refuses the capture even while Full Mac stays the saved posture.
             guard policy.fullMacAdmitted, gate(policy, category: "accessibility", trigger: "user").allowed else {
                 return "accessibility_read_not_authorized"
             }
@@ -75,7 +110,6 @@ public enum MacControlGate {
         }
     }
 
-    /// Only origin-checked admission may project Full Mac into this call; never persist it over lower-mode settings.
     public static func policyForAdmittedFullMac(
         _ policy: MacControlPolicy, admitted: Bool
     ) -> MacControlPolicy {
@@ -97,39 +131,44 @@ public enum MacControlGate {
         trigger: String = "user"
     ) -> MacControlGateDecision {
         if !policy.enabled {
-            return refusal("enabled", control: "Mac control > Mac control", category: category)
+            return refusal(Field.enabled.rawValue, control: "Mac control > Mac control", category: category)
         }
         if trigger == "ios" && !policy.remoteFromIOSAllowed {
-            return refusal("remote_from_ios_allowed", control: "iPhone remote control > Allow iPhone remote control", category: category)
+            return refusal(Field.remoteFromIosAllowed.rawValue, control: "iPhone remote control > Allow iPhone remote control", category: category)
         }
         let key = categoryPolicyKey(category)
-        if !(policy.categoryAllowed[key] ?? false) {
-            let label = ["shell": "Shell commands > Shell commands", "file_ops": "Kinds of control > File operations",
-                "accessibility": "Kinds of control > Accessibility", "applescript": "Kinds of control > AppleScript",
-                "jxa": "Kinds of control > JavaScript for Automation (JXA)", "notifications": "Kinds of control > Notifications",
-                "spotlight": "Kinds of control > Spotlight search"][category]
-            return refusal(key, control: label, category: category)
+        if key.flatMap({ policy.categoryAllowed[$0] }) != true {
+            let controls = MacControlCategory(rawValue: category)?.controls
+            return refusal(key, control: controls?.settingsPath, category: category, grantName: controls?.grantName)
         }
         return .allow
     }
 
-    private static func refusal(_ key: String, control: String?, category: String) -> MacControlGateDecision {
-        let owner = "trust/policy.json macControlPolicy.\(key)"
+    private static func refusal(_ key: String?, control: String?, category: String, grantName: String? = nil) -> MacControlGateDecision {
+        let policy = "trust/policy.json macControlPolicy"
+        let owner = key.map { "\(policy).\($0)" } ?? policy
         if let control {
             let tap = "Trust > Mac > Advanced Mac control > \(control); then Mac control > Save"
             return MacControlGateDecision(allowed: false,
                 reason: "mac_control_policy_disabled: \(owner)=false blocks this action. Only the owner can enable it at \(tap).",
                 remedy: Repair.why(owner: owner, tap: tap, instruction: "Only the user can enable this Mac control switch."))
         }
-        return MacControlGateDecision(allowed: false,
-            reason: "mac_control_category_denied: \(owner)=false blocks category '\(category)'. This category has no matching switch.",
+        if let grantName {
+            let instruction = "The native route is blocked while \(grantName) is off. The app action handles eligible permission requests."
+            return MacControlGateDecision(allowed: false,
+                reason: "mac_control_category_denied: \(owner)=false blocks category '\(category)'. " + instruction,
+                remedy: .object(["kind": .string("terminal"), "owner": .string(owner),
+                    "instruction": .string(instruction), "next_call": .null]))
+        }
+        let reason = key == nil ? "Category '\(category)' has no policy field in \(policy)."
+            : "\(owner)=false blocks category '\(category)'. This category has no matching switch."
+        return MacControlGateDecision(allowed: false, reason: "mac_control_category_denied: \(reason)",
             remedy: .object(["kind": .string("correct_arguments"), "owner": .string(owner),
                 "instruction": .string("Inspect supported Mac actions with next_call and choose one with an available control."),
                 "next_call": .object(["tool": .string("app"), "input": .object(["find": .string("mac")])])]))
     }
 
 
-    /// Use execution's resolved paths for containment; nil trust leaves this gate inactive.
     public static func fileReason(
         _ policy: MacControlPolicy,
         forPaths paths: [String]
@@ -139,7 +178,7 @@ public enum MacControlGate {
         for raw in paths {
             if raw.isEmpty { continue }
             let resolved = resolvedPath(raw)
-            if SwiftNativeSecurityCenter.pathIsInsideRoots(resolved, roots: workspaceRoots) {
+            if SecurityCenter.pathIsInsideRoots(resolved, roots: workspaceRoots) {
                 continue
             }
             if PermissionLaw.posture(trust) == .fullMac { continue }
@@ -153,7 +192,6 @@ public enum MacControlGate {
     }
 
 
-    /// Policy and execution share file spelling and macOS firmlink identity.
     public static func resolvedPath(_ raw: String) -> String {
         NativeAgentWorkspaceRoot.canonicalFileURL(NativeAgentWorkspaceRoot.fileCandidate(
             raw, relativeTo: URL(fileURLWithPath: FileManager.default.currentDirectoryPath))).path
@@ -172,13 +210,13 @@ public extension MacControlPolicy {
             categoryAllowed[key] = mac[key]?.boolValue ?? categoryAllowed[key] ?? false
         }
 
-        let workspaceRoots = SwiftNativeSecurityCenter.normalizedUniqueRoots([dataRoot]
-            + SwiftNativeSecurityCenter.trustedWorkspaceRoots(filePolicy: filePolicy, dataRoot: dataRoot))
+        let workspaceRoots = SecurityCenter.normalizedUniqueRoots([dataRoot]
+            + SecurityCenter.trustedWorkspaceRoots(filePolicy: filePolicy, dataRoot: dataRoot))
             .map(\.path)
 
         return MacControlPolicy(
-            enabled: mac["enabled"]?.boolValue ?? defaults.enabled,
-            remoteFromIOSAllowed: mac["remote_from_ios_allowed"]?.boolValue ?? defaults.remoteFromIOSAllowed,
+            enabled: mac[Field.enabled.rawValue]?.boolValue ?? defaults.enabled,
+            remoteFromIOSAllowed: mac[Field.remoteFromIosAllowed.rawValue]?.boolValue ?? defaults.remoteFromIOSAllowed,
             categoryAllowed: categoryAllowed,
             trustPolicy: root,
             workspaceRoots: workspaceRoots

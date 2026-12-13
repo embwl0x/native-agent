@@ -5,7 +5,6 @@ import MindCore
 // Blueprint: | `DreamCycleRunner+PendingWork.swift` | Reconcile diary publication and deliver retained effects |
 
 extension DreamCycleRunner {
-    /// Keep item payloads owed on failure while independent items and nights proceed through the same section journal.
     func retryPendingWork(delivery: DreamEffectSink?) async
         -> (settled: Int, lessonsSaved: Int, errors: [(journal: URL?, words: String)],
             discoveryUnavailable: Bool, busy: [String], revisited: Set<URL?>) {
@@ -75,7 +74,6 @@ extension DreamCycleRunner {
     }
 
     private func readPendingDreams(_ files: [URL], progress: DreamRetryProgress) -> [(URL, DreamPendingWork)] {
-        // Read before delivery so damaged records cannot be replaced silently.
         var records: [(URL, DreamPendingWork)] = []
         for file in files {
             do {
@@ -84,13 +82,13 @@ extension DreamCycleRunner {
                       work.date.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil else {
                     throw PersistenceCoreError.ioFailure("dream work identity differs from its path or date")
                 }
+                try work.checkLessonReceipt()
                 records.append((file, work))
             } catch {
                 progress.errors.append((nil, "\(file.path) settlement unavailable: \(error)"))
                 progress.publicationUnavailable = true
             }
         }
-        // Resolve work by actual diary identity; missing retained input owes repair and cannot be reconstructed from prose.
         let journalIDs = Set(records.map { $0.1.id })
         do {
             let diary = FileBackedDreamDiary(dataRoot: dataRoot)
@@ -119,14 +117,13 @@ extension DreamCycleRunner {
     private func retryDreamLessonsAndReflection(_ pending: DreamPendingWork, epoch: UInt64, file: URL, delivery: DreamEffectSink?,
                                                 progress: DreamRetryProgress) async throws -> DreamPendingWork {
         var work = pending
-        let offered = work.lessons.count
-        var saved = 0
         for index in work.lessons.indices.reversed() {
             try Task.checkCancellation()
             let lesson = work.lessons[index]
+            let saved: Bool
             do {
                 try await commitLesson(lesson, dateKey: work.date, sourcePeerIds: work.sourcePeerIds)
-                saved += 1
+                saved = true
                 progress.lessonsSaved += 1
             } catch is CancellationError {
                 throw CancellationError()
@@ -140,23 +137,28 @@ extension DreamCycleRunner {
                 let input = JSONValue.array([.string(lesson.lesson), .string(lesson.from), .string(lesson.kind)])
                 work.finish("lesson:" + (try input.serialize(pretty: false)), result: "refused: \(failure.message)")
                 progress.errors.append((file, "\(file.path) lesson \(lesson.from) refused: \(failure.message)"))
+                saved = false
             }
-            work.lessons.remove(at: index)
-            if work.lessons.isEmpty { work.finish("lessons") }
+            work.finishLesson(at: index, saved: saved, epoch: epoch)
             try work.save(in: dataRoot)
         }
-        if offered > 0 { try work.save(in: dataRoot) }
-        if offered > 0 {
+        if !work.lessons.isEmpty { try work.save(in: dataRoot) }
+        if let payload = work.lessonReceiptPayload {
+            let kind = DreamPendingWork.lessonReceiptKind
+            try Task.checkCancellation()
             do {
-                try await receiptSink("dream.lessons", .object([
-                    "date": .string(work.date), "dreamId": .string(work.id.uuidString),
-                    "offered": .int(Int64(offered)), "saved": .int(Int64(saved)),
-                    "failed": .int(Int64(offered - saved))]))
+                try await receiptSink(kind, payload, epoch)
+                work.acknowledgeLessonReceipt()
             } catch is CancellationError {
                 throw CancellationError()
-            } catch { progress.errors.append((file, "\(file.path) lesson receipt failed: \(error)")) }
+            } catch is CognitiveWriteDiscarded {
+                work.discardAfterClear()
+            } catch {
+                work.note(kind, error: error)
+                progress.errors.append((file, "\(file.path) lesson receipt failed: \(error)"))
+            }
+            try work.save(in: dataRoot)
         }
-        // Failure notes cannot block another attempt; only Stop or shared-journal failure prevents sibling steps.
         if let material = work.reflection {
             try Task.checkCancellation()
             do {
@@ -185,7 +187,6 @@ extension DreamCycleRunner {
                 work.note("reflection.judgment", error: error)
                 progress.errors.append((file, "\(file.path) reflection judgment owed: \(error)"))
             }
-            // Checkpoint judgment before integration so no effect precedes its durable cause.
             try work.save(in: dataRoot)
         }
         if let receipt = work.reflectionReceipt {
@@ -256,7 +257,7 @@ extension DreamCycleRunner {
             do {
                 try await receiptSink(Self.studioCitationReceiptKind, .object([
                     "date": .string(work.date), "dreamId": .string(work.id.uuidString), "trigger": .string(work.trigger.rawValue),
-                    "entries": .array(work.studioEntries.map(JSONValue.string))]))
+                    "entries": .array(work.studioEntries.map(JSONValue.string))]), epoch)
                 work.studioEntries = []
                 work.finish("studio.citations")
             } catch is CancellationError {
@@ -267,17 +268,17 @@ extension DreamCycleRunner {
             }
             try work.save(in: dataRoot)
         }
-        if let completion = work.completion, work.completedSteps?["dreamCompleted"] == nil {
+        if let completion = work.pendingCompletion {
             try Task.checkCancellation()
             do {
                 let result = try await deliver(.completion(occurredAt: completion.occurredAt,
                     feltSummary: completion.feltSummary, droppedOptionalItems: completion.droppedOptionalItems),
                     work: work, epoch: epoch, sink: delivery)
-                try finishDelivery(result, step: "dreamCompleted", work: &work)
+                try finishDelivery(result, step: DreamPendingWork.completionStep, work: &work)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                work.note("dreamCompleted", error: error)
+                work.note(DreamPendingWork.completionStep, error: error)
                 progress.errors.append((file, "\(file.path) dream completion owed: \(error)"))
             }
             try work.save(in: dataRoot)
@@ -299,27 +300,10 @@ extension DreamCycleRunner {
         }
     }
 
-    /// Use immutable diary identity to reconcile publication after interruption under the run reservation.
     func publishPendingDream(_ work: inout DreamPendingWork) throws {
         guard let publication = work.publication else { return }
-        let path = dataRoot.appendingPathComponent("dream_diary/\(work.date).md")
-        let current: Data?
-        do { current = try Data(contentsOf: path) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { current = nil }
-        let text: String?
-        if let current {
-            guard let decoded = String(data: current, encoding: .utf8) else { throw CocoaError(.fileReadCorruptFile) }
-            text = decoded
-        } else { text = nil }
-        if text?.components(separatedBy: "\n").contains(work.identityMarker) != true {
-            guard current == publication.previousDiary else {
-                throw PersistenceCoreError.ioFailure("dream diary changed before its captured publication landed; preserved for repair: \(path.path)")
-            }
-            try SwiftNativePersistenceCore.writeDataAtomicDurable(publication.entry, to: path)
-        }
-        try advanceDreamMark(to: publication.consumedThrough, materialThrough: publication.materialThrough)
-        work.publication = nil
-        work.finish("publication")
+        try FileBackedDreamDiary(dataRoot: dataRoot).publish(publication, date: work.date, identity: work.identityMarker)
+        work.finishPublication()
         try work.save(in: dataRoot)
     }
 }

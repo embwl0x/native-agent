@@ -4,8 +4,6 @@ import Synchronization
 import NativeAgentShared
 // Blueprint: | `NotificationService.swift` | Notification service extension's received alert preparation |
 
-// Expiry races donation; one lock makes delivery exactly once and protects both retained fields.
-// The notification extension retains the framework content handler and UNNotificationContent until delivery.
 final class NotificationService: UNNotificationServiceExtension, @unchecked Sendable {
     private let lock = Mutex(())
     private var handler: ((UNNotificationContent) -> Void)?
@@ -13,7 +11,6 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
 
     override func didReceive(_ request: UNNotificationRequest,
                             withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
-        // Immutable UNNotificationContent lacks ObjC Sendable annotation; keep the framework request out of the task.
         nonisolated(unsafe) let content = request.content
         lock.withLock { _ in
             handler = contentHandler
@@ -23,11 +20,11 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             let alert: UNNotificationContent
             do {
                 let routed = try await MobileNotificationRouting.resolvingCloudKitRouting(content)
-                retainForExpiry(routed)
-                do { alert = try await CommunicationNotification.decorate(routed) }
+                retainForExpiry(routed.content)
+                do { alert = try await CommunicationNotification.decorate(routed.content, pairing: routed.pairing) }
                 catch {
                     ModuleLog(category: "NativeAgentMobile")("[NativeAgentMobile] Communication notification unavailable: %@", error.localizedDescription)
-                    alert = Self.unavailable(routed, reason: "Notification identity could not be prepared: \(error.localizedDescription)")
+                    alert = Self.unavailable(routed.content, reason: "Notification identity could not be prepared: \(error.localizedDescription)")
                 }
             }
             catch {
@@ -51,7 +48,6 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         let content = UNMutableNotificationContent()
         content.title = retained.title
         content.body = "\(reason). Open NativeAgent and refresh Activity to recover this notification.\n\nRetained message: \(retained.body)"
-        // Failed routing cannot truthfully advertise an approval or reply action.
         content.userInfo = ["screen": "activity", "source": "notification_preparation_failed"]
         return content
     }

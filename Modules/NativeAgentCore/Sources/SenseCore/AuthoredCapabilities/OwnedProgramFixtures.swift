@@ -3,7 +3,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `OwnedProgramFixtures.swift` | Intercepts rehearsal calls by exact tape match and records fixture completion |
 
-/// Captured replies are fixtures and must never admit live effects.
 public actor OwnedProgramFixtures: OwnedProgramHostProfile {
     nonisolated let notebookID = UUID().uuidString
     private nonisolated let base: any OwnedProgramHostProfile
@@ -43,7 +42,6 @@ public actor OwnedProgramFixtures: OwnedProgramHostProfile {
         await base.validationPerform(input, fixture: self, execution: execution)
     }
 
-    /// Recording may read through the door but must intercept effects; replay answers all calls from sealed capture.
     public func reply(_ input: [String: JSONValue], execution: OwnedProgramExecution) async -> JSONValue {
         let id = input["action"]?.stringValue
         let operation = id.map { "app." + $0 } ?? (input["find"] == nil ? "read" : "find")
@@ -110,7 +108,6 @@ public actor OwnedProgramFixtures: OwnedProgramHostProfile {
         recorded.append(.object(["operation": .string(operation), "args": arguments, "options": options, "result": result]))
     }
 
-    /// Only the candidate may run during recording; nested authored programs can have effects and cannot count as reads.
     private nonisolated func reads(_ input: [String: JSONValue]) throws -> Bool {
         guard let id = input["action"]?.stringValue else { return true }
         guard let action = try base.action(id), !action.program else { return false }

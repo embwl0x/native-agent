@@ -7,4 +7,5 @@ public struct NativeSubconsciousRuntimeState: Sendable, Equatable {
     public let reflectionEnabled: Bool
     public let reflectionBudget: Int
     public let organismEnabled: Bool
+    public let suspended: [String]
 }

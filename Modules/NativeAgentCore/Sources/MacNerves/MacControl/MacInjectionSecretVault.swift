@@ -1,8 +1,6 @@
 import Foundation
 // Blueprint: | `MacInjectionSecretVault.swift` | Short-lived secret storage for approved Mac operations |
 
-/// Pending approval secrets stay in process memory with a TTL; persisted approvals are redacted, and a restart makes replay refuse
-/// `injection_secret_unavailable`.
 public actor MacInjectionSecretVault {
     public static let shared = MacInjectionSecretVault()
 
@@ -12,7 +10,6 @@ public actor MacInjectionSecretVault {
     }
 
     private var entries: [String: Entry] = [:]
-    /// Approvals resolve on human time; an hour is generous and bounded.
     public static let ttlSeconds: Double = 3600
 
     public func store(approvalID: String, secrets: [String: String], now: Date = Date()) {
@@ -21,7 +18,6 @@ public actor MacInjectionSecretVault {
         entries[approvalID] = Entry(secrets: secrets, storedAt: now)
     }
 
-    /// Consume secrets once so replay cannot reuse them.
     public func take(approvalID: String, now: Date = Date()) -> [String: String]? {
         prune(now: now)
         guard let entry = entries.removeValue(forKey: approvalID) else { return nil }

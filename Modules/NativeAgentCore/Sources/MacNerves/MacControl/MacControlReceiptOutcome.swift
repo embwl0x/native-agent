@@ -44,7 +44,6 @@ public enum MacControlReceiptOutcome: String, Sendable, Equatable {
         }
     }
 
-    /// Return nil for envelopes without a Mac operation record so unrelated tool results retain their own classification.
     public static func projecting(envelope: JSONValue) -> MacControlReceiptOutcome? {
         guard case .object(let fields) = envelope,
               case .string(let rawState)? = fields["operationState"],

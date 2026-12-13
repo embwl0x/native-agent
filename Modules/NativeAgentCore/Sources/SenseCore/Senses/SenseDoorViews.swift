@@ -4,7 +4,6 @@ import PersistenceCore
 import NativeAgentCore
 // Blueprint: | `SenseDoorViews.swift` | Retains scoped served views for follow-up reads, verification and invalidation |
 
-/// Served-view lookup grants no authority: acts must recheck the registry version and pass every request through ordinary gates.
 public final class SenseDoorViews: Sendable {
     public static let shared = SenseDoorViews()
     public struct View: Sendable {

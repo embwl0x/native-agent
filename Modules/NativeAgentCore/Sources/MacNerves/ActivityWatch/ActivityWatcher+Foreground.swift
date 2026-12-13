@@ -80,14 +80,12 @@ extension ActivityWatcher {
     }
 
 
-    /// Reconcile lock state before opens and on ticks; missed notifications must leave gaps, not false spans.
     private func reconcileLocked() -> Bool {
         let front = MacBodyNerve.shared.frontmostApplication
         let locked = screensAsleep || sessionInactive || screenLockedByNotification || Self.isLockSignal(
             bundleId: front?.bundleIdentifier,
             localizedName: front?.localizedName
         )
-        // One reconciled snapshot can clear the missing-front/loginwindow gate even if unlock notification never arrives.
         feed(locked ? .lock(at: safeNow()) : .unlock(at: safeNow()))
         return locked
     }
@@ -116,7 +114,6 @@ extension ActivityWatcher {
 
     private func handleActivation(bundleId: String?, appName: String?, pid: pid_t?, motor: Bool? = nil,
                                   uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        // Check the current capture flag because the engine's policy update is queued.
         guard isCaptureEnabled else { return }
         guard !isStopping else { return }
         startTickTimer()
@@ -141,7 +138,6 @@ extension ActivityWatcher {
             return
         }
 
-        // Refuse unknown, self and excluded identities before AX; close the prior span and preserve the gap.
         guard let bundleId, let pid, !PersonOnlyWindows.isOwnProcess(pid),
               engine.shouldCapture(bundleID: bundleId) else {
             feed(.appChange(at: safeNow()))
@@ -160,18 +156,15 @@ extension ActivityWatcher {
         }
 
         detachObserver()
-        // Close the prior app before attachment waits; another app’s failure cannot become its quit or observation loss.
         if let span = engine.openSpan, span.pid != pid {
             feed(.appChange(at: safeNow()))
         }
-        // Required observation must be available before claiming a new span.
         guard attachCheckedObserver(pid: pid) else { return }
         feed(.activate(pid: pid, bundleId: bundleId, appName: appName ?? bundleId, at: clock.wallNow()))
 
         resumeAfterInputUptime = nil
         startTickTimer()
 
-        // Read a permitted title only after the span is open so its initial value settles in place.
         captureTitleIfAllowed(pid: pid, bundleID: bundleId)
     }
 
@@ -189,7 +182,6 @@ extension ActivityWatcher {
             }
             return
         }
-        // Check the current capture flag because the engine's policy update is queued.
         guard isCaptureEnabled else { return }
         if reconcileLocked() {
             detachObserver()
@@ -198,7 +190,6 @@ extension ActivityWatcher {
         guard let span = engine.openSpan, span.pid == pid else { return }
         let bundleID = span.bundleId
 
-        // A disallowed title still supplies a focus event without exposing its content.
         if notification == kAXTitleChangedNotification as String
             || notification == kAXFocusedWindowChangedNotification as String,
            engine.shouldReadTitle(bundleID: bundleID), MacBodyNerve.shared.frontmostApplication?.processIdentifier == pid {
@@ -210,12 +201,10 @@ extension ActivityWatcher {
 
     private func captureTitleIfAllowed(pid: pid_t, bundleID: String, focusEvent: Bool = false) {
         guard engine.shouldReadTitle(bundleID: bundleID) else { return }
-        // Recheck lock state before reading AX; locked AX titles can look valid.
         guard !reconcileLocked() else {
             detachObserver()
             return
         }
-        // Recheck capture immediately before AX so disabling also prevents the title read.
         guard isCaptureEnabled else { return }
         switch Self.frontmostWindowTitle(pid: pid) {
         case .observed(let raw):
@@ -231,7 +220,6 @@ extension ActivityWatcher {
         case unavailable(String)
     }
 
-    /// Read only kAXTitle, never kAXValue for any element role.
     private static func frontmostWindowTitle(pid: pid_t) -> TitleObservation {
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, 0.25)
@@ -285,7 +273,6 @@ extension ActivityWatcher {
 
         guard isCaptureEnabled else { return }
 
-        // Reconcile every 60 seconds so a missed lock notification cannot persist indefinitely.
         if reconcileLocked() {
             standDownCapture()
             return
@@ -295,7 +282,6 @@ extension ActivityWatcher {
             return
         }
 
-        // The idle API is only a read, so the timer must own its deadline.
         let sampledAt = ProcessInfo.processInfo.systemUptime
         let idle = idleSecondsSinceLastInput()
         let now = safeNow()
@@ -307,18 +293,15 @@ extension ActivityWatcher {
         ) {
             feed(.idle(at: closeAt))
             detachObserver()
-            // Keep the timer so input can resume capture without switching apps.
             resumeAfterInputUptime = sampledAt
             return
         }
 
-        // Heartbeat advances liveness without fabricating events/hour.
         feed(.heartbeat(at: now))
     }
 
     private func standDownCapture() {
         detachObserver()
-        // Keep reconciliation alive so missed unlocks or unavailable AX attachments can recover without another event.
     }
 
     private func idleSecondsSinceLastInput() -> Double {
@@ -340,8 +323,6 @@ extension ActivityWatcher {
 
     private func attachCheckedObserver(pid: pid_t) -> Bool {
         observedPID = pid
-        // The capture queue is serial by design: an activation finishes attaching before the next edge is handled, so it waits here for the nerve's
-        // focus answer, which the nerve's own observer thread settles (never this queue).
         let answer = Mutex<MacBodyNerve.Focus?>(nil), settled = DispatchSemaphore(value: 0)
         Task.detached { let focus = await MacBodyNerve.shared.captureFocus(pid); answer.withLock { $0 = focus }; settled.signal() }
         settled.wait()

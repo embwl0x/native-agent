@@ -5,13 +5,11 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `MacScreenPreviewBus.swift` | Shared masked screen previews, capture geometry and bounded read text; source replacement clears stale content. |
 
-/// Preview is transient presentation, never evidence or provider input; per-verb receipts remain authoritative.
 public struct MacScreenPreviewUpdate: Sendable {
     public let image: CGImage?
     public let readText: String?
     public let caption: String?
     public let at: Date
-    /// A new source must not keep another page's picture or read text.
     public let replacesImage: Bool
 
     public init(image: CGImage?, caption: String?, at: Date, replacesImage: Bool = false, readText: String? = nil) {
@@ -24,8 +22,6 @@ public struct MacScreenPreviewUpdate: Sendable {
 }
 
 public enum MacScreenPreviewReadText {
-    // A conventional 80-column, 24-row text viewport bounds transient retention.
-    // WorkPane also caps drawn lines because its narrower width can wrap a source row.
     public static let maxLines = 24
     private static let maxCharacters = 80 * maxLines
 
@@ -40,10 +36,8 @@ public enum MacScreenPreviewReadText {
 public enum MacScreenPreviewCaption {
     static let maxTargetChars = 48
 
-    /// A password field's label may be the password; use the shared secret check before displaying it.
     static let withheldTarget = "a hidden field"
 
-    /// In-flight frames precede input; only verified settled results may use past tense. Captures name the app actually resolved.
     public static func intent(tool: String, input: [String: JSONValue]) -> String? {
         switch tool {
         case "screen":
@@ -56,7 +50,6 @@ public enum MacScreenPreviewCaption {
             let name = safeTarget(input["name"]?.stringValue ?? input["target"]?.stringValue)
             return name.isEmpty ? "About to open something" : "About to open \(name)"
         case "wait":
-            // `wait` only looks, so its caption has no settled form.
             let until = safeTarget(input["until"]?.stringValue)
             return until.isEmpty ? "Waiting" : "Waiting for \(until)"
         default:
@@ -112,7 +105,6 @@ public enum MacScreenPreviewCaption {
         return name.isEmpty ? "Looking at the screen" : "Looking at \(name)"
     }
 
-    /// Site and title are labels, never typed values or URL queries.
     public static func browser(activity: String, title: String?, url: String?) -> String {
         let site = safeTarget(url.flatMap { URL(string: $0)?.host })
         let title = safeTarget(title)
@@ -128,7 +120,6 @@ public enum MacScreenPreviewCaption {
         return "About to \(wordForms(verb).plain) \(what)"
     }
 
-    /// Only labels enter captions; typed text must never be exposed as a caption input.
     static func safeTarget(_ raw: String?) -> String {
         guard let raw else { return "" }
         let collapsed = raw
@@ -136,7 +127,6 @@ public enum MacScreenPreviewCaption {
             .filter { !$0.isEmpty }
             .joined(separator: " ")
         guard !collapsed.isEmpty else { return "" }
-        // Apply the same secret verdict as legend and prose so code-like labels cannot leak above the composer.
         if MacScreenViewTextRedaction.standaloneSecretReason(collapsed) != nil {
             return withheldTarget
         }
@@ -146,18 +136,14 @@ public enum MacScreenPreviewCaption {
 }
 
 public enum MacScreenPreviewFrame {
-    /// Keep previews above the expanded card's drawn size but below retina-desktop resolution.
     public static let maxWidth = 960
 
-    /// Paint the returned capture's geometry onto a local source-resolution copy before resizing.
-    /// Geometry uses the capture's top-left origin, in units of its declared viewport width/height.
     public static func previewImage(from image: CGImage, painting geometry: JSONValue) -> CGImage? {
         guard let fields = geometry.objectValue,
               let width = fields["width"]?.numberValue(coercingStrings: false, finiteOnly: true), width > 0,
               let height = fields["height"]?.numberValue(coercingStrings: false, finiteOnly: true), height > 0,
               let rects = fields["rects"]?.arrayValue,
               image.width > 0, image.height > 0,
-              // Bound source pixels without multiplication overflow.
               image.width <= 32_000_000 / image.height,
               let context = CGContext(data: nil, width: image.width, height: image.height,
                   bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
@@ -172,13 +158,10 @@ public enum MacScreenPreviewFrame {
                   let y = rect["y"]?.numberValue(coercingStrings: false, finiteOnly: true), y >= 0, y <= height,
                   let w = rect["width"]?.numberValue(coercingStrings: false, finiteOnly: true), w > 0, w <= width - x,
                   let h = rect["height"]?.numberValue(coercingStrings: false, finiteOnly: true), h > 0, h <= height - y else { return nil }
-            // Outward rounding and the existing two source-pixel margin cover antialiased field edges.
-            // Normalize before multiplying so finite viewport coordinates cannot overflow pixel arithmetic.
             let left = max(0, (x / width * pixelWidth).rounded(.down) - 2)
             let top = max(0, (y / height * pixelHeight).rounded(.down) - 2)
             let right = min(pixelWidth, ((x + w) / width * pixelWidth).rounded(.up) + 2)
             let bottom = min(pixelHeight, ((y + h) / height * pixelHeight).rounded(.up) + 2)
-            // CoreGraphics has a bottom-left origin; Chrome's capture has a top-left origin.
             context.fill(CGRect(x: left, y: pixelHeight - bottom, width: right - left, height: bottom - top))
         }
         guard let masked = context.makeImage() else { return nil }

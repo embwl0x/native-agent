@@ -3,7 +3,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `ContextMemoryLead.swift` | `ContextMemoryLead`: rendered age at the turn's pinned instant, roots and source |
 
-/// Freeze time and calendar per turn so midnight and rerendering cannot change age tags. Without a turn clock, `.unstamped` claims no age.
 public struct ContextRenderClock: Sendable, Equatable {
     public let now: Date?
     public let calendar: Calendar
@@ -17,18 +16,8 @@ public struct ContextRenderClock: Sendable, Equatable {
         now: nil,
         calendar: MemoryRoot.calendar(in: TimeZone(secondsFromGMT: 0) ?? .current)
     )
-
-    /// Capture the user's time zone once per turn, never per atom. Fixed Gregorian/POSIX formatting keeps month names and root dates independent of
-    /// host locale. Ages read the turn's own instant, never the selection bucket's end, which can already be tomorrow in a day's last minute.
-    public static func turn(
-        _ prepared: ContextPreparedTurn,
-        timeZone: TimeZone = .current
-    ) -> ContextRenderClock {
-        ContextRenderClock(now: prepared.turnTime, calendar: MemoryRoot.calendar(in: timeZone))
-    }
 }
 
-/// Render age and roots without changing compiled bodies, hashes or selection; coarse day buckets keep older age tags stable within a day.
 public enum ContextMemoryLead {
     public static func untrustedSources(for draft: ContextAtomDraft) -> [String] {
         draft.entities.filter { $0.kind == "untrusted_source" && !$0.label.isEmpty }.map(\.label)
@@ -50,13 +39,11 @@ public enum ContextMemoryLead {
     }
 
 
-    /// Require the turn's calendar: ambient time-zone reads can produce the wrong age tag.
     public static func ageTag(
         recordedAt: Date,
         now: Date,
         calendar: Calendar
     ) -> String {
-        // Clock skew reads as the present, never as the future.
         let elapsed = now.timeIntervalSince(recordedAt)
         if elapsed < justNowSeconds { return "(just now)" }
         let days = calendar.dateComponents(

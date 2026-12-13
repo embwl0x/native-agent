@@ -12,7 +12,6 @@ public actor SenseNewsBoard {
         public init() {}
     }
     public static let capacity = 200
-    /// Retain acknowledged news to suppress repeats; unread news waits for the next turn, bounded by capacity and newest-per-corner replacement.
     public static let maximumAge: TimeInterval = 60 * 60
     private var items: [SenseNews] = []
     private var recent: [SenseNews] = []
@@ -23,14 +22,18 @@ public actor SenseNewsBoard {
     private struct Saved: Codable {
         var schema = 1
         var items: [SenseNews]
-        // Keep acknowledged identities so restored watchers cannot renew unread status for the same change.
         var recent: [SenseNews]
         var histories: [UUID: History]
+        var pendingAttention: [Happening]?
     }
     private static let maximumStorageBytes = 8 * 1_024 * 1_024
     private static let maximumSummaryBytes = 2_048
     private static let maximumUpdateBytes = 240
     private var histories: [UUID: History] = [:]
+    private var pendingAttention: [Happening] = []
+    private var attentionDrain: Task<Void, Never>?
+    private var attentionRetryRequested = false
+    private var attentionClosed = false
     struct ViewRoute: Equatable, Sendable {
         let selection: String
         let slot: String
@@ -48,7 +51,6 @@ public actor SenseNewsBoard {
     private var storageBlocked = false
     private var storageNotice: SenseNews?
     public private(set) var storageFailure: String?
-    /// Bind before readers start; only missing files mean an empty board, while damaged bytes must remain visible and preserved.
     @discardableResult
     public func configure(dataRoot: URL) -> Bool {
         guard storageURL == nil || storageBlocked else { return true }
@@ -85,16 +87,17 @@ public actor SenseNewsBoard {
                 let saved = try JSONDecoder().decode(Saved.self, from: Data(contentsOf: url))
                 guard saved.schema == 1, saved.items.count <= Self.capacity,
                       saved.recent.count <= Self.capacity, saved.histories.count <= Self.capacity,
+                      (saved.pendingAttention?.count ?? 0) <= Self.capacity,
                       Set(saved.items.map(\.id)).count == saved.items.count,
                       saved.histories.values.allSatisfy({ $0.count >= $0.deltas.count && $0.count < Int.max && $0.deltas.count <= 3 }) else {
                     throw storageError("Private news store has invalid bounds or schema.")
                 }
                 try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-                // Bind before watches start without losing source-owned startup notices.
                 let buffered = items
                 items = saved.items
                 recent = saved.recent
                 histories = saved.histories
+                pendingAttention = saved.pendingAttention ?? []
                 for item in buffered where !items.contains(where: { $0.id == item.id }) {
                     items.append(item)
                     recent.append(item)
@@ -105,9 +108,9 @@ public actor SenseNewsBoard {
                 throw storageError("Private news store is unreadable.")
             }
             prune(save: false)
-            // Only a checked reopen may unblock storage; later failed writes leave it blocked.
             storageBlocked = false
             try persist()
+            deliverPendingAttention()
             return true
         } catch {
             storageBlocked = true
@@ -118,7 +121,6 @@ public actor SenseNewsBoard {
     func present(_ view: SenseInteractiveView?, route: ViewRoute) {
         guard presentation?.view != view || (view != nil && presentation?.route != route) else { return }
         if view != nil {
-            // Wakes retain the route, while only the visible pane holds the captured reader.
             lastPresented[route.selection] = ViewRoute(selection: route.selection, slot: route.slot, address: route.address)
         }
         presentation = view.map { ($0, UUID().uuidString, route) }
@@ -144,30 +146,70 @@ public actor SenseNewsBoard {
     public func keep(_ news: SenseNews) async -> Bool { await store(news, notifyAttention: false) }
     private func store(_ news: SenseNews, notifyAttention: Bool) async -> Bool {
         guard !Task.isCancelled else { return false }
-        let before = (items, recent, histories)
-        let fresh: SenseNews?
+        let before = (items, recent, histories, pendingAttention)
         do {
             _ = try checkedStorage()
-            fresh = try postCurrent(news)
-            guard items != before.0 || recent != before.1 || histories != before.2 else { return true }
+            if let fresh = try postCurrent(news), notifyAttention {
+                guard pendingAttention.count < Self.capacity else { throw storageError("Sense news is waiting for Attention to catch up.") }
+                pendingAttention.append(Happening(.world, subject: Self.subject(senseID: fresh.senseID,
+                    observationID: fresh.observationID ?? SHA256Hex.of(utf8: fresh.address)), door: "sense:" + fresh.senseID,
+                    words: fresh.senseID + " at " + Self.updateLine(fresh.address) + ": " + Self.updateLine(fresh.summary),
+                    once: "sense:" + fresh.senseID + ":" + fresh.id.uuidString.lowercased(), watch: fresh.watch))
+            }
+            guard items != before.0 || recent != before.1 || histories != before.2 || pendingAttention != before.3 else {
+                deliverPendingAttention()
+                return true
+            }
             try persist()
         }
         catch {
-            (items, recent, histories) = before
+            (items, recent, histories, pendingAttention) = before
             fail(error)
             NotificationCenter.default.post(SenseNewsBoard.PresentationDidChange())
+            deliverPendingAttention()
             return false
         }
         NotificationCenter.default.post(SenseNewsBoard.PresentationDidChange())
         await published(news)
-        // Pruning alone changes retained state, but a repeat or expired item is no new occurrence.
-        guard notifyAttention, let fresh, let dataRoot else { return true }
-        // What it is about is the watched address (its private identity); the door is the sense, so its yield gathers per sense.
-        let address = String((fresh.observationID ?? SHA256Hex.of(utf8: fresh.address)).prefix(16))
-        Attention.post(Happening(.world, subject: "sense:" + fresh.senseID + ":" + address, door: "sense:" + fresh.senseID,
-            words: fresh.senseID + " at " + Self.updateLine(fresh.address) + ": " + Self.updateLine(fresh.summary),
-            once: "sense:" + fresh.senseID + ":" + fresh.id.uuidString.lowercased(), watch: fresh.watch), dataRoot: dataRoot)
+        deliverPendingAttention()
         return true
+    }
+    private func deliverPendingAttention() {
+        guard !attentionClosed, !pendingAttention.isEmpty, !storageBlocked, let dataRoot else { return }
+        if attentionDrain != nil {
+            attentionRetryRequested = true
+            return
+        }
+        attentionDrain = Task { await drainAttention(dataRoot: dataRoot) }
+    }
+
+    package func joinAttentionDrain() async {
+        await attentionDrain?.value
+    }
+
+    package func closeAttentionDrain() async {
+        attentionClosed = true
+        await joinAttentionDrain()
+    }
+
+    private func drainAttention(dataRoot: URL) async {
+        defer { attentionDrain = nil }
+        repeat {
+            attentionRetryRequested = false
+            for next in pendingAttention {
+                do { try await Attention.postChecked(next, dataRoot: dataRoot) }
+                catch { continue }
+
+                let before = pendingAttention
+                pendingAttention.removeAll { $0.id == next.id }
+                do { try persist() } catch {
+                    pendingAttention = before
+                    fail(error)
+                    NotificationCenter.default.post(SenseNewsBoard.PresentationDidChange())
+                    break
+                }
+            }
+        } while attentionRetryRequested && !pendingAttention.isEmpty && !storageBlocked
     }
     private func published(_ news: SenseNews) async {
         await DerivedStateInvalidationCenter.shared.publish(DerivedSourceChange(
@@ -176,9 +218,7 @@ public actor SenseNewsBoard {
     }
     @discardableResult
     private func postCurrent(_ news: SenseNews) throws -> SenseNews? {
-        // Sanitize visible fields before clipping while retaining exact private observation/change identities.
         var news = news
-        // Use private hashes for exact source identities so deduplication and storage stay bounded.
         news.observationID = SHA256Hex.of(utf8: news.observationID ?? news.address)
         news.changeID = SHA256Hex.of(utf8: news.changeID ?? news.summary)
         news.senseID = ContextSecretContentPolicy.redactedFragment(news.senseID)
@@ -190,7 +230,6 @@ public actor SenseNewsBoard {
             $0.senseID == news.senseID && $0.version == news.version
                 && ($0.observationID ?? $0.address) == (news.observationID ?? news.address)
         }
-        // Repeats must not renew age or unread status.
         guard !recent.contains(where: { sameCorner($0) && ($0.changeID ?? $0.summary) == (news.changeID ?? news.summary) }) else { return nil }
         recent.removeAll(where: sameCorner)
         recent.append(news)
@@ -210,19 +249,23 @@ public actor SenseNewsBoard {
                 + (omitted > 0 ? "\n\(omitted) older updates omitted." : "")
         }
         combined.summary = ContextSecretContentPolicy.redactedFragment(combined.summary)
-        // Keep only the latest notice per corner so rapid source edges cannot starve other corners.
         items.removeAll(where: sameCorner)
         items.append(combined)
         if items.count > Self.capacity { items.removeFirst(items.count - Self.capacity) }
         retainHistories()
         return news
     }
+    public static func subject(senseID: String, observing observation: String) -> String {
+        subject(senseID: senseID, observationID: SHA256Hex.of(utf8: observation))
+    }
+    private static func subject(senseID: String, observationID: String) -> String {
+        "sense:" + senseID + ":" + String(observationID.prefix(16))
+    }
     public func latest(limit: Int = 20) -> [SenseNews] {
         prune()
         let ordered = items.sorted { $0.at > $1.at }
         return Array(((storageNotice.map { [$0] } ?? []) + ordered).prefix(max(0, limit)))
     }
-    /// Acknowledge immutable notices only after provider output proves delivery; newer events at the same address must survive.
     public func acknowledge(_ ids: Set<UUID>) async {
         let previousItems = items
         let previousHistories = histories
@@ -230,7 +273,6 @@ public actor SenseNewsBoard {
         retainHistories()
         guard items != previousItems || histories != previousHistories else { return }
         defer { NotificationCenter.default.post(SenseNewsBoard.PresentationDidChange()) }
-        // Persist removal before publication; failed bookkeeping cannot promise restart safety.
         do { try persist() } catch {
             items = previousItems
             histories = previousHistories
@@ -275,7 +317,8 @@ public actor SenseNewsBoard {
     }
     private func persist() throws {
         let storageURL = try checkedStorage()
-        let bytes = try JSONEncoder().encode(Saved(items: items, recent: recent, histories: histories))
+        let bytes = try JSONEncoder().encode(Saved(items: items, recent: recent, histories: histories,
+            pendingAttention: pendingAttention.isEmpty ? nil : pendingAttention))
         guard bytes.count <= Self.maximumStorageBytes else { throw storageError("Private news storage exceeded its byte bound.") }
         guard NativePrivateFile.write(bytes, to: storageURL) else { throw storageError("Cannot durably write private unread news.") }
         storageFailure = nil

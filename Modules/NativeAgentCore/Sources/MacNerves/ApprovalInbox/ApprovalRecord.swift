@@ -7,6 +7,18 @@ import DeskCore
 // Blueprint: | `ApprovalRecord.swift` | Checked approval record and its stored fields, matter and receipt projections |
 
 public struct ApprovalRecord: Sendable, Equatable, Identifiable {
+    public enum State: String, Equatable, Sendable {
+        case pending
+        case resolved
+
+        public var isTerminal: Bool {
+            switch self {
+            case .pending: false
+            case .resolved: true
+            }
+        }
+    }
+
     public var id: String
     private var recordedTitle: String
     public var title: String {
@@ -27,7 +39,8 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
     public var action: String
     public var risk: String
     public var reason: String
-    public var status: String            // "pending" | "resolved"
+    public let state: State
+    public var status: String { state.rawValue }
     public var payload: JSONValue
     private var recordedPayloadPreview: String
     public var payloadPreview: String {
@@ -51,15 +64,15 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
     public var createdAt: String
     public var lastRequestedAt: String?
 
-    /// Shows the reason or the preview for user review, never serialized payload; surfaces apply redaction.
     public var readableAsk: String {
         let reason = self.reason.trimmingCharacters(in: .whitespacesAndNewlines)
         if !reason.isEmpty { return reason }
-        guard SwiftNativeApprovalInbox.ownerReviewActions.contains(action) else { return "" }
+        guard ApprovalInbox.ownerReviewActions.contains(action) else { return "" }
         return payloadPreview.trimmingCharacters(in: .whitespacesAndNewlines)
     }
     public var resolvedAt: String?
-    public var decision: String?
+    public let approvalDecision: ApprovalDecision?
+    public var decision: String? { approvalDecision?.rawValue }
     public var scope: String? = nil
     public var decidedBy: String?
     public var resolutionProvenance: ApprovalResolutionProvenance?
@@ -83,9 +96,18 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
         return "Running since \(at). The result shows here when it finishes."
     }
 
+    package static let deskClickReceiptOperation = "desk_click_approval"
+
+    package var recordedExecutionResultClass: ChatToolOutcome.ExactResultClass? {
+        guard let value = executedAction?.objectValue?["resultClass"] else { return nil }
+        guard let raw = value.stringValue, let verdict = ChatToolOutcome.ExactResultClass(rawValue: raw) else { return .unknown }
+        return verdict
+    }
+
     public var executionResultClass: ChatToolOutcome.ExactResultClass {
         guard let executedAction else { return .unknown }
-        // Historical Canon receipts recorded a domain operation without a status.
+        let recorded = recordedExecutionResultClass
+        if let recorded, recorded != .succeeded { return recorded }
         if let fields = executedAction.objectValue, fields["status"] == nil, fields["rowWritten"] == .bool(false) {
             switch fields["op"]?.stringValue {
             case "studio_canon_already_applied": return .succeeded
@@ -95,16 +117,13 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
             default: break
             }
         }
-        guard case .object(let execution) = executedAction,
-              execution["op"] == .string("chat_tool_approval_replay") else {
-            let reply = ToolResult(executedAction)
-            return reply.outcome
+        if case .object(let execution) = executedAction,
+           let op = execution["op"]?.stringValue, op == "chat_tool_approval_replay" || op == Self.deskClickReceiptOperation {
+            if let recorded { return recorded }
+            guard op == "chat_tool_approval_replay", let status = execution["status"] else { return .unknown }
+            return ToolResult(.object(["status": status])).outcome
         }
-        if case .string(let raw)? = execution["resultClass"],
-           let result = ChatToolOutcome.ExactResultClass(rawValue: raw) { return result }
-        guard let status = execution["status"] else { return .unknown }
-        let reply = ToolResult(.object(["status": status]))
-        return reply.outcome
+        return ToolResult(executedAction).outcome
     }
 
     public var executionIsStopped: Bool {
@@ -117,13 +136,14 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
         let peerCard = peer?["sources"]?.arrayValue?.contains { source in
             source.stringValue.map { !CapabilityLifecycle.ownerTrusts(dataRoot, $0) } == true && peer?["elevated"]?.arrayValue?.contains(source) == false
         } == true
+        typealias Action = InboxActionVocabulary.ApprovalAction
         return Matter(id: id, form: .ask, from: "approval", title: NativeAppSecretRedactor.redactText(title),
                summary: NativeAppSecretRedactor.redactText(readableAsk), words: NativeAppSecretRedactor.redactText(payloadPreview),
                symbol: "checkmark.shield.fill", badge: "APPROVAL", open: "approval:" + id,
                choices: payloadPreview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? []
-                   : [.init(id: "approve", label: peerCard ? "Just this" : "Approve", role: .primary)]
-                     + (peerCard ? [.init(id: "approve_task", label: "For this task")] : [])
-                     + [.init(id: "reject", label: "Decline", role: .destructive)],
+                   : [.init(id: Action.approve.rawValue, label: peerCard ? "Just this" : "Approve", role: .primary)]
+                     + (peerCard ? [.init(id: Action.approveTask.rawValue, label: "For this task")] : [])
+                     + [.init(id: Action.reject.rawValue, label: "Decline", role: .destructive)],
                evidence: [.init(source: Matter.approvals, id: id)])
     }
 
@@ -150,7 +170,6 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
             }
             switch surface {
             case "telegram", "slack":
-                // A surface without a destination names no thread; the user's known phone and Mac doors still belong to the ask.
                 guard let destination = try text("destinationId") else { return PersonOrigin(thread: nil, session: nil) }
                 let thread = try text("threadId")
                 return PersonOrigin(thread: surface == "telegram" ? .telegram(chat: destination, thread: thread)
@@ -161,8 +180,6 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
         }
     }
 
-    /// The user's doors for this ask: the phone, the thread it came from and the Mac, and the user's own conversation when the ask was
-    /// raised anywhere else (a conversation that raised it already holds its card), the same door an interaction's matter names.
     func personDoors(dataRoot: URL, telegramDoor: () throws -> Door?) throws -> [Door] {
         let origin = try personOrigin
         return try Door.asking(thread: origin?.thread, unless: origin?.session, dataRoot: dataRoot, telegramDoor: telegramDoor)
@@ -183,25 +200,24 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
         let words: String
         if case .object(let execution)? = executedAction,
            execution["op"] == .string("chat_tool_approval_replay") {
-            let outcome = executionResultClass.receipt.label
-            // A replay refused before it executed did not run: say so, and why, never that it ran.
-            let notRun = executionResultClass == .refused || execution["not_run_status"] != nil
+            let account = executionAccount
+            let notRun = account == nil ? execution["not_run_status"] != nil : account == .notRun
             let preview = ChatToolOutcome.explanation(.object(fields)).map { (notRun ? " Why: " : " Result: ") + $0 } ?? ""
-            words = (decision != "approved" ? "Nothing ran." : notRun ? "It did not run." : "It ran: \(outcome).") + preview
+            words = (account?.words(executionResultClass.receipt.label) ?? "Nothing ran.") + preview
         } else if executedAction != nil {
             let value = JSONValue.object(fields)
             words = [ChatToolOutcome.explanation(value), ChatToolOutcome.remedy(value)]
                 .compactMap { $0 }.joined(separator: " ")
         } else {
-            words = executionDetail ?? (decision == nil ? payloadPreview
-                : decision == "approved" ? runningWords ?? "The result shows here when it finishes." : "Nothing ran.")
+            words = executionDetail ?? (approvalDecision == nil ? payloadPreview
+                : approvalDecision == .approved ? runningWords ?? "The result shows here when it finishes." : "Nothing ran.")
         }
         let outcomeLead: String?
-        switch decision {
-        case "denied": outcomeLead = "Declined"
-        case "canceled": outcomeLead = decidedByPersonsWord ? "Decided by word" : "Not now"
-        case "approved" where executedAction == nil: outcomeLead = runningSince == nil ? "Approved" : "Running"
-        case "approved":
+        switch approvalDecision {
+        case .denied: outcomeLead = "Declined"
+        case .canceled: outcomeLead = decidedByPersonsWord ? "Decided by word" : "Not now"
+        case .approved where executedAction == nil: outcomeLead = runningSince == nil ? "Approved" : "Running"
+        case .approved:
             switch executionResultClass {
             case .succeeded: outcomeLead = "Done"
             case .failed: outcomeLead = "Failed"
@@ -210,52 +226,90 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
             case .timeout: outcomeLead = "Unknown: the approved action timed out; completion is unconfirmed"
             case .unknown: outcomeLead = "Unknown: the approved action's completion is unconfirmed"
             }
-        default: outcomeLead = nil
+        case nil: outcomeLead = nil
         }
         var receipt: String
         if let outcomeLead {
             let detail = words.trimmingCharacters(in: .whitespacesAndNewlines)
             let who = decider.map { "Decided by \($0)." } ?? "No one decided it."
-            receipt = "\(outcomeLead): \(title). \(who) " + (detail.isEmpty ? "No result detail was recorded." : detail)
+            receipt = "\(outcomeLead): \(title). \(who) " + (grantWords.map { $0 + " " } ?? "")
+                + (detail.isEmpty ? "No result detail was recorded." : detail)
         } else { receipt = words }
         return NativeAppSecretRedactor.redactText(receipt)
+    }
+
+    public enum ExecutionAccount: Sendable, Equatable {
+        case notRun, startUnrecorded, effectUnconfirmed, ran
+
+        public func words(_ outcome: String) -> String {
+            switch self {
+            case .notRun: "It did not run."
+            case .startUnrecorded: "Whether it started is not recorded, so whether it changed anything is unconfirmed."
+            case .effectUnconfirmed: "It started; whether it changed anything is unconfirmed."
+            case .ran: "It ran: \(outcome)."
+            }
+        }
+    }
+
+    public var executionAccount: ExecutionAccount? {
+        guard approvalDecision == .approved, case .object(let execution)? = executedAction else { return nil }
+        let verdict = executionResultClass
+        if verdict == .refused || execution["not_run_status"] != nil || execution["status"] == .string("blocked") { return .notRun }
+        let op = execution["op"]?.stringValue
+        if op == "chat_tool_approval_replay" || op == Self.deskClickReceiptOperation, execution["resultClass"] == nil { return .startUnrecorded }
+        if verdict == .unknown || verdict == .timeout || ToolResult(.object(receiptFields)).effects == .unknown { return .effectUnconfirmed }
+        return .ran
+    }
+
+    public var outcomeUnconfirmed: Bool {
+        executionAccount == .startUnrecorded || executionAccount == .effectUnconfirmed
+    }
+
+    public var grantWords: String? {
+        guard approvalDecision == .approved else { return nil }
+        if scope == "task" {
+            return "For this task: the agents steering it keep this approval for the rest of the task that asked; a later task asks again. "
+                + "Which later acts used it is not recorded."
+        }
+        let steered = payload.objectValue?["peer"]?.objectValue?["sources"]?.arrayValue?.isEmpty == false
+        return steered ? "Just this: it covered this one call." : nil
     }
 
     public func decisionExperience(dataRoot: URL) -> Experience {
         let ref = Experience.Ref(source: Matter.approvals, id: id)
         var obligation = Experience.Obligation(to: "person")
-        if decision != nil {
+        if approvalDecision != nil {
             obligation.phase = .accepted
             obligation.evidence = ref
         }
         let fields = receiptFields
         let applied: Bool
         let reply = ToolResult(.object(fields))
-        if action == "rem.proposal", decision == "approved",
+        if action == "rem.proposal", approvalDecision == .approved,
            fields["op"] == .string("rem_proposal_approve"), case .bool? = fields["growthAppended"],
            !reply.carriesFailureEvidence { applied = true } else { applied = false }
         let tone: PartFace.Tone = executionResultClass.isFailure ? .failed
-            : decision == nil || (decision == "approved" && executionResultClass == .unknown) ? .attention : .done
+            : approvalDecision == nil || (approvalDecision == .approved && executionResultClass == .unknown) ? .attention : .done
         let matter = self.matter(dataRoot: dataRoot)
         let rowDetail = [matter.summary, resolutionProvenance?.messageAttribution].compactMap { $0 }.joined(separator: "\n")
         let row = PartFace.Row(id: id, title: matter.title, detail: NativeAppSecretRedactor.redactText(rowDetail), value: matter.badge, at: createdAt,
                                symbol: matter.symbol, tone: tone,
                                open: matter.open, actions: matter.choices)
         return Experience(id: id, kind: .decision, cause: cause.map { [$0] } ?? [], evidence: [ref],
-                          outcome: decision.map { .init(domain: "approvals", status: $0, at: resolvedAt) },
+                          outcome: approvalDecision.map { .init(domain: "approvals", status: $0.rawValue, at: resolvedAt) },
                           face: .init(words: decisionWords, artifacts: [], row: row, from: "approval"),
                           addressedTo: [ForPerson.person],
                           owes: ["decide": obligation],
                           claims: applied ? [.init(claim: "applied", evidence: [ref])] : [])
     }
-    public var approvedBy: String? { decision == "approved" ? decider : nil }
+    public var approvedBy: String? { approvalDecision == .approved ? decider : nil }
     public static let usersWordDecider = "the person's word in this conversation: "
     public var decidedByPersonsWord: Bool {
         if case .local(let label)? = resolutionProvenance { return label.hasPrefix(Self.usersWordDecider) }
         return false
     }
     public var decider: String? {
-        guard decision != nil,
+        guard approvalDecision != nil,
               let provenance = resolutionProvenance ?? decidedBy.map(ApprovalResolutionProvenance.local) else { return nil }
         let who = switch provenance {
         case .telegram: "you, by a tap in Telegram"
@@ -276,7 +330,6 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
     }
     public var chatContinuation: JSONValue? = nil
     public var runningSince: String? = nil
-    /// The inline conversation card: `{sessionId, telegramChatId?, at}`. Display binding only; set once, so a request never posts two cards.
     public var chatCard: JSONValue? = nil
 
     public init(
@@ -285,13 +338,13 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
         action: String,
         risk: String,
         reason: String,
-        status: String,
+        state: State,
         payload: JSONValue,
         payloadPreview: String,
         createdAt: String,
         lastRequestedAt: String? = nil,
         resolvedAt: String? = nil,
-        decision: String? = nil,
+        decision: ApprovalDecision? = nil,
         decidedBy: String? = nil,
         resolutionProvenance: ApprovalResolutionProvenance? = nil,
         remoteResolvable: Bool,
@@ -304,13 +357,13 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
         self.action = action
         self.risk = risk
         self.reason = reason
-        self.status = status
+        self.state = state
         self.payload = payload
         self.recordedPayloadPreview = payloadPreview
         self.createdAt = createdAt
         self.lastRequestedAt = lastRequestedAt
         self.resolvedAt = resolvedAt
-        self.decision = decision
+        self.approvalDecision = decision
         self.decidedBy = decidedBy
         self.resolutionProvenance = resolutionProvenance
         self.remoteResolvable = remoteResolvable
@@ -321,11 +374,9 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
 }
 
 extension ApprovalRecord {
-    /// Only the chat approval filer supplies an origin; other kinds must not borrow lookalike fields.
     public var chatOriginSessionId: String? {
         guard case .object(let fields) = payload,
               case .string(let kind)? = fields["kind"],
-              // ACP questions belong to a live protocol request, not a tool replay. They share chat presentation only, never execution.
               kind == "chat_tool_approval" || kind == "agent_acp_live_approval",
               case .object(let origin)? = fields["origin"],
               case .string(let sessionId)? = origin["sessionId"] else { return nil }
@@ -333,7 +384,6 @@ extension ApprovalRecord {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    /// The canon filer marks agent-owned decisions so person-facing cards cannot decide them.
     public var isAgentsOwnDecision: Bool { action == "studio.canon" }
 
     public var chatCardSessionId: String? {
@@ -358,8 +408,7 @@ extension ApprovalRecord {
               NativeTimestampFormat.parseISO8601FractionalFirst(created) != nil,
               case .bool(let remoteResolvable)? = obj["remoteResolvable"],
               case .bool(let localOnly)? = obj["localOnly"],
-              case .string(let status)? = obj["status"],
-              status == "pending" || SwiftNativeApprovalInbox.terminalApprovalStatuses.contains(status)
+              case .string(let status)? = obj["status"], let state = State(rawValue: status)
         else { return nil }
         for key in ["lastRequestedAt", "decidedBy", "detail", "cause"] {
             if let value = obj[key] {
@@ -373,30 +422,33 @@ extension ApprovalRecord {
                 guard case .object = value else { return nil }
             }
         }
-        if status == "pending" {
+        let decision: ApprovalDecision?
+        if !state.isTerminal {
             guard obj["decision"] == .null, obj["resolvedAt"] == .null,
                   obj["decidedBy"] == nil, obj["resolutionProvenance"] == nil else { return nil }
+            decision = nil
         } else {
-            guard case .string(let decision)? = obj["decision"], ApprovalDecision(rawValue: decision) != nil,
+            guard case .string(let rawDecision)? = obj["decision"], let decoded = ApprovalDecision(rawValue: rawDecision),
                   case .string(let resolved)? = obj["resolvedAt"],
                   NativeTimestampFormat.parseISO8601FractionalFirst(resolved) != nil,
                   case .string(let decider)? = obj["decidedBy"], !decider.isEmpty,
                   let provenanceJSON = obj["resolutionProvenance"],
                   let provenance = ApprovalResolutionProvenance(json: provenanceJSON),
                   provenance.decidedBy == decider else { return nil }
+            decision = decoded
         }
         self.id = savedID
         self.recordedTitle = title
         self.action = action
         self.risk = risk
         self.reason = reason
-        self.status = status
+        self.state = state
         self.payload = .object(payload)
         self.recordedPayloadPreview = preview
         self.createdAt = created
         self.lastRequestedAt = obj["lastRequestedAt"]?.stringValue
         self.resolvedAt = obj["resolvedAt"]?.stringValue
-        self.decision = obj["decision"]?.stringValue
+        self.approvalDecision = decision
         self.scope = obj["scope"]?.stringValue
         self.decidedBy = obj["decidedBy"]?.stringValue
         self.resolutionProvenance = obj["resolutionProvenance"].flatMap(ApprovalResolutionProvenance.init(json:))

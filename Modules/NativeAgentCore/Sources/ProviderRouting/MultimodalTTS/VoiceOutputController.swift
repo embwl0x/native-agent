@@ -31,7 +31,6 @@ public final class VoiceOutputController: NSObject {
     private var synthesizer: AVSpeechSynthesizer?
     private var audioPlayer: AVAudioPlayer?
     private var pendingSynthesis: Task<(audio: Data, unread: Int), Error>?
-    // Advance on speak and stop so a late network result cannot supersede newer playback.
     private var speechGeneration: Int = 0
     private let failureMessage: @Sendable (Error, String) -> String
     private let failureCause: @Sendable (Error, String) -> String
@@ -45,8 +44,6 @@ public final class VoiceOutputController: NSObject {
         super.init()
     }
 
-    /// SwiftUI may retain several controller state locations while chat surfaces are rebuilt. A synthesizer carries system speech-service state, so create it
-    /// only for an actual local utterance instead of once per mounted controller.
     private func localSynthesizer() -> AVSpeechSynthesizer {
         if let synthesizer { return synthesizer }
         let created = AVSpeechSynthesizer()
@@ -55,8 +52,6 @@ public final class VoiceOutputController: NSObject {
         return created
     }
 
-    /// Speak on the route `trust`'s policy selects. A stop() or a newer speak() while the policy is still being read wins: this request then plays nothing
-    /// (dictation stopping playback must not be undone by a read that finishes after it).
     public func speak(
         text: String,
         dataRoot: URL,
@@ -64,8 +59,7 @@ public final class VoiceOutputController: NSObject {
         loadPolicy: @MainActor () async throws -> TrustPolicy,
         ownerID: String? = nil
     ) async {
-        // Admission order, not policy-read completion order, owns playback.
-        speechGeneration &+= 1
+        if !text.isEmpty { speechGeneration &+= 1 }
         let generation = speechGeneration
         let resolution = await VoiceOutputModeSelection.resolve(policy: policy, loadPolicy: loadPolicy, failureCause: failureCause)
         guard generation == speechGeneration else { return }
@@ -120,7 +114,6 @@ public final class VoiceOutputController: NSObject {
         pendingSynthesis?.cancel()
         pendingSynthesis = nil
         synthesizer?.stopSpeaking(at: .immediate)
-        // Detach the delegate before releasing a player so it cannot publish stale playback state.
         audioPlayer?.delegate = nil
         audioPlayer?.stop()
         audioPlayer = nil
@@ -150,8 +143,6 @@ public final class VoiceOutputController: NSObject {
     }
 
     private func speakOpenAI(text: String, dataRoot: URL) async {
-        // Snapshot the current generation; if stop()/speak() runs during the network await, it bumps speechGeneration and we must not clobber the new state
-        // when we resume.
         let generation = speechGeneration
         let synthesis = Task {
             try Task.checkCancellation()
@@ -162,16 +153,13 @@ public final class VoiceOutputController: NSObject {
             if generation == speechGeneration { pendingSynthesis = nil }
         }
         do {
-            // Resolve credentials against the app data root so installed playback never depends on the working directory.
             let (audioData, unread) = try await withTaskCancellationHandler {
                 try await synthesis.value
             } onCancel: {
                 synthesis.cancel()
             }
             guard generation == speechGeneration else { return }
-            // Underlying synthesis may ignore cancellation and still return bytes.
             try Task.checkCancellation()
-            // Detach any prior player's delegate so it cannot fire a stale callback.
             audioPlayer?.delegate = nil
             let player = try AVAudioPlayer(data: audioData)
             player.delegate = self
@@ -201,7 +189,6 @@ public final class VoiceOutputController: NSObject {
         }
     }
 
-    /// Both callback outcomes and a refused start settle only their current player.
     private func finishPlayback(playerID: ObjectIdentifier, failure: String? = nil) {
         guard audioPlayer.map(ObjectIdentifier.init) == playerID else { return }
         audioPlayer?.delegate = nil
@@ -214,7 +201,6 @@ public final class VoiceOutputController: NSObject {
         speechOwnerID = nil
     }
 }
-// Utterances carry their generation so stale synthesizer callbacks cannot clear newer speech.
 private final class GenerationTaggedUtterance: AVSpeechUtterance {
     let generation: Int
     init(string: String, generation: Int) {
@@ -222,10 +208,8 @@ private final class GenerationTaggedUtterance: AVSpeechUtterance {
         super.init(string: string)
     }
     required init?(coder: NSCoder) {
-        // Never decoded — utterances are only created via init(string:generation:).
         return nil
     }
-    // Copies preserve the generation so stale callbacks cannot clear newer speech.
     override func copy(with zone: NSZone? = nil) -> Any {
         let copied = GenerationTaggedUtterance(string: speechString, generation: generation)
         copied.rate = rate
@@ -255,7 +239,6 @@ extension VoiceOutputController: AVSpeechSynthesizerDelegate {
 
 extension VoiceOutputController: AVAudioPlayerDelegate {
     nonisolated public func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        // Delegate detachment cannot retract a callback already queued.
         let playerID = ObjectIdentifier(player)
         Task { @MainActor in
             self.finishPlayback(playerID: playerID, failure: flag ? nil : "The audio couldn't be played.")

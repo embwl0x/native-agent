@@ -5,32 +5,36 @@ public struct OrganismPersistentState: Codable, Sendable, Equatable {
     static let maximumDecayHours: Double = 72
     private static let maximumPersistedNodes = 96
     private static let maximumPersistedEdges = 192
-    private static let maximumPersistedPredictions = 96
 
     public var schemaVersion: Int
     public var savedAt: Date
     public var chemicalState: ChemicalState
+    var wakefulnessFatigue: Double = 0
     public var bodySchema: BodySchema
     public var field: OrganismField
     public var predictionLedger: OrganismPredictionLedger
     public var dreamRepairState: OrganismDreamRepairState
     public var signalCount: Int
     public var lastSignalAt: Date?
-    /// The encounter window persists with chemistry so relaunch cannot dose the same exchange twice.
     public var caringEncounter: OrganismCaringEvent.Encounter
-    /// Reset and Clear persist the bumped forgetting epoch with empty chemistry so late moments from the previous epoch remain refused; absent epoch carries
-    /// zero.
     public var epoch: UInt64
-    /// The fold seq of the last lived moment the body lived (its whole share: dose, reaction and correction cause, in one `OrganismKernel.foldTurn`). Saved in
-    /// the same atomic file write as the chemistry it describes.
-    public var lived: UInt64
-    /// Dream claims persist with effects; a missing claim leaves completion owed.
+    var caringLived: UInt64
+    var reactionLived: UInt64
+    var caringFoldReceipts: Set<UInt64>? = nil
+    var reactionFoldReceipts: Set<UInt64>? = nil
     public var dreamCompletions: Set<UUID>?
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, savedAt, chemicalState, bodySchema, field
         case predictionLedger, dreamRepairState, signalCount, lastSignalAt
-        case caringEncounter, epoch, lived, dreamCompletions
+        case caringEncounter, epoch, lived, caringLived, reactionLived, dreamCompletions, wakefulnessFatigue
+        case caringFoldReceipts, reactionFoldReceipts
+    }
+
+    package static func decodeContinuity(_ data: Data) throws -> Self {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(Self.self, from: data)
     }
 
     public init(from decoder: Decoder) throws {
@@ -42,6 +46,13 @@ public struct OrganismPersistentState: Codable, Sendable, Equatable {
         }
         savedAt = try container.decode(Date.self, forKey: .savedAt)
         chemicalState = try container.decode(ChemicalState.self, forKey: .chemicalState)
+        wakefulnessFatigue = container.contains(.wakefulnessFatigue)
+            ? try container.decode(Double.self, forKey: .wakefulnessFatigue)
+            : 0
+        guard (0...OrganismChemistry.wakefulnessShareCap).contains(wakefulnessFatigue) else {
+            throw DecodingError.dataCorruptedError(forKey: .wakefulnessFatigue, in: container,
+                debugDescription: "Wakefulness fatigue must be within its share cap")
+        }
         guard (-1...1).contains(chemicalState.warmth) else {
             throw DecodingError.dataCorruptedError(forKey: .chemicalState, in: container,
                 debugDescription: "Warmth must be in -1...1")
@@ -54,7 +65,10 @@ public struct OrganismPersistentState: Codable, Sendable, Equatable {
         lastSignalAt = try container.decodeIfPresent(Date.self, forKey: .lastSignalAt)
         caringEncounter = try container.decode(OrganismCaringEvent.Encounter.self, forKey: .caringEncounter)
         epoch = try container.decode(UInt64.self, forKey: .epoch)
-        lived = try container.decode(UInt64.self, forKey: .lived)
+        caringLived = try (container.decodeIfPresent(UInt64.self, forKey: .caringLived) ?? container.decode(UInt64.self, forKey: .lived))
+        reactionLived = try (container.decodeIfPresent(UInt64.self, forKey: .reactionLived) ?? container.decode(UInt64.self, forKey: .lived))
+        caringFoldReceipts = try container.decodeIfPresent(Set<UInt64>.self, forKey: .caringFoldReceipts)
+        reactionFoldReceipts = try container.decodeIfPresent(Set<UInt64>.self, forKey: .reactionFoldReceipts)
         dreamCompletions = try container.decodeIfPresent(Set<UUID>.self, forKey: .dreamCompletions)
 
         if let mismatchedIDField {
@@ -84,6 +98,7 @@ public struct OrganismPersistentState: Codable, Sendable, Equatable {
         try fields.encode(schemaVersion, forKey: .schemaVersion)
         try fields.encode(savedAt, forKey: .savedAt)
         try fields.encode(chemicalState, forKey: .chemicalState)
+        try fields.encode(wakefulnessFatigue, forKey: .wakefulnessFatigue)
         try fields.encode(bodySchema, forKey: .bodySchema)
         try fields.encode(field, forKey: .field)
         try fields.encode(predictionLedger, forKey: .predictionLedger)
@@ -92,7 +107,10 @@ public struct OrganismPersistentState: Codable, Sendable, Equatable {
         try fields.encodeIfPresent(lastSignalAt, forKey: .lastSignalAt)
         try fields.encode(caringEncounter, forKey: .caringEncounter)
         try fields.encode(epoch, forKey: .epoch)
-        try fields.encode(lived, forKey: .lived)
+        try fields.encode(caringLived, forKey: .caringLived)
+        try fields.encode(reactionLived, forKey: .reactionLived)
+        try fields.encodeIfPresent(caringFoldReceipts?.sorted(), forKey: .caringFoldReceipts)
+        try fields.encodeIfPresent(reactionFoldReceipts?.sorted(), forKey: .reactionFoldReceipts)
         try fields.encodeIfPresent(dreamCompletions?.sorted { $0.uuidString < $1.uuidString }, forKey: .dreamCompletions)
     }
 
@@ -108,7 +126,6 @@ public struct OrganismPersistentState: Codable, Sendable, Equatable {
         lastSignalAt: Date? = nil,
         caringEncounter: OrganismCaringEvent.Encounter = .empty,
         epoch: UInt64 = 0,
-        lived: UInt64 = 0,
         dreamCompletions: Set<UUID>? = nil
     ) {
         self.schemaVersion = max(1, schemaVersion)
@@ -122,7 +139,8 @@ public struct OrganismPersistentState: Codable, Sendable, Equatable {
         self.lastSignalAt = lastSignalAt
         self.caringEncounter = caringEncounter
         self.epoch = epoch
-        self.lived = lived
+        self.caringLived = 0
+        self.reactionLived = 0
         self.dreamCompletions = dreamCompletions
     }
 
@@ -130,7 +148,8 @@ public struct OrganismPersistentState: Codable, Sendable, Equatable {
         at now: Date,
         settleBodySchema: Bool = true,
         fatigueDecayLimit: TimeInterval = .infinity,
-        deferringPredictionExpiry deferredIDs: Set<String> = []
+        deferringPredictionExpiry deferredIDs: Set<String> = [],
+        applyingPredictionMissEffects: Bool = false
     ) -> OrganismPersistentState {
         let elapsedHours = max(0, now.timeIntervalSince(savedAt) / 3_600)
         guard elapsedHours > 0 else { return self }
@@ -138,15 +157,19 @@ public struct OrganismPersistentState: Codable, Sendable, Equatable {
 
         var next = self
         next.savedAt = now
-        // Tenderness and capability evidence spend the full gap; fatigue is capped only on cold restore.
+        let fatigueElapsed = min(now.timeIntervalSince(savedAt), fatigueDecayLimit)
         next.chemicalState = Self.decayedChemistry(
             chemicalState, hours: boundedHours, tendernessHours: elapsedHours,
-            fatigueElapsed: min(now.timeIntervalSince(savedAt), fatigueDecayLimit))
+            fatigueElapsed: fatigueElapsed)
+        next.wakefulnessFatigue = OrganismChemistry.relaxedFatigue(wakefulnessFatigue, elapsed: fatigueElapsed)
         next.bodySchema = settleBodySchema ? settledBodySchema(bodySchema) : bodySchema
         next.field = decayedField(field, hours: boundedHours)
+        var chemistry = next.chemicalState
         next.predictionLedger = decayedPredictions(
             predictionLedger, now: now, hours: boundedHours,
-            evidenceHours: elapsedHours, deferredIDs: deferredIDs)
+            evidenceHours: elapsedHours, deferredIDs: deferredIDs,
+            chemicalState: &chemistry, applyingMissEffects: applyingPredictionMissEffects)
+        next.chemicalState = chemistry
         next.signalCount = max(0, signalCount)
         return next
     }
@@ -170,7 +193,6 @@ public struct OrganismPersistentState: Codable, Sendable, Equatable {
             fatigue: OrganismChemistry.relaxedFatigue(state.fatigue, elapsed: fatigueElapsed),
             coherence: towardNeutral(state.coherence, neutral: neutral.coherence),
             agency: towardZero(state.agency, factor: slow),
-            // Tenderness decays only here over uncapped wall time with a three-day half-life, independently of signal count.
             tenderness: towardZero(
                 state.tenderness,
                 factor: pow(0.5, tendernessHours / (OrganismChemistry.tendernessHalfLife / 3_600))
@@ -233,44 +255,32 @@ public struct OrganismPersistentState: Codable, Sendable, Equatable {
         now: Date,
         hours: Double,
         evidenceHours: Double,
-        deferredIDs: Set<String>
+        deferredIDs: Set<String>,
+        chemicalState: inout ChemicalState,
+        applyingMissEffects: Bool
     ) -> OrganismPredictionLedger {
         var next = ledger
         next.peripheralUncertainty = OrganismBodyConfidence.clamp(next.peripheralUncertainty * pow(0.84, hours))
         next.strategyCaution = OrganismBodyConfidence.clamp(next.strategyCaution * pow(0.82, hours))
-        var expiredKinds: [OrganismPredictionKind] = []
-        var expiredHorizons = 0
-        let decayed = next.predictions.values.map { prediction -> OrganismPrediction in
-                var copy = prediction
-                if copy.status == .pending && copy.horizon?.peerJobID == nil && copy.dueAt < now && !deferredIDs.contains(copy.id) {
-                    // Share live expiry transitions; a passed horizon means waiting, never an incorrect prediction.
-                    if OrganismPredictiveBody.applyExpiryTransition(to: &copy, at: now) {
-                        expiredKinds.append(copy.kind)
-                    } else {
-                        expiredHorizons += 1
-                    }
-                    // Do not decay a freshly stamped expiry again: its evidence is dated now and the elapsed window ends now.
-                    return copy
-                }
-                copy.uncertainty = OrganismBodyConfidence.clamp(copy.uncertainty * pow(0.94, hours))
-                return copy
-            }
-        // Count an expiry only when its row turns terminal, using the same live-sweep rule. Decay prior evidence before adding this newly observed outcome.
         next.outcomeCountsByKind = forgottenOutcomeCounts(next.outcomeCountsByKind, hours: evidenceHours)
-        next.expiredCount = min(next.expiredCount, Int.max - expiredHorizons) + expiredHorizons
-        for kind in expiredKinds.sorted(by: { $0.rawValue < $1.rawValue }) {
-            next.expiredCount = min(next.expiredCount, Int.max - 1) + 1
-            OrganismPredictiveBody.recordOutcome(.expired, kind: kind, at: now, ledger: &next)
+        OrganismPredictiveBody.expireOverdue(
+            at: now, ledger: &next, chemicalState: &chemicalState,
+            deferring: deferredIDs, applyingMissEffects: applyingMissEffects)
+        let decayed = next.predictions.values.map { prediction -> OrganismPrediction in
+            if prediction.status == .expired, ledger.predictions[prediction.id]?.status == .pending {
+                return prediction
+            }
+            var copy = prediction
+            copy.uncertainty = OrganismBodyConfidence.clamp(copy.uncertainty * pow(0.94, hours))
+            return copy
         }
         next.predictions = Dictionary(OrganismPredictionRetention
-            .bounded(decayed, maximum: Self.maximumPersistedPredictions)
+            .bounded(decayed)
             .map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         next.lastUpdatedAt = now
         return next
     }
 
-    /// Decay fractional outcome evidence on the capability read's seven-day freshness clock; lifetime integer receipts remain unchanged so old certainty can
-    /// relax.
     private func forgottenOutcomeCounts(
         _ counts: [String: OrganismPredictionOutcomeCounts],
         hours: Double

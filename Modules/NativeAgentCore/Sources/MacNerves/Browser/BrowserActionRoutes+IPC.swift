@@ -27,8 +27,6 @@ extension BrowserActionRoutes {
         }
     }
 
-    /// Own the window during IPC effects to avoid touching another run's capture. Recheck http(s): a validated navigation may redirect to file:// before the
-    /// effect.
     @MainActor private static func owningPage(
         _ effects: any BrowserIPCWindowEffects, _ body: () async throws -> [String: Any]
     ) async throws -> [String: Any] {
@@ -43,7 +41,6 @@ extension BrowserActionRoutes {
         return try await body()
     }
 
-    /// Page effects need the canonical operation owner so cancellation and recovery reach them too.
     @MainActor private static func pageEffect(
         _ effects: any BrowserIPCWindowEffects, _ name: String, _ detail: [String: JSONValue],
         _ effect: @escaping @MainActor () async throws -> Void
@@ -77,11 +74,9 @@ extension BrowserActionRoutes {
             let runID = requestedRunID?.isEmpty == false
                 ? requestedRunID!
                 : "ipc-\(UUID().uuidString.lowercased())"
-            // Persist ownership before window effects; duplicates return before acting and distinct runs acquire exclusivity.
             let routes = BrowserActionRoutes(effects: effects)
             let run = try BrowserRun(row: try await routes.executeVisibleBrowserRun(
                 parsed: parsed, runID: runID, approvalId: nil,
-                // IPC has no model continuation; screenshot reads return their encoded bytes directly.
                 captureSource: false, captureScreenshot: false, imageSink: nil, retainRead: nil))
             let receipt = (run.sourceReceipt.flatMap { try? $0.serializedData(pretty: false) })
                 .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]

@@ -31,7 +31,7 @@ extension LocalPIMConnectorActions {
             )
         }
 
-        let limit = try MacAppleScriptBridge.clampedInt(input["limit"], defaultValue: 20, min: 1, max: 100)
+        let limit = try ConnectorActions.connectorInputInt(input["limit"], default: 20, min: 1, max: 100)
         let calendarName = input["calendar_name"]?.scalarText?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let calendarID = input["calendar_id"]?.scalarText
@@ -65,7 +65,6 @@ extension LocalPIMConnectorActions {
         return .object(payload)
     }
 
-    /// Read EventKit off-actor in its own store; cancellation still awaits enumeration and returns its JSON.
     nonisolated private static func upcomingEventRows(
         window: CalendarListWindow,
         calendarName: String?,
@@ -107,7 +106,7 @@ extension LocalPIMConnectorActions {
             return (rows, total, nextEntry)
         }
         return try await withTaskCancellationHandler {
-            try await settle { await read.result }.get()
+            try await settle { try await read.value }
         } onCancel: { read.cancel() }
     }
 
@@ -172,7 +171,7 @@ extension LocalPIMConnectorActions {
             }
         }
         let rows = try await withTaskCancellationHandler {
-            try await settle { await read.result }.get()
+            try await settle { try await read.value }
         } onCancel: { read.cancel() }
         return .object(["status": .string(
             "completed"), "scope": .string("local_events"), "start": .string(iso(start)), "end": .string(iso(end)), "timeZone": .string(TimeZone.current
@@ -226,7 +225,6 @@ extension LocalPIMConnectorActions {
         ]
         if let start = event.startDate { obj["startAt"] = .string(iso(start)) }
         if let end = event.endDate { obj["endAt"] = .string(iso(end)) }
-        // A watch knows an edited event (moved, renamed) by when it last changed, as it knows a new one by its id.
         if let modified = event.lastModifiedDate { obj["modifiedAt"] = .string(iso(modified)) }
         if let location = event.location, !location.isEmpty {
             obj["location"] = .string(NativeAppSecretRedactor.redactText(location))
@@ -287,9 +285,9 @@ extension LocalPIMConnectorActions {
             return CalendarListWindow(start: now, end: end,
                 hoursAhead: max(1, Int(ceil(end.timeIntervalSince(now) / 3600))), day: nil)
         }
-        let hoursAhead = try MacAppleScriptBridge.clampedInt(
+        let hoursAhead = try ConnectorActions.connectorInputInt(
             input["hours_ahead"],
-            defaultValue: 24,
+            default: 24,
             min: 1,
             max: 24 * 30
         )

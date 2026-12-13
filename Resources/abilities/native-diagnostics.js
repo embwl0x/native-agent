@@ -301,10 +301,10 @@ function face(input) {
 
     let background = input.loops.filter(l => l.fault).map(l => ({id: "loop." + l.loopId, title: l.name, detail: l.detail,
         value: l.status, tone: tone(l.status, l.bucket)}));
-    for (const c of checks) {
-        if (!["background_loops", "live.background_loops"].includes(c.checkID)) continue;
-        if (["healthy", "off", "not needed"].includes(c.bucket)) continue;
-        background.push({id: "background.check." + c.id, title: c.title, detail: c.detail, value: c.status, tone: tone(c.status, c.bucket)});
+    const loopCheck = input.backgroundCheck;
+    if (loopCheck && !["healthy", "off", "not needed"].includes(loopCheck.bucket)) {
+        background.push({id: "background.check." + loopCheck.id, title: loopCheck.title, detail: loopCheck.detail,
+            value: loopCheck.status, tone: tone(loopCheck.status, loopCheck.bucket)});
     }
     const watchdog = input.watchdog;
     if (watchdog !== null && watchdog.status !== "ok") {
@@ -355,7 +355,7 @@ function face(input) {
     const mac = [];
     if (input.mac !== null) {
         mac.push({id: "mac.version", title: "Version", value: input.mac.version},
-            {id: "mac.started", title: "Running since", at: input.mac.startedAt},
+            {id: "mac.started", title: "Running since", value: input.mac.started},
             {id: "mac.data", title: "Data folder", value: input.mac.dataDir});
     } else {
         mac.push({id: "mac.unmeasured", title: "This Mac has not published its status", tone: "attention"});

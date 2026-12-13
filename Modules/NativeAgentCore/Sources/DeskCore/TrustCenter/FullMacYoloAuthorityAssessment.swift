@@ -1,6 +1,5 @@
 // Blueprint: | `FullMacYoloAuthorityAssessment.swift` | Typed Full Mac admission state and reasons |
 
-/// Origin-checked Full Mac may flatten ask/confirm, never explicit blocks or domain-owned boundaries such as TCC.
 public enum FullMacYoloAuthorityState: String, Codable, Sendable, Equatable {
     case admitted
     case inactive

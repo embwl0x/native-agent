@@ -16,7 +16,6 @@ public struct ContextStorePruneResult: Codable, Equatable, Sendable {
         self.deletedSourceVersions = deletedSourceVersions
     }
 
-    /// An all-zero prune frees no pages, so VACUUM would only rewrite the database.
     public var totalDeleted: Int {
         deletedGenerations + deletedAtomVersions + deletedSourceVersions
     }

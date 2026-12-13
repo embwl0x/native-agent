@@ -12,7 +12,7 @@ public enum NotificationDeliveryCategory: String, Codable, Sendable, Equatable {
     case unknown
 }
 
-public struct NotificationDeliveryBelief: Codable, Sendable, Equatable {
+public struct NotificationDeliveryBelief: Sendable, Equatable {
     public let category: NotificationDeliveryCategory
     public let metrics: BodyBeliefMetrics
     public let sourceUnavailable: String?
@@ -24,10 +24,44 @@ public struct NotificationDeliveryBelief: Codable, Sendable, Equatable {
     public let transportFailed: Bool
 
     public var compatibilityPathHealthy: Bool? {
-        if sourceUnavailable != nil { return nil }
+        pathHealthy(at: metrics.generatedAt)
+    }
+
+    func pathHealthy(at now: Date) -> Bool? {
+        guard hasFreshEvidence(at: now) else { return nil }
         if transportFailed { return false }
-        if deviceReceived && metrics.freshness > 0 { return true }
-        return nil
+        return hasReceipt ? true : nil
+    }
+
+    func requiresReceipt(at now: Date) -> Bool {
+        switch category {
+        case .unconfigured:
+            return hasReceipt && !transportFailed && pathHealthy(at: now) != true
+        case .configured:
+            return false
+        case .deviceReceived, .displayed, .userSeen:
+            return pathHealthy(at: now) != true
+        case .transportAccepted, .failed, .unknown:
+            return sourceUnavailable != nil || hasFreshEvidence(at: now)
+        }
+    }
+
+    private var hasReceipt: Bool { deviceReceived || displayed || userSeen }
+
+    private func hasFreshEvidence(at now: Date) -> Bool {
+        guard sourceUnavailable == nil, metrics.freshness > 0,
+              let receivedAt = metrics.receivedAt, let expiry = metrics.nextMeaningfulExpiry else { return false }
+        return receivedAt.timeIntervalSince(now) <= 5 && now <= expiry
+    }
+
+    init(deliverySignal signal: SomaticSignal, received: Bool) {
+        self.init(
+            generatedAt: signal.occurredAt, transportConfigured: true, deviceReceived: received, transportFailed: !received,
+            evidence: [BodyEvidenceReference(
+                id: signal.id.uuidString, evidenceClass: received ? .deviceProcessReceipt : .deviceProcessFailure,
+                observedAt: signal.occurredAt, receivedAt: signal.occurredAt
+            )]
+        )
     }
 
     public init(
@@ -112,46 +146,6 @@ public struct NotificationDeliveryBelief: Codable, Sendable, Equatable {
             displayed: supportedDisplayed,
             userSeen: supportedSeen,
             transportFailed: supportedFailure,
-            metrics: metrics
-        ) : .unknown
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case category, metrics, transportConfigured, transportAccepted
-        case deviceReceived, displayed, userSeen, transportFailed, sourceUnavailable
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let metrics = try container.decode(BodyBeliefMetrics.self, forKey: .metrics)
-        let sourceUnavailable = try container.decodeIfPresent(String.self, forKey: .sourceUnavailable)
-        self.sourceUnavailable = sourceUnavailable
-        let configured = try container.decode(Bool.self, forKey: .transportConfigured)
-        let classes = Set(metrics.evidence.map(\.evidenceClass))
-        let accepted = try container.decode(Bool.self, forKey: .transportAccepted)
-            && classes.contains(.apnsAcceptance)
-        let received = try container.decode(Bool.self, forKey: .deviceReceived)
-            && classes.contains(.deviceProcessReceipt)
-        let displayed = try container.decode(Bool.self, forKey: .displayed)
-            && classes.contains(.displayReceipt)
-        let seen = try container.decode(Bool.self, forKey: .userSeen)
-            && classes.contains(.explicitUserReaction)
-        let failed = try container.decode(Bool.self, forKey: .transportFailed)
-            && (classes.contains(.notificationTransportFailure) || classes.contains(.deviceProcessFailure))
-        self.metrics = metrics
-        self.transportConfigured = configured
-        self.transportAccepted = accepted
-        self.deviceReceived = received
-        self.displayed = displayed
-        self.userSeen = seen
-        self.transportFailed = failed
-        self.category = sourceUnavailable == nil ? Self.derive(
-            transportConfigured: configured,
-            transportAccepted: accepted,
-            deviceReceived: received,
-            displayed: displayed,
-            userSeen: seen,
-            transportFailed: failed,
             metrics: metrics
         ) : .unknown
     }

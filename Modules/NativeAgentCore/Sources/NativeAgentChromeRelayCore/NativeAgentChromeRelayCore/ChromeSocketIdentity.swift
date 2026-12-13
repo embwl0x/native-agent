@@ -6,7 +6,6 @@ import Security
 // Blueprint: | `ChromeSocketIdentity.swift` | `ChromeSocketIdentity`; Kernel peer and signer proof with exact failures. |
 
 public enum ChromeSocketIdentity {
-    // Peer identity inherits the running caller's signer, never a peer file's requirement.
     private static func requireSuccess(_ status: OSStatus, _ check: String) throws {
         guard status == errSecSuccess else { throw ChromeHostIdentity.SigningFailure(check: check, status: status) }
     }
@@ -28,7 +27,6 @@ public enum ChromeSocketIdentity {
         try requireSuccess(SecRequirementCopyString(ownRequirement, [], &text), "SecRequirementCopyString (socket signer)")
         guard let text else { throw ChromeHostIdentity.SigningFailure(check: "socket signer requirement text", status: errSecCSReqFailed) }
         let source = text as String
-        // Ad-hoc/unsigned builds have no transferable signer identity: refuse.
         guard source.contains("anchor apple generic"),
               let prefix = source.range(
                 of: #"^identifier ("[^"]*"|[A-Za-z0-9._-]+) and "#,
@@ -41,7 +39,6 @@ public enum ChromeSocketIdentity {
         return requirement
     }
 
-    // The kernel audit token binds validation to the socket peer and its PID generation.
     public static func checkTrustedPeer(descriptor: Int32, identifiers: [String]) throws {
         var token = audit_token_t()
         var size = socklen_t(MemoryLayout<audit_token_t>.size)

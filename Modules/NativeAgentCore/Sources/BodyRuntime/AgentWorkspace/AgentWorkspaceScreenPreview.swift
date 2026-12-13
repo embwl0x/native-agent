@@ -1,5 +1,4 @@
 import Foundation
-import Synchronization
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
@@ -46,11 +45,11 @@ package enum AgentWorkspaceScreenPreview {
         let key = dataRoot.standardizedFileURL.path + "\u{0}" + scope
         let pages = await navigation.browserPages(key: key)
         if room == "home" { return await AgentScreen.home(workspace: workspace, dataRoot: dataRoot, scope: scope, browserPages: pages, markSeen: false) }
-        let schemas = cache.withLock { $0.catalogs[dataRoot.standardizedFileURL.path] }
+        let preview = await navigation.sessions[key]?.preview
+        let schemas = preview?.catalog
         let catalog: AgentWorkspace.Catalog = { schemas ?? [] }
         let noCatalog = room.uppercased()
-            + " · laid out from the tools the agent's chat offers. The agent hasn't opened a place since the app started,"
-            + " so this view has no tool list to show it from."
+            + " · This conversation has no retained tool catalog for the preview."
 
         let target = await AgentScreen.resolve(workspace: workspace, room, dataRoot: dataRoot, scope: scope, browserPages: pages,
                                             currentPlace: await navigation.current(key: key))
@@ -78,14 +77,14 @@ package enum AgentWorkspaceScreenPreview {
                 place.searchField == nil && AgentWorkspaceEnvironment.readTools.contains(tool) && schemas?.contains { $0.name == tool } != false
             } ?? false
             let what = place.tool ?? place.tools.joined(separator: " + ")
-            guard !reads else { return shown(room, dataRoot: dataRoot, tool: what) }
+            guard !reads else { return shown(room, kept: preview?.rooms[room], tool: what) }
             guard schemas != nil else { return noCatalog }
             do {
                 guard let view = try await AgentWorkspaceEnvironment.view(workspace: workspace, location: location, dataRoot: dataRoot, catalog: catalog,
                                                                           perform: { _, _ in throw CancellationError() })
                 else { return room.uppercased() + " · no such place." }
                 projection = view
-            } catch { return shown(room, dataRoot: dataRoot, tool: what) }
+            } catch { return shown(room, kept: preview?.rooms[room], tool: what) }
         default: return room.uppercased() + " · opens with an owner read this view does not run."
         }
         let outcome = AgentWorkspaceEnvironment.outcome(projection.content)
@@ -96,22 +95,20 @@ package enum AgentWorkspaceScreenPreview {
         return AgentScreen.textRoom(workspace: workspace, name, place: location, projection: projection, status: outcome, dataRoot: dataRoot)
     }
 
-    private static func shown(_ room: String, dataRoot: URL, tool: String) -> String {
-        guard let kept = cache.withLock({ $0.rooms[dataRoot.standardizedFileURL.path + "\u{0}" + room] }) else {
-            return room.uppercased() + " · opens with \(tool), the agent's own tool read through its gates and receipts. This view runs no tool, "
-                + "and the agent hasn't opened \(room) since the app started, so there is no copy to show."
+    private static func shown(_ room: String, kept: (text: String, at: Date)?, tool: String) -> String {
+        guard let kept else {
+            return room.uppercased() + " · opens with \(tool) through the agent's gates. This conversation has no retained view of \(room)."
         }
         return "(the view as last read, \(AgentScreen.age(Date().timeIntervalSince(kept.at))) ago; opening it runs \(tool) again)\n\n" + kept.text
     }
+}
 
-
-    private static let cache = Mutex<(catalogs: [String: [LLMToolSchema]], rooms: [String: (text: String, at: Date)])>(([:], [:]))
-
-    static func keep(catalog: [LLMToolSchema], dataRoot: URL) {
-        cache.withLock { $0.catalogs[dataRoot.standardizedFileURL.path] = catalog }
+extension AgentWorkspaceNavigation {
+    func keepPreview(catalog: [LLMToolSchema], key: String) {
+        sessions[key]?.preview.catalog = catalog
     }
 
-    static func keep(room: String, text: String, dataRoot: URL) {
-        cache.withLock { $0.rooms[dataRoot.standardizedFileURL.path + "\u{0}" + room] = (text, Date()) }
+    func keepPreview(room: String, text: String, key: String) {
+        sessions[key]?.preview.rooms[room] = (text, Date())
     }
 }

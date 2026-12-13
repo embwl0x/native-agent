@@ -1,0 +1,204 @@
+import NativeAgentShared
+
+import Foundation
+import PersistenceCore
+
+// Blueprint: | `CognitiveSubstrate+AttentionSignals.swift` | `CognitiveSubstrate.makeAttentionSignals`: bounded resident attention |
+
+extension CognitiveSubstrate {
+    func makeAttentionSignals(at date: Date) -> CognitiveAttentionSignals? {
+        guard configuration.enabled else { return nil }
+
+        let dyn = dynamics
+        let currentAffect = projectedAffect(at: date, dynamics: dyn)
+        let mood = derivedMood(at: date, dynamics: dyn, affect: currentAffect)
+        let hotItems = field.peekDecayedNodes(at: date)
+            .filter { workspaceEligible($0) }
+            .map { candidate in
+                (
+                    node: candidate,
+                    score: workspaceScore(
+                        for: candidate,
+                        mood: mood,
+                        affect: currentAffect
+                    )
+                )
+            }
+            .sorted { $0.score > $1.score }
+            .prefix(max(1, configuration.maximumWorkspaceItems))
+
+        var terms: [String: Double] = [:]
+        for item in hotItems {
+            guard let term = Self.lexicalTerm(from: item.node.subjectReference) else { continue }
+            terms[term] = max(terms[term] ?? 0, (item.score).clamped01())
+        }
+        for item in hotItems.prefix(6) {
+            guard item.node.turnKind == .live else { continue }
+            let weight = (item.score).clamped01() * 0.8
+            for word in Self.summaryKeywords(from: item.node.summary) {
+                terms[word] = max(terms[word] ?? 0, weight)
+            }
+        }
+
+        let completion = unresolvedQuestionFromPendingCompletion(at: date)
+
+        var memoryActivation: [String: Double] = [:]
+        for item in hotItems {
+            let recordIDs = Self.memoryRecordIDs(from: item.node)
+            guard !recordIDs.isEmpty else { continue }
+            let activation = (item.node.activation).clamped01()
+            for recordID in recordIDs {
+                memoryActivation[recordID] = max(memoryActivation[recordID] ?? 0, activation)
+            }
+        }
+
+        let signals = CognitiveAttentionSignals(
+            terms: terms,
+            unresolvedQuestion: completion?.question,
+            completionWindow: completion?.window,
+            memoryActivation: memoryActivation,
+            suppressedMemory: suppressedMemoryAssociations()
+        )
+        return signals.isEmpty ? nil : signals
+    }
+
+    func publishAttentionProjection(at date: Date) {
+        dependencies.attentionProjectionSink(
+            makeAttentionSignals(at: date)
+        )
+    }
+
+    package func removeForgottenMemoryNodes(_ recordIDs: Set<String>) async -> Bool {
+        let normalized = Set(recordIDs.map(MemoryStorage.contextRecordID).filter { !$0.isEmpty })
+        guard !normalized.isEmpty else { return false }
+        repeat {
+            await waitForLifecycleHold()
+            await waitForMaintenanceTransition(includingReplay: true)
+        } while restoreInFlight || forgettingInFlight
+        guard field.evictNodes(where: { !normalized.isDisjoint(with: Self.memoryRecordIDs(from: $0)) }) > 0 else { return false }
+        if let pendingCompletion, field.node(forKey: pendingCompletion.nodeKey) == nil {
+            self.pendingCompletion = nil
+        }
+        let now = dependencies.now()
+        markDirty(at: now)
+        publishAttentionProjection(at: now)
+        if configuration.persistenceEnabled {
+            await notingPersistence("snapshot") { try await persistAffectAndNodes() }
+        }
+        return true
+    }
+
+    private func unresolvedQuestionFromPendingCompletion(at now: Date) -> (question: String, window: OpenCompletionRead)? {
+        guard let window = openCompletion(at: now), let pending = pendingCompletion,
+              let node = field.node(forKey: pending.nodeKey) else { return nil }
+
+        let summary = node.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !summary.isEmpty else { return nil }
+        let snippet = TextClipping.prefixOrWhole(summary, maxCharacters: 150)
+        return ("Still waiting to see how this landed: \(snippet)", window)
+    }
+
+
+    static let machineSubjectTypes: Set<String> = [
+        "chat", "chat_turn", "chat_session",
+        "chat.user_turn", "chat.assistant_turn", "chat.session", "chat.surface",
+        "tool", "provider", "approval",
+        "execution_step", "memory_proposal", "promotion_candidate",
+        "inbox_item", "remote_action", "ios_action", "app", "image",
+        "memory", "memory_record",
+    ]
+
+    static func lexicalTerm(from subject: CognitiveSubjectReference) -> String? {
+        let type = subject.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if type.isEmpty || type.contains(".") || machineSubjectTypes.contains(type) {
+            return nil
+        }
+        let candidate = (subject.label ?? subject.id).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else { return nil }
+        if candidate.contains(":") { return nil }
+
+        let cleaned = candidate
+            .lowercased()
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard cleaned.count >= 2 else { return nil }
+        if isOpaqueIdentifier(cleaned) { return nil }
+        guard cleaned.range(of: "[a-z]{2,}", options: .regularExpression) != nil else { return nil }
+        return cleaned
+    }
+
+    static let summaryStopwords: Set<String> = [
+        "the", "and", "for", "that", "this", "with", "was", "were", "you",
+        "your", "yours", "she", "her", "hers", "him", "his", "its", "our",
+        "are", "but", "not", "all", "any", "can", "had", "has", "have",
+        "how", "what", "when", "where", "which", "who", "why", "will",
+        "would", "could", "should", "been", "being", "from", "into", "just",
+        "like", "more", "most", "much", "about", "after", "before", "over",
+        "under", "again", "then", "than", "them", "they", "there", "here",
+        "did", "does", "doing", "don", "let", "lets", "got", "get", "gets",
+        "one", "two", "out", "still", "same", "some", "such", "too", "very",
+        "yeah", "yes", "okay", "hey", "well", "also", "really", "actually",
+        "thing", "things", "today", "tonight", "day", "long", "via", "bridge",
+        "assistant", "agent", "owner",
+        "dont", "cant", "wont", "didnt", "isnt", "arent", "wasnt", "werent",
+        "doesnt", "hasnt", "havent", "youre", "thats", "theyre", "whats",
+        "wheres", "hows", "those", "these", "went", "goes", "going", "gone",
+        "come", "came", "make", "made", "take", "took", "know", "knew",
+        "think", "thought", "said", "says", "tell", "told", "want", "need",
+        "because", "cause", "kind", "sort", "little", "stuff", "something",
+        "anything", "nothing", "everything", "someone", "anyone", "whether",
+        "either", "only", "even", "ever", "never", "always", "maybe", "mean",
+        "means", "sure", "fine", "good", "nice", "great", "cool",
+    ]
+
+    static func summaryKeywords(from summary: String, limit: Int = 4) -> [String] {
+        var text = summary
+        if text.hasPrefix("["), let close = text.firstIndex(of: "]") {
+            text = String(text[text.index(after: close)...])
+        }
+        var seen: Set<String> = []
+        var keywords: [String] = []
+        for raw in text.lowercased().split(whereSeparator: { !$0.isLetter }) {
+            let word = String(raw)
+            guard word.count >= 4,
+                  !summaryStopwords.contains(word),
+                  !isOpaqueIdentifier(word),
+                  !seen.contains(word) else { continue }
+            seen.insert(word)
+            keywords.append(word)
+            if keywords.count >= limit { break }
+        }
+        return keywords
+    }
+
+    static func isOpaqueIdentifier(_ value: String) -> Bool {
+        if value.range(
+            of: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            options: .regularExpression
+        ) != nil {
+            return true
+        }
+        if value.range(of: "^[0-9a-f]{16,}$", options: .regularExpression) != nil {
+            return true
+        }
+        return false
+    }
+
+
+    static func memoryRecordIDs(from node: CognitiveNode) -> [String] {
+        memoryRecordIDs(metadata: node.metadata, subject: node.subjectReference)
+    }
+
+    static func memoryRecordIDs(metadata: [String: JSONValue], subject: CognitiveSubjectReference) -> [String] {
+        var ids = memoryRecordIDs(fromEventMetadata: metadata)
+        let subjectType = subject.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if subjectType == "memory" || subjectType == "memory_record" {
+            let recordID = MemoryStorage.contextRecordID(subject.id)
+            if !recordID.isEmpty { ids.append(recordID) }
+        }
+
+        var seen: Set<String> = []
+        return ids.filter { seen.insert($0).inserted }
+    }
+}

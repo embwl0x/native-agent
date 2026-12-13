@@ -15,6 +15,10 @@ public enum SignedPeerEvidenceStore {
         let data: Data
         do { data = try Data(contentsOf: url) }
         catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile { return nil }
+        return try decode(data)
+    }
+
+    private static func decode(_ data: Data) throws -> SignedPeerEvidence {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try decoder.decode(SignedPeerEvidence.self, from: data)
@@ -25,7 +29,8 @@ public enum SignedPeerEvidenceStore {
         channel: SignedPeerEvidence.Channel,
         peerCreatedAt: Date,
         observedAt: Date = Date(),
-        dataRoot: URL
+        dataRoot: URL,
+        publish: @Sendable (Result<SignedPeerEvidence, Error>) async -> Void
     ) async throws {
         let cleanID = eventID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanID.isEmpty, cleanID.utf8.count <= 128 else {
@@ -39,17 +44,32 @@ public enum SignedPeerEvidenceStore {
             observedAt: observedAt
         )
         do {
-            try await SwiftNativePersistenceCore.withFileLock(url) {
-                if let current = try load(dataRoot: dataRoot), current.contactAt > candidate.contactAt {
-                    return
+            let result: Result<SignedPeerEvidence, Error>
+            do {
+                result = try await DurableFiles.withFileLock(url) {
+                    let result = Result<SignedPeerEvidence, Error> {
+                        if let current = try load(dataRoot: dataRoot), current.contactAt > candidate.contactAt {
+                            return current
+                        }
+                        let encoder = JSONEncoder()
+                        encoder.dateEncodingStrategy = .iso8601
+                        encoder.outputFormatting = [.sortedKeys]
+                        let data = try encoder.encode(candidate)
+                        let committed = try decode(data)
+                        try DurableFiles.writeDataAtomicDurable(data, to: url)
+                        return committed
+                    }
+                    await publish(result)
+                    return result
                 }
-                let encoder = JSONEncoder()
-                encoder.dateEncodingStrategy = .iso8601
-                encoder.outputFormatting = [.sortedKeys]
-                let data = try encoder.encode(candidate)
-                try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: url)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                await publish(.failure(error))
+                throw error
             }
-            RepairOwed.settle(dataRoot, operation: "mobile.signed_peer_evidence", evidence: .init(source: url.path, id: cleanID))
+            let committed = try result.get()
+            RepairOwed.settle(dataRoot, operation: "mobile.signed_peer_evidence", evidence: .init(source: url.path, id: committed.eventID))
         } catch {
             if error is CancellationError { throw error }
             RepairOwed.owe(dataRoot, id: "signed-peer:" + cleanID, kind: .run,

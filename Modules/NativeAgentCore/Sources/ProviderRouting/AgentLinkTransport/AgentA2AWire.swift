@@ -2,7 +2,6 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `AgentA2AWire.swift` | `AgentA2AWire`, `selectInterface`, `messageRequest`; One versioned part encoder. |
 
-/// Peers supply untrusted endpoints, parts and metadata; transport must authorize destinations and credentials.
 public enum AgentA2AWire {
     public static let spoken = "A2A 0.3 JSONRPC or A2A 1.0 JSONRPC or HTTP+JSON"
     public struct Interface: Sendable, Equatable {
@@ -59,6 +58,17 @@ public enum AgentA2AWire {
         public let needsInput: Bool
         public let needsAuthentication: Bool
         public var failure: ProviderFailure.Report? = nil
+
+        package enum DeliveryOutcome: Sendable {
+            case delivered
+            case failed(ProviderFailure.Report)
+        }
+
+        package var deliveryOutcome: DeliveryOutcome? {
+            guard kind == "message" || completed else { return nil }
+            if let failure { return .failed(failure) }
+            return .delivered
+        }
     }
 
     public enum WireError: Error, LocalizedError, Equatable {
@@ -80,7 +90,7 @@ public enum AgentA2AWire {
         if let capabilities = card["capabilities"] {
             let caps = try object(capabilities, "capabilities")
             func flag(_ name: String) throws -> Bool {
-                guard let value = caps[name] else { return false } // Omitted means not offered.
+                guard let value = caps[name] else { return false }
                 guard case .bool(let flag) = value else { throw WireError.invalid("capabilities.\(name) must be boolean") }
                 return flag
             }
@@ -113,7 +123,6 @@ public enum AgentA2AWire {
                                    "protocolBinding": entry["transport"] ?? .null])
             }
         }
-        // The card's declared order is the peer's protocol/binding preference.
         for entry in candidates {
             let advertised = try requiredString(entry["protocolVersion"], "interface protocolVersion")
             let binding = try requiredString(entry["protocolBinding"], "interface protocolBinding")
@@ -125,7 +134,6 @@ public enum AgentA2AWire {
                   url.user == nil, url.password == nil, url.fragment == nil else {
                 throw WireError.invalid("interface requires an absolute HTTP(S) URL without embedded credentials or fragment")
             }
-            // Keep declared localhost on the literal loopback address that answered; never resolve it.
             if url.host?.lowercased() == "localhost",
                ["127.0.0.1", "::1", "[::1]"].contains(cardURL.host ?? ""),
                url.scheme == cardURL.scheme, url.port == cardURL.port,
@@ -245,7 +253,7 @@ public enum AgentA2AWire {
             guard (payload["task"] != nil) != (payload["message"] != nil) else { throw WireError.invalid("ambiguous send response") }
             kind = payload["task"] != nil ? "task" : "message"
             payload = try object(payload[kind]!, kind)
-        } else if expectedTaskID != nil { kind = "task" } // GetTask returns a Task directly.
+        } else if expectedTaskID != nil { kind = "task" }
         else { throw WireError.invalid("send response has no task or message") }
         var parts: [JSONValue] = []
         var artifacts: [JSONValue] = []

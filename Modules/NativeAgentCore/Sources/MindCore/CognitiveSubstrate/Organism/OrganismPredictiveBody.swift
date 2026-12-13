@@ -3,7 +3,6 @@ import PersistenceCore
 // Blueprint: | `OrganismPredictiveBody.swift` | Predictive body registers, expectations and learning |
 
 public enum OrganismPredictiveBody {
-    private static let maximumPredictions = 96
 
     public static func predictionID(
         kind: OrganismPredictionKind,
@@ -21,8 +20,6 @@ public enum OrganismPredictiveBody {
         var nextLedger = ledger
         var nextChemistry = chemicalState
 
-        // Horizon refresh belongs to applyingHorizonRefresh; ordinary signals still expire passed horizons. Resolve an outcome before expiry; other signals
-        // sweep first so starts and cancellations cannot erase a miss.
         let resolvesOwnRow: Bool
         switch signal.kind {
         case .userSpoke, .toolSucceeded, .toolFailed,
@@ -99,21 +96,27 @@ public enum OrganismPredictiveBody {
         return (nextLedger, nextChemistry)
     }
 
-    private static func expireOverdue(
+    static func expireOverdue(
         at date: Date,
         ledger: inout OrganismPredictionLedger,
-        chemicalState: inout ChemicalState
+        chemicalState: inout ChemicalState,
+        deferring deferredIDs: Set<String> = [],
+        applyingMissEffects: Bool = true
     ) {
-        for id in ledger.predictions.keys.sorted() {
-            guard var prediction = ledger.predictions[id],
-                  prediction.status == .pending,
+        let overdue = ledger.predictions.compactMap { id, prediction -> String? in
+            guard prediction.status == .pending,
                   prediction.horizon?.peerJobID == nil,
-                  prediction.dueAt < date else { continue }
+                  prediction.dueAt < date, !deferredIDs.contains(id) else { return nil }
+            return id
+        }.sorted()
+        for id in overdue {
+            guard var prediction = ledger.predictions[id] else { continue }
             let isMiss = applyExpiryTransition(to: &prediction, at: date)
             ledger.predictions[id] = prediction
             ledger.expiredCount = min(ledger.expiredCount, Int.max - 1) + 1
             guard isMiss else { continue }
             recordOutcome(.expired, kind: prediction.kind, at: date, ledger: &ledger)
+            guard applyingMissEffects else { continue }
             ledger.lastViolationAt = date
             if OrganismProspectiveAffect.carriesFeeling(prediction.kind) {
                 ledger.lastFeltViolationAt = max(ledger.lastFeltViolationAt ?? .distantPast, date)
@@ -127,8 +130,6 @@ public enum OrganismPredictiveBody {
         }
     }
 
-    /// Live and restored rows share expiry; silence about a belief is no miss. Callers own ledger effects: the live sweep stamps violation and chemistry, while
-    /// restore avoids dosing a body already decayed through the gap.
     static func applyExpiryTransition(
         to prediction: inout OrganismPrediction,
         at date: Date
@@ -149,7 +150,6 @@ public enum OrganismPredictiveBody {
         guard let id = pendingID(kind: kind, signal: signal) else { return }
         let dueAt = signal.occurredAt.addingTimeInterval(defaultHorizon(for: kind))
         if var existing = ledger.predictions[id] {
-            // Reject older or equal-time lifecycle replays so delayed evidence cannot reopen a row, move its deadline backward or inflate confidence.
             guard signal.occurredAt >= existing.lastUpdatedAt else { return }
             if existing.status == .pending,
                signal.occurredAt == existing.lastUpdatedAt { return }
@@ -186,8 +186,6 @@ public enum OrganismPredictiveBody {
         let status: OrganismPredictionStatus = satisfied ? .satisfied : .violated
         if let existing {
             guard signal.occurredAt >= existing.lastUpdatedAt else { return }
-            // A replay of the same terminal edge is not new evidence. Keep equal-time pending→terminal transitions valid: some lifecycle owners legitimately
-            // stamp both phases from one clock sample.
             if existing.status == status,
                signal.occurredAt == existing.lastUpdatedAt { return }
         }
@@ -232,7 +230,6 @@ public enum OrganismPredictiveBody {
         )
     }
 
-    /// Applies one admitted terminal transition; synthetic rows carry no bracing.
     static func settlePrediction(
         _ prediction: OrganismPrediction,
         satisfied: Bool,
@@ -244,7 +241,6 @@ public enum OrganismPredictiveBody {
     ) {
         var row = prediction
         let i = intensity
-        // Measure the held breath before mutating the row.
         let bracing = satisfied && anticipated
             ? min(1, OrganismProspectiveAffect.predictionBracingContribution(
                     row, ledger: ledger, at: date
@@ -287,12 +283,11 @@ public enum OrganismPredictiveBody {
         }
     }
 
-    /// Rows the incoming terminal signal can settle, before wall-time expiry.
     static func resolvingPredictionIDs(signal: SomaticSignal, in ledger: OrganismPredictionLedger) -> Set<String> {
         let kind: OrganismPredictionKind
         switch signal.kind {
-        case .toolSucceeded, .toolFailed: kind = .toolCompletion
-        case .providerSucceeded, .providerFailed: kind = .providerCompletion
+        case .toolSucceeded, .toolFailed, .toolCancelled: kind = .toolCompletion
+        case .providerSucceeded, .providerFailed, .providerCancelled: kind = .providerCompletion
         case .phoneDeliveryReceived, .phoneDeliveryFailed: kind = .phoneDelivery
         case .approvalResolved: kind = .approvalResolution
         case .deskItemClosed, .deskItemCancelled, .deskItemBlocked: kind = .workflowAdvance
@@ -373,22 +368,20 @@ public enum OrganismPredictiveBody {
         case .workflowAdvance:
             confidence.workflowPath = OrganismBodyConfidence.clamp(confidence.workflowPath + amount)
         case .semanticExpectation:
-            // Semantic work judgments cannot change beliefs about physical tool paths.
             break
         }
     }
 
     private static func enforcingCapacity(_ ledger: OrganismPredictionLedger) -> OrganismPredictionLedger {
-        guard ledger.predictions.count > maximumPredictions else { return ledger }
+        guard ledger.predictions.count > OrganismPredictionRetention.maximum else { return ledger }
         var next = ledger
         let keep = Set(OrganismPredictionRetention.bounded(
-            Array(ledger.predictions.values), maximum: maximumPredictions
+            Array(ledger.predictions.values)
         ).map(\.id))
         next.predictions = ledger.predictions.filter { keep.contains($0.key) }
         return next
     }
 
-    /// Live and restart/idle sweeps stamp the same cumulative outcome evidence.
     static func recordOutcome(
         _ status: OrganismPredictionStatus,
         kind: OrganismPredictionKind,

@@ -1,0 +1,48 @@
+import Foundation
+import PersistenceCore
+import DeskCore
+
+// Blueprint: | `NotificationDefaults.swift` | `NotificationDefaults`; Shared title resolution. |
+
+public enum NotificationDefaults {
+    public struct Note: Sendable, Equatable {
+        public let title: String
+        public let subtitle: String?
+        public let message: String
+        public init(title: String, subtitle: String? = nil, message: String) {
+            self.title = title
+            self.subtitle = subtitle.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+            self.message = message
+        }
+    }
+
+    public static func agentDisplayName(dataRoot: URL = PersistenceCore.defaultDataRoot()) -> String {
+        PersonaCompiler.agentDisplayName(dataRoot: dataRoot)
+    }
+
+    public static func title(_ raw: String?, dataRoot: URL = PersistenceCore.defaultDataRoot()) -> String {
+        let fallback = agentDisplayName(dataRoot: dataRoot)
+        guard let raw else { return fallback }
+
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return fallback }
+
+        if genericNotificationTitles.contains(trimmed.lowercased()) {
+            return fallback
+        }
+        return trimmed
+    }
+
+    private static let genericNotificationTitles: Set<String> = [
+        "agent",
+        "ai",
+        "assistant",
+        "custom",
+        "female",
+        "male",
+        "native agent",
+        "native agent app",
+        "nativeagent",
+        "nativeagentapp",
+    ]
+}

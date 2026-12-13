@@ -69,8 +69,10 @@ locked device. [Phone alerts](docs/apns-push.md)
 
 ## Retention and deletion
 
-Use **Forget this…** in Memories to remove a selected memory or **/clear**
-in Mac Chat and confirm to clear that conversation's messages. Archiving a
+Use **Forget this…** in Memories to remove a selected memory and copies that
+differ only in case or whitespace. Forget hides matching proposals from review
+and history and refuses new matches. Use **/clear** in Mac Chat and
+confirm to clear that conversation's messages. Archiving a
 conversation retains its data. Review the owning store's retention under
 [Data limits](docs/data-bounds.md).
 

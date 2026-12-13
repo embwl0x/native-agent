@@ -6,32 +6,27 @@ scripts; pages, action arguments and results travel through that door. Its hand
 is the actions it can call straight. Its abilities are JS it wrote or was given;
 they join its hand like any other action. The basic actions the app itself
 provides (files, shell, the Mac, the Desk and so on) are the app's own actions,
-and abilities are built from them. This is a design contract; changing it
-requires the project maintainer's authorization.
+and abilities are built from them. This is a design contract. The lead
+maintainer keeps it right and current; a change to the agent's powers or the
+user's levers is User's (User, 2026-12-02).
 
 Home and item addressing enter the home engine directly through `app`, without
 another tool name. Names such as `elsewhere`, `desk.N`, `approval:<id>`, `mail.N`
-and agent/helper rooms resolve to their current owners. `<agent>.say` sends
-with `args:{text, conversation?, expects_reply?}`. Every selected owner read or
+and agent/helper rooms resolve to their current owners. Every selected owner read or
 send re-enters its full gates under its real name, with session binding,
 own-app refusal and authored-verb routing intact. Arrivals retain their item
 pointers. Room action lists name existing `app {action, args}` calls.
 
-Home's **Today** section (`elsewhere` in layouts) lists conversations that moved
-today when Remember across conversations is on. Its note counts conversations
-across Mac chat, Telegram and agent bridges. A conversation can count on more
-than one door. The newest 12 rows show the conversation's doors, line counts
-and last movement, followed by a count of any remaining conversations.
-Each conversation row opens its chat and carries a `chat.search` read for its
-newest 12 messages. `app {page:"home", item:"today"}` reads the same day whole:
-the day line, then the 30 newest conversations with their doors, line counts,
-last movement and 8-character id, which `chat.search` takes as `session_id`.
-`chat.list` rows for conversations that moved today carry `today`: the doors and
-the lines each way today.
+Home's **Today** section (`elsewhere` in layouts) lists indexed conversations that
+moved today when Remember across conversations is on, excluding helpers and the
+mind stream, newest first: Home shows 12 and `app {page:"home", item:"today"}`
+shows 30, each with a count of the rest. The item's whole-day line counts every
+such conversation, not only those listed (`HomeFace+Rows.swift`,
+`AgentScreen+Today.swift`).
 
 ## One door, every action
 
-`SwiftToolDispatcher.alwaysOnCoreNames` contains only `app`. Ordinary chat
+`ToolDispatcher.alwaysOnCoreNames` contains only `app`. Ordinary chat
 requests offer it alone. The schema is defined in
 `AppToolExecutor+ToolSchemas.swift`; `AppActions.swift` owns the
 `AppActions` registry behind it.
@@ -42,121 +37,626 @@ requests offer it alone. The schema is defined in
 | `app {"page":"home"}` | The agent's work, arrivals, conversations and places. |
 | `app {"item":"<name or ref>","args":{…}}` | Open or act on a name returned by the glance, home or one of its rooms. Message arguments are `text`, optional `conversation` and `expects_reply`. Named fields go in an action's `args`. |
 | `app {"page":"home","find":"<words>"}` | Discover matching pages, actions and skills, just like find alone. |
+| `app {"page":"context","item":"<conversation id>"}` | Read Context for a conversation. Omit `item` to read the one on screen. |
 | `app {"page":"<page>","item":"<optional item>"}` | Read a page or one of that page's items. Page reads return content first, then a version and `page_actions` (action ids plus a catalog link). Bound row actions carry their exact calls. |
 | `app {"page":"<page>","item":"actions"}` | Read the page's action catalog for signatures, descriptions and blockers, independently of the page content. |
 | `app {"find":"<words>"}` | Discover matching pages, actions and skills. The result schema shows what each action returns. |
 | `app {"action":"find","args":{"what":"<words>"}}` | The same discovery reader; `query` is an alternative to `what`. |
 | `app {"action":"<id>","args":{…}}` | Run one registered action. |
 | `app {"script":"<JavaScript>"}` | Compose permitted app calls in JavaScriptCore. |
-| `app {"actions":[{…},…]}` | Many calls in one, in order, each re-entering the gate chain as its own app call. Nothing is built on a surprise, and nothing the user asked for waits on a step they did not: a step the gate refuses or files on a card is reported in its place and the steps after it still run, while after a step that fails, waits in place on the user, or does not come back as the agent said, later changes do not run; later reads still run. The result names the blocking step and reason, skipped changes and what ran after it, with `stopped_at:{step, as, because}` (`because` is `failed`, `waiting` or `surprise`), `failed_step` when the step failed or waits, `not_run:[{step, as, action, because}]` (`because` is `stopped` for a change after the stop, `found_not_there` for a step whose `found` could not be resolved, `only_not_one` for an `only` whose list held none or several) and `steps_total`; each receipt carries its `step` and its `as` name (steps count from 1). `then_say` and `with` beside `actions` carry the agent's closing words (below); beside a single `action` they make it a batch of one, and a `find` beside `actions` is one more step of it. An action's single-valued argument given a list (`args.handle:[…]`) runs once per value when the action is folded or reads for those arguments, under the same law: a failed write stops later write values; reads fan out fully. Other actions do not expand a list. |
+| `app {…, "step":"<words>"}` | Any call (a single action, a batch, or an entry of one) may name its step in the agent's own words, one line of at most 80 characters (`ToolNameAliases.stepWords`): they are carried as the step's own `title`, beside its text (`TurnFace.Step.title`, `turn.record`'s `steps[].title`), and the user sees them as the step's name in the Work pane's steps and `kit.draw.steps`; a batch reports `ran` for executed entries and includes `ran_titles` (each executed entry's words, or its name when it has none, in the same order) only when at least one displayed title differs from its corresponding name; its finished step lists them. A named step keeps its name from start to settlement: its finished words read `<outcome>: <step>` in `turn.record`, the Work pane and the phone's transcript, and a turn another door runs gets it from its dispatch trace's `step`. A step the agent did not name is named by what it ran: a batch by its `ran_titles` or `ran`, a script by the actions it called without their arguments (an action id, `find` or `read`). They pass the same secret redaction every step's words pass. An action that declares its own `step` argument takes the flat key as that argument. A longer or multi-line `step` refuses `bad_step`; nothing runs. |
+| `app {"actions":[{…},…]}` | Many calls in one, in order, each re-entering the gate chain as its own app call. Nothing is built on a surprise, and nothing the user asked for waits on a step they did not: a step the gate refuses or files on a card is reported in its place and the steps after it still run, while after a step that fails, waits in place on the user, or does not come back as the agent said, later changes do not run; later reads still run. The result names the blocking step and reason, skipped changes and what ran after it (`AppToolExecutor+DoorBatch.swift`). An action's single-valued argument given a list (`args.handle:[…]`) runs once per value when the action is folded or reads for those arguments, under the same law: a failed write stops later write values; reads fan out fully. |
+
+Context reports `waiting` for an accepted turn awaiting its snapshot. Unreadable
+evidence or an ended accepted turn without a snapshot reports `unavailable`.
+
+Seen means shown. Home and its rooms tell what changed since the agent last looked, and a look counts as seeing a thing only when the page printed that thing's name: a row past a section's cap, or a change Home did not list, stays unseen and is told again. An older look never replaces a newer one.
 
 `pane.show` takes `view:"steps"`, `"screen"`, `"make"` or `"table"`, with an
 optional Make `ref`. `view:"table"` opens the independent table window with its
 remembered frame. A closed Work pane does not block it; `pane.hide` leaves it open.
+In the HUD, `make` (and Sense) show in the HUD's own Work pane; `steps` and
+`screen` have no HUD pane and refuse `work_pane_unhosted`, naming what shows there
+instead. Simple and Agent view draw no Work pane, so all four refuse the same way
+there (the table still opens).
+Closing the Work pane vetoes the invoking turn's non-table `pane.show` and
+`pane.set` calls even after the active entry for that turn clears. A close made
+before the turn roster arrives holds until the user reopens Work. Those calls
+also refuse when the conversation has a different active Mac turn. For a live
+face, the veto is checked before changing the held pane and again before the
+window opens it.
 
-A step in `actions` may carry three keys of its own beside its call. They are
-read by the batch and never reach the action.
+A pane is a part before it is kept, and it is live. `pane.show {view:"face", id,
+title?, face? | code? | repair?, reads?, keys?, until?, dry?, place?, x?, y?, width?, height?, glass?}` shows one
+face as a pane of this conversation's: in the HUD as a window of its own, or as the
+window Work pane's Pane tab, and the answer says the one presentation the window
+reports (`presentation`, below). `face` is a fixed face (the
+shape `ability.save`'s `face(input)` returns, with `keys` as a page packet's; its
+vocabulary, canvas drawings (which glide between redraws and may move) and side-by-side
+`columns` included, is [the one renderer's](designs/one-renderer.md#the-vocabulary));
+face code has `kit`, whose `kit.draw` returns finished canvas pieces and whose `kit.stat`,
+`kit.gauge`, `kit.table` and `kit.timeline` return the compositions and `kit.view` a view, and `pane.show`'s
+guide carries the composition and canvas craft. A composition is a finished block the agent
+fills with data (`{kind:"stat"|"gauge"|"table"|"timeline", key, <kind>:{…}}`: one leading
+number, a bounded value with its range (and optional `warn` and `critical` lines in it, with
+`low_is_bad` when lower is worse: past warn its bar turns amber, past critical red), a status
+table whose status is `calm`, `trouble` or `needsYou` (optional `columns` head its label and
+value columns), ordered events), so a fixed face of them needs no code: its `bind` maps a field to a
+path into the pane's reads (`reads.<name>.value.<key>…`; `[]` after a list's key gives a table's
+rows or a timeline's events one element each, every field from that one list, in place of literal
+rows), resolved on CPU each time the face draws, only from the same masked input face code reads,
+so a credential-masked field stays masked. A stat's `trace` (at most 120 numbers, oldest
+first) draws as a quiet line beneath its figure once it holds three. One given or bound with
+`bind.trace` (from any list, `reads.cpu.past[].value.percent`) is drawn as it is; a stat with
+neither whose `value` binds a read's `value` traces that read's `past`; and a pane's stat with
+none of these (a figure face code computes) traces its own drawn values, carried from the
+pane's last published drawing (`PartFace.traced(after:)`). The view keeps no trace of its own.
+A line, bar, area or point chart's series may bind in place of `points`: `{name, bind:{y, x?}}`, each a path taking every
+element of one list (`reads.cpu.past[].value.percent`), at most 512 drawn. Only an `x` left
+out counts the elements in order; a bound `x` that does not resolve, is neither number nor
+words, or is not the kind every other x of the chart is (all numbers or all words) leaves that
+point out and is named with its row among the binds that missed, and a stale read gives the
+chart one stale note. A bound field whose read is stale says so with the last
+time its read confirmed it; one whose path does not resolve draws the composition's empty state,
+never a value, and the face's own reading (the show's answer, `{view:"face", id}`, a kept page's
+words) names each such path and why, a list's misses with their row. A bad composition or bind is refused with its whole shape and one
+example. A kept pane keeps the reads its binds name, so its binds stay live;
+face code has `kit`, whose `kit.draw` returns finished canvas pieces (and
+`kit.draw.steps({id, read | rows, show?, ended?, width?, limit?})` a whole
+step-list block: a state mark for pending, running, done, failed, dropped and
+unconfirmed (any other state reads unconfirmed; a done check in neutral ink, the
+running step's one live dot, red only for a failure), the step's words (a leading
+"Completed: ", "Running: " or "Failed: " dropped, since the mark says it; a step's
+`title` when it carries one, else a bare slug spaced and sentence-cased) on up to
+two lines (a canvas text with `lines: 2`, broken where it is drawn) before they
+are cut and, in a column kept for it on the right, a finished step's time start
+to finish when it is a number (the running step shows none: its live dot says it
+is running); a summary line above when there is more than one step ("N steps ·
+total elapsed", with "N failed" in red in a dark well on its right only when one
+failed), the newest
+12 with how many came earlier (at least, when the record counts them), and its
+read's staleness or failure beneath, never a fresh read's "just now"; its canvas
+stretches at its time column, so the words take the pane's whole width;
+`steps()` and `steps(null)` draw "No steps"; at most
+24 running marks breathe, the canvas's moving-item limit, and every row still
+draws; given a
+`turn.record` read it draws the record's declared plan first, when it has one,
+under a small Plan caption, then the receipt steps under Steps; `show:"plan"` or
+`show:"steps"` draws only the one; the plan, like `rows`, is labelled declared
+progress and never draws a check; a running mark breathes only while the turn runs and the read is
+fresh, and a read not yet answered draws still words, never a moving
+placeholder), and `kit.draw.list`, `progress`, `tiles` and `hero` whole blocks
+(a labelled list with trailing values, labels over thin tracks, a grid of stat
+tiles, one big number with its change and trace: [the one renderer's
+kit](designs/one-renderer.md#canvas-and-columns)), and `pane.show`'s
+guide carries the canvas craft;
+a view block (`{kind:"view", key, view:{src, …}}`, and a canvas `image` item for a picture)
+shows any source of pixels by one string `src`: a file on this Mac, an http(s) address or a
+Make piece, or a string a read returns through `bind` (today a path `files.spotlight` finds, a
+`files.list` folder path and entry name or `make.read`'s ref joined in code, an http(s) address a
+read holds; a screen capture from `mac.look`, `page.screenshot` or `browser.screenshot` is no
+source). Every source of a pane's face is
+admitted where the pane is published (`ConversationPanes+Sources.swift`), never in the view: a
+file through the fence attachments keep (`SecurityCenter.fencedAttachment`), reaching the window as
+a read-only bookmark; an address only where `browser.open`, previewed through the door
+the pane was shown through (the call's own Trust envelope, origin and approval decision), would
+open it with no card and no refusal, asked once per address each time the pane is shown (a pane
+that comes back with the HUD shows again only the addresses a turn of the agent's admitted, each
+asked of `browser.open` once more, previewed through the app's own background door; an address no
+turn admitted stays refused until the pane is shown again; a dry show admits its sources the same way and holds no live slot); where it
+would ask or refuse, the view draws it refused; a
+piece at its newest or named version. A refused, missing or unreadable source draws a quiet named
+state, never a blank, and the pane's words say what and why. A pane plays at most 4 live pages and
+movies, all panes 8; a face holds at most 12 views. A pane holding a refused live source is admitted
+again when another pane closes, and one holding a piece when Make's shelf moves (`MakeStudio.Shelf`'s
+watched metadata), so it redraws without a re-show. A file's grant stays on this Mac: a pane's
+snapshot is transient (`PartFaces.publishTransient`), held for the Mac door and the window feed,
+never among the page snapshots the phone's `faces.json` is built from. A live page is non-persistent (not the user's
+logins, not the built-in browser's session), refuses new windows, downloads and `file:`, and plays
+media only on the user's gesture; a movie is muted until the user starts its sound; both pause when
+they are not seen (their pane covered or away, or the block scrolled out of it). A picture is read
+four at a time and stopped as it reads past 64 MB. A pane showing any source is not kept: one
+calculation over its resolved face (binds included, so a `view.bind.src` counts) draws its Keep
+unavailable, saying why in place, says so in the pane's words, and refuses a Keep that reaches the
+door anyway `keep_has_sources`, since only a live pane admits sources;
+`code` is JavaScript defining `function face(input)`, a pure projection drawn
+again on CPU, no model, in the same sandboxed projection host a kept part's face
+runs in (`Parts.face(source:)`: no actions, no notebook, no primitives). Its
+input is `{controls:{<row id>: value}, reads:{<name>: {value, at, age, stale} |
+{error, at, age, stale}}, now}`: `value` is what the read answered, for an ability
+what its run returned, never the run's receipt (`ability_run`, `calls`, `effects` and the
+rest), and for any other action its answer without the door's receipt. A re-read whose
+value, error and freshness are unchanged publishes nothing and draws nothing; an equal
+answer that clears a stale or failed state publishes. `age` is seconds since the read last answered
+(stamped when the face draws, never a cause to draw), and `stale` is true once an
+`every` read's last good answer is older than 2.5 intervals or a read failed while
+a good value is retained; a failed re-read keeps the last good `value` and `at`
+beside its `error`, a failed read with no good value before it is never stale, and a stale
+answer carries `confirmed`, the last time a read gave it. Each answer also carries `past`,
+its recent good answers as they changed, `[{at, age, value}]` oldest first: every answer,
+first, repeated, failed or a settling turn's last, passes one bounded merge
+(`LiveFaces.Outcome.after`) that keeps at most 120 within the last hour and 256 KB (an
+answer bigger than that is not kept), held with the pane's live reads, gone when it closes,
+begun again when a read is renewed or a pane comes back. When the face draws, samples older
+than an hour are left out, and the reads' pasts share what the 4 MiB face input, less a
+64 KiB reserve, has left after the current answers and controls, newest kept first, so a face that drew before still
+draws.
+`reads` (at most 8) names read-only door actions, each
+`{action, args?, on?:[signals], every?:seconds}`: `on` takes the signals a part
+hears (`turn.ended`, `network.up`, …), the turn record's `turn.step` and
+`turn.plan` (heard only by a `turn.record` read of the turn that moved; one
+move carrying both reads it once, and a read runs once at a time with at most
+one more owed), and `file.changed:<path>`; `every` is at
+least 5 seconds, refused by name below that, and held on the one clock. At show
+each read runs once through the calling turn's own authority (an action that is
+no read is refused `not_a_read`, naming it), the face draws once, and a face
+that throws or draws no face refuses the show with its words and
+`argument_path`: nothing is shown. A face whose rows do not bind to its `keys` refuses
+`bad_face` after its reads have run, saying nothing was shown, its path the whole face. `dry:true` runs that whole show (the decode, every
+check, each read once through the turn, the code once, the compositions' admission and
+the presentation gate) and stops at its last step: nothing is published, placed or
+put on screen, and nothing is kept (a fixed face it refuses as `bad_face` is held for repair,
+below). It is admitted first: a dry call that is not
+`view:"face"` with a face or code and no `close` refuses `dry_needs_face` before anything
+runs or is listed. It answers on the show's own receipt with the show's words, prefixed as
+only tried, `tried:true`, `changed:false`, `image` (whether the drawing `pane.look` would make
+of it, `width` wide when given, came with it, and if not, why), and the place and size asked
+as `requested`, never applied. A face is checked whole in one pass, the same walk for a show,
+its dry run, code's returned face and a page's admission (`PartFace.decode`, `PartFace.admitted`):
+the `bad_face` refusal lists every part refused for its shape (a section, row, control, row
+action, form field or block, a block by its kind, a composition, chart, canvas item or view),
+whether a key it does not take, a field it must have or a value of the wrong kind, each naming
+where (`face.sections[0].rows[1].title`, an odd key quoted as JSON), only what kind of thing
+was given there (nothing, null, a Boolean, a number, text of so many characters, a list or an
+object of so many) and what that part takes, `?` marking what may be left out, each teaching
+said once; no line repeats a supplied value, path, source or id. The first 12 by place in the
+face are listed, with how many more (past 64, "more than 64"), and the first names the wrong
+field as a fixed face's `argument_path`. A part that is not an object or a list is named and only
+what lies inside it goes unchecked; an invalid field never hides a check of a field beside it; a
+section the walk refused is not decoded again
+(`PartFace+PacketValidation.swift`, `PartFace+Faults.swift`). A fixed face refused as
+`bad_face` (a dry try's included) stays the agent's composition until the turn ends: it is
+held on the turn by the pane's id with the title, reads, keys, until and glass that call gave
+(`UnfinishedFaces`), the
+refusal says `face_held:true` and its `try_instead` is the repair call at the first fault's
+path, with `dry:true` when the refused call was dry, so following it tries again and never
+shows what was only being tried; showing it is a later call without `dry`. Only `bad_face`
+holds: no other refusal touches what is held. The same `pane.show {view:"face", id,
+repair:{at, value}}` (or a list of `{at, value}`, applied in order) puts each value at its path
+in the held face, `at` spelled as a fault names it (`face.sections[0].rows[1]`, `args.` before
+it accepted), `value` null removing a key or item that is there (removing one that is not
+refuses), an index one past a list's end appending. The door mends it before admission, so the
+mended arguments meet the same checks a whole face meets, a script's credential check among
+them, and the mended face goes through the ordinary show: nothing is published until it
+draws, and it shows under its id with the held title, reads, keys, until and glass unless the
+repair call gives its own. A mended face refused as `bad_face` again is held in its place, so
+the newest refusal's paths always name the held face; a repair that cannot reach its path
+refuses `bad_repair` and changes nothing held; a repair with no held face refuses
+`no_held_face`, saying so; a show of a face or code under that id that succeeds, not a dry
+one, lets the held face go. Code's faces are not held. The part is made for each turn's own
+id where its dispatch opens (`TurnDispatchClosure.withTurn`, a helper's turn and a part's
+thought included) and cleared when that turn settles, cancelled or abandoned
+(`AppToolExecutor+UnfinishedFace.swift`). An id no pane holds answers
+`no_pane`, saying a pane exists only after a `pane.show` of it succeeds and a refused show's
+faults are in that call's result. `id` follows the own-page id rule and names
+no kept page or place. A conversation holds as many panes as the agent shows, each
+by its id (`ConversationPanes`, each published at
+`pane/<session>/<id>`, `PageFaceKey.pane`); a pane that stays until it is closed also
+has its own ask (the title only when the agent gave one, never one its face drew; face or
+code, reads and keys as given, its glass, the addresses it was admitted, and the place and
+size the agent last gave its window, a later place or size merged with it axis by axis
+(`place` drops a remembered `x` and `y`; a dimension not given keeps the remembered one);
+never the published face, so no file grant reaches the disk) written to `panes.json` in the
+app's data whenever it is shown or placed. Closing it ends its presence, not the agent's
+knowledge of it: when it closes (the user's Close, the agent's `close:true` or `pane.hide`,
+one not yet back included) its ask stays in `panes.json` marked closed, the newest 12 closed
+panes kept across conversations; it is forgotten when its conversation is archived or Keep
+makes its id a page. A pane shown with `until:"turn"` keeps no ask, open or closed. Like an
+open ask, a closed one is not touched when a memory is forgotten. `pane.room` (as `closed`,
+each by id and the title the agent gave it, if any) and `{view:"face"}` alone list this
+conversation's closed panes, never one whose id is now a kept page; `pane.show
+{view:"face", id}` with no face or code brings a closed one back through the same show (its
+given title, face or code, reads, keys and glass), its reads read afresh through the calling
+turn, a title its face draws drawn afresh, its admitted addresses starting empty so only this
+turn's previews admit them (the saved set serves only the HUD's restore), `until:"closed"`
+unless the call gives another, `glass` on the call over its own, and its window placed where
+the agent last placed it, merged with any place or size the call gives; the answer says it
+came back. A cancelled call ends as cancelled. When the HUD
+comes up (it tells the body, `FaceAct.hudUp`), each one not held comes back through the
+same show, its sources admitted afresh and its reads read once under the app's own read
+authority, with no turn step, published only if its ask is still kept at the show's last
+step. Its window opens quietly (`PaneRoom.Ask.quiet`): ordered in behind the panes already
+up, raising, reordering and focusing nothing, where the user last left it, at the size the
+user's hand made exact (`HUDLayout`'s place keeps it), else where the agent last asked; one
+already open is left alone. A restore that is stopped (the window process gone) keeps every
+ask; one that will not show is dropped, and `pane.room` names it with the reason
+(`ConversationPanes+Restore.swift`). Showing a face or code again with the
+same id replaces that pane in place with a fresh revision, and a new id adds a pane
+beside the others. `{view:"face", id}` alone shows it again with its existing live
+feed and reads it back as prose with each read, its causes and its last answer's
+time or error; `{view:"face"}` alone lists this conversation's panes and changes
+nothing. `close:true` retires the pane `id` names, or without `id` every pane of
+this conversation; `pane.hide {id}` retires one and `pane.hide {all:true}` every
+pane the agent holds in any conversation (`pane.hide` with neither closes the Work
+pane, as before). Closing a pane that is not open succeeds with `changed:false` and
+`effects:"none"`, saying it is already closed, and asks the window only to read the room, so a
+pane reopened meanwhile is never closed by it. A close answers with verb `close`, naming each pane closed; pane
+actions answer and refuse with target `pane`. A pane ends with the app (one kept until
+closed comes back with the HUD), when its conversation is archived, when
+it is closed, or, in the HUD, when its `until` turn ends and the user does not have
+hold of it; each end withdraws its reads.
+`until` names how a shown face lives (`ConversationPanes+Until.swift`): `closed`
+keeps it until the user or the agent closes it; `turn` settles it to its final
+state when the newest turn that showed it ends, then in the HUD it leaves unless
+the user has hold of it (in the Work pane's Pane tab it settles and stays). A pane the user asked to see stays (`closed`); a pane the agent
+makes to show its work as it goes passes `turn`. With no `until`, a re-show
+(`{view:"face", id}`, or the same id with a face or code) keeps the pane's own,
+and a new pane takes the user's standing choice, `hud.set {pane_until}`,
+`closed` unless the user chose otherwise; an explicit `until` always wins, on a
+re-show too. An id-only re-show in a later turn binds a `turn` pane to that turn,
+so it leaves with the newest turn that showed it, and rebinds its `turn.record`
+reads to that turn, reading them once through it and serving them anew. Every
+show's answer, an id-only re-show's included, says which: "In the HUD it leaves
+when this turn ends, unless the user has hold of it (in the Work pane it settles
+and stays); until:"closed" keeps it open." or "It stays until it is closed."
+It is checked once when the call is admitted: any other value refuses
+`bad_until` naming the two, and `until` on anything but `view:"face"` with its
+face, code or id refuses `until_without_face`.
+A pane's `turn.record` read, its action resolved as the door resolves it,
+always reads the turn that showed it and hears `turn.step` and `turn.plan`; one
+naming another turn refuses `turn_record_other_turn`, so every re-read and a
+Keep stay on that turn. When that turn's record settles (its terminal trace
+persisted, its lifecycle gone or ended, or its conversation gone; a turn already
+settled when the pane is registered settles it then), the pane's `every`
+interval reads stop (one that also names signals keeps hearing them), its
+signal-driven reads stay heard, so a late receipt or the turn's own end time
+still draws. Its `turn.record` reads are read once more first, so the drawing it
+settles on is the finished turn's, and that drawing is published as leaving
+(`PartFaceSnapshot.leaving`, on the same `version` the window draws); a pane
+whose turn had already ended when it was shown is settled but not marked leaving.
+The leave is that one fact, decided once, on the main actor, by the HUD window
+drawing that version: unless the user has hold of it (the pointer is over its
+window, its window is key, it is being dragged or resized, or the user moved,
+resized or acted in it, Keep included, since it opened), it closes through the
+same Close the user's tap makes, which retires the pane and forgets its frame;
+held, it stays settled in place until the user or the agent closes it, and that
+version's mark is not looked at again. A re-show publishes a new version with no
+mark, so an older turn never closes it, and a close begun on the leaving version
+is checked against that version at each try, so a replacement ends it. With the HUD off (the Work pane's Pane
+tab) or no window, nothing reads the mark and the pane stays settled in place.
+Leaving with a line under the conversation that shows it again is not built.
 
-- `expect` is what must come back, as a shape laid over the step's result.
-  Text is met by containing it, whatever the case; a number or true/false by
-  equality; `null` by nothing being there (missing, null or empty);
-  `{exactly: v}` by the whole value; `{not: shape}` by the shape not being
-  met. `"non-empty"` means any present value and `"any"` means anything; other strings are looked for as text.
-  Omit `expect` when you have no result to check. An object is met field by
-  field and a list by each entry being met by some element. A bare string over the whole result is looked for in
-  every value the action returned: not in field names, not in the receipt's
-  own bookkeeping (`action`, `status`, `execution`, `effect`, `read_only`,
-  `irreversible`), and not in a value that is only one of the step's own
-  arguments said back; a named field is looked at as it is. A step that ran
-  and is not as expected stops the deed as a failure does: the batch is not
-  `ok`, `stopped_at.because` is `surprise`, and
-  `surprise: [{place, expected, found}]` shows what was actually at each
-  place. A step that runs after the stop is not judged, and its receipt says
-  so (`expect: "not judged: …"`).
-- `{found: "<step>.<path>"}` as an argument value, at any depth, takes that
-  value from an earlier step's result before the step runs. The step is its
-  1-based number or its `as` name; the path walks object keys and zero-based
-  list positions; the step alone gives the whole result. Values pass whole;
-  gluing text is a script's work. A reference that cannot be resolved (no
-  such earlier step, a step that did not run or failed, a path not there)
-  means the step does not run and the deed stops there, its receipt naming
-  what was at the deepest place reached. A step's `page`, `item`, `find` and
-  `expected_version` also accept `found` or `only`. Each reference in these
-  positions must resolve to one nonblank string.
-- `{only: "<step>.<list>.<field>"}` is `found` that never picks among
-  several: each list the path passes through by name, and the one it ends
-  on, must hold exactly one element, which the path then continues into
-  (`1.contacts.phone` is the phone of the one contact). A list of none or of
-  several is a value that is not there: the step does not run, the deed stops
-  as it does for `found`, and the receipt (`only_not_one`) says how many there were; the
-  earlier step's own receipt, in the same answer, shows them. A numeric index
-  in the path is taken as written.
-- `expect: {count: N}` is met by a list of exactly N: the value itself when
-  it is a list (`{rows: {count: 2}}`), or the one list in what came back when
-  the result has no `count` field of its own, which is matched as before.
-- `as` names a step for `found` or `only`. Names are unique, not empty, not all digits
-  and hold no dot, or the whole batch is refused before anything runs.
-- `cleanup: true` marks a step that puts back what the deed moved. It runs
-  after a stop, through its own gates, unless its own `found` cannot be
-  resolved, which is the case when the step that moved the thing never ran.
-  What ran after a stop is listed with each cleanup marked as one, and
-  each step that did not land said so.
+In the HUD each pane is a window of its own (`HUDPane.own`, keyed by its page key;
+`HUDController.framePane`), placed, sized, dragged and resized apart from every
+other, as many at once as the agent shows; no cap, since nothing breaks without one.
+The agent places it with `place` (`center`, `left`, `right`, `top`, `bottom`,
+`top_left`, `top_right`, `bottom_left`, `bottom_right`, on the display the pane is
+on) or `x` and `y`, the glass's top-left corner in points from the main display's
+top-left with y down (−20000 to 20000, so any display; either beside `place` moves
+only that axis), and sizes it with `width` (160–8000 points) and `height`
+(100–8000), either alone keeping the other and the pane's resting corner: the top-left, or the right or bottom edge when the pane sits flush against it; a held pane eases to its new size. Given no `height`, a pane is as tall as its drawing: it opens at the drawing's height and follows it as it grows or shrinks, its resting corner held, between a floor of the title bar, one row and the strip and a ceiling of the lesser of 70% of the display's visible height and the room between its resting edge and the visible frame's far edge, so it never grows off the display, past which the face scrolls; a show of a pane that follows its drawing answers once the revision it published has measured (body, bar and strip) at the pane's own width and the window has taken that height, so the answer's frame is the settled one and `settled` is true; when it cannot, `settled` is false and the answer says why in plain words (a newer show replaced it, its height is fixed, the user's hand has it, it cannot draw, it closed, or the call was cancelled), and a pane closed before its window opened answers that its window is not open (`presentation` `closed`); the window settles every wait on a revision its pane's slot no longer publishes, once each, as soon as it sees the newer presentation published (drawn or not), and a late show of a displaced revision answers at once without touching the newer one's wait; a `height`, or the user resizing the pane by hand, is exact and ends that for the pane. Width never follows the drawing. The window process
+fits them to the visible frame of the display the pane lands on; the floor keeps
+the title bar's grip and Close usable. A value outside its range, or a `place` not
+listed, refuses `bad_frame` naming its `argument_path` and shows nothing. While the
+user is dragging or resizing that pane, the user's hand wins and nothing moves. A
+new pane given no place opens on the free spot nearest beside Presence: inside the
+visible frame, its glass a margin clear of the other panes, the frontmost app's
+windows (when the app itself is in front, as while the user types in the HUD, the
+app's whose window stands frontmost behind it) and the pointer; only when the screen holds no such spot does it step down and right past
+any pane whose top-left it would share. Each window's frame, whether the agent
+placed it or the user dragged it, is kept in `HUDLayout` under its key. A show
+that repeats the position (or the size) it last gave an open pane does not move (or
+resize) it, so a pane the user dragged stays where they put it; only a new position
+or size from the agent moves it. The title
+bar's Close on a live pane is the user's tap on its Close lever (the same act,
+admitted the same way), so the pane retires; on a kept page's window it only hides
+the window, which the places open again. Tossing the pane forgets its frame. Keep
+turns the window into the kept page's (`page/<id>`) in place, and that frame is
+kept across closes: the kept page opens there again. Kept pages, places and
+threads stay in the single page pane; Look, Make and Sense show in the HUD's Work
+pane beside it, so the page stays. `pane.room` (a read; nothing moves) reads the room, and
+every `pane.show` and `pane.hide` that reaches a window process answers with it as
+`room` (`PaneRoom`): `displays` (each display's visible frame), `hud` (the HUD's own
+panes on screen: chat, presence, views, orb, page, work), `panes` (every pane window of
+the agent's, with its `conversation`) and `front` (the frontmost app's on-screen
+windows, read the same way, each named by the app, frames only, from the window list's bounds, which
+need no Screen Recording grant; never the app's own; `null`, and said so, when
+unreadable or when no other app's window shows), each
+`{name, x, y, width, height, display, on_screen}` where the glass is, in the same
+points `x` and `y` take; a show also answers with `frame`, that pane's window. A
+window still settling toward a place or size is reported at the frame it settles
+to, so the answer carries the frame applied. With
+the HUD off the Work pane's Pane tab shows the pane the agent showed last in that
+conversation, and place and size are not applied; the answer says so. A pane is
+one pane wherever it shows: what the user typed, selected, unfolded and scrolled to
+goes with it from its HUD window to the Pane tab and back (and is let go when the
+pane is), and leaving the HUD turns the Work pane to its Pane tab when the pane it
+holds for the open conversation, the one the agent showed last, was showing in its
+own window. A show
+(`presentation`), `pane.room` (`presentations`, one for each pane this conversation
+holds, each HUD pane resolved on its own) and `pane.look` (`presentation`) all answer
+with the one presentation the window reads from what it shows and from the presentation
+a live host has mounted on screen, judged with the asking turn, in the window's words:
+`visible` (its current presentation mounted in its own HUD window, or on the Pane tab
+of the open conversation in Advanced with the Work pane on that tab), `drawing` (its
+place is open but that presentation is not drawn yet), `held` (on the Pane tab behind
+another pane, another tab, a closed Work pane or a hidden window), `other_conversation`,
+`waiting_for_advanced` (the window is in Simple or another view that draws no Work
+pane), `closed_by_user` (the user closed the Work pane during the asking turn), `closed`
+(its HUD window is not open) or `undrawn` (the window could not draw it, and why). A control or
+form the packet gives no setter is bound to the pane's own `pane.set`: what the
+user moves is kept by row id in `controls` and the face drawn again, and no turn
+runs. A face is drawn
+again only when its input changed (a control moved, a read gave a different
+answer, or a read went stale or fresh again), and published only when what it drew changed, except that a move
+the user's hand made is always published, so the page's revision moves with each accepted move. While the user drags
+a slider bound to `pane.set` at the Mac, its value goes out as it moves, one at a time, each after the last move was
+accepted and its redraw arrived, and the release by the same rule. A pane is live only
+while a window holds its page on screen (`LiveFaces`, told by `PartFaces` when
+a page comes into or leaves sight): unseen, nothing reads; seen again, the face draws
+again with its reads' true ages, missing readings run, and caused readings refresh
+unless checked within five seconds, with `turn.record` exempt from that delay. Afterwards a read runs as a page's own read
+(`tools.pageRead`'s path, the app's authority, the same action and args); a
+failed read reaches the face as `{error, at}`, beside its last good `value` and
+marked `stale` when it had one; a read that stops answering on its interval is
+marked `stale` by its own hold on the one clock, the one redraw time alone
+causes; a face that throws shows one
+plain failure row in its place until it draws again. The stem's levers beside
+it are the user's: Send, Keep and an ask first set the edits still pending in the
+pane's own setters (its text fields, folded, filtered or not, and its forms, through the
+form's own validation), one at a time, each from the revision the last one published and
+only while the same presentation still holds that control, then act at the newest
+revision; when one is not taken the fields keep what the user wrote, the act says so and
+nothing is sent or kept. A setter the packet gives is never run this way: its draft waits
+for the user's own submission, and protected entry is never touched. Send (drawn only when the face holds a control or an ask; a
+pane that only shows has nothing to send) starts one hidden card-answer turn here
+with the words
+`The user sent the pane "<title>" (<id>). Its values now: …`; Close retires it,
+bound to the presentation it was drawn on (`shown`), so a Close drawn before a re-show
+refuses `pane_replaced` and the newer pane stays;
+Keep saves it, with the tap's authority and through the same `ability.save` and
+`ability.keep` doors and their gates, as a part of the same id
+(`face:{page:id, projection:true}`, reach empty); then the pane retires and the
+kept page opens where it was. A fixed face is kept as its packet with current
+values and setter-less controls bound to `authored.<id>`, and with the reads its
+compositions' binds name (none when it binds none), so its binds are fed the same way; code is kept as the
+same code, with its reads declaration and control values in the notebook
+(`{controls, reads, keys, title}`), and the kept page is live the same way, by
+the same feeder: its notebook's reads are read while the page is on screen and
+reach its face as `input.reads`. A failing face is not kept, by the same one
+calculation (`face_failing`). A refused step is
+Keep's answer and the pane stays. A link on the pane (an approval's included) is
+followed through the page's own link handler, an approval opening its detail sheet,
+and a link that fails says why under the pane.
 
-"The result" in both is what a script receives from the same call: the
-action's answer without the echoed arguments, guidance and provenance. The
-agent's own arguments are therefore never matched. Under `preview`, a step that
-was only described has no result: its `expect` is not judged, which its receipt
-says, and a `found` into it cannot be resolved.
+`hud.set {chat:"folded"|"open", locked:true|false, pane_until:"turn"|"closed", glass:{tint?, clearness?}|"default"}`
+takes any of them. `chat` and `locked` change the HUD through its own controls
+without taking keyboard focus and return both current values and the
+`pane.room` reading; they require an attached window in HUD view and name the
+current view when they refuse outside HUD. `pane_until` is the user's standing
+choice for a pane shown with no `until` (above): `closed`, the default, or
+`turn`; the agent sets it when the user says they want panes gone once the work
+is done, or kept. It is a preference (`nativeagent.paneUntil`) read at each
+show, set without a window and answered as `pane_until`; any other value
+refuses `bad_input` before it runs. Beside `chat` or `locked` it is saved once the window
+has applied them. `glass` is the HUD's glass look (`GlassLook`), the one material its chat,
+presence and panes are drawn in: `tint` is `#RRGGBB` or a tone token (`accent`, `good`,
+`warn`, `bad`), `clearness` how much desktop shows through, 0 (solid) to 0.7 (clear); with
+none set the glass is today's, black at 0.33, and `"default"` goes back to it. It is a
+preference (`nativeagent.hudGlass`), saved without a window like `pane_until`, and every
+HUD surface crossfades to it. A pane's own `glass` on `pane.show` is drawn over it, field
+by field: `"default"` gives the pane back the HUD's, and with none a re-show keeps the
+pane's own; `{view:"face", id, glass}` changes only the glass, in place: the held pane's
+look is published and nothing else (its face, reads and presenting turn untouched, a quiet
+pane left quiet, its window neither raised nor reordered). The look rides on the pane's presentation (`PartFaceSnapshot.glass`). The
+words always read: the words' own dark edge (`GlassLook.edge`) is today's halo up to
+today's clearness and deepens and widens with it past that, and the ground drawn is derived
+from the asked look in one place (`GlassLook.drawn`), over a white desktop under the whole
+stack words can sit on (the pane's ground and brightest sheen, a nested surface's ground and
+sheen, and the 14% hover wash), the clearness capped and then the tint darkened, its hue kept,
+until the white words and the secondary words both read at 4.5:1 against their edge. Every
+`hud.set` and `pane.room` answer says the HUD's glass (`glass`: what was asked and what was
+drawn, with the bare stack's measured `contrast` and `secondary_contrast`, the `edge`, the
+`edged_contrast` and `edged_secondary_contrast`, `edge_carries` when the edge is what holds
+the words past the bare stack, `solid` and `solid_contrast` for Reduce Transparency's solid
+ground, and its `source`): `hud.set` knows only what it saved (`source:"saved"`; each window
+draws it once it reads the change), while `pane.room` gives the look the window resolved and
+whether Reduce Transparency draws it solid (`source:"window"`), and a pane's own glass in the
+room is resolved over that; a show that gives `glass` or holds its own says the pane's, and
+`room` names a pane's own glass beside its frame, and what keeps a pane from drawing
+(`issue`) when something does. Keep carries the pane's glass to its kept window. A bad look refuses `bad_glass` naming
+`args.glass`; `glass` on anything but `pane.show view:"face"` with an id refuses
+`glass_without_face`. A colour never carries meaning alone.
+
+A tap can be the user's word to the agent: the same door as Send, with the tap's
+identity added. A face marks what the user may tap to speak. A row's
+`ask:{label, tell?}` draws a button in that row (the renderer's ordinary button,
+`label` one line of at most 40 characters; a row that asks holds no control), and any
+canvas item, a group included, may carry `ask:{tell?, label?}`, named by its `id`,
+`label` or `text`: its drawn bounds, at least 28 points square, become a tap target
+(the topmost asking item wins, the pointer is a pointing hand) and an accessibility
+button; at most 40 items of a canvas ask. `tell` is any JSON value the face chooses,
+at most 2 KB written out. `PartFace.bound` binds each ask to `page.ask {asked, label,
+tell}`, and no packet key may call or name `page.ask`. The tap is admitted as any row's
+is, its call matched to the face as shown (`PartFaces.actOutcome`), and then starts
+Send's one hidden card-answer turn with the user's authority in the pane's
+conversation, delivering `The user tapped “<label>” on your pane <id>.` and
+`{pane, asked, tell, controls}`, every control's current value
+(`NativeAgentEngine+Asks.swift`). It never cards and adds no authority beyond a message
+from the user there: the turn is an ordinary turn under the conversation's Trust. The
+pane stays open and unchanged; the turn may `pane.show` or `pane.set` it. While a turn
+runs in that conversation (its `busySessions` slot), this one included, the pane's asks
+are held: drawn dimmed, read `(held: the agent is answering)`, and a tap is refused, not
+queued. Only the user's tap at the Mac fires one: `pane.set` moves controls only, no
+own-control name rings an ask, and another door refuses it. A kept page keeps its asks
+and holds no conversation of its own, so its tap speaks in the conversation the tapping
+window has open, naming the page (`page` in place of `pane`), and is refused
+`conversation_required` when none is open; a kept page's asks are not dimmed, and its tap
+while that conversation answers is refused. The pane's words name what on it asks, its
+reading marks a row `[asks: <label>]` and a canvas item `asks`, and `pane.look` draws
+them as they look.
+
+The agent sees and moves its own pane without the user's hand.
+`pane.look {id?, page?, surface?: "hud"|"window", width?}` (a read) has the
+window process draw the pane (or `page`, a kept page of its own) with the
+shared `FaceView` and its Send/Keep/Close strip (on the HUD look the bar carries the
+title and Close, so the strip there draws neither; held at its foot, as the live pane
+holds it: the face scrolls above the strip, which no face pushes out of view and no filter hides; a drawing past the height cap cuts the face, never the strip) in a window never ordered in,
+at 2x (`drawPane`, `PaneLook.swift`); on the HUD look its glass is the solid ground of its look (the pane's own over
+the HUD's). `surface` defaults to where the pane shows
+now, else the HUD. When `width` is omitted, a pane showing in the HUD is drawn at
+its window's own width and height (the glass, as `room` gives it), the visible Work
+pane at its measured width, an offscreen window drawing at the Work pane's stored
+width, or 420 (HUD) or 520 (window) when no such width applies; with `width` it is
+drawn that wide, as tall as it runs. A widthless look at the visible Work pane
+reports `pane_layout_pending` while its first measurement is pending. Widths are
+`pane.show`'s, 160–8000 points (`PaneRoom.widths`), and the answer identifies a
+measured width limited to that range. It also says, for a pane, the same one
+presentation a show answers with (`presentation`, judged with the looking turn), and for
+a kept page whether the user has it on screen (`PartFaces.seen`). A look at a closed pane a show brings back
+draws nothing and reopens nothing: it refuses `pane_closed`, saying how to bring it
+back. The image reaches the turn the way a look's pixels do, with
+no frame_id, beside the pane's words, and stays with the turn even when another step of
+the same call fails: a call's delivered images are dropped only when it was stopped
+(`TurnEngine+DispatchRound.swift`); with no window process it refuses
+`no_window`. Kept page lookups return inventory and claim failures from the
+page owner, including `page_claim_conflict` for competing claims. A successful
+inventory read with no matching claim returns `no_page`. The pane lookup
+covers this conversation's panes; `id` may be left out only while it holds one, and
+otherwise refuses `pane_id_required` naming them.
+`pane.read {id?}` (a read) reads each view in the pane as the window holds it: a source
+that failed to load or play after admission says why, and each live page gives, from one
+snapshot of the page the pane was admitted with, the address it is on after the user's
+clicks, its title and the text in its viewport, or why it could not be read (refused, not
+seen, an earlier source still in the window, failed); every field and the words built from
+them pass the redactor `browser.read_text` uses, an address loses its user and password, and
+the answer is marked as web content; with no window process it refuses `no_window`.
+`pane.set {id?, controls:{row: value}}` moves controls as the user's hand does
+(the control state is kept, the face drawn again, reads untouched) under
+`pane.show`'s gate and fence, never carding; a row that is no control, or a
+value that does not fit it, refuses naming `args.controls.<row>` and moves
+nothing. It answers with the pane's words. Send and Keep stay the user's;
+`close:true` and `pane.hide` are the agent's Close.
+
+A step in `actions` may carry keys of its own beside its call (`expect`, `as`,
+`cleanup` and `step`, its name in the agent's words); they are read by the batch
+and never reach the action, except that an action declaring its own `step`
+argument (as `ability.read` does) takes the flat `step` as that argument. `found` and `only` are one-key reference values
+accepted inside `args` or in `page`, `item`, `find` and `expected_version`. The `app` schema's `actions`, `expect`, `then_say` and `with`
+descriptions (`AppToolExecutor+ToolSchemas.swift`) are the grammar, and
+`AppToolExecutor+DoorBatch.swift` the receipt fields. The laws:
+
+- A bare string `expect` over the whole result is looked for in every value
+  the action returned. The match skips field names, receipt bookkeeping such
+  as `action`, `status`, `execution`, and `decided_by`, and values that only
+  echo a step argument. When the door wraps an action's answer in `result`,
+  its outer `page`, `label`, `owner`, `side_effects`, and `underlying_call`
+  are stripped before unwrapping. `found` and `only` read the projected answer.
+  Script action calls add `call` and `effects` to projected objects and
+  receive the original receipt when the projection is a list or a scalar.
+- A step that ran and is not as expected stops the deed as a failure does:
+  the batch is not `ok`, and `surprise` shows what was actually at each place.
+  A step that runs after the stop is not judged, and its receipt says so.
+- A `found` or `only` reference that cannot be resolved means the step does
+  not run and the deed stops there. `only` never picks among several: a list
+  of none or of several is a value that is not there, and so is a list of one
+  that is not the whole collection. The object holding the list decides, and a
+  list is whole only when nothing there says there is more or that it is unknown
+  (`AppToolExecutor.doorReadsOn`), judged in this order. First the whole result:
+  a partial or incomplete read, `total_is_complete: false`, incomplete coverage,
+  a retained result that was not kept whole (`full_result_retained: false` or
+  `omitted_bytes` past 0) or a source that continues is never whole; coverage
+  that says complete speaks for the scan, not the list. Then the list's own
+  markers (`<list>_has_more`, `next_<list>`, `<list>_offset`, `<list>_count` or
+  `<list>_total`, `<list>_omitted`, `additional_<list>`, `<list>_truncated`
+  beside it) decide when it has them. Otherwise the holder's explicit marks of
+  more: `has_more` true; any nonempty next offset, cursor, page or page token,
+  `next_after_id`, `continuation`, `earlier_before`, `older_before_*` or
+  `source_continues`, even beside `has_more: false`; an `offset` past 0, or a
+  `start` or `skip` past 0 where it holds a list; a `page` past 0, or a span
+  beginning at `page` and covering `pages_read` (one when absent) that ends
+  before `page_count`; `truncated` true or a nonempty list of reasons; `at_limit`,
+  `limit_reached` or `more_matches_in_page` true; `omitted` past 0; a stray
+  `*_has_more`, `*_omitted`, `additional_*` or `*_truncated` naming no other
+  field it holds. Only after all of those does a total count, and only when the
+  holder holds exactly one list and declares no other `unit` for its counts: a
+  `total`, `total_size`, `matched_count`, `matching_sections`, `matching_total`
+  or `total_pending` larger than that list is more, a `total` equal to it proves
+  it whole, and without either a list as long as its declared `limit` or
+  `row_cap` with no `has_more` is unknown. A total speaks only for the collection
+  it belongs to, so a holder of several lists gives each that needs one its own
+  `<list>_total`. `only` resolves an actual list of one: a path that picks the list's
+  member by index does not satisfy it (`found` chooses a member), and a path
+  that reaches no list is read as `found` reads it; an index may locate the parent of a nested list that `only` then
+  checks. Any object reached by name, such as a `record`, is judged by its own
+  markers when it carries any; one that carries none is not whole when an
+  enclosing object, up to the item it sits in, fails the whole-result marks
+  above. Producers keep that evidence: a page returns its own starting `offset`
+  (a raw `result.page` page in bytes, saying `unit: "bytes"`), a capped list its
+  total or `has_more`. `result.page`'s `select` keeps, beside what it names, each
+  enclosing object's whole-result marks and coverage booleans, and the named
+  list's or field's own paging fields and `<list>_*` markers, never other
+  siblings; when the holder has several lists, no count unit and no marker
+  belonging to the named list, a larger unassigned total becomes
+  `<list>_has_more: true`, and a number selected from an object that is not whole
+  comes with `partial: true`, so a projection may weaken the proof and never makes it.
+- `cleanup: true` marks a step that puts back what the deed moved; it runs
+  after a stop through its own gates, never after the user stops the turn.
+- Under `preview`, a step that was only described has no result: its `expect`
+  is not judged and a `found` into it cannot be resolved.
+- A batch that qualifies for one card checks the grouped changes through action
+  argument admission. When the user's own words authorize the batch, the steps
+  run in order through ordinary admission. Otherwise the first grouped argument
+  refusal ends the batch before any step runs or any card is raised.
+
 Each step's owner reports whether it ran or was previewed; the batch aggregates
-those outcomes. A list that fills its requested page counts as complete even when more rows remain. The receipt keeps its continuation and any independent coverage gaps.
+those outcomes. A list that fills its requested page counts as complete even when more rows remain. The receipt keeps its continuation and any independent coverage gaps. A read step that returned part of what is there has landed: the batch counts it as completed and its `detail` says how many read a part. When every step's ending is known and one failed or was refused, the batch ends as its worst step did, never as unknown; a step still waiting on an answer leaves the batch unknown.
 A preview beside a completed change never relabels the batch
-as `preview`. An empty `find` returns `ok` with `reason: no_match` and does not
-stop later changes. Stop before the first step returns `canceled`; Stop after
-a step retains `partial` and the individual receipts.
+as `preview`. An empty `find` does not stop later changes. Stop before the
+first step returns `canceled`; Stop after a step retains `partial` and the
+individual receipts.
 
-`then_say` holds the agent's closing words as text. `with` maps each slot name to
-`{found: "<step>.<path>"}` or `{only: …}`. Put them beside `actions`. A completed read may
-omit `expect` when a later completed step uses its result through `found` or `only` in an
-argument, `page`, `item`, `find` or `expected_version`. Using the read only in `with`
-still requires an `expect`. Give every other step its own `expect`.
-For a single `action`, put `expect` and `then_say` beside it. An `expect` beside a single action without closing words has nothing to check and is dropped.
-The door runs the same check on step 1, whose result supplies any slots.
-A slot whose entire value is a UTC instant uses the Mac's current time zone
-and keeps any fractional seconds.
-
-At key validation, the door treats null `then_say` or `with` as omitted and
-returns `unknown_key` for either remaining key outside a batch. A
-`page: "visible"` call without `action` returns `app_window_unavailable` before
-key validation if no window is connected. Batch validation returns
-`invalid_actions` before any step runs if `then_say` is blank or non-text, or if
-`with` comes without `then_say` or lacks the required object shape of one
-`found` or `only` reference per slot.
-
-When closing words are requested, batch settlement supplies its own `then_say`
-as `{stands: true, words}` with each named slot filled, or `{stands: false, because}`
-with the first reason the words cannot stand. A batch grouped onto one approval
-card returns `needs_person` before settlement, with no `then_say` field.
-
-The words stand when every step ran and landed fully, each supplied `expect` held,
-and each step without one supplied a read as described above.
+`then_say` beside `actions` (or beside a single `action`, making it a batch of
+one, or beside a `script`) holds the agent's closing words; `with` fills their
+slots from results. One judge settles all three (`doorClosing`,
+`AppToolExecutor+BatchValues.swift`): the words stand only when everything the
+call did is settled and proven by receipts. In a batch, every step ran and landed
+fully, each supplied `expect` held, and each step without one supplied a read to a
+later step. In a script, the script returned normally and every call it made
+landed in its ledger (`ok`, no card, no side effect, nothing stopped, unknown or
+owed), and the host's own receipt of each call, as it came back before the ledger
+recorded it, is a complete read: not partial, open, unknown in effect or waiting.
+A script's calls carry no `expect`, so a call that changed something, or a script
+that made no call, keeps the words from standing. What the script computed or
+returned never fills a slot or proves anything: beside a script, `with` binds
+from those receipts by call number, in the order the script made the calls
+(`{found: "2.title"}`, the batch's path syntax over its step results), and with
+one call a `{slot}` that `with` leaves out is `1.<slot>`, as a batch of one takes
+it; words that need a value the script computed itself do not stand. A read that
+lands with more behind it, or that began partway, proves only what is on its
+page: a slot may read a field of an item on that page, or of a record reached by
+name, but a slot that speaks for the whole result (an `only` as above, or a
+number read outside any item from an object whose markers, judged as above, say
+there is more or leave it unknown, including any of its lists' own `<list>_*`
+markers, such as a count or total) keeps the words from
+standing, because the read was one page of more. The supplied
+`with` is checked, its shape and each reference's step, before anything runs or
+any slot is inferred. Words that come out blank never stand, and a Stop raised
+while the words are judged keeps them from standing.
 A preview, Stop or hand-back keeps them from standing. So does a deed that only read when `with`
 fills no slot from it: words that carry nothing it read are never the answer, and the agent answers from the result. So does any receipt or
 script call marked `irreversible: true`, or a readable, untainted message from
-the user waiting at settlement. The words can stand while a peer's message
-waits. Each slot must resolve through `found` or `only` to a number, boolean or
-one line of text of at most 120 characters; `only` also needs each list its path
-passes through, and the one it ends on, to hold exactly one.
-For a single action, a brace naming nothing in `with` is filled from the field of the same name in its result
-(`{found: "1.<name>"}`); in a batch it is refused before anything runs. Unfilled `{slot}` words never reach the user. The shipped turn says standing
+the user waiting at settlement, or an arrival the turn has
+joined or a person waiting when the turn takes the words. The words can stand
+while a peer's message waits. Unfilled `{slot}` words never reach the user. The shipped turn says standing
 words and ends with no further model call when the round's only call is the
-single action or batch that requested them. See the
+single action, batch or script that requested them. See the
 [turn anatomy](ANATOMY_OF_A_TURN.md#5-the-model-answers-or-requests-a-tool).
 
 A readable, untainted message from the user waiting in this conversation
-hands an `actions` batch back before its next step, including a read. The
-result has `reason: person_arrival`, remaining entries in `unrun`, `next_step`
-(1-based) and all earlier receipts. With no started entries it is `skipped` /
-`not_run`, `effects: none`; otherwise it is `partial` unless an earlier receipt
+hands an `actions` batch back before its next step, including a read
+(`reason: person_arrival`), with all earlier receipts. With no started
+entries it is `skipped`; otherwise it is `partial` unless an earlier receipt
 failed. That failure keeps the batch failed, its remedy and failure detail;
 failures nested in receipts count too. The hand-back adds the unstarted steps
 without erasing that evidence, and earlier effects stay in their receipts.
@@ -168,31 +668,71 @@ Home names belong under `item`; registry action IDs belong under `action`.
 A home item can change state or send a message immediately. Read its room
 first: home items do not support `preview` or `expected_version`.
 
-`record.read` reads the agent's own committed history through `ExperienceStore`:
-`args:{of:"experiences", id_prefix:"happening:person."}` reads presence happenings;
-`args:{of:"details", source:"attention", kind:"attention.ignite"}` reads attention
-provenance. Experiences also filter by exact `id`, `kind` and `open_only`; details
-by exact `subject`, `subject_prefix`, `kind`, `source` and inclusive ISO `since`.
-Filters combine, prefixes are literal, and both return newest first with a
-positive `limit` (default 20, raised by the caller). `matched_total`, `returned`
-and `has_more` make page coverage explicit. Whole detail JSON rows retain their
-8 MiB store cap; named row gaps make the result partial. In a turn an untrusted peer steers, both reads keep to that turn's own conversation: a readable row from another conversation is left out, and an unreadable row, whose conversation cannot be verified, is an anonymous gap without its id or words. Missing storage fails
-without initializing it. [Experience](EXPERIENCE.md#reading-the-agents-own-record) owns
-the fields, order and absence semantics. The action declares `read:true`.
+`record.read` reads the agent's own committed history through `ExperienceStore`;
+[Experience](EXPERIENCE.md#reading-the-agents-own-record) owns its filters,
+fields, order, page bounds and absence semantics. A page holds at most 200 rows and stops before 256 KiB,
+always keeping one row (a detail too large for one answer comes clipped); its `next` continues by
+`before` and `skip` without naming an anonymous row, covering every match once.
+An exact `id` adds `history`: each obligation's phases in order with their `at`
+and `attempt`, and the outcome's `at`, collected in the read's own checked replay. In a turn an untrusted peer steers, both reads keep to that turn's own conversation: a readable row from another conversation is left out, and an unreadable row, whose conversation cannot be verified, is an anonymous gap without its id or words. Missing storage fails
+without initializing it.
+
+`turn.plan {steps:["Read the brief","Make the change","Check the result"]}`
+shows the user a plan for work of several steps they will wait through. Pass
+1 to 12 nonblank phrases of at most 80 characters. `steps` alone sets or
+replaces the plan and starts step 1. `advance:true` alone marks the doing
+step done and starts the next pending step, wrapping to any earlier pending
+step if needed. For out-of-order edits, pass `done:[n]`, `start:n`, or
+`drop:[n]`, using 1-based step numbers. These edits can share a call if
+they name different steps. Starting a pending step returns any other doing
+step to pending. Updates require an existing plan. The action refuses a
+missing live calling turn, invalid arguments, starting a finished step, or
+advancing without a doing step. The reply lists each step and its state.
+The plan clears at turn settlement.
+
+`turn.record {turn?}` (a read) reads a turn's record as the app keeps it,
+never as anyone says it went (`TurnRecord`, folded by `TurnFaceProjection`
+from each turn face it posts): `turn`, `conversation`, `state` (running or
+ended), `phase`, `started_at`, `ended_at`, `elapsed` seconds, `answering`
+(the model call answering now), `doing`, `plan` (`turn.plan`'s steps, each
+`{id, n, text, state, said, started_at, elapsed?}` with state pending, running,
+done or dropped; a step still running when the turn ends reads unconfirmed),
+`steps` (the steps taken, one per call the agent made: a call run inside another
+(an `app` call's action, a batch's or script's steps, a pane's first reads) folds
+into the call that ran it, which carries the worst outcome of what it ran (a
+pane opened whose first read was refused reads refused, and says so) and is
+named by the `step` the agent gave it, else, when it is a batch, by the steps
+that ran, as the batch's `ran` lists them (each step's resolved action, page,
+item or find), or, when it is a script, by the actions it called without their
+arguments; a pane's later reads run as the app's own
+and are no step of any turn; gathered by their stable ids across the whole turn,
+the newest 50 with `earlier_steps` counting at least the rest the app saw
+(the turn's presentation holds 12 finished steps, so steps that came and went
+between two of its updates are not counted) and `n` counting from there, each carrying its stable `id` (the same step keeps it as the list moves, so a row drawn from it can name it in its `tell`; a plan step's is its position), each with the state its receipt gave: running, done, failed, dropped or
+unconfirmed (an unknown outcome is unconfirmed), its words as the turn line
+says them, its start and its elapsed seconds: so far while it runs, start to
+the moment the record first saw it finished once it has), `moved_at` (when the
+record last moved) and `read_at`. Its start and end come from the turn's
+lifecycle. `turn` defaults to the calling turn; a background turn is read by
+its id. The app keeps the record each conversation shows and the newest 32;
+another refuses `no_turn_record`, as does another conversation's in a turn an
+untrusted peer steers. The receipt the conversation saves of this read leaves
+out the declared plan, in a batch's or script's answer too. When a record's steps, phase, doing, answering, clock or
+end move it says `turn.step` once on the live faces' bus, and `turn.plan` when
+its plan moves (no payload); a turn settles its record when its terminal trace
+is persisted, its lifecycle ends or leaves, or its conversation goes.
 
 `chat.working_memory {text:"…"}` holds one private choice or unspoken plan in
-the serving conversation, up to 1200 characters. Empty text explicitly clears
-it. The agent reads it in its live context each turn while it is held; the action's
+the serving conversation. The agent reads it in its live context each turn while it is held; the action's
 receipt contains no choice text. The session is transport-bound, never selected
 by an argument. Nonempty private text must be a single app action; saved script
-source refuses it with that reason. [Turn anatomy](ANATOMY_OF_A_TURN.md#3-nativeagent-prepares-the-working-set-in-parallel)
-owns delivery and privacy. The existing scratch file owns the value; no second
-working-memory store or action schema on the provider wire is added.
+source refuses it. [Turn anatomy](ANATOMY_OF_A_TURN.md#3-nativeagent-prepares-the-working-set-in-parallel)
+owns delivery and privacy.
 
 `claude.worklog` reads the writer's real `~/.claude/state/claude-worklog.jsonl`
-tail, newest first, off the main actor. Missing, unreadable or malformed source
+tail. Missing, unreadable or malformed source
 returns unavailable with its cause and repair path, never a claim that Claude
-has done no work. The Agents page and action registry advertise this same read.
+has done no work.
 
 `app {page:"chat", item:<conversation id>}` reads saved chat and bridge sessions
 and contact conversation ids through their existing owners; it does not select
@@ -202,29 +742,21 @@ read part makes the page `partial` while retaining that part's cause; a readable
 page shell never labels a failed conversation read `ok`.
 
 Assistant rows from Chat items, `chat.message` and `chat.search` can include
-`based_on`, up to eight distinct one-line outcomes with the action, dispatch
-status and any short detail from the turn's retained dispatch receipts.
-The [conversation contract](session-conversations.md#recent-reads-and-reply-routes)
+`based_on`, the turn's outcomes from its retained dispatch receipts
+(`ConversationReader.basedOn`). The [conversation contract](session-conversations.md#recent-reads-and-reply-routes)
 describes what missing evidence means.
 
 `context.expand` opens an exact `history:<id>` across saved conversations,
-including agent conversations, without pinning it to the serving conversation.
-The shared binder declares `message_id` and `history` as that exact reference:
-it supplies `history:` once and records the interpretation. An accompanying
-`agent` is context for that reference and is consumed with its own interpretation;
-it cannot narrow an exact id. Collisions and unresolved names still refuse.
-`context.expand` also dereferences `memory:<id>` handles through `memory.recall`
-(character paging via `offset`, `max_characters` and `next_offset`), retained
-`result:<handle>` handles through `result.page` (0-based section paging via
-`page` and `next_page`), and `kg:<entity_id>` handles through `graph.search`
-(the entity's default neighborhood, up to the default edge limit, with no
-paging; use `graph.search` for custom limits). Each delegated prefix re-enters
+including agent conversations, without pinning it to the serving conversation;
+an accompanying `agent` cannot narrow an exact id, and collisions and
+unresolved names still refuse. It also dereferences `memory:`, `result:` and
+`kg:` handles through `memory.recall`, `result.page` and `graph.search`
+(`ContextExpandRoute.swift`). Each delegated prefix re-enters
 its named action's exact dispatch admission gate on the dispatch surface and
 holds exactly the rights that action has when called directly: `result.page`
 keeps its own rule on the paging read (an untrusted-steered turn reads only
 results its conversation, or its sessionless turn, produced), and mismatched
 paging arguments refuse.
-Scalar-list fan-out opens mixed leads in one call.
 Context atom pointers remain limited to the serving turn's offered generation,
 and `# Deeper context` association pointers carry their verified graph bridge
 scent after full-label redaction and untrusted-data attribution when an unmasked
@@ -233,87 +765,58 @@ An unreadable transcript remains a named coverage gap, never proof of absence.
 
 For actions, `preview:true` reports proposed effects without performing them.
 Native preflight checks policy and selected targets. An authored preview passes
-the ability's own admission. Registered reads run live when their arguments are
+the ability's own admission. An `ability.save` preview runs the save's own parse
+and refuses with the parser's message and line. Registered reads run live when their arguments are
 read-only and serving them preserves read positions, learning and follow-ups.
-Other steps stay previewed. Each reached step reports its execution, and each
-live read carries its preview context in the trace. Resume preview only inspects
+Other steps stay previewed. Resume preview only inspects
 stopped work. See the [read decisions](skill_manifest_spec.md#preview-read-decisions).
 Before a Trust refusal or approval, argument-only preflight validates the declared
 schema and returns without executing an authored part or reading its live targets.
-Scalar-list calls validate each element without dispatching a batch; this preflight
-scope travels with the invocation through dispatcher forwarding. An unresolved
-action refuses without opening a corrected read.
+An unresolved action refuses without opening a corrected read.
 `expected_version` can guard against a page changing after it was read.
-An `ok` or `partial` content read supplies the same version check and action readback;
-the partial page retains its named read failures.
 Trust's cloud voice, screen capture and image generation settings require a
 readable features policy; an unavailable policy cannot acknowledge a no-op.
-A call that names an action and has no `args` object takes every key outside
-the `app` door's own, a batch step's and the deed's keys as that action's `args`,
-and of the reading keys `page`, `item` and `find` each one the action declares
-(an `item` too where the action declares one address word); it is read so once
-where the call is admitted (`ToolNameAliases.doorCall`), so gates, receipts and
-advice see the canonical `{action, args}`, and a call that has `args` keeps each
-other key where it was sent, to be refused rather than merged. With an action
-the action is what runs: an `item` left beside it is refused
-(`beside_action`), never opened in its place.
-At the shared action door, if the schema declares exactly one of `id`, `item`
-and `handle`, and that field is absent while exactly one of the other two is
-supplied, its value binds to the declared field before validation, Trust and
-receipts. Schemas keep their declared names. A supplied declared field, two
-supplied alternatives, or a schema declaring none or several leaves this
-address binding untouched. Authored calls use the same binding at inspection
-and execution, including expressions whose values are not yet known.
-A `why` in args is the agent's own reason: an action that declares none drops it before
-validation instead of refusing the call.
+
+A call is read into its canonical `{action, args}` once, where it is admitted
+(`ToolNameAliases.doorCall`), so gates, receipts and advice see the same call.
+A call that has `args` keeps each other key where it was sent, to be refused
+rather than merged. With an action the action is what runs: an `item` left
+beside it is refused (`beside_action`), never opened in its place.
+Argument names bind against the action's declared contract through one shared
+binder (`AppActions.boundArguments` in `AppActions+Discovery.swift`), never a
+per-action parsing path: an unknown name binds only to one declared meaning or
+one missing argument of its type, an irreversible action takes only a declared
+meaning, and two targets, a collision or an unresolved name leave the call
+unchanged for admission to refuse. The receipt says what was understood;
+normal validation, Trust and effect gates still judge the bound call.
+Authored calls use the same binding at inspection and execution.
+A `why` in args is the agent's own reason: when an action neither declares it nor
+names it as an alias, the shared binder drops it before anything else, so it never
+fills a missing argument or travels on, and the call is not refused for it.
 A `session_id` in args that is a unique prefix (8 or more characters) of one
 conversation's id, archived conversations included, names that conversation.
-The Chat page shows only the open conversation; an item naming another one is
-refused with the `chat.search` read and the `page.show` that would show it.
-Other unknown arguments bind only when one missing accepted argument fits its
-value and has the action's declared meaning, or is
-the single missing required argument of that type (an irreversible action takes
-only a declared meaning, never that guess); the declared spellings of one
-argument (`find`'s `what|query`) are one target, bound to its first spelling
-that fits. Two possible targets, a
-collision, null, an undeclared type or any unresolved name leaves the call
-unchanged for admission to refuse. The receipt says `understood message as text`;
-normal validation, Trust and effect gates still judge the bound call. Apart
-from the address binding, open argument maps keep their supplied keys. This
-replaces suggestion-only name correction; the address rule is shared rather
-than a per-action parsing path.
+The Chat page reads a conversation by its id, archived and agent conversations
+included, or by a title exactly one active conversation has; an item naming none
+is refused with the `chat.search` read and the `page.show` that would show it.
 Argument evidence uses that same binder before redaction: transcript, trace,
 approval and receipt projections see canonical names with secret values removed.
 An unreadable binding contract withholds the arguments and reports its cause.
 Approval replay keeps secret characters only in memory under those same bound names.
 
-Resolved-action receipts carry one compact `argument_form` line rendered
-from the exact admitted `args_schema`, including their first call in a turn,
-refusals and folded calls. Argument admission refusals add the field, what it
-accepts and `execution:"not_run"`. Names, required markers, types and enum choices come
-from that schema rather than a handwritten action signature.
-The shared door stamps the returned receipt after call handling, so an outer-key
-refusal before argument admission carries the same form as an executed call.
-There is no per-turn copy of the catalog. Script data keeps its original value;
-the line and interpretation stay in its receipt. Find by action ID for its
-full schema and example. Suggested actions
+Resolved-action receipts, refusals included, carry one compact `argument_form`
+line rendered from the exact admitted `args_schema`, never a handwritten
+signature. There is no per-turn copy of the catalog. Suggested actions
 list read-only ones first and each names its `effects`, so taking the first
-suggestion never posts, sends or changes anything by accident. Unknown actions
-read the unknown id as intent words (family and verb, such as "chat read" or
-"desk list") and use the same checked semantic action index and ranking owner
-as `find`, ordering the intent matches by semantic similarity before exact page
-names or word overlap. Find's explicit id/page priorities stay as described below.
-The separate spelling-distance ranker is removed. Per-action ranking
-and schema gaps stay named beside usable suggestions; a shared catalog/index or
+suggestion never posts, sends or changes anything by accident. An unknown
+action id is read as intent words and ranked by the same checked semantic
+index and ranking owner as `find`; a shared catalog/index or
 query-embedding failure reports its cause and repair rather than word-only advice.
 
 The door's own judgment of the agent's call is a refusal; an owner's evidence is a
 failure. When the door finds the agent's call wrong (route, arguments, version,
 ambiguity, a name not found) and nothing changed, it answers with
-`ChatToolOutcome.refusedBeforeRunning`: `status:"refused"`, `execution:"not_run"`,
-`effects:"none"`, `reason`, `detail`, `decided_by` and
-`side_effects:{notes_raised:[], knocks_delivered:0}`, retaining its `remedy` and
-`try_instead` without `message`, `error` or `outcome`. An owner's repair remedy,
+`ChatToolOutcome.refusedBeforeRunning`, which owns the refusal shape and keeps
+its `remedy` and `try_instead`. An owner's repair remedy,
 and any result after partial work or settlement, keeps the failure shape and its
 effect evidence, so owed repairs still file.
 
@@ -323,293 +826,228 @@ is a read, the agent's body makes it. At the shared top-level slot return, an ow
 the door classifies the whole call read-only (`AppToolExecutor.doorReadOnly`); a thrown
 classification follows nothing. A `script` step's and an `actions` step's own
 app call follow the same way where that step returns; other parts, other nested
-calls, previews and paging (`has_more`) are excluded. Each followed call re-enters the nested
+calls, previews and paging (`has_more`) are excluded. An action route correction
+uses the door's active catalog. With an alternate data root it offers `try_instead`
+for an explicit call. A name reserved by the process default catalog but absent
+from the active catalog returns `action_route` with no suggested call.
+Each followed call re-enters the nested
 door's full gates, Trust and taint on the same turn and is recorded as a call
 by the agent's body. Following ends when no further read is named or its serialized input
 has already been called in this chain, without a chain counter or clock. An identical app read
 already made in this turn is not made or copied again: the turn's existing dispatch
-records supply a `repeat`/`repeat_note` pointer to its earlier result, retaining its
-status and dispatch receipt id when present. This includes earlier automatic follows.
+records supply a `repeat`/`repeat_note` pointer to its earlier result.
 A refused, `effects:"none"` answer to a call that was itself a read, or an
-`action_route` refusal whose corrected call is a read, becomes the read's result with `argument_notes` naming first the agent's call, its refusal reason and the call it ran as, and
-`resolved` naming the corrected call. Otherwise every original field and its
-error verdict stays intact, with the read beside it as `next_result` and the
-remedy's `next_call` cleared, since the body already made it. Writes, user decisions and
+`action_route` refusal whose corrected call is a read, becomes the read's
+result, its notes naming the agent's call and the call it ran as. Otherwise
+every original field and its error verdict stays intact, with the read beside
+it (`TurnEngine+DeterminedReads.swift`). Writes, user decisions and
 terminal results stay as returned. The model sees only results that leave a choice.
 
 Inbox cards read through `app {page:"inbox", item:"<card id>"}` with their details
-and answers. Today and Inbox share one resolver: exact row ids, bare interaction
-ids, `interaction:<id>`, `card:<id>`, bare approval ids and `approval:<id>` reach
-the same Inbox card. Today and Desk open that Inbox item directly; a Desk item of
+and answers. Today and Inbox share one resolver, so every spelling of a card's
+id reaches the same Inbox card, and the approval page names resolve to Inbox
+(`AppDoorNames.swift`). Today and Desk open that Inbox item directly; a Desk item of
 its own keeps its own read.
-Inbox's page description exposes this read in `find`.
-The page names `approvals`, `approval`, `pending approvals` and `today/approvals`
-all resolve to Inbox, whose owner shows the full cards and their answers. Today
-continues to show its compact Waiting for you projection.
 
-`trace.recent` receipt pages show one line per dispatch with its time (on the
-Mac's clock), action, outcome and any recorded reason. A `session_id` reads that
-conversation across the whole retained window, not only today. The page shows up to the requested `limit`,
-capped at 50, with non-read actions first. Use `fields` to request bounded,
-redacted payload details. Each page reports `matched_count` for the scanned
-window and `count` for the rows shown. `coverage.complete` reports whether the
-scan covered the window and `coverage.note` describes any gaps. `next_call`
-continues through further matches. Absence from an incomplete
-page proves nothing. A read with `since` that matched nothing says so and
-that the read without `since` covers the whole retained window. A completed read reports `status:"ok"` even when coverage
-is partial.
+`trace.recent` receipt pages show one line per dispatch, with their coverage
+explicit (`ToolDispatcher+ContextTrace.swift`). Absence from an incomplete
+page proves nothing. A read that its restrictions empty names, in `emptied_by`,
+how many rows in its window each restriction alone shut out, the completed-turn
+selection recomputed without the restriction being counted; a restriction the
+underlying read applied (since, session, receipt_id, kind when pushed into the
+read, and `turn_id` on an exact settled-dispatch read) is reported with
+`matches_without_it:null`. A returned receipt carrying `message_facts` gains
+`later_facts` from the later receipts in the same scanned window that carry its
+id: for each fact, the latest observed state when it differs from the send's,
+with its evidence id, `at` and the witnessing `receipt_id`, never the answer's
+words and never in place of the send-time facts ([agent communication](agent-communication.md)).
+Event reads with default or conversation scope use a
+nonblank `session_id` or the verified calling conversation. A call missing both must
+select a conversation or explicitly request `scope:all`.
 
 Cross-field refusals keep their owner's proposed call. Stale versions keep
-their reread remedy. `actions` is the top-level batch argument, while
-`{page, item:"actions"}` reads a page's action list. A malformed batch refusal
-carries `try_instead`: a single call object is wrapped in a list, and shared
-call fields move into its entries when they do not conflict. Supplied values
-and outer preview/version options are retained. Unreadable entries, conflicting
-fields and invalid batch sizes retain the supplied input beside the door's declared
-input schema. A refused entry's advice includes only that entry; earlier calls
-keep their receipts. Each proposed entry still passes its own admission and gates.
-A missing file path's failure names `nearest_existing_ancestor` and carries a
-`remedy.next_call` that runs `files.list` on that verified folder. Missing
-parents are walked to the nearest existing directory; an unreadable ancestor
-stays an explicit `ancestor_lookup_error`, without an invented path. Other
-failed reads use the argument-schema remedy and report that the read changed
-nothing; a change's recovery asks to check what took effect before repeating it.
-File actions, explicit-path `mac.read` document reads and the parts'
-`files.mime`, `files.query` and `files.names` primitives share that missing-path recovery owner.
+their reread remedy. A malformed batch refusal carries a `try_instead` that
+keeps the supplied values; each proposed entry still passes its own admission
+and gates. A missing file path's failure names its nearest existing ancestor
+and a `files.list` of it (`VerifiedPath.swift`), never an invented path. Other
+failed reads report that the read changed nothing; a change's recovery asks to
+check what took effect before repeating it.
 
-An action's argument declaration exposes the shape its handler enforces.
-Structured arguments use the owning validator's schema: ability saves and
-sense creation share the part-header schemas; layout writes, recovered ability
-accounting and connection recipes expose their store-owned shapes. Layout `source` is `seed` for a fresh layout, `person` for a user's fold change,
-and `agent` for an agent edit. Earlier layout documents may carry `their`, which reads as `agent` on the Mac and phone.
-`queue.add` declares `when` as one string or a schedule object with the rhythm grammar's
-fields. Cross-field timing and accounting relationships remain checked by their
-owners. The loose object declarations for these structured values are removed.
-
-Built-in actions declare their argument names, optionality and shapes at their
-domain declaration. A structured record names its first field and any remaining
-fields. A closed empty record declares that shape explicitly. An open record
-declares its purpose and whether its wire schema omits `additionalProperties`,
-sets it to `true`, or specifies a value schema. Authored actions and folds can
-take their shapes from the schema their owner supplies. Discovery, binding,
+An action's argument declaration exposes the shape its handler enforces,
+declared once at its domain declaration; an open record declares its purpose.
+Structured arguments use the owning validator's schema; cross-field timing and
+accounting relationships remain checked by their owners. Discovery, binding,
 credential redaction and the launch hand use the public action's projection.
 
 The engine holds the native action owners. Each native descriptor supplies its
-parameter schema and handler. Dispatch carries the held turn and invocation to
-that handler. The desktop courier takes its five schemas from the same
-descriptors and applies its request budget and focus checks for that delivery.
-The model-facing `app` schema draws the launch forms from `ToolSignature.call`.
-The appendix lists changed or added forms, removed or disabled identifiers,
-and gaps reported by the owner of each unavailable part of the hand.
+parameter schema and handler; dispatch carries the held turn and invocation to
+that handler. The desktop courier takes its schemas from the same
+descriptors. The model-facing `app` schema draws the launch forms from `ToolSignature.call`.
 
-Ability-validation
-input names the schema that determines its contents. Ability saves take
-`params` and `reach`; retired `input_schema` and `permissions` arguments refuse.
-`params` accepts description strings and `{type,description?}` declarations,
-or an object schema whose `properties` name those parameters. A string keeps
-its description; its leading type word (`string`, `number`, `integer`, `boolean`,
-`array`/`list`, `object`, also `int`/`bool`), optionally after `optional`, supplies
-the type. Words end at whitespace, commas, colons or parentheses. Without a
-leading type word it is a string parameter. A `?` on the type or the word
-`optional` anywhere in the string marks an optional parameter. For example,
-`int`, `int, default 6000` and `string, page to open` are required; `int?`,
-`optional int, default 6000`, `int (optional)` and `int, optional` are optional
-integers; `optional note to add` is an optional string. Description text does
+Ability saves take `params` and `reach`; retired `input_schema` and
+`permissions` arguments refuse.
+`params` accepts description strings, `{type,description?}` declarations or an
+object schema; `Parts+Parameters.swift` owns the reading of a description
+string's type word and optional marker. Description text does
 not supply a runtime default. An object schema's `required` still governs its
 properties; a required property with an optional declaration is refused.
-Plain type spellings use the same reader; object declarations retain their
-explicit `type` without interpreting their description.
 Parameter schemas retain constraints such as `items` and `enum` through saving
 and run admission; the shared JSON Schema validator checks them. Saving stores
 canonical params and the derived input schema; runs use that stored schema.
-Correcting an existing declaration requires re-saving with explicit params;
-omitted params inherit, and null or an empty map clears them. Values that truly
-accept any JSON say why: setting values take their kind from `setting.get`,
-resume answers belong to the stopped decision,
-and declared `learned`/`choices` are retained metadata with no enforced shape.
+Omitted params inherit, and null or an empty map clears them. Values that truly
+accept any JSON say why.
 
-Desk writes serialize under the store's lock; changed items retain their
-existing changed-state refusals. Conversations, turns, native operations and
+Desk writes serialize under the store's lock. Conversations, turns, native operations and
 ability inputs acquire no holds. Only a stopped part-run with a retained
-checkpoint reserves open Desk items identified by its journaled edit receipts.
-Those receipts carry stable handles, so a title change preserves the reservation's
-target. This includes `queue.add` rescheduling a matched step and `desk.add`
-deferring a reused item. Reused items are reserved only when the call edits them.
-Reservations last until the run is resumed or released.
-Queue edits and closure, Desk mutations, subtree closure and resume check those
-run reservations without acquiring any. A run refusal names its holder,
-`held_since`, `held_until:"resumed or released"`, and a `remedy.next_call`
-previewing that run's resume. Session evidence is included when available.
-The single locked hold editor drops every non-run marker and reservations
-without an open item or retained checkpoint. No clock expires reservations.
-Resume releases its run's markers while keeping the claimed checkpoint through
-execution. A pre-execution admission refusal or busy helper returns the same
-bytes to waiting, restores eligible reservations without displacing another
-stopped run, and keeps the Desk step open. A replay refusal's `resume.held`
-lists the reservations actually restored. Invalid checkpoint bytes stay
-claimed. An explicit drop of a resume step with a recorded run binding
-retires an ownerless claim to `.abandoned` for inspection and releases its
-reservations. The archive keeps that binding
-for a drop retry. A live claim owns its bytes through settlement.
-Reservation bookkeeping failures retain the produced result and owe Desk repair.
+checkpoint reserves open Desk items, those its journaled edit receipts name
+by stable handle. Reservations last until the run is resumed or released; no
+clock expires them. A refusal on a reserved item names its holder and offers
+that run's resume. `DeskHolds.swift` and `PartRunStore.swift` own the hold
+editor, resume claims and abandoned checkpoints. A live claim owns its bytes
+through settlement. Reservation bookkeeping failures retain the produced result and owe Desk repair.
 
-The admitted ability entry assembles `native-morning-brief`'s checked source
-packet for `operation:"brief"`, including a call bound to the agent's own queue step.
-The part returns a proposed card; no brief clock publishes it.
+The `native-morning-brief` part returns a proposed card; no brief clock publishes it.
 Ability JavaScript exceptions carry the ability, version, engine-reported line,
-source expression and cause, with the located message also in `detail` and a
-read/repair call. A missing engine line stays explicitly unavailable.
+source expression and cause, with a read/repair call. A missing engine line stays explicitly unavailable.
+A TypeError or JSON parse error carries, in `holding`, what the failing line
+read and its shape: the invocation's input when the engine says the failing
+expression reads `input`, otherwise the result of the last value-bearing call as
+the ledger settled it, replayed calls included. A shape holds types, counts and
+lengths, names only identifier-shaped keys (at most 24) and counts the rest,
+never content, within a byte cap; it does not assign fault. Its guidance is
+added after the run's recovery instruction, which stays first
+(`OwnedProgramRunner+Journal.swift`, `CallLedger.swift`).
 
 Mac integration pages expose their `trust.mac_integration_<id>` setting
 through the shared settings projection, alongside the integration's actions.
 This is the same setting shown on `mac_integration`, with the same authority
 and write checks.
 
-Action discovery gives exact action IDs first priority, and with them the agent reads and writes whose
-contact, conversation or helper name the words say whole ("Claude" names agent.read, agent.message,
-agent.jobs and claude.worklog). A plain `note` or
-`make a note` request without a named destination offers `notes.create` first
-when it is available.
-Naming a page by its registered ID, title or door alias, or naming a registered Mac integration
-(anywhere but as the first word of a longer ask, where it is the ask's verb: "Make a helper"),
-puts that page's own actions next, in their declaration order, and that page
-first in the matching pages. Names match whole token sequences,
-case-insensitively; the longest name at a position
-wins ("Mac Integration" names that page, not also "Mac"). For example,
-`find:"Notes actions"` starts with `notes.search`, `notes.create`,
-`notes.update`, `notes.delete`. Explicit action exclusions still apply.
-Remaining matches prioritize semantic evidence above lexical-only matches, then
-order by similarity (for every match, not only semantic ones), action-word
-overlap and full-text overlap; ties retain inventory order, and each action
-appears once. Semantic evidence stands two deviations above the inventory, the
-bar a memory clears for the agent's message (10-29: the attention chance bar over ~420
-actions sat near 4.5 deviations, so find ranked by shared words). Pages rank by meaning
-from their ID, title, summary and registered item names and descriptions. They use the
-same index, model epoch and semantic bar as actions. Named pages come first, followed
-by semantic page matches in similarity order. `-<action id>` explicitly excludes
-that action. A `host.` call named in the search (`host.fetch`) names `ability.save`, whose
-description is the host calls' reference. Active authored abilities, enabled skills and current on senses share
-this ranking, including declared descriptions, operations and input schemas. Skills
-and sense readers appear in `actions`, rather than separate ranked lists;
-sense verbs require a served thing from the current enabled version.
-`agent.read`, `agent.message`, `agent.jobs` and `claude.worklog` also rank by
-saved contact names and their named conversation labels.
-Find by an exact action ID returns that action's `args_schema`, example and
-declared `result_schema`. Other searches show up to five ranked matches with
-`matched_actions` and `shown_actions` counts. Each action row carries its
-label and `result_schema`. The best and explicitly named actions also carry
-`args_schema` and example. A registered page item match carries its page, item and
-`result_schema` in `read_next`. An exact Home item name can also return its
-existing page or read action with bound arguments. For example, a Desk alias
-can point to `desk.read` with the resolved handle.
-
-`app.read("cognition", "capsule")` returns the rendered Thought summary,
-which may consist of its heading alone. If the section is absent, the call
-throws `AppError` with an `unknown_item` receipt.
-
-`ability.read` and `memory.list` declare their direct `result` envelope and a
-`script_result_schema` with the inner fields at the top level. Failed
-`ability.read` calls throw `AppError` with the nested receipt. The direct and
-script declarations for `memory.commit` carry its fields at the top level.
-Script action replies add `call` and `effects` and drop the argument form and
-guidance fields.
-When there is call history, the full discovery row also carries `gave_back`, the
-shapes its results had the last times the agent called it (keys and type names, never
-values), one per set of argument names the agent gave, read from the agent's record and
-merged over the calls it names in `from_calls`: a key ending in `?` was not
-always there, and `a|b` is a type that varied. Where a script's step sees those results
-differently (an object `result`'s fields lifted to the top; guidance and echoed arguments
-dropped), the shape also carries `in_a_script`, that view's shape. Known service blockers appear as `availability:"unavailable"` and
-`blocker`; page and index lists show the same reason. These are saved setup
+Action discovery gives exact action IDs first priority, then the actions of a
+page or Mac integration the words name whole, then semantic evidence over
+lexical-only matches; each action appears once, and `-<action id>` excludes
+one. Discovery shares ordinary memory's relative standout threshold
+(`ContextSelectionConfiguration.memoryStandoutDeviations`). The default `0.05`
+relevance floor applies to memory selection when fewer than three relevance
+scores are available. Pages rank by meaning with the discovery index and
+threshold. Active authored abilities, enabled skills and current on senses
+share this ranking and appear in
+`actions`, not separate lists. `AppActions+Ranking.swift` owns the order, and
+`AppToolExecutor+DoorReading.swift` the rows a find returns: an exact-id find
+carries the action's `args_schema`, example and `result_schema`. An action that
+declares examples (`examples:` on its `AppAction`, calls it accepts) shows its
+first as `example` and, when it declares several forms, every one in `examples`;
+a refused call's proposed form starts from the one sharing the most supplied
+arguments. A row the
+carries the action's `args_schema`, example and `result_schema` (so do the best match and any
+id the words name), every other row its line and `result_schema`, the line an action's short
+discovery line where it declares one (`brief`: `pane.show`'s names what it shows and points to
+its whole contract and `guide:pane.show`, whose composition craft only the full contract and the
+guide carry), and a row the
+agent has called before carries `gave_back`, the shapes its results had (keys
+and type names, never values). Known service blockers are saved setup
 verdicts, not network-health checks, and do not change execution admission.
 
 Discovery requires the checked semantic index and embedder; their failures return
 the source cause and repair, with no word-only search. Lookup, page actions,
-policy projection and ranking use one checked inventory. An unembeddable page or
-action is reported alongside usable matches. A selected action's
-parameter-schema failure appears in `schema_gaps` with its id and cause; its
-healthy siblings still return, including on an exact-id find. `shown_actions`
-counts usable rows; a gap is never evidence of absence. That action's admission
-still refuses, without manufacturing arguments from display text. Shared
-inventory or semantic-index failures still fail the search.
+policy projection and ranking use one checked inventory. `find` uses the same
+checked ability catalog read for active action status and disabled matches. An
+unembeddable page or action, or a selected action's parameter-schema failure, is
+reported alongside the usable matches; a gap is never evidence of absence. That
+action's admission still refuses, without manufacturing arguments from display
+text. Shared inventory or semantic-index failures still fail the search.
 
 Before answering about its own pages, parts or permissions, the agent reads
 home or uses `find`. Page and action descriptions use the words people ask
 with. Texts are in Messages (`messages.recent`), visible calendars in
 `calendar.calendars`, and standing helpers on Helpers (`bot.list`). Read Trust
 for what the agent can do on this Mac and what still needs the user.
-`app {"page":"trust","item":"backups"}` reads NativeAgent's local backups with
-start and completion times, including the time of day. When the catalog lacks
-a valid completion timestamp, the completion time is unknown.
 Read home first for the iPhone's last-reported senses and their ages.
-`app {"page":"pairing"}` explains those readings and the live request.
-`phone.location` requests a fresh fix and returns the pairing's reason
-immediately when there is no current reachability evidence.
-`app {"page":"diagnostics"}` shows Doctor's latest findings. `item:"doctor"`
-reads the report summary.
-`memory.proposals` shows what is waiting for review before it goes into memory.
-`studio.recall` reads the Studio creative notebook and journal.
+Page item descriptions live in `AppDoorNames.swift`.
 
-Fields whose `args_schema` declares `format: "date"` or `format: "date-time"`,
-such as `desk.add`'s `until` and `messages.recent`'s `since`, accept `today`,
-`tomorrow`, `yesterday`, `this week`, and `next week` in the Mac's time zone.
-The door uses the period's first day or first instant, respectively.
-Calendar and Reminders date ranges use the same words.
-`calendar.upcoming` with `range:"this week"` reads the remainder of the week.
-`reminders.query`'s `due_end` uses the end of the period, so
-`due_start:"today"` with `due_end:"today"` reads reminders due today.
+A saved helper keeps what it learns. A helper at work (its standing session, or a line
+of the agent's commissioned `as` it) keeps a note with `bot.learn {text}`; only the agent writes a note to a helper or clears its
+notebook, with `bot.update {id, fields:{notebook}}` (an empty string clears; a helper
+at work is pointed to `bot.learn`). A note holds up to 600 characters. The notebook
+is whole dated notes on the helper's saved definition, the newest kept within 4,000
+rendered characters, the oldest whole notes dropping. Every note records the run and
+conversation that wrote it; a `bot.learn` note is refused, saying why, when the helper was
+deleted or its assignment (brief or personality) rewritten since that turn began; runs
+under the same assignment all keep theirs. It rides in the helper's
+system instructions every time it works (`BotChatContract.instructions`, "What you
+have learned doing this work:"), and only `bot.list` with `details` shows it, never
+to a turn carrying untrusted steering. Both writes refuse a turn carrying another
+agent's steering, or the wrong writer, at preflight, before any card.
+
+Fields whose `args_schema` declares `format: "date"` or `format: "date-time"`
+accept period words (`today`, `this week` and so on) in the Mac's time zone;
+Calendar and Reminders date ranges use the same words
+(`NativeTimestampFormat.swift`, `LocalPIMConnectorActions+Calendar.swift`).
+For `mac.activity`, the requested `timezone` governs calendar words in `range`,
+`from`, and `to` and defaults to the Mac's time zone. The named ranges
+`this week` and `this_week` both begin at the calendar week boundary.
+`last_7_days` and `past_week` cover the previous seven days.
 An action argument reaches its action as written; each action reads an instant
 with its explicit offset. The model reads whole UTC
 timestamps on the Mac's current clock, with the local offset and any fractional
 seconds. Dates inside longer strings, such as cursors or filenames, keep their
-spelling.
+spelling. [Intentions](INTENTIONS.md) owns how `schedule.list` reports watches.
 
-In `schedule.list`, a source-driven watch says it fires on change. Its
-`next` time, when present, is a backstop re-read. For `calendar.upcoming`
-that is when the next event enters the watch window, or fifteen minutes
-after a Calendar read that failed. A watch's `last_fire`
-gives its latest recorded time in `at` and its trigger in `wake`, either
-`change` or `clock`. Missing or unreadable fire evidence gives `last_fire`
-a status of `unknown` and a reason.
-
-`app {"action":"graph.search"}` returns `entity_kinds` with counts and up to ten
-of the most-mentioned entities in `results`. `limit` changes the number of
-entities. Counts and entries reflect the calling surface's memory disclosure.
+`graph.search` counts and entries reflect the calling surface's memory disclosure.
+Graph search checks disclosure in the same database snapshot as the rows it reads.
+A filter-only scan that reaches its coverage bound before filling the requested
+result limit reports `partial`.
 
 The always-on description ends with the agent's launch hand. **Their hand is what
 they have done. An action their own mind completed is in their hand from the next
 turn on, a native action and an ability they wrote alike. A turn's hand never
-changes while the turn runs.** (User's word, 11-13; until then it was read once
-per process and held only native actions.)
+changes while the turn runs.** (User's word, 11-13.)
 
 The agent's hand is the verbs a hand is born knowing (`AppActions.bornKnowing`) and
 everything the agent's record still holds of what the agent's own mind has done,
-native and authored together, alphabetical within the door and the volatile run.
-Each enters once, resolved against the current inventory and written under the id the agent calls it by (an
-ability done as `x` and as `authored.x` is one), as its `id(args)` form from
-the current admitted schema (`*` marks a required argument), the form every
-receipt's `argument_form` carries. The agent's own mind's deeds are the top-level
-`tool.dispatch` rows that ended `ok` and `succeeded`, not as a preview, with no
-`parentId` and no `automaticOrigin`, inside a turn holding an admitted model
-(`receipt.model`). What the app runs by itself holds no admitted model and never
+native and authored together, each once, as its `id(args)` form from the
+current admitted schema, the form every receipt's `argument_form` carries.
+What the app runs by itself holds no admitted model and never
 enters the agent's hand: a runner's ability, a part's wake or carried habit, the user's
-tap, a page's own read. One predicate (`TurnTracePersistLane`'s `Deed`) answers
-for the record and for each row as it is written. The record keeps those rows
-for its one-week detail horizon, and that horizon is the window: no second
-number is kept here. A verb the agent stops using fades from its hand at a later
-launch. An id that no longer resolves is not in the agent's hand, and an action whose
-schema does not render is left out.
+tap, a page's own read (a live face's reads among them: read-only, the app's
+authority, only while its page is on screen). One predicate (`TurnTracePersistLane`'s `Deed`) answers
+for the record and for each row as it is written. The record's detail horizon
+is the window: no second number is kept here. A verb the agent stops using
+fades from its hand the next time the hand is drawn.
 
-The record is read once per process, when the door is first drawn (the engine
-draws it as it is made, off the main thread, and launch waits for the engine,
-so the agent's hand is whole before anything asks for it), by one SQLite query
-(`TurnTracePersistLane.doneVerbs`); after that each deed joins the agent's done set in
-memory as its row is written, never by another query. A turn's catalog is
+The door reads the record for past deeds through `TurnTracePersistLane.doneVerbs`.
+A failed read is reported and the next request tries again. A successful read completes
+the in-memory set, which also keeps each deed as its row is written. A turn's catalog is
 collected once (`modelSchemas`, which the dispatcher serves) and that turn's
 rounds keep it. **Once the door has drawn forms, its tool schema is frozen for
 the process. Abilities added, changed, removed or disabled after launch are
 listed in the volatile catalog appendix until relaunch. What they can call is
 unchanged.** (User's word, 2026-11-22.) Later done verbs also ride the appendix.
+A relaunch that keeps the drawing, below, keeps those changes in the appendix
+until the hand is drawn again.
+
+The hand outlives the process, so a relaunch leaves the contract a warm prompt
+cache was written over as it was. `chat/hand.json` (owner-only, written
+atomically) keeps the drawing's data root and life, the verbs it was drawn
+from, the digest of the drawn `app` schema, each ability's content digest and
+the authored actions as they stood at the drawing, and a use stamp:
+`ModelRoundKernel.streamRound` marks use before streaming every round carrying
+`app` of resident, helper, ephemeral and part-thought turns and standing helpers,
+written at most once a minute and advanced only once written; the mark alone does
+not prove the provider received the request, and a manifest, capabilities or
+phone read never marks it. A launch keeps that drawing when its saved use stamp
+is no more than 3,660 seconds old (the hour of the longest provider cache
+lifetime plus the stamp's minute), belongs to this data root and life, and its verbs drawn from this build's declarations and
+the current inventory give the same digest. The dispatcher then confirms it at
+its first collection for a model through `ToolDispatcher.offers`, the
+availability it applies to every catalog: a kept form it would not offer that
+turn draws the hand afresh, and so does a part thought that collects before
+any confirmation. Abilities added or changed since the drawing, and authored
+actions since removed, ride the appendix as they would have without the
+relaunch. Otherwise the hand is drawn afresh from what the record holds, which
+costs nothing: the cache is cold, or a build, an ability or a lever changed the
+contract anyway. A drawing made with a hand gap is not kept.
+
 A completed native Anthropic round without native calls reads calls written as
 markup outside quoted examples with the text-marker reader. Both wires accept
 the offered `app` with its usual object or a registered action ID with its
@@ -625,12 +1063,9 @@ inventory cannot be read, the next collection attempts the first drawing again.
 A newborn agent's hand is
 what it was born knowing; an unreadable record, an unread inventory or an
 unrendered verb is traced as `app.hand` and never fails a turn. Checked schemas
-and examples still arrive through discovery. Each turn's context also carries up to
-four read actions and two pages the ask touches. It uses the same page ranking as
-`find` and can offer a specific item with a page
-([ANATOMY_OF_A_TURN §3](ANATOMY_OF_A_TURN.md#3-nativeagent-prepares-the-working-set-in-parallel)).
-A failed later-verb inventory read appends `Hand gap (catalog): <same cause>`
-beside the last confirmed forms and removal notices in the volatile catalog.
+and examples still arrive through discovery. Each turn's context also carries
+the read actions, pages and write call forms the ask touches, ranked as `find`
+ranks them ([ANATOMY_OF_A_TURN §3](ANATOMY_OF_A_TURN.md#3-nativeagent-prepares-the-working-set-in-parallel)).
 
 Settings propagate unavailable model/account catalogs, Trust/Slack policy, helper
 definitions, shelf and trigger reads. Thinking levels come only from the selected
@@ -667,11 +1102,13 @@ the post retains the checked conversation's attention policy.
 `chat.post` has no hourly quota: a correction or amendment can reach the user
 immediately through the same action, without a guessed correction classifier or
 a new argument. The speech owner deduplicates identical content within the
-same turn and reconciles uncertain appends at their recorded destination.
+same turn and conversation and reconciles uncertain appends at their recorded destination.
 Changed content in that turn has a different content key. Trust, exact-call
 approval, route checks and the user's notification policy still apply.
 
-`chat.post` returns the committed session and run, including for a verified
+`chat.post` carries one picture with its words when given `image` (an image ID from this turn) or
+`path`, admitted exactly as `reply.attach` admits it; a refused picture posts nothing and the
+receipt's `carried` names what went. `chat.post` returns the committed session and run, including for a verified
 duplicate. Its `message_facts.accepted` records transcript commitment. The
 exact run's `knock_id` and destination outcomes describe the notification
 attempt. A knock leaves reach and read of the chat message unknown.
@@ -684,121 +1121,157 @@ establish reach. Human read remains unknown without a read receipt or
 correlated answer.
 
 Senses serve `mac.look`, `mac.read`, `files.read`, `web.read` and browser pages through the same door: named things, addresses, verbs and `via sense …` provenance.
-The unreachable `mac_view`, `mac_look`, `mac_attention` and `mac_wake` schemas
-are absent from the Mac tool catalog; their empty internal-name set and
-unreachable conversational refusal are removed with them.
 An authored part's file mutations compare protected app stores, persona and
 their containing folders without letter case, including destinations not yet present.
 [Senses](SENSES.md) owns raw/wrong reads, authoring, repair, corner discovery and turn-gated verbs.
-An empty named-app look is a successful observation (`status:"ok"`, `app`,
-`running:false`, or `running:true` with `windows:0` and any cheaply readable
-`menus`); it launches nothing and creates no window. Acts keep their preconditions.
+The `mac.look` and `mac.act` action descriptions (`MacActions+Perception.swift`,
+`MacActions+Act.swift`) own the verbs, forms and options; the laws:
+An empty named-app look is a successful observation; it launches nothing and
+creates no window. Acts keep their preconditions.
+A look finds an app by a partial name too; an act takes a running app's exact
+name, bundle id or bundle path, or an installed app's name (`MacAppActGate.swift`). A successful look, menu read or
+windowless look names the app it read and the identity an act takes: its bundle
+id when that alone picks out the read process under the act's rule, otherwise
+that no name picks it out (`MacAppActGate.actingLine`).
+`mac.go` on an installed `.app` path opens it through the same application
+resolver as a name. An app landing is read from the process the open returned,
+bound before reading, so another process's window is never the landing; a path
+landing also needs that process to own the window read and still run that
+bundle. `verified` and `verification` say whether it landed; activation is
+reported apart as `activation_verified` (`MacFourVerbs+Navigation.swift`,
+`MacControl+SemanticLook.swift`, `MacApplications.swift`).
 A requested visual read that fails, or has no capture timestamp, remains
 unavailable with its cause and repair alongside any structural evidence.
 Structural evidence never substitutes for a successful visual observation.
+A look that pictures a window carries its own `detail.pixels` verdict beside
+the words: `attached`, `unchanged` (the same image as before) or `unavailable`
+with a `reason`; a picture that could not be delivered leaves the structural look
+successful and says so there (`ToolDispatcher+MacVerbs.swift`, `FourVerbPixelAttachment.swift`).
 A named-app `mac.look` picture is checked against its captured window's
-identity and frame. Activity in other apps and changes
-to the foreground or other windows can invalidate action marks while the
-picture still stands. If the captured window changes or cannot be confirmed,
-`capture_window_changed` withholds its picture. A look without an app checks
-that its view is still current. Screen Recording and secret masking still apply.
+identity and frame; if the captured window changes or cannot be confirmed,
+`capture_window_changed` withholds its picture. Screen Recording and secret masking still apply.
 
-Mac hands accept the user's ordinary acts: point `type` clicks there then
-types into the editor that took focus; targetless `type` sends literal text,
-including whitespace-only text, to positively editable focus even when AX
-cannot read its text (unverified, with a pixel look offered). Unknown,
-noneditable or secure focus refuses, and append still requires readable
-contents/end. A contextual `frame_id` alone does not turn
-targetless typing into a handle selection. Key chords post keys directly.
-An unnamed batch binds to the process in front at batch start, or to the app
-captured at ingress during a pending takeover. That process can change windows
-between steps. Batch `{verb,handle,frame_id}` steps re-resolve the recorded
-identity live, stop when it cannot be confirmed or the declared effect
-mismatches, and judge each effect from a fresh before-read. Editing a field's
-contents preserves its handle when its control identity is unchanged.
-A handle also takes `double_click`, `right_click`, `hover` and `focus` on that same
-live element, with the ordinary window/input gates and any explicit `app`
-constraint. `focus` sets `AXFocused` and verifies that control's focus; a
-screen offers it only with that settable
-attribute. Screen offers and the `mac.act` schema share the executing hand's
-verb inventory. An unsupported handle
-verb names itself and the allowed verbs, including in a batch.
-Semantic handle presses and opens use that control's advertised `AXPress` or
-`AXOpen` handler. Missing support refuses the operation; it never selects an
-ancestor, an Open chord, a click or a double-click. Dismiss requires the observed
-button in the same modal, and targeted scrolling requires its readable frame.
-A scroll by handle or by name takes `direction` (up, down, left or right) and
-`scroll_amount` (1–120 wheel lines) in a single act or a batch step. The
-default direction is down. Omission and 0 select the default amount and
-match the same stopped-batch step. A handle defaults to three lines and a
-handle step can also use `to` for direction. When both are given they must
-agree. Other handle verbs refuse these scroll options.
-An empty address never matches a supplemental target's empty handle.
-An absent enabled state stays unknown in the screen and offers no action.
-Resolving an AX scroll target skips the enabled-state read. AX marks and
-transient menu items preserve the unknown state. Pointer verbs with
-unreadable target geometry report `target_geometry_unavailable`, without claiming
-the verb is unsupported.
+`mac.point` is speech, not a hand: in a turn the user began (`Turn.askedByUser`),
+it rings one control or spot a look found (`frame_id` with `handle` or `at`)
+with a one-line label, by reads alone. It takes no driver lease, moves no
+pointer, raises no app and types nothing; a stale look, a moved or covered
+control, a secret field or NativeAgent's own window refuses with "look again".
+NativeAgent's own windows stay unseen: to show one of its own controls the agent
+gives `own` with a name from a fixed vocabulary (`OwnControlName`: send, stop,
+trust, the pane's Send/Keep/Close…) instead of a look, and the window process rings
+that control itself (`OwnControls.swift`); the reply says only whether a visible
+control by that name was ringed, never anything read from the window.
+The one exception is `pane.look`: a drawing of the agent's own pane or kept
+page, made by the window process apart from every window, holding nothing of
+the screen or the rest of the app and no frame `mac.act` or `mac.point` can aim at.
+The ring stays until the user clicks, scrolls or switches app, or the agent acts
+or points again; `clear:true` takes it down (`ToolDispatcher+MacPoint.swift`,
+`MacPointMark.swift`, `AgentMark.swift`). The user's mirror lever is "What is
+this?" (⌃⌥⌘W by default, `nativeagent.whatIsThisShortcut`): it sends a turn
+naming the redacted control under the pointer with a picture of that spot,
+and refuses with nothing sent over NativeAgent's own windows, an excluded app
+or while secure input is on (`PointerAsk.swift`, `MacPointerSight.swift`).
+
+Unknown, noneditable or secure focus refuses typing. Point objects take only
+`x` and `y`. An undeclared field in a batch step or its points refuses the batch
+before any act runs. Batch handle steps re-resolve the recorded identity live,
+stop when it cannot be confirmed or the declared effect mismatches, and judge
+each effect from a fresh before-read.
+A batch holds every look and image its steps name before step one; one no
+longer held refuses the whole batch with nothing sent, and live geometry is
+still checked before each emission. A batch that ran every step reports its
+execution and its effect apart: any step whose effect is unconfirmed makes it
+`status: outcome_unknown`, `execution: executed`, `verification: unverified`,
+naming `first_unverified_step`; an absent optional step is skipped, never
+counted complete (`steps_skipped`); in a door batch, as one unverified act, it blocks
+subsequent ordinary changes, while reads and declared cleanup remain eligible
+until the user stops the turn. A stopped batch counts what went out across all
+its steps (events emitted, AX delivery, unresolved effects; a skipped optional
+step is not input), so an earlier emission never reads as `effects: none`. A
+refusal after a changed world (`window_drifted`, `stale_frame`,
+`front_raise_failed`, `front_window_changed`, `needs_front`, `window_not_key`,
+`focus_moved`, `target_point_obstructed`, `unknown_image`) keeps its own reply;
+a refused dispatched act that shows the view read before it says that view is
+from before the act (`MacFourVerbs+SemanticExecution.swift`);
+when input already went out it adds that the input was not sent again and the
+state must be established before acting again. The dispatch receipt of every
+`mac.act` keeps a compact `verdict`, read from the final result after its
+outcome projection (deadline and continuation refusals included): reason,
+status, verification, world, effects, the given app, handle, frame or image and
+target, and the step and event counts, each a redacted scalar of at most 160
+bytes, kept inside the receipt's bound (`MacFourVerbs+Act.swift`,
+`MacFourVerbs+Batches.swift`, `ChatToolDispatchTracer+MacActVerdict.swift`).
+Effect comparisons require complete affordance coverage on both sides to use
+control additions or removals as evidence. AX truncation and omitted affordances
+each make that coverage incomplete. An affordance cap alone leaves independent
+modal and readout evidence available. Readout evidence keeps each element's
+identity through the comparison, even when another readout displays the same words.
+A change outside the acted control verifies nothing on its own: an exact handle
+act establishes its effect where it lives by naming one other readout from its own
+look as where its answer arrives (`after: {expect: "answer", target}`); a
+structured look lists the handles of readouts eligible for this in
+`controls.readouts`. That readout's native element is held before emission and
+read again after, within the act's own budget, with every app notification
+judged; its change verifies the act. The receipt returns the new reading only as
+`answer.value`, which retained records keep redacted, and its verdict sentence
+never quotes readout text. A secret, withheld or unreadable readout is refused
+before anything is touched (`MacControl+ActAnswer.swift`). A handle scroll is
+judged by every scroll position change whose nearest owning scroll area is the
+requested one.
+Semantic handle presses and opens use that control's advertised handler;
+missing support refuses the operation, never selecting an ancestor, an Open
+chord, a click or a double-click.
 AX read failures carry their cause; they never establish enabled state, an empty
-subtree or a clear screen. For lists, tables and outlines, the walk uses the same
-visible count for the on-screen summary and the bounded child read. It checks
-AXVisibleRows, AXVisibleChildren and AXChildren in that order, advancing on
-an unsupported attribute. Menu command and visibility fields share the element's attribute batch.
-A scoped look that cannot find its section refuses
-with a discovery instruction. A wait that cannot subscribe to the app's
-changes refuses rather than sampling after subscription failure.
+subtree or a clear screen. Named activation and gestures such as hold require
+enabled-state evidence. Named scrolling can use a control with unknown enabled
+state if the usual target checks pass. A look's coverage is one verdict: its words,
+`detail.partial` and `detail.coverage` (`complete`, `missing`,
+`optional_attribute_gaps`) read the same gaps, and a partial look also carries
+top-level `partial: true`, so it never counts as complete read evidence. Cut
+accessibility content, unreadable action names, an unreadable enabled state or
+label (which withholds that control's verbs), unreadable editor values, failed
+OCR tiles and a capped or failed menu read are missing; a menu read scoped to its
+top-level names is not. Other unreadable attributes are metadata, named and
+counted, and leave the look whole. The AX reader classifies the gaps
+(`MacAXValues.swift`, `MacFourVerbs+LookCoverage.swift`). An authored app sense
+keeps the admitted observation's `partial`, `coverage` and `pixels.status` beside
+its page, with no further capture (`SenseDoor.swift`).
+A wait that cannot subscribe to the app's changes refuses rather than
+sampling after subscription failure.
 An AX write, including an unsupported one, returns its own outcome and readback;
 it never triggers physical typing or another AX writer. An unchanged value
 leaves the write unverified; inspect the readback before another write.
-Physical typing remains available when selected before an effect, including
-explicit keystrokes; AX focus must actually take before keyboard delivery.
-Ordinary AX typing replaces single-line fields and inserts at the current
-selection in multiline editors, whether the app is in front or behind.
-Only whole-value replacement can be already held; insertion still writes when
-the requested text is already present. Foreground AX replacement reports
-`method: ax_set_value`; `background_route` describes background delivery only.
-Append requires readable contents and verified end selection; unsupported
-selection/insertion stops, and continuation keeps its captured selection.
-Among identical full menu paths an enabled copy wins, then one matching the supplied
-chord; the copies left are one command only when they publish the same command key. A front-only press
-that opens a menu for validation settles its cancellation on every exit before
-a confirmed command press, retaining the cleanup outcome in `menu_cleanup`.
-Unavailable cleanup resolution retains `ax_outcome: unavailable` and its cause;
-it does not establish that the captured target is invalid.
-Unpublished duplicates remain ambiguous unless only one is enabled or a supplied chord
-selects one. Their displayed choices include `[first]`, `[second]` (then
-`[third]` through `[tenth]`, `[item 11]`, and so on), accepted as a path suffix
-against the current menu order. Use a command's shown key chord when available.
-Different full paths remain ambiguous. A started call interrupted by Stop returns
-`execution: attempted` and `effects: unknown`, with instructions to check before
-repeating it. A joined owner's receipt is retained inside that envelope as more
-specific evidence; it does not replace the interruption outcome. Calls cancelled
-before starting report `execution: not_run` and `effects: none`.
-A bare scroll uses the selected window's main visible content. App-name
-resolution prefers an exact bundle filename over display names; duplicate
-winning filenames require an exact path. Foreground, Trust, Write and capture
-identity checks retain their existing owners.
+AX focus must actually take before keyboard delivery.
+Identical menu paths stay ambiguous unless only one is enabled or a supplied
+chord selects one; the menu owner (`MacMenuBar.swift`) shows the choices.
+An unnamed menu act from a windowless look stays with the process sighted in
+front. Popup readback requires a matching popup in the original window. A capped
+menu listing reports incomplete coverage.
+A call stopped before starting reports `execution: not_run` and `effects: none`,
+while an interrupted call reports `execution: attempted` and retains a confirmed
+effect (`effects: occurred` with its id) when its owner can establish one,
+otherwise reporting `effects: unknown` with instructions to check before
+repeating it.
+Foreground, Trust, Write and capture identity checks retain their existing owners.
+
+When a read returns an answer described as `partial`, `answered` or `accepted`,
+the door can write `result_class: succeeded` and `execution: executed` on the
+receipt. A read that was refused, not run, waiting on the person or failed
+keeps that ending. The shared result classifier gives a recognized
+`result_class` precedence over the receipt's `status`. When `location.read`
+returns `location_unconfirmed`, the door preserves `result_class: unknown`.
+A batch containing only that step reports `outcome_unknown` with zero
+completed steps. An ordinary script records the location step as unconfirmed
+and can catch its reported reason to handle it in code.
 
 Relative file paths resolve once from the canonical workspace root. Signed
 bundled `docs/` paths select their namespace before resolution; a failure there
 returns that cause and never tries a same-named file under another root.
 
-Sense-served file replies identify the material actually captured (`path`,
-`bytes`, `version`, `offset`, `returned_bytes`), with `sense_page`, `sense_place`
-and `sense_provenance`. `has_more` and `truncated` describe the sense's remaining
-page or folded content; `next` carries its continuation when present, not the
-raw reader's byte window. Site snapshots retain their proof envelope, put the
-original byte count in `source_bytes`, the rendered count in `bytes`, and the
-sense continuation in `sense_more`; `has_more` also retains the source's flag.
-Each Mac screen page, including a continuation of a captured frame, carries its
-address in `sense_place` and the next cursor in `sense_more` when more remains.
-Native senses retain their original presentation; explicit raw file reads
-return the reader's JSON envelope, without consulting the sense registry. A
-failed sense returns as itself, never with a second read behind it: `ok:false`,
-`status:"failed"`, `error_code`, `error`, `sense_id`, `sense_version` and
-`remedy`, with `sense_provenance`
-`sense <id> v<version> unavailable: <code>; no sense page served` (a registry
-failure says `sense registry unavailable: <code>`). Basic and Full Mac file
+Sense-served replies identify the material actually captured, with their own
+continuation and provenance (`SenseDoor.swift`). Explicit raw file reads return
+the reader's own envelope without consulting the sense registry. A failed sense
+returns as itself, never with a second read behind it. Basic and Full Mac file
 reads return that failure unchanged; `raw:true` is the caller's explicit view.
 
 ## No loading lifecycle
@@ -807,44 +1280,24 @@ There is no model-facing catalog/load/unload flow, turn-start schema preload
 or per-session active-tools store. Installed schema updates apply next turn.
 
 `ToolNameAliases` binds current internal executors to app actions and translates
-only their declared public/internal argument names, such as `path` to `cwd`.
-Retired tool-call names, action spellings and discovery/load names are unknown
-calls.
-Argument interpretation belongs to the shared action binding described above.
-Current internal executors direct callers to their app action;
-provider-safe wire names remain a separate transport encoding.
-The single name declaration is
-[`ToolNameAliases.canonical`](../Modules/NativeAgentCore/Sources/DeskCore/ToolRegistry/ToolNameAliases.swift):
-executor names receive whitespace trimming only.
+only their declared public/internal argument names; [`ToolNameAliases.canonical`](../Modules/NativeAgentCore/Sources/DeskCore/ToolRegistry/ToolNameAliases.swift)
+is the single name declaration. Retired tool-call names, action spellings and
+discovery/load names are unknown calls. Argument interpretation belongs to the
+shared action binding described above; provider-safe wire names remain a
+separate transport encoding.
 
-The door checks normalized arguments against the owner's schema before execution.
-A malformed call returns an argument refusal. An unreadable schema returns a catalog
-failure. Native action descriptors derive that schema from their typed fields.
+The door checks normalized arguments against the owner's schema before
+execution ([DoorArgs.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Arguments/DoorArgs.swift),
+[ActionDescriptor.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Catalog/ActionDescriptor.swift)).
 The invocation holds the decoded arguments for the exact call so preflight, approval
-wording and execution read the same value. The action context carries private transport
-metadata for the handler. See [DoorArgs.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/ChatToolRuntime/DoorArgs.swift)
-and [ActionDescriptor.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/ChatToolRuntime/ActionDescriptor.swift).
-Required fields, types, bounds and undeclared public root arguments are checked; native
-transport metadata stays outside the public argument object. Resident and helper
+wording and execution read the same value. Native transport metadata stays
+outside the public argument object: resident and helper
 model calls and their batch entries lose every `__` root field at their shared
-wire boundary, before the host adds session and execution metadata. Action arguments inside `args` retain
-their schema-declared vocabulary, including screen paging addresses. An unavailable or
+wire boundary, before the host adds session and execution metadata. An unavailable or
 unreadable contract refuses execution. Runtime-supplied public fields are declared
-by the receiving schema too: history search's `current_session_id`, and inbox
-messages' origin `session_id` and stable `message_id`. Inbox routing supplies
-`agent` only to the live-reader executor that uses it to select its saved door;
-that executor declares the field. Command inbox executors own their recipient.
-`act` declares its named, steps, handle,
-image-point, focused-type and bare-scroll forms in its native schema's field
-descriptions; its parser checks the required combination for the selected form.
-A steps call does not need a top-level verb, and a handle, point, focused type
-or bare scroll does not need a named target. Authored wakes receive `input.wake`
-instead of call parameters; native actions they reach still check their own args.
-Sense-aware reads declare `raw`, `wrong` and `why` in their owning native or
-browser schema; folding an action does not add a second input contract. Unbound
-folds project that schema, including root form constraints, through the declared
-argument-name map. Bound actions expose their own public form and supply their
-fixed executor arguments before the native call is admitted.
+by the receiving schema too. Folding an action does not add a second input
+contract; authored wakes receive `input.wake`, and native actions they reach
+still check their own args.
 
 Contact reads retain unavailable state and its cause; a failed peer read never
 becomes an empty directory or an old contact binding. If an effect committed
@@ -862,8 +1315,7 @@ offered to the agent.
 Studio-wander and bridge execution paths can have their own declared lists
 for the provider request's tools field. Their internal dispatch contracts do
 not enlarge the ordinary chat request. The Tools UI reads the manifest rather
-than calling discovery. The manifest reports `always_on_tools` and each schema's
-`model_visible` flag; it has no `currently_loaded` or `load_state` fields.
+than calling discovery.
 Catalog/schema and result-section encoding errors surface with their owner;
 there is no invented empty contract or empty successful result. Inline model
 choices require the offered `provider::model` option ID; a bare model is not a
@@ -873,25 +1325,14 @@ provider selection.
 
 - Built-in capabilities are the app's own actions: registered app actions, not
   additional request schemas.
-- The built-in search action appears as `web.search`. `web.read {url,find:"context window"}`
-  returns up to eight paragraphs containing every find word (case-insensitively),
-  with surrounding paragraphs (`paragraphs_around:0...3`, default 1), in source order.
-  Without `find` it returns the whole extracted text (output paging bounds a
-  large one); `full:true` with `find` returns the whole text instead of passages.
-  `selection` names the returned scope and omitted matches; source `coverage`
-  still describes the bounded extraction. Output paging pages only the selected
-  result. Every successful fetch retains the extracted text and coverage in a
-  local source receipt: `source_receipt.path` names the file, `purpose` explains
-  keeping evidence for inspection/citation without refetching, and `read_args`
-  reads it under normal file permissions and limited retention. Resolver
-  `EAI_NONAME`, refused connections and timeouts return `no_such_host`,
-  `connection_refused` and `timeout`, respectively. Other resolver failures
-  return `transport_error`; resolver failures retain their EAI code and text.
+- The built-in search action appears as `web.search`. `web.read`'s arguments,
+  selection, paging, source receipt and failure codes are declared by its
+  action (`BrowserActions.swift`, `ReadPageArgs.swift`) and served by the
+  research fetch (`ResearchFetchRecord.swift`).
+  A web read reports the whole text only when both transfer and extraction
+  are complete and the selection returns everything retained.
   Stop releases the fetch immediately even while synchronous DNS is outstanding;
   that lookup may finish later, but its result cannot resume the fetch.
-  `raw:true` reads the original fetched-text view
-  with the same selection; `wrong:true` reads it and offers sense repair guidance
-  after success, with optional `why` explaining what was wrong.
   Research HTTP requests use a private ephemeral session with no shared app
   cookies, cache or credentials. A fetch beginning at a public address refuses
   HTTP and meta-refresh redirects to loopback, unspecified, private, link-local
@@ -900,30 +1341,20 @@ provider selection.
   An HTTP redirect to an `http:` address is followed as its `https:` address.
   Admission checks the resolved addresses; URLSession resolves again for its
   connection. Connections are not pinned, so DNS rebinding remains a residual.
-  A successful thin/JavaScript-gated HTTP extraction selects `chrome.navigate`
-  through the same app door with `new_tab:true`, including from home items.
-  That nested navigation owns the settled page readback. The result says
-  `used_browser:true`, retains HTTP evidence/receipt under `http_read`, and
-  carries Chrome's page or actual blocker. A call with no Chrome door keeps the
-  HTTP text with `used_browser:false` and reason `browser_door_unavailable`. Chrome supplies top-level text only
-  when its served text has more non-whitespace characters than the selected HTTP
-  text, measuring both exact returned strings (including an authored `sense_page`);
-  `text_reader` names `browser` or `http`. Otherwise HTTP text remains at the top,
-  with partial status and Chrome's empty/shorter/unmeasured result or failure in
-  `browser_read`. `used_browser` describes the attempt. Chrome may use the signed-in
+  A successful thin/JavaScript-gated HTTP extraction opens the page in Chrome
+  through the same app door (`chrome.navigate` with `new_tab:true`), which owns
+  the settled page readback; the result keeps the HTTP evidence beside Chrome's
+  page or actual blocker, and the longer served text wins
+  (`ToolDispatcher+ActionDispatch.swift`). That navigation carries the read
+  as its occasion, so it opens no Chrome news watch of the tab; the tab and
+  its readings stay reachable, and a `chrome.navigate` the agent makes itself
+  watches as before. Chrome may use the signed-in
   session; no consent is dismissed. HTTP failures do not select Chrome.
-  Rendered `find` starts at the first matching element (`paragraphs_around` is HTTP-only);
   Chrome's [read contract](../Extensions/NativeAgentChrome/README.md) owns
   bounded settlement, overlays, graphics and continuations.
-- `maps.search` accepts `near` separately or splits the query at its first
-  `near`, `in` or `around` when `near` is absent/empty, for example
-  `query:"coffee near Tampa airport"`. `query_split` reports the original text,
-  separator, search terms and place; a separate `near` keeps the query intact.
-  `maps.route` returns every step in route order, `steps_total` (also
-  `total_steps`) and `has_more:false` before ordinary output paging. Each step's
-  distance covers its associated path segment, not just its turn/exit manoeuvre.
-  Timing uses `MKRoute.expectedTravelTime` under ideal conditions and states
-  `traffic:"not_included"`; this route does not request a traffic-aware ETA.
+- `maps.search` and `maps.route` declare their query split, steps and timing
+  in `ToolDispatcher+MacIntegration.swift`; route timing states
+  `traffic:"not_included"` and never claims a traffic-aware ETA.
 - Grow executable abilities with `ability.save`; `ability.enable` keeps a draft
   or turns an ability back on. Run it as `authored.<id>` or its declared
   `face.action`; read it with `ability.read`. A part whose header declares
@@ -949,8 +1380,32 @@ provider selection.
   [manifest spec](skill_manifest_spec.md).
 - Skills are built-in guidance, found and read through `ability.list` and
   `ability.read`; they never run. Executable authored work is an ability.
+- A line of the agent's own (`agent.job {agent:"self"}`) is shaped at birth
+  through the same action, no other door: `as` a saved helper (its words and
+  pinned model, the agent's whole turn with that helper at work, a fresh
+  conversation), a pinned `model` and `effort` (`provider` only when more than
+  one connected provider offers the model), `from:"here"` (born knowing this
+  conversation as it stood at the call) and `result` (a JSON schema of type
+  object or array; `agent.read` returns `value` or `value_error`). Its read
+  shows `as`, `model`, `from` and `result`; the contract is
+  [Jobs](agent-communication.md#jobs).
+- An ended line continues through the same action:
+  `agent.job {agent:"self", continue:"<job id>", brief}` from the
+  conversation that started it gives the line its next turn in its own
+  conversation under the same id, keeping what it was born with (the shaping
+  fields, `done` and `desk` are refused with `continue`), narrowed by the
+  sender's file access and peer sources. A working line is refused: wait for
+  it with `await_with`, then continue it. Reads of an ended line that can
+  continue name `continue_with`; the contract is
+  [Jobs](agent-communication.md#jobs).
 
-`web.search` searches SearXNG and returns its results (with the engines' direct `answers` and up to three `infoboxes` knowledge panels, each a title with its summary and page when SearXNG gives them) or an explicit failure with setup or repair guidance. A malformed result or `unresponsive_engines` entry is skipped with a named `gaps` entry; valid siblings still return, and an empty result with gaps cannot establish no matches. Required response/envelope failures still fail the search. Research's results view and Lab evidence retain these gaps. Without configured SearXNG, search is unavailable; it does not select a browser route. The requested time range travels with the SearXNG search.
+`web.search` searches SearXNG and returns its results or an explicit failure
+with setup or repair guidance (`ResearchSearchResponse.swift`). Malformed
+results, engine entries, answers and infobox fields produce named `gaps`.
+Valid siblings still return. An empty result with gaps cannot establish
+no matches or confirm that the search service is ready.
+Required response/envelope failures still fail the search. Without configured
+SearXNG, search is unavailable; it does not select a browser route.
 Cancellation stops the search.
 
 ## Where actions come from
@@ -971,17 +1426,11 @@ a verb that reads the user's files with no app switch over them needs admitted F
 `AppScriptRunner` binds the door to [`OwnedProgramRunner`](../Modules/NativeAgentCore/Sources/SenseCore/AuthoredCapabilities/OwnedProgramRunner.swift) for fresh JavaScriptCore execution with
 `app.<action>(args)`, `app.call(id, args)`, `app.read`, `app.find` and `app.log`.
 No direct filesystem, network, process or timer API is exposed; every nested app call re-enters the same gate chain.
-The callable `app({action, args, preview?, expected_version?})` form and each
-entry of `app({actions:[…]})` carry the same options as the method form's
-second object, and read the call the door's way: with no `args`, every other
-key is the action's argument; beside `args`, another key throws a TypeError.
-Saving an ability reads its literal `app({…})` calls by the same keys
-(`OwnedProgram.Calls.requestKeys`), so its fit check sees the same arguments. A named method call takes at most those two objects: a supplied nonobject options argument or any surplus argument refuses
-before execution. Static source admission rejects the same known malformed shapes; computed values are checked at the live call.
-`preview:true` on either a batch or an entry dominates; an
-entry can add preview to a live batch but cannot disable a batch preview.
-An entry's `expected_version` overrides the batch's guard and reaches the
-door unchanged.
+Script calls read the call the door's way, by the same keys a saved
+ability's literal `app({…})` calls are read with (`OwnedProgram.Calls.requestKeys`
+in `OwnedProgram+Calls.swift`), so its fit check sees the same arguments; a
+malformed call refuses before execution. `preview:true` on either a batch or an
+entry dominates: an entry cannot disable a batch preview.
 
 Every registered action is callable from a script under its ordinary gates. Script
 method lookup accepts the door's page prefixes without regard to case, as in
@@ -992,15 +1441,19 @@ can compose reads; any write, send or destructive step is refused before it runs
 Each write retains its gates and receipt. A refused call throws `AppError`,
 which the code can catch. A call that raises an approval card, like
 `card.request`, is held for the user: the script stops there with the card's
-pending receipt. Full Mac writes need no routine approval card; untrusted
-agent turns and shell commands that start with a macOS privacy reset or a
-permanent delete retain their cards.
+pending receipt. What Full Mac runs without a card, and what still asks or stays
+the user's, is stated under [authority and receipts](#authority-and-receipts).
 Home may be read;
 use named actions for its items. Secret arguments still require a single action.
 
 `setting.set` takes `setting`, `value` and optional `because`. The Settings rows for
 the agent's mind say the agent can set them both ways; they need no quoted request
-or Trust posture. For other settings below Full Mac, a turn the user started
+or Trust posture. The agent can also set `settings.sidebar_hidden` (Boolean) and
+`personality.user_name` (1 to 80 characters after trimming, without control
+characters) without a quoted request or card. The sidebar follows the saved
+value live. The preferred name updates `memory/profile.json.userName` and
+preserves Desk's existing name for matching waits on the user.
+For other settings below Full Mac, a turn the user started
 runs on its ask; any other model turn's `because` quotes at least three words
 of the user's or trusted agent's request, unless restoring the agent's previous
 change. The agent can lower a Trust row at any posture.
@@ -1022,7 +1475,9 @@ a macOS prompt) stays theirs alone. The declaration's `asks == false` class stay
 system dialogs and privacy answers, the user's own chat words, answering their card, pairing by code,
 damaged-policy Safe authorization and resetting identity require the user. Safe allows none of these.
 
-`OwnedProgramRunner` owns source, read and action limits and the shared progress clock: a renewable 60-second no-progress window by default, excluding host waits.
+`OwnedProgramRunner` owns source, read and action limits and the shared
+progress clock: a renewable no-progress window (`ProgramProgressWindow`),
+excluding host waits.
 Its receipt retains completed effects if a later step fails; a script is not
 an atomic transaction or a rollback mechanism.
 Stop ends the helper immediately and cancels its host call, then waits for
@@ -1031,27 +1486,24 @@ the receipt its effects and returned handles, even when it arrives after
 Stop. A completed call replays from its saved answer rather than running again.
 Program returns stay whole until the shared
 [result boundary](ANATOMY_OF_A_TURN.md#5-the-model-answers-or-requests-a-tool) retains and bounds the
-model view; each journaled step's answer stays in the private journal
-([receipts](#authority-and-receipts)). A long result names its `result_handle` and `next_call`; use
-`result.page` with that handle and the zero-based `page` offset, following
-`next_page` (or `continue:true`). `raw:true` reads exact retained bytes.
-`pages` says how many pages to read in one answer, from that offset; the
-answer joins them in order, says `pages_read` and where the reading stands,
-and holds only as many as one inline result can carry.
-`select: "rows.id, rows.title, total"` (1 to 12 comma-separated paths) returns
-only those fields of the whole retained result, in their structure, under
-`selected`; a list reached by name gives the field of every row, a numeric
-segment takes one element, and a path that matched nothing is named in
-`select_missing` with the field names at the place it stopped (`there`). An
-answer held flat on a receipt or under `result` is found by either spelling. It reads the retained body as paging does, so the call's own
-receipt, settlement and trace are untouched; a result that is not one whole
-JSON value, or a selection too large for one answer, says so (authorized 11-26
-as a field projection; built on `result.page` so it cannot change what a call
-recorded).
-The helper's former 16 KiB return prefix is removed, and a program receives
-each step's whole answer; its receipt's `calls` measure that answer instead of
-carrying it ([receipts](#authority-and-receipts)). Retention failures are explicit and do not establish the action's
-outcome.
+model view; a program receives each step's whole answer, and each journaled
+step's answer stays in the private journal ([receipts](#authority-and-receipts)).
+A long result names its `result_handle` and `next_call`; `result.page` pages,
+joins or selects fields from the retained body (`ToolResultPageArgs.swift`,
+`ProviderToolResultRecoveryStore+Paging.swift`). The paging call in `next_call`
+carries its page and read mode across turns and relaunches, and it is the only
+continuation: no read position is kept between calls, and every read names its
+`result_handle`. When more search
+pages remain, the literal query is in `next_call.input.args`. Search pages are
+a function of the result and its query alone, so a search page that exists is
+returned as asked, after a relaunch too; a search page past the end of that
+query's matches answers its page 0 with `page_asked`, the query's `page_count`
+and `page_note`, in every answer form. Section and raw pages past the end are
+refused with `page_out_of_range` and their page count. The read is limited
+to the retained body and preserves the call's receipt, settlement and trace
+(authorized 11-26 as a field projection; built on `result.page` so it cannot
+change what a call recorded). Retention failures are explicit and do not
+establish the action's outcome.
 
 ## Authority and receipts
 
@@ -1072,6 +1524,26 @@ Only the exact call named by a card can
 spend its approval. Full Mac still respects authenticated origin, the request
 ceiling, explicit blocks, integration switches and macOS grants.
 
+`PermissionLaw.workRefusal` owns admission under **Pause everything**. An exact
+user act can pass the door's Pause check. Chrome effects, raw remote Mac control,
+and Full Mac authority checks refuse while paused. Chrome reports the Pause
+reason and points to the same **Pause everything** control to resume. If Pause
+interrupts a dispatched Chrome change or reload verification, its effect stays
+unconfirmed. Work admitted through `UnattendedWork` is held while paused. With
+saved Autonomy on or an explicit `full_mac_os` permission level, the hold keeps
+causal offers owed and admits user-authorized helper recovery. When Pause is off, that admission requires
+saved Autonomy or Full Mac posture. The automatic night uses presence and rest
+checks for admission and runs dream and REM under their own cycle switches.
+
+A helper, timed part, or carried queue step can report its own blocker with
+`app {"action":"repair.report","args":{"problem":"what failed and what would unblock it"}}`.
+Describe the evidence and omit secrets. The action goes through the normal
+door checks. `RepairOwed` records the report under the originating work, with
+its steering, and Home shows it on **OWED**. Repeating the same problem for
+that work links the new report, its turn evidence and its steering to the open
+debt. This also works when a carried queue step runs through Thoughts. A later
+successful run alone leaves the debt open.
+
 Native actions and tool schemas declare their effects as `CapabilitySet`
 members. Trust judges those bits directly. Receipts encode their sorted wire
 names, and decoding an unknown effect name fails. A part's JS header declares
@@ -1079,26 +1551,22 @@ its reach through `PartReachGrant`, including exact app and secret grants.
 When a native caller limits a part's reach, every declared permission must
 match a wire name in the caller's ceiling.
 
-| Entry | Source | Where admission runs |
-|---|---|---|
-| Batch steps and determined reads | [AppToolExecutor+DoorBatch.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/AppToolExecutor+DoorBatch.swift) | Each step and each follow-up read re-enters. The batch checks steering and Stop between steps. |
-| JavaScript app calls | [AppToolExecutor+DoorScript.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/AppToolExecutor+DoorScript.swift) | Each call re-enters after the script checks credentials. |
-| Authored actions and part calls | [AppScriptRunner.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/AppScriptRunner.swift) | Each call re-enters with its declared reach and originating turn. |
-| New host operations | [AppActionEnvironment.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/AppActionEnvironment.swift) | Each primitive re-enters. Its deferred body runs inside that admission. |
-| Part thoughts | [PartThoughtTools.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/PartThoughtTools.swift) | Each host call re-enters with the original user text and declared actions. |
-| Desktop courier | [DesktopConversationTools.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/Agents/DesktopConversationTools.swift) | The scoped action re-enters after the courier checks its call budget and target. |
-| Folds and mail locators | [AppToolExecutor+FoldedActions.swift (`runFoldedChain`)](../Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/AppToolExecutor+FoldedActions.swift) | The folded executor re-enters under its own name. For `mail.read` and `mail.triage`, the call carries the locator resolved from the workspace name. |
-| Plural calls | [AppToolExecutor+AppDoor.swift (`doorRouteAction`)](../Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/AppToolExecutor+AppDoor.swift) | Expansion stays inside the admitted plural action. Each scalar re-enters as a batch step. |
-| Home and page names | [AppToolExecutor+AppDoor.swift (`doorRouteByName`)](../Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/AppToolExecutor+AppDoor.swift) | Page and item resolution stays inside the call. When Home selects an owner tool, that tool re-enters. |
-| Permission remedies | [AppActionEnvironment.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/AppActionEnvironment.swift) | The permission request re-enters with the originating conversation. |
-| Contact messages | [DoorPipeline+CanonicalDispatch.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/DoorPipeline+CanonicalDispatch.swift) | Contact coordination opens or resumes the exchange before the transport call re-enters. A pending send records the card on that exchange so approval resumes the same send. |
-| Helper runs | [DoorPipeline+CanonicalDispatch.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/DoorPipeline+CanonicalDispatch.swift) | When the conversation needs to queue a run, its callback continues to Trust with the exact input. Only that queue call spends the grant. |
-| Desk titles and numbered aliases | [SwiftToolDispatcher+ActionDispatch.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/ChatToolRuntime/SwiftToolDispatcher+ActionDispatch.swift) | Inside the admitted mutation, resolve the handle and check its hold before changing the item. |
-| Undo replay | [AppToolExecutor+AppDoor.swift (`doorUndoReplay`)](../Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/AppToolExecutor+AppDoor.swift) | Inside the approved call, check the action and the conversation’s last receipt, then run the inverse with that receipt. |
-| Native calls and user taps | [NativeAgentEngine+Tools.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/EngineRuntime/NativeAgentEngine+Tools.swift) | The native owner enters with its envelope. A tap verifies the sender before supplying the user’s act. |
-| Approved replay | [ApprovalExecution+Settlement.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/ApprovalTransactions/ApprovalExecution+Settlement.swift) | Replay re-enters with the card payload. The inbox spends first. The pipeline verifies the exact call and origin. |
-| Peer wakes and carried work | [EnginePartWake.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/EngineRuntime/EnginePartWake.swift) | Each admitted wake or carried step enters with its steering. A tainted write-capable wake ends before dispatch. |
-| Model calls, Stop and receipts | [SwiftNativeTurnEngine+DispatchSettlement.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/SwiftNativeTurnEngine+DispatchSettlement.swift) | Each proposed call enters the pipeline. A traced call settles its terminal event on the originating bus, including after Stop. |
+Every entry that can start a call re-enters `DoorPipeline.dispatch` with its
+held turn and is admitted there, never on its own: batch steps and determined
+reads, script calls (after the script checks credentials), authored and part
+calls (with their declared reach and originating turn), host primitives (their
+deferred body runs inside that admission), part thoughts (with the original
+user text), the desktop courier (after its call budget and target check),
+folds and plural calls, Home and page names, permission remedies, contact
+messages, helper runs, Desk mutations, undo and approved replay, native calls
+and user taps, peer wakes and carried work, and model calls. The batch checks
+steering and Stop between steps. A pending contact send records its card on
+the exchange so approval resumes the same send. Only a helper run's queue call
+spends its grant. Approved replay re-enters with the card payload: the inbox
+spends first and the pipeline verifies the exact call and origin. A tap
+verifies the sender before supplying the user's act. A tainted write-capable
+wake ends before dispatch. A traced call settles its terminal event on the
+originating bus, including after Stop.
 
 Registry discovery fails explicitly if its required `ability.read` action is
 missing; it cannot publish a skill inventory without that canonical reader.
@@ -1107,6 +1575,8 @@ Every action and internal executor declares its effect where it is defined: clas
 The forms carry the common case: a read is a safe read; a door action is a read when it says `read:`, else a write to app data unless it says otherwise.
 The security profile projects that declaration, and argument policy only narrows it; nothing is inferred from an action's or executor's name.
 The execution result owns its effect verdict; receipts preserve it and the outer door fills only missing metadata.
+Nested part calls combine receipt effects using the shared verdict order of unknown, partial, occurred, then none.
+An unrecognized explicit verdict is unknown. Missing evidence still follows the enclosing call's read or write policy.
 
 `app.install` and `app.restart` return `world: "settling"`, the owner's `runId`
 and the original `dispatch_receipt_id` after the helper takes the handoff.
@@ -1117,15 +1587,24 @@ observed receipt includes the replacement `pid`, `build` (the same identity as
 `agent.introspect.identity.build`) and `happening_id`. A failed or stopped
 handoff carries `world: "unknown"` with the reason. If a launch might already
 have been requested, a later matched launch can still settle the receipt.
-`page.show`, `desk.close`, `desk.wait`, `desk.note` and the foreground
-restore in `mac.act` declare an owner read with `proves`. The door projects
+`page.show`, the foreground restore in `mac.act` and the Desk writes whose
+committed operations `desk.read` can establish (`desk.close`, `desk.wait`,
+`desk.note`, `desk.set_status`, `desk.blocked_on`, `desk.work_log`) declare an
+owner read with `proves`. Those Desk writes hand the door every operation
+they committed, and one read of each affected item establishes them; other
+Desk writes, and a `desk.wait` that declares a cause without a note, carry an
+effect verdict without an observation
+([Desk](DESK.md#my-queue-and-waits)). The door projects
 `world`, `world_evidence` and `left_behind` before classifying the call.
 Folded actions carry this evidence into the inner dispatch trace, and scripts
 and batches receive the same verdict. `observed` means the read matches the
 postcondition. `mismatch` carries the result of a conflicting read.
 `unknown` gives the reason confirmation was unavailable. Both stop the
 call from counting as successful while preserving the owner's execution and
-effect evidence. The compact trace retains the verdict. Actions outside this
+effect evidence. The compact trace retains the verdict, and beside it, bounded
+and redacted like its other fields, what the owner established for the next
+reading: each `message_facts` state and identity, its `read_with` locator
+(the action and identity arguments only), and `next_offset` beside `has_more`. Actions outside this
 coverage and calls that reach no covered effect carry no `world` verdict.
 
 `page.show` checks the mounted scene against the destination resolved by
@@ -1144,13 +1623,8 @@ unread residue identified separately.
 
 **A receipt shows only what its call's own output is allowed to show.** A nested
 call (a row of a script's, ability's or part-backed action's `calls`) keeps its
-identity and outcome, never its raw result: position (`n`, `line`, `step`,
-`run`), action (`call`), status, reason, detail and structured remedy, execution
-and effects, its classes (`read_only`, `irreversible`, `effect` and the card
-fields), returned `ids` and `version`, the result's measured identity
-(`result_bytes`, `result_digest`) and `artifacts`: where a write landed (file
-destination, shell directory), and a generated image only when the enclosing
-output names its path. Raw answers live only in
+identity and outcome, never its raw result; a generated image appears only
+when the enclosing output names its path. Raw answers live only in
 the run's private replay journal; a stopped strict run's receipt names it by
 `journal_ref` and never carries it, so no trace, transcript or experience holds
 it. `CallLedger` is the
@@ -1165,6 +1639,12 @@ evidence in `lastRun` with the refused attempt's own time. Runner provenance pre
 outer app receipts from counting the same run again. An unavailable identity stays
 unattributed, with its accounting failure visible, rather than selecting another
 ability or version. Home's refused-run rows read this owner directly.
+If ability run state is unreadable, call `abilities.restore_state` without
+arguments to get the checked digest and readable accounting rows. Restore with
+both `state` and `expected_digest`. Keep readable rows unchanged and use
+established evidence to recover damaged rows. The action preserves the
+original file and names the damaged rows. It refuses the rewrite if it cannot
+check the original accounting row boundaries.
 
 A receipt with `effects:none` and its own failure evidence (`error`,
 `error_code`, `ok:false`, `success:false`, `failed:true`, or other evidence the
@@ -1174,18 +1654,13 @@ not named `status` or `state`. An owner-named status is preserved, including
 states. Effects alone and missing terminal evidence establish neither failure
 nor success.
 
-Every tool result delivered to the turn's model passes the same repeat
-annotation owner, including standing-bot turns before their records are kept
-and their feedback is serialized. If the same call, by name and arguments,
-already returned an identical answer in that turn, its receipt adds `repeat:n`
-and `repeat_note`: "Same call, same
-answer as your last n; nothing has changed." The count reads the turn's
-existing dispatch records, including earlier results in the same round; bots
-read their own execution records before keeping the current call.
-Outer dispatcher correlation ids, `ability_run` provenance and the repeat annotation do not change answer
-identity. An explicitly requested call still runs; this information neither refuses nor caps work.
-An automatic determined-read follow instead points to its earlier result as described above.
-`tool.receipt.repeat` records the count when the annotation is prepared.
+Every tool result delivered to the turn's model, standing-bot turns included,
+passes one repeat annotation owner
+(`TurnEngine+DeterminedReads.swift`): the same call, by name and
+arguments, that already returned an identical answer in that turn gains
+`repeat:n` and a note that nothing has changed. An explicitly requested call
+still runs; this information neither refuses nor caps work. The repeat owner
+compares retained answers before adding the annotation to the provider result.
 
 An ability's run receipt uses the broker's recorded per-call `read_only`
 classes, not its declared permissions: an all-read run reports `effect:read`
@@ -1195,97 +1670,58 @@ records observed outcomes, including partial or unknown. `ability.validate`
 is a read with `effect:none`, `effects:none`, and `execution:rehearsed` when
 the rehearsal was reached; it does not execute intercepted effects.
 
-Make is a registered page: `app {page:"make"}` reads every retained piece ref
-with its latest filename and title from a plain `<title>` tag when available.
-It lists 25 pieces per page, newest first. Earlier versions without a
-recorded name show the stored filename. Follow its `next_call` with `args.offset`;
-`app {page:"make", item:"<ref>"}` reads that ref's versions, paths, prompts
-and provenance. A ref whose metadata is missing or unreadable stays on the
-shelf as an unavailable row; a directory read failure fails the read. An absent
-Make directory reports `read_state:not_created` with no rows. Reads
-use the Make store off the main actor and never create a shelf. `make.read`
-keeps its single-ref meaning (newest when ref is omitted); unknown refs offer
-`try_instead:{page:"make"}`. Make actions and page discovery share the page
-registry. `make.add` with `content` and an existing `ref` uses its current
-file type when `name` is omitted. A new piece whose `name` has no file type takes one from its
-content: svg, html or json when it is one, otherwise md. `make.remove {ref}` moves a piece's
-folder, every version, to the Trash; the table is refused there.
-The Desk's standing `table` ref is absent from Make's shelf and `page:make`.
-`make.read {ref:"table"}` still reads its versions. The Desk reads the standing
-board by ref and joins piece cards from the Make shelf's metadata. A picture
-shows an empty board before the table's first change.
+Make is a registered page: `app {page:"make"}` reads the retained pieces and
+`item:"<ref>"` one ref's versions (`AppToolExecutor+Make.swift`, `MakeStudio`).
+A ref whose metadata is missing or unreadable stays on the
+shelf as an unavailable row. `make.read` without a ref reports unavailable
+metadata when those refs are the only pieces. The live Make shelf shows an
+incomplete ref's status alongside available pieces and when the ref is opened.
+A directory read failure fails the read. Door reads never create a shelf.
+The Desk's standing `table` ref is absent from Make's
+shelf; `make.add {ref:"table"}` and `make.remove` on it are refused.
 
-The Desk's standing board has three actions: `table.put {id?, type?, x?, y?,
-w?, h?, text?, color?, kind?, size?, from?, to?, fromSide?, toSide?, label?, points?, width?, item?,
-piece?, beside?, after?, under?, inside?, cluster?, gap?, if_text?}` adds an element or changes only its named fields; `table.cross {id}`
-closes an item card through `desk.close` or toggles a mark's crossing;
-`table.remove {id}` removes the element and its arrows. Changes return their
-version or `no_change` for an unchanged put on an existing element.
+Studio journal relation kinds and recall filters use the same exact lowercase
+values. A working-shelf quote keeps any confirmed supersession. An incomplete
+amendment read leaves the currency of other quotes unknown.
+
+The Desk's standing board has three actions, `table.put`, `table.cross` and
+`table.remove`, declared in `AppActions+StudioGroup.swift` and checked in
+`ToolDispatcher+TableChange.swift`; [the Desk contract](DESK.md) owns the
+standing table.
 **THE STORE ANSWERS; NO HAND GUESSES.**
-`table.put` with `type` adds a whole element under a supplied free `id` or mints `e` followed by twelve lowercase hexadecimal digits.
-An occupied supplied id is `exists`.
-Without `type`, it changes only supplied fields of an existing `id`: absent is `not_found`, omitted is `invalid_input`. An edit of a text can carry `if_text`, its exact opening text, and is refused when the text no longer opens that way.
 Refusals write nothing; an edit never recreates an element or changes its type. A position comes from `x`, `y` or one anchor, never a guess.
-A typeless put carrying `item` or `piece` is `invalid_input`, with nothing written: the pointer is set only at creation.
-A new shape, text or container takes `x`, `y` or one anchor: `beside` (right of an id), `after` or `under` (below an id), `inside` (a container id) or `cluster` (1–32 ids to wrap in a container or place below), with `gap` 0–400 points, 24 by default. An anchored shape or container has a default size and the put returns its resolved `x`, `y`, `w`, `h`; an absolute one requires `w`, `h`. An arrow requires `from`, `to`;
-a stroke requires `x`, `y` and `points` (the points run from x,y). Missing fields are named in an `invalid_input` refusal, with nothing written.
-An id must contain 1–40 letters, digits or hyphens, otherwise `invalid_input`. Cross and remove also refuse an id absent from
-the table as `not_found`, naming the id with `effects:none`.
-Item and piece cards keep type `shape`, place, pointer and signatures, with no copied title or state.
-Arrow sides are left, right, top or bottom. Item cards store
-no new `crossed` field through these actions; an existing contact mark is retained
-as described in [Desk](DESK.md). Crossing here comes from the item's state.
-Piece cards and marks retain their own crossing. Unknown fields and invalid pointers are refused;
-text is bounded at 2,000 characters. `make.add {ref:"table"}` is refused and
-names these actions. [The Desk contract](DESK.md) owns the standing table.
+An item or piece pointer is set only at creation, and item and piece cards
+carry no copied title or state: crossing an item card comes from the item's state.
 The Desk tab and its table window mount the table controls, and the paired iPhone edits the table through signed element actions. Other pages draw a read-only table.
-In the window, the table changes from its toolbar: item or piece card, Note, Pen, Cross off, Remove and Open for a selected piece card.
-Toolbar writes call the door as the user's tap and draw when read. Hand gestures call that same door at the end:
-absolute `table.put` fields addressed by id for moving, sizing, writing, adding, drawing and joining, or `table.remove {id}` for Delete.
-Pen sends one stroke with x, y and relative numeric point pairs; the [Desk contract](DESK.md) owns the bounds and read-time `around` facts.
-New cards, arrows and strokes carry hand-minted ids; item and piece cards cannot be written on by hand.
-A section carries each contained element through an independent put. The picture is the last read with held fields overlaid;
-each hold drops on a read at or past its returned version, immediately for a no-change put, or immediately on refusal or failure.
-The newest gesture on an element waits for that element's call to return; different elements proceed independently.
-Reply or failure words appear on the board, including an ordinary `not_found` after removal by another hand.
-The table queues no documents and does no rebasing. Clicking selects, and pan, zoom and Fit work.
-The agent places and moves elements with `table.put`.
+Toolbar writes and hand gestures call the same door as the user's tap
+(`TableBoardTools.swift`); item and piece cards cannot be written on by hand.
+The picture is the last read with held fields overlaid; a hold drops on a read
+at or past its returned version, or on refusal or failure. The table queues no
+documents and does no rebasing. The agent places and moves elements with `table.put`.
 
-Tools reads the bounded `ability.list` projection, with `run_counts`, `last_run_at`,
-`count`, `total`, `has_more` and a named `offset` continuation. The first list
-page and the Tools census (`item:"census"`) give `state_totals` for active,
-pending, disabled and failed abilities, and `pending_ids` for versions waiting
-to be kept. Failed counts explicitly failed rows and recorded validation errors.
-An active ability can also have a pending version. Full source
-reads continue through `ability.read {id,offset}` (or the named Tools item),
-rather than reconstructing raw result pages. List and detail share
-`run_counts:{all_versions,current_version}`: lifetime `useCount` and the
-selected file identity's recorded count respectively. `learned.use.scope`
-is `current_version`; its `run_totals` and `rounds_per_use` cover that scope.
-The ambiguous list `runs` field is removed. Retained-result recovery names
-searched, matching, displayed and remaining section counts separately;
-oversized structured sections expand through their named child paths.
-For a large retained action batch, the first answer includes a short row per returned
-step with its reported outcome, available findings, and the section page where
-its receipt starts. Read that page with the same result handle for more detail.
+Tools reads the bounded `ability.list` projection (`Parts+Reading.swift`).
+Full source reads continue through `ability.read {id,offset}`, rather than
+reconstructing raw result pages. Retained-result recovery names searched,
+matching, displayed and remaining section counts separately.
 
 The Desk's MY QUEUE holds what the agent promised or still owes the user.
-Read it with `app {action:"desk.read", args:{query:"my queue"}}`.
-`photos.count` and `photos.recent` accept `media_type` values `all` (the
-default), `image`, `photo`, `photos`, `video` and `videos`. The result uses
-the canonical `image` or `video` value for a filtered read.
+`app {action:"queue.list"}` and `desk.read {query:"my queue"}` list open queue entries, one compact
+row each (name, words, what it waits on, what brings it back); `desk.read {handle}` reads one whole.
+Find closed work still on the live Desk with `work.context {query}`. Search archived
+work with `desk.read {query, include_archived:true}` or read it by stable handle with
+`desk.read {handle, include_archived:true}`.
 
-`agent.introspect` separates `identity` (bundle id, build, data root) from
-`launch` (process/instance ids that change on relaunch). Its `context_window`
-names the provider/model/surface/effort route from the admitted turn only.
+`agent.introspect` separates `identity` from `launch` (ids that change on
+relaunch). Its `context_window` names the route from the admitted turn only.
 Outside an admitted turn its route is unavailable; it never infers a provider
 from model spelling. ProviderRouting's verified model catalog supplies the
 native window. That model-default window is never reduced by a custom cap or
-an early compaction percentage. The composer ring reports the last matching
+an early compaction percentage. Its `effective_tokens` is the input room the
+conversation fills: the window less the response allowance, at most 200,000 tokens. The composer ring reports the last matching
 provider request's observed input; missing usage/window measurements remain
 unavailable. The [conversation context contract](conversation-context-history.md)
-owns verbatim replay, stateless whole-turn checkpoints in half-budget jumps at
-the bound, exact sent-context accounting and retained tool-result pointers.
+owns verbatim replay, a held whole-turn boundary that advances in half-budget
+jumps only at the bound (a full release lasts one turn), exact sent-context accounting and retained tool-result pointers.
 There is no compact command or compaction setting. Effort is routing context,
 not a window multiplier.
 
@@ -1295,8 +1731,7 @@ transcript, activity and capability reads refuse rejected records; part names
 use the shared [Parts read schema](../Modules/NativeAgentCore/Sources/SenseCore/AuthoredCapabilities/Parts.swift)
 across the Tools page, phone catalog and capability inventory, retaining name
 damage on its unavailable row while siblings publish.
-Attachment metadata uses the shared codec: identity/type are required, recorded
-byte counts must be nonnegative integers, and absent optional evidence stays
+Attachment metadata uses the shared codec; absent optional evidence stays
 absent. Tool groups use only the catalog's checked registry-supplied bucket.
 Today folds notes only with the producer's durable `related_delegation_id`;
 notes without that identity remain distinct, including earlier notes.
@@ -1311,7 +1746,7 @@ attention is needed.
 Widget snapshot and message-data
 encoding failures retain their cause and remedy in their existing presentation.
 Offscreen screenshot settling ends on cancellation and releases its host before
-returning the cancelled result; its four-second wait never becomes a spin.
+returning the cancelled result; its wait never becomes a spin.
 
 Under Full Mac, the agent can also perform actions otherwise marked as the user's.
 Explicit blocks, checked policy, actual macOS grants and connector
@@ -1324,8 +1759,10 @@ consumed authority field before normalization. Current postures are `strict`,
 fresh-install defaults; unreadable or malformed policy never does. File mutation
 reach uses only the operation's declared `path` and, for copy/move,
 `destination`, resolved by execution's file resolver; file contents grant no reach.
-Signed phone turns read the current `macControlPolicy.remote_from_ios_allowed`
-grant, retaining transport verification. Phone and Mac share file-access modes
+Trust defaults, edits and Mac control checks use the field names declared by
+`MacControlPolicyWireSnapshot`. Signed phone turns read the current
+`macControlPolicy.remote_from_ios_allowed` grant, retaining transport verification.
+Phone and Mac share file-access modes
 `auto`, `read_only`, `workspace`, `full` and `none`: phone metadata must include
 `fileAccess`; a missing, empty, whitespace-only or unknown value is refused before
 the turn runs. Phone controls always carry their supplied file-access field,
@@ -1361,8 +1798,14 @@ effects with its cause; it never reclassifies the sender as somebody else.
 A shell command that starts with a macOS privacy permission reset requires
 the user's approval, even under Full Mac; only the command's first word is judged. An untrusted
 agent's effect card quotes its ask: **Just this** admits that call; **For this task**
-also elevates its carried peers for the run while the turn that asked still holds the act. Approve
-on a door without the second button means Just this; a decline leaves the floor in place.
+also elevates its carried peers for that task: the turn that asked, the same run resumed from its
+checkpoint, and the receipt turn after the decided card. A later run, such as a habit's, asks again. Approve
+on a door without the second button means Just this; a decline leaves the floor in place. The approval's
+receipt names the scope granted and says that which later acts used a task approval is not recorded. An
+approved act recorded as not run says so first; one whose start is unrecorded, or whose effect is unknown even
+beside a success, is never reported as run, in the receipt and in the Inbox decision answer alike.
+Trust → What needed you lists, before the recent log, unconfirmed approval outcomes and task approvals by action,
+scope and time, and reads what asked the user or was blocked from the kept security history only when opened.
 Task elevation answers the peer effect gate. Conversation-scoped reads apply the
 same privacy fence before and after task elevation. A turn steered by an untrusted
 peer can search and open saved messages in its own conversation.
@@ -1442,60 +1885,88 @@ receipts with their census `id` and source `site`.
 
 ### The agent's calls land
 
-Argument names bind against the current action contract as described above,
-including its single address field. Other unknown names need one declared
-meaning or one missing required argument of the same type. An unresolved name
-refuses with the field and its accepted names.
-Advice requiring a changed call points to discovery
-when its proposed arguments would repeat the failed call. A read never drops
-an unresolved argument.
-Desk reads return their current row projection directly; they take no
-`structured` switch. Home, readback and continuation calls use that same
-declared Desk input. Helper references use `id`, and reply lists use `sort`;
-`bot.reply` retains its separate `bot_id` expected-owner or latest-reply
-selector. Saved navigation references reopen through these current readers.
-When a helper selector instead names a saved agent contact, the refusal points
-to `agent.read` with that contact's saved address. For `bot.ask`, it instead
-proposes `agent.message` with that address and the original question as `text`.
-The refusal starts no peer work.
+Argument names bind against the current action contract as described above;
+an unresolved name refuses with the field and its accepted names. Advice
+requiring a changed call points to discovery when its proposed arguments would
+repeat the failed call. A read never drops an unresolved argument.
+A read honours the amount it is asked for wherever its reading permits:
+`memory.recall` searching with `max_characters` spends it as all the memory
+text it returns (capped at 12,000; no separate previews), in rank order. A hit
+that does not fit whole is shortened only at a sentence end, or carries no
+text; either way it keeps its id and its `read_more` by `memory_id`. Only
+`expected_content_sha256` belongs to exact reads alone
+(`ToolDispatcher+MemoryRecall.swift`).
+An exact read of a memory that is no longer current names its current
+replacement as `replaced_by`, followed through at most 32 later replacements,
+with `changes_to_current` counting them; a replacement withheld from the reading
+surface ends the walk with neither ([memory map](MEMORY_SYSTEM_MAP.md)).
+When `bot.replies` is given a reference that uniquely names a saved agent
+contact, it reads that contact's conversation through `agent.read` with that
+action's own authorization, and says so in `read_as`; an authored ability may
+take that route only if it declares `agent.read`, checked on the resolved
+contact before dispatch (`ToolHost.swift`), and is otherwise refused naming the
+declaration. It accepts neutral paging and read-state defaults and refuses, by
+name with the `agent.read` call, a filter only a helper's saved replies have
+(since, topic, cursor), a positive offset, unread-only selection, marking read
+and a non-newest ordering (`ToolDispatcher+BotShelf.swift`). Other helper selectors that name a saved
+agent contact are refused, pointing to the agent-contact action with that
+contact's saved address (`ToolDispatcher+BotContracts.swift`). Neither starts
+peer work.
+`agent.read {job}` on the agent's own line adds `turn` and `spent`
+(`elapsed_seconds`, `model_calls`, `input_tokens`, `output_tokens`,
+`cached_input_tokens`, a `trace.usage` `read_with`); an `await_jobs` read adds
+none of them. `model_calls` counts recorded calls, not rounds.
+Each is bounded by the line's start and end and absent when unknown, never
+zero, and none reaches a turn untrusted steering reaches
+([Jobs](agent-communication.md#jobs)).
 
-Declared scalar forms normalize exactly: numbers to strings, numeric strings
-to numbers (integers only when exact), `"true"`/`"false"` to booleans, and one
-scalar to a declared scalar array. This is protocol normalization, without
-receipt notes, like `1.0` to integer `1`; invalid values still refuse. A present
+Declared scalar forms normalize exactly (numbers, numeric strings, booleans and
+one scalar to a declared scalar array) as protocol normalization; an ordering
+has one vocabulary: in a field whose every choice is itself an ordering, a
+natural spelling of newest or oldest first (the spellings declared in `ReadOrder`,
+with `_first` accepted for newest, latest, recent, oldest and earliest) reads as the one choice meaning
+the same direction; a field with any other choice is never rewritten, and the
+reads whose sort mixes orderings with other choices take a string and parse it
+with the same words (`ReadOrder.swift`); invalid
+values still refuse. A present
 unreadable or nonobject action or executor schema fails before dispatch and
 names the schema that must be repaired; it never sends unchecked input to an
 executor.
 
-`queue.add` and `queue.update` accept a plain local date/time for `when`, with
-an optional weekday (for example `Sun Nov 1 at 06:00`), through the system date
-reader. Accepted moments are stored as absolute ISO timestamps. A refusal quotes
-the supplied words and the system's reading; incomplete matches, ranges and
-repeated local clock times need one explicit instant, with an ISO offset for a
-repeated time. The [intention contract](INTENTIONS.md) owns the timing grammar.
+The `queue.add` action description (`AppActions+QueueGroup.swift`) owns what
+`when` and `until` accept; accepted moments are stored as absolute ISO
+timestamps, an ambiguous local time needs one explicit instant, and a
+malformed value refuses rather than disappearing into the default.
+
+`files.read {path, match, query}` on a folder searches the text of up to
+eight matching files that lie inside that folder, through the same file
+admission as a single read and within grep's ceilings of 50 lines and
+30,000 characters. It returns each file's matching lines with its line
+numbers, version and position, each quiet file's version and position, the
+files it could not search and why, and `next` at the first line or file left
+out. A line read or search returns a `position`, and its `next` carries it,
+so a continuation seeks rather than rescans. `files.read` or
+`files.excerpt` given a position alone reads only the lines completed since,
+never what came before, and returns the next one. A file replaced, shrunk or
+rewritten at the same size since that position reports `lineage: broken`
+and is read from its beginning.
 
 `files.read {path}` shows a local image's pixels through the existing call-local
 image attachment, with normal file admission and image bounds. Without an image
 slot, including inside an ability or script, it instead succeeds with verified
-source dimensions, byte size and encoded type, `image_pixels:false`, and a note
-to read the pixels with `files.read` from a turn. This verifies the image bytes;
-it does not claim anyone saw pixels. Empty, oversized and unreadable images
-still fail. A program's receipt retains its own execution verdict and all its
-calls' aggregate effects, including writes before a later failed read. A direct
+image facts and `image_pixels:false`. This verifies the image bytes;
+it does not claim anyone saw pixels. A program's receipt retains its own
+execution verdict and all its calls' aggregate effects, including writes
+before a later failed read. A direct
 bridge result has no model continuation, so its JSON cannot prove that a model
 saw the image.
 
 Pixels delivered by a tool are visible to the agent. To show them to the user,
-call `reply.attach {image:"<id>"}` with the image ID named by the result. The
-turn keeps its latest eight delivered images in memory. Attaching one saves
-its bytes in `generated_images` and adds the file to the reply. An unavailable
-ID leaves the reply unchanged. `reply.attach {path:"<file>"}` attaches an
+call `reply.attach {image:"<id>"}` with the image ID named by the result;
+attaching saves its bytes in `generated_images` and adds the file to the reply.
+An unavailable ID leaves the reply unchanged. `reply.attach {path:"<file>"}` attaches an
 existing image through the Trust workspace fence. A turn steered by an untrusted
 peer can attach images by ID from that turn.
-
-`queue.add`'s `until?:any` reads moment strings, including relative moments, and
-`{at:"<ISO time>"}` objects as times, alongside completion words and `standing`.
-Malformed objects refuse rather than disappear into the default ending.
 
 ## Source owners
 
@@ -1503,12 +1974,12 @@ All paths below are under `Modules/NativeAgentCore/Sources/`, each inside its ta
 
 | Owner | Contract |
 |---|---|
-| `AppToolRuntime/AppActions.swift`, `AppAction.swift`, `AppActions+*.swift` | Registry; action values; declarations, contracts, discovery, ranking and kept-part acknowledgement. |
-| `AppToolRuntime/AppToolExecutor+AppDoor.swift`, `AppDoorRoute.swift`, `AppToolExecutor+DoorReading.swift`, `AppToolExecutor+DoorBatch.swift`, `AppToolExecutor+DoorScript.swift` | One door interprets home, pages, previews, scripts, batches and action dispatch. |
-| `AppToolRuntime/AppScriptRunner.swift` | Door binding to the shared executor. |
+| `AppDoor/Catalog/AppActions.swift`, `AppAction.swift`, `AppActions+*.swift` | Registry; action values; declarations, contracts, discovery, ranking and kept-part acknowledgement. |
+| `AppDoor/Pages/AppToolExecutor+AppDoor.swift`, `AppDoorRoute.swift`, `AppToolExecutor+DoorReading.swift`, `AppToolExecutor+DoorBatch.swift`, `AppToolExecutor+DoorScript.swift` | One door interprets home, pages, previews, scripts, batches and action dispatch. |
+| `Parts/AppScriptRunner.swift` | Door binding to the shared executor. |
 | `ToolRegistry/ToolNameAliases.swift` | Action translations and underlying dispatch identity. |
-| `ChatToolRuntime/SwiftToolDispatcher+ToolCatalog.swift` | The single always-on name. |
-| `ChatTurnRuntime/SwiftNativeChatOrchestrationClient+TurnSettlement.swift` | `tools.contract` traces. |
+| `AppDoor/Dispatch/ToolDispatcher+ToolCatalog.swift` | The single always-on name. |
+| `Turns/Runner/TurnRunner+TurnSettlement.swift` | `tools.contract` traces. |
 | `Research/WebSearchRoutes.swift` | Search routing. |
 
 See [Anatomy of a Turn](ANATOMY_OF_A_TURN.md) for the surrounding lifecycle.

@@ -40,18 +40,15 @@ public struct OrganismCapabilityBelief: Sendable, Equatable, Identifiable {
     }
 }
 
-/// A calibrated self-read over the predictive body. Beta smoothing prevents a single success/failure from becoming certainty; freshness is analytic and the
-/// read has no prose, prompt, action, or identity authority.
 public enum OrganismCapabilitySelfModel {
     public static let freshnessHalfLife: TimeInterval = 7 * 24 * 60 * 60
-    /// Match outcome decay to the week-scale freshness half-life; single in-flight expectation horizons are too short for capability evidence.
     public static let evidenceHalfLife: TimeInterval = freshnessHalfLife
 
     public static func beliefs(
         ledger: OrganismPredictionLedger,
         at now: Date
     ) -> [OrganismCapabilityBelief] {
-        OrganismPredictionKind.allCases.map { kind in
+        OrganismPredictionKind.allCases.filter(\.contributesToCapabilityBelief).map { kind in
             let cumulative = ledger.outcomeCountsByKind[kind.rawValue]
             let weights = cumulative?.weights
             let expiredWeight = weights?.expired ?? 0
@@ -66,7 +63,6 @@ public enum OrganismCapabilitySelfModel {
             let evidenceWeight = weights.map { $0.satisfied + $0.violated + $0.expired }
                 ?? 0
             let resolutionUncertainty = 1 / sqrt(resolvedWeight + 1)
-            // Smooth penalty with the posterior's fixed prior so old failure evidence can relax as it decays.
             let missingEvidencePenalty = evidenceWeight <= 0
                 ? 0
                 : expiredWeight / (evidenceWeight + priorStrength)
@@ -96,7 +92,6 @@ public enum OrganismCapabilitySelfModel {
         }
     }
 
-    /// Display tallies saturate at Int's limit; unknown/nonpositive weight supplies no count. The fractional weights remain the belief's evidence.
     private static func displayedCount(_ weight: Double) -> Int {
         guard weight > 0 else { return 0 }
         return Int(exactly: weight.rounded()) ?? Int.max

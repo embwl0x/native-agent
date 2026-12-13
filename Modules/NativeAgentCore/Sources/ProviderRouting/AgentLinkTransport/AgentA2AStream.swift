@@ -3,7 +3,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `AgentA2AStream.swift` | `AgentA2AStream` enum; `normalize`; shared stream accumulator |
 
-/// EOF, lastChunk and `final` cannot establish completion; only explicit task evidence can.
 public enum AgentA2AStream {
     public struct LiveUpdate: Sendable {
         public var text: String?
@@ -126,14 +125,16 @@ public enum AgentA2AStream {
             if let id = result.taskID, latest?.taskID != id { try taskOpened(id) }
             latest = result
             var update = liveUpdate
-            if result.kind == "message" { update.text = AgentPeerHTTP.redactLiveText(result.text, token: bearerToken) }
+            if case .failed? = result.deliveryOutcome {
+                update.text = AgentPeerHTTP.redactLiveText(result.text, token: bearerToken)
+                update.note = result.kind == "message" ? "Request failed." : "Task failed."
+            } else if result.kind == "message" { update.text = AgentPeerHTTP.redactLiveText(result.text, token: bearerToken) }
             else {
                 if kind == "task" || kind == "artifact-update" || kind == "artifactUpdate" {
                     update.text = result.artifacts.compactMap { item -> String? in
                         guard case .object(let artifact) = item, case .array(let parts)? = artifact["parts"] else { return nil }
                         let textParts = parts.filter { if case .object(let part) = $0, case .string? = part["text"] { true } else { false } }
                         guard !textParts.isEmpty else { return nil }
-                        // Each artifact has its own append boundary, even while others arrive.
                         return AgentPeerHTTP.redactLiveText(Self.text(textParts), token: bearerToken)
                     }.joined(separator: "\n")
                 }

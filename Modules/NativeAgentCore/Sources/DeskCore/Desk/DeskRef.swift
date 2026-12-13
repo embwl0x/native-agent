@@ -1,4 +1,5 @@
 import NativeAgentShared
+import NativeAgentCore
 import SenseCore
 import Foundation
 import PersistenceCore
@@ -17,18 +18,77 @@ public enum DeskRefKind: Sendable, Equatable {
     case note(text: String)
     case step(DeskStep)
 
-    public var token: String {
+    fileprivate enum Tag: String, CaseIterable {
+        case file, commit, ghIssue = "gh_issue", ghPr = "gh_pr", url, agent, approval, trace, note, step
+    }
+
+    package static let requestTokens = Tag.allCases.filter { $0 != .step }.map(\.rawValue)
+
+    package init(request token: String, fields: [String: JSONValue]) throws {
+        guard let tag = Tag(rawValue: token), tag != .step else {
+            let allowed = Self.requestTokens.joined(separator: "|")
+            throw ToolFailureError("Unknown ref_kind '\(token)' (expected \(allowed)).",
+                argumentPath: "$.ref_kind", effects: .none, code: "invalid_input")
+        }
+        try self.init(tag: tag, fields: fields, request: true)
+    }
+
+    fileprivate init(tag: Tag, fields: [String: JSONValue], request: Bool) throws {
+        func invalid(_ key: String, _ reason: String) -> ToolFailureError {
+            ToolFailureError(reason, argumentPath: "$." + key, effects: .none, code: "invalid_input")
+        }
+        let requestKeys = ["handoffId": "handoff_id", "sessionId": "session_id", "traceKind": "trace_kind"]
+        var remaining = fields
+        func string(_ key: String) -> String? {
+            let value = remaining.removeValue(forKey: request ? requestKeys[key] ?? key : key)?.stringValue
+            return request && value.trimmedNonEmpty == nil ? nil : value
+        }
+        func requiredString(_ key: String) throws -> String {
+            guard let value = string(key) else { throw invalid(key, "\(key) must be a nonempty string.") }
+            return value
+        }
+        func integer(_ key: String) -> Int? {
+            guard request else { return jsonInt(fields, key) }
+            return remaining.removeValue(forKey: key)?.exactIntegerValue
+        }
+        func number() throws -> Int {
+            guard let value = integer("number") else { throw invalid("number", "desk_add_ref: number is required") }
+            return value
+        }
+        switch tag {
+        case .file: self = .file(path: try requiredString("path"), line: integer("line"), label: string("label"))
+        case .commit: self = .commit(sha: try requiredString("sha"), repo: string("repo"), label: string("label"), status: string("status"))
+        case .ghIssue: self = .ghIssue(repo: try requiredString("repo"), number: try number(), title: string("title"), status: string("status"))
+        case .ghPr:
+            self = .ghPr(repo: try requiredString("repo"), number: try number(), title: string("title"), status: string("status"), checks: string("checks"))
+        case .url: self = .url(url: try requiredString("url"), title: string("title"))
+        case .agent: self = .agent(name: try requiredString("name"), handoffId: string("handoffId"), sessionId: string("sessionId"))
+        case .approval: self = .approval(id: try requiredString("id"), status: string("status"))
+        case .trace: self = .trace(id: try requiredString("id"), kind: string("traceKind"))
+        case .note: self = .note(text: try requiredString("text"))
+        case .step:
+            guard let step = DeskStep(fields: fields) else { throw invalid("kind", "Unreadable saved Desk step.") }
+            self = .step(step)
+        }
+        if request, let extra = remaining.keys.sorted().first {
+            throw invalid(extra, "desk_add_ref: \(extra) does not apply to a \(tag.rawValue) reference.")
+        }
+    }
+
+    public var token: String { tag.rawValue }
+
+    private var tag: Tag {
         switch self {
-        case .file: return "file"
-        case .commit: return "commit"
-        case .ghIssue: return "gh_issue"
-        case .ghPr: return "gh_pr"
-        case .url: return "url"
-        case .agent: return "agent"
-        case .approval: return "approval"
-        case .trace: return "trace"
-        case .note: return "note"
-        case .step: return "step"
+        case .file: return .file
+        case .commit: return .commit
+        case .ghIssue: return .ghIssue
+        case .ghPr: return .ghPr
+        case .url: return .url
+        case .agent: return .agent
+        case .approval: return .approval
+        case .trace: return .trace
+        case .note: return .note
+        case .step: return .step
         }
     }
 
@@ -48,7 +108,6 @@ public enum DeskRefKind: Sendable, Equatable {
     }
 }
 
-/// A piece is a made thing laid on an item: a url reference addressed `make:<Make ref>`, so every build reads it as a url reference.
 public enum DeskPiece {
     public static let scheme = "make:"
 
@@ -64,7 +123,12 @@ public enum DeskPiece {
     }
 
     public static func onTable(_ state: DeskState) -> [(item: DeskItem, ref: DeskRef)] {
-        state.board.items.filter { !$0.status.isTerminal }.flatMap { item in item.refs.filter { makeRef($0) != nil }.map { (item: item, ref: $0) } }
+        state.items.flatMap { item in refsOnTable(for: item).map { (item: item, ref: $0) } }
+    }
+
+    package static func refsOnTable(for item: DeskItem) -> [DeskRef] {
+        guard DeskState.isBoardItem(item), !item.status.isTerminal else { return [] }
+        return item.refs.filter { makeRef($0) != nil }
     }
 }
 
@@ -79,7 +143,6 @@ public struct DeskRef: Sendable, Equatable {
 
     public var priority: Int { kind.priority }
 
-    /// Omit nil fields instead of emitting null so the wire form matches the shared event writer.
     public func toJSON() -> JSONValue {
         var obj: [String: JSONValue] = [
             "kind": .string(kind.token),
@@ -103,7 +166,6 @@ public struct DeskRef: Sendable, Equatable {
         case let .approval(id, status):
             obj["id"] = .string(id); DeskJSON.put(("status", status), in: &obj)
         case let .trace(id, kind):
-            // traceKind prevents the payload from overwriting the union discriminator.
             obj["id"] = .string(id); DeskJSON.put(("traceKind", kind), in: &obj)
         case let .note(text):
             obj["text"] = .string(text)
@@ -113,46 +175,11 @@ public struct DeskRef: Sendable, Equatable {
         return .object(obj)
     }
 
-    /// Decode every current field so stored references retain their full identity.
     public static func fromJSON(_ value: JSONValue) -> DeskRef? {
-        guard case .object(let obj) = value,
-              let token = obj["kind"]?.stringValue,
-              let refId = obj["refId"]?.stringValue, !refId.isEmpty else { return nil }
-        let kind: DeskRefKind
-        switch token {
-        case "file":
-            guard let path = obj["path"]?.stringValue else { return nil }
-            kind = .file(path: path, line: jsonInt(obj, "line"), label: obj["label"]?.stringValue)
-        case "commit":
-            guard let sha = obj["sha"]?.stringValue else { return nil }
-            kind = .commit(sha: sha, repo: obj["repo"]?.stringValue, label: obj["label"]?.stringValue, status: obj["status"]?.stringValue)
-        case "gh_issue":
-            guard let repo = obj["repo"]?.stringValue, let number = jsonInt(obj, "number") else { return nil }
-            kind = .ghIssue(repo: repo, number: number, title: obj["title"]?.stringValue, status: obj["status"]?.stringValue)
-        case "gh_pr":
-            guard let repo = obj["repo"]?.stringValue, let number = jsonInt(obj, "number") else { return nil }
-            kind = .ghPr(repo: repo, number: number, title: obj["title"]?.stringValue, status: obj["status"]?.stringValue, checks: obj["checks"]?.stringValue)
-        case "url":
-            guard let url = obj["url"]?.stringValue else { return nil }
-            kind = .url(url: url, title: obj["title"]?.stringValue)
-        case "agent":
-            guard let name = obj["name"]?.stringValue else { return nil }
-            kind = .agent(name: name, handoffId: obj["handoffId"]?.stringValue, sessionId: obj["sessionId"]?.stringValue)
-        case "approval":
-            guard let id = obj["id"]?.stringValue else { return nil }
-            kind = .approval(id: id, status: obj["status"]?.stringValue)
-        case "trace":
-            guard let id = obj["id"]?.stringValue else { return nil }
-            kind = .trace(id: id, kind: obj["traceKind"]?.stringValue)
-        case "note":
-            guard let text = obj["text"]?.stringValue else { return nil }
-            kind = .note(text: text)
-        case "step":
-            guard let step = DeskStep(fields: obj) else { return nil }
-            kind = .step(step)
-        default:
-            return nil
-        }
+        guard case .object(let obj) = value, let token = obj["kind"]?.stringValue,
+              let tag = DeskRefKind.Tag(rawValue: token),
+              let refId = obj["refId"]?.stringValue, !refId.isEmpty,
+              let kind = try? DeskRefKind(tag: tag, fields: obj, request: false) else { return nil }
         let ref = DeskRef(refId: refId, kind: kind)
         guard ref.toJSON() == value else { return nil }
         return ref

@@ -6,8 +6,6 @@ import NativeAgentCore
 import os
 // Blueprint: | `TranscriptRowStamp.swift` | Verified speaker and steering stamps; imports attest none |
 
-/// Projects the saved row's verified envelope speaker or specific origin, steering peers and contact status. Generic agents and imports (`unattested`,
-/// `<id>-reply`, `agent-live:`) attest no speaker.
 public struct TranscriptRowStamp: Sendable, Equatable {
     public let source: String?
     public let steeredBy: [String]
@@ -16,7 +14,6 @@ public struct TranscriptRowStamp: Sendable, Equatable {
     public init(source: String?, steeredBy: [String], contact: Bool) {
         self.source = source
         var seen: Set<String> = []
-        // Preserve the speaker among steering sources; combined principals deduplicate it.
         self.steeredBy = steeredBy.filter { !$0.isEmpty && seen.insert($0).inserted }
         self.contact = contact
     }
@@ -70,6 +67,5 @@ public struct TranscriptRowStamp: Sendable, Equatable {
         self.init(source: source, steeredBy: steering, contact: contact)
     }
 
-    /// Persist preview text and its stamp under the same index row.
     public static let previewKey = "lastMessagePreviewStamp"
 }

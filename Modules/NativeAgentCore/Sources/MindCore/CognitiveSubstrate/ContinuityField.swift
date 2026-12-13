@@ -8,17 +8,13 @@ struct ContinuityField: Sendable {
     var nodesByKey: [String: CognitiveNode] = [:]
     var claimedAttentionNodes: Set<String> = []
     private var decayAnchorsByKey: [String: Date] = [:]
-    /// Keep lived and diagnostic partitions separate for spreading, decay and eviction.
     private(set) var nonLiveNodeKeys: Set<String> = []
     private var seenEventKeys: Set<String> = []
     private var seenEventKeyOrder: [String] = []
     var associationWeights: [String: [String: Double]] = [:]
-    /// Update the rebuildable lexical index with canonical nodes so sensory admission need not retokenize the entire field; restore discards the cache.
     private(set) var associationTokensByKey: [String: Set<String>] = [:]
     static let significantTokensByText = Mutex<[String: Set<String>]>([:])
-    /// Keep dedup identity beyond a day's traffic so eviction occurs long after its decay window.
     static let maximumSeenEventKeys = 4096
-    /// Evicted in one batch when the cap is passed, keeping the eviction amortized O(1) per insert instead of a per-insert `removeFirst`.
     static let seenEventKeyEvictionBatch = 512
 
     var isEmpty: Bool {
@@ -35,8 +31,6 @@ struct ContinuityField: Sendable {
         var isNewNode: Bool
     }
 
-    /// O(1) owner-level idempotence check. `CognitiveSubstrate` uses this before any enclosing affect, pending-completion, dirty-revision, or persistence work;
-    /// `ingest` keeps its own guard below as defense in depth.
     func hasSeenEvent(_ event: CognitiveEvent) -> Bool {
         seenEventKeys.contains(event.deduplicationKey)
     }
@@ -52,8 +46,6 @@ struct ContinuityField: Sendable {
         guard seenEventKeys.insert(eventKey).inserted else { return nil }
         rememberSeenEventKey(eventKey)
         let contributesToLivedState = event.turnKind.contributesToLivedState
-        // Diagnostic traffic may be retained as bounded audit evidence, but its arrival must not advance the mutable decay anchors of lived nodes. A later read
-        // still projects those nodes to the requested time without making the diagnostic event the cause of that settlement.
         applyDecay(at: now, matchingLivedState: contributesToLivedState)
 
         let key = nodeKey(
@@ -73,7 +65,6 @@ struct ContinuityField: Sendable {
             node.confidence = (max(node.confidence, confidence)).clamped01()
             node.sourceClass = strongerSource(lhs: node.sourceClass, rhs: event.sourceClass)
             node.lastActivatedAt = now
-            // Progress and cancellation do not resolve a failed act; keep its receipt and cause until another terminal outcome arrives.
             let holdsFailure = Self.holdsToolFailure(node) && (event.kind == .toolStarted || event.kind == .toolCancelled)
             if !holdsFailure {
                 node.summary = boundedSummary.isEmpty ? node.summary : boundedSummary
@@ -111,7 +102,6 @@ struct ContinuityField: Sendable {
             spreadActivation(from: key, event: event, input: input, configuration: configuration)
         }
         enforceCapacity(configuration.maximumActiveNodes)
-        // Report a touched node only if it survives capacity enforcement; an evicted key cannot receive the promised stamp.
         guard nodesByKey[key] != nil else { return nil }
         return IngestOutcome(key: key, isNewNode: isNewNode)
     }
@@ -126,13 +116,14 @@ struct ContinuityField: Sendable {
 
     func key(of landing: Landing) -> String { nodeKey(kind: landing.kind, subject: landing.subject) }
 
-    /// Worth not yet attended gathers on what it means as drive, never clamped and never spread: it fades on the node's own half-life and only a thought
-    /// attending the node drains it. Activation and salience take the worth as an ordinary arrival, so the node also primes and competes as any other.
     mutating func land(_ worth: Double, on landing: Landing, now: Date, makeUUID: () -> UUID,
                        configuration: CognitiveConfiguration) throws -> (key: String, drive: Double) {
         guard worth.isFinite, worth >= 0 else { throw AttentionInputError.invalidWorth }
         guard landing.halfLife.isFinite, landing.halfLife > 0 else { throw AttentionInputError.invalidHalfLife }
         let key = key(of: landing)
+        guard worth > 0 else {
+            return (key, nodesByKey[key].map { (decayedNode($0, forKey: key, at: now) ?? $0).drive } ?? 0)
+        }
         applyDecay(at: now, matchingLivedState: true)
         let input = eventActivationInput(worth)
         let summary = TextClipping.prefixOrWhole(landing.summary, maxCharacters: configuration.maximumSummaryCharacters)
@@ -155,8 +146,6 @@ struct ContinuityField: Sendable {
         return (key, drive)
     }
 
-    /// Clear a crossing the attention owner already read at its batch clock. Do not project again after the record await, or move the activation's
-    /// decay anchor backwards if unrelated field work advanced it while the record was being written. Nil when the node is gone.
     mutating func drain(_ key: String) -> Double? {
         guard var node = nodesByKey[key] else { return nil }
         let drive = node.drive
@@ -188,7 +177,6 @@ struct ContinuityField: Sendable {
     }
 
 
-    /// Warm/positive reconsolidation moves faster than cooling so good re-encounters can soften memory; arousal has no positive direction.
     static let emotionBlendFastRate = 0.5
     static let emotionBlendSlowRate = 0.15
     static let emotionBlendArousalRate = 0.35
@@ -198,7 +186,6 @@ struct ContinuityField: Sendable {
         return current + rate * (incoming - current)
     }
 
-    /// New tags take measured feeling directly; reactivation blends asymmetrically through clamped setters. A missing node cannot be stamped.
     @discardableResult
     mutating func stampEmotionTag(
         key: String,
@@ -240,7 +227,6 @@ struct ContinuityField: Sendable {
         nodesByKey[key]
     }
 
-    /// Selection needs only associated ids; keep rendered edge reasons out of the resident hot path.
     func associatedNodeIDs() -> Set<UUID> {
         var ids: Set<UUID> = []
         for (fromKey, targets) in associationWeights where !targets.isEmpty {
@@ -253,15 +239,13 @@ struct ContinuityField: Sendable {
     }
 
 
-    /// Arousal-only consolidation keeps recurring feeling alive while softening stale charge without deleting memory.
     static let overnightRecurredWindow: TimeInterval = 24 * 60 * 60
     static let overnightStaleWindow: TimeInterval = 48 * 60 * 60
     static let overnightReinforceRate = 0.05
     static let overnightCalmFactor = 0.7
-    static let overnightCalmArousalFloor = 0.35                      // Only a real charge warrants calming.
+    static let overnightCalmArousalFloor = 0.35
 
 
-    /// Felt congruence may add at most 25% activation, never suppress incongruent neighbors or change structural salience/weights.
     static let affectiveSpreadMaxWhisper = 0.25
 
     static func affectiveCongruence(_ source: CognitiveNode, _ target: CognitiveNode) -> Double {
@@ -274,7 +258,6 @@ struct ContinuityField: Sendable {
     mutating func consolidateEmotionalArousal(at now: Date) -> (reinforced: Int, calmed: Int) {
         var reinforced = 0
         var calmed = 0
-        // Snapshot keys before replacing values so iteration cannot change under mutation.
         for key in Array(nodesByKey.keys) {
             guard var node = nodesByKey[key] else { continue }
             let age = now.timeIntervalSince(node.lastActivatedAt)
@@ -320,7 +303,6 @@ struct ContinuityField: Sendable {
         Array(nodesByKey.values)
     }
 
-    /// Reads decayed copies without advancing anchors, enforcing capacity or evicting nodes.
     func peekDecayedNodes(at now: Date) -> [CognitiveNode] {
         nodesByKey.map { key, node in
             decayedNode(node, forKey: key, at: now) ?? node
@@ -328,7 +310,6 @@ struct ContinuityField: Sendable {
         .sorted(by: Self.snapshotSort)
     }
 
-    /// Record an accepted event key and evict the oldest batch once the ring is over capacity. Must be called only for keys that were actually inserted.
     private mutating func rememberSeenEventKey(_ key: String) {
         seenEventKeyOrder.append(key)
         guard seenEventKeyOrder.count > Self.maximumSeenEventKeys else { return }
@@ -359,8 +340,6 @@ struct ContinuityField: Sendable {
                 turnKind: turnKind
             )
             nodesByKey[key] = node
-            // `lastActivatedAt` is semantic recency, not the decay checkpoint. SQLite's row `updated_at` is the exact instant the already-decayed value was
-            // materialized. Keeping the two separate prevents restore from applying the pre-checkpoint interval a second time.
             decayAnchorsByKey[key] = max(
                 node.lastActivatedAt,
                 decayAnchorsByID[node.id] ?? node.lastActivatedAt
@@ -374,7 +353,6 @@ struct ContinuityField: Sendable {
         enforceCapacity(configuration.maximumActiveNodes)
     }
 
-    /// Initial restoration may suspend while resident events are accepted. Their values, decay checkpoints and replay guards take precedence.
     mutating func mergeRestoredNodes(
         _ nodes: [CognitiveNode],
         decayAnchorsByID: [UUID: Date],
@@ -487,7 +465,6 @@ struct ContinuityField: Sendable {
                     let lhsLived = !nonLiveNodeKeys.contains(lhs.key)
                     let rhsLived = !nonLiveNodeKeys.contains(rhs.key)
                     if lhsLived != rhsLived {
-                        // Audit traffic yields before lived state regardless of its importance, so a diagnostic burst cannot evict attention.
                         return !lhsLived
                     }
                 }
@@ -509,7 +486,6 @@ struct ContinuityField: Sendable {
         }
     }
 
-    /// Unresolved lived consequences, like unattended drive, cannot be evicted as quiet background activation.
     private static func holdsToolFailure(_ node: CognitiveNode) -> Bool {
         node.kind == .toolObservation && node.turnKind.contributesToLivedState
             && node.metadata["eventKind"] == .string(CognitiveEventKind.toolFailed.rawValue)
@@ -522,7 +498,6 @@ struct ContinuityField: Sendable {
     ) -> String {
         let base = "\(kind.rawValue)|\(subject.stableKey)"
         guard let turnKind, !turnKind.contributesToLivedState else { return base }
-        // Partition diagnostic keys so shared subjects cannot rewrite, reactivate or demote lived nodes.
         return "\(base)|turnKind:\(turnKind.rawValue)"
     }
 
@@ -596,10 +571,8 @@ struct ContinuityField: Sendable {
     private static func orderedMetadataKeys(_ metadata: [String: JSONValue]) -> [String] {
         let priority = [
             CognitiveTurnKind.metadataKey,
-            // The terminal receipt and act identity keep a failed hand's cause through progress and cancellation.
             "eventKind",
             "motorDomain",
-            // Attention maps these record IDs to context activation; retain them under the metadata key cap.
             "memoryRecordIds",
             "sessionId",
             "runId",
@@ -609,7 +582,6 @@ struct ContinuityField: Sendable {
             "source",
             "toolName",
             "event_class",
-            // Retain reply tails so rut detection can inspect sign-offs beyond the summary bound.
             "replyCharacterCount",
             "replyTail",
         ]

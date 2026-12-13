@@ -10,7 +10,6 @@ public enum ApprovalLifecyclePhase: String, Sendable, Equatable {
     case executed
 }
 
-/// Emit only after durable acceptance so consumers need no UI-specific watchers.
 public struct ApprovalLifecycleEvent: Sendable, Equatable {
     public let phase: ApprovalLifecyclePhase
     public let record: ApprovalRecord
@@ -26,7 +25,6 @@ public struct ApprovalLifecycleEvent: Sendable, Equatable {
 public actor ApprovalLifecycleBus {
     public static let shared = ApprovalLifecycleBus()
 
-    /// A waiting host hands over its turn and primitive dependency as values. Replay cannot restore an ambient implementation around a new dispatcher.
     public struct HostContext: Sendable {
         public let turn: Turn
         public let effectOptions: AuthoredEffectOptions
@@ -38,7 +36,7 @@ public actor ApprovalLifecycleBus {
         }
     }
     private var continuations: [UUID: (host: Bool, reply: AsyncStream<ApprovalLifecycleEvent>.Continuation, context: HostContext?)] = [:]
-    private var filedCards: [UUID: Set<String>] = [:] // Held until finish, even if Stop terminates the stream first.
+    private var filedCards: [UUID: Set<String>] = [:]
 
     public func events(forHostCall hostID: UUID? = nil, context: HostContext? = nil) -> AsyncStream<ApprovalLifecycleEvent> {
         let id = hostID ?? UUID()
@@ -58,7 +56,7 @@ public actor ApprovalLifecycleBus {
             filedCards[id]?.insert(event.record.id)
         }
         if event.phase == .resolved || event.phase == .executed {
-            if SwiftNativeApprovalInbox.terminalApprovalStatuses.contains(event.record.status),
+            if event.record.state.isTerminal,
                let id = hostCallID(event.record) { continuations[id]?.reply.yield(event) }
         }
         for continuation in continuations.values where !continuation.host {

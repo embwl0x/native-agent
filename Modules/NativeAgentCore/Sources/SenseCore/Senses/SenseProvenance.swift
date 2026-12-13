@@ -9,6 +9,7 @@ public struct SenseProvenance: Codable, Sendable, Hashable {
     public var uses: Int
     public var corrections: Int
     public var origin: SenseOrigin
+    public var useCountUnconfirmed: Bool?
 
     public init(record: SenseRecord) {
         senseID = record.id; version = record.version; grownAt = record.createdAt
@@ -17,7 +18,6 @@ public struct SenseProvenance: Codable, Sendable, Hashable {
     }
 
     public func line(now: Date, readContent: OwnedProgramRunner.ReadContent? = nil) -> String {
-        // Keep invalid provenance dates visible instead of trapping or inventing a fresh age.
         let seconds = grownAt.map { now.timeIntervalSince($0) } ?? .nan
         let whole = seconds.isFinite ? Int(exactly: seconds.rounded(.towardZero)) : nil
         let ago = whole.map { value in
@@ -28,6 +28,7 @@ public struct SenseProvenance: Codable, Sendable, Hashable {
         let source = origin == .builtIn ? "built in" : validDate
             ? ago.map { "grown \($0) ago" } ?? "creation time unavailable" : "invalid creation time"
         let line = "via sense \(senseID) v\(version) · \(source) · used \(uses)× · corrected \(corrections)×"
+            + (useCountUnconfirmed == true ? " · use count could not be confirmed" : "")
         readContent?.record(.string(line),
             content: .string("via sense \(senseID) v\(version) · \(origin.rawValue)"))
         return line

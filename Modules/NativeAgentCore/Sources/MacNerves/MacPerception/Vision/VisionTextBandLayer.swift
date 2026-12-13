@@ -1,0 +1,94 @@
+import Foundation
+// Blueprint: | `VisionTextBandLayer.swift` | `VisionTextBand`, `VisionTextBandLayer` |
+
+public struct VisionTextBand: Sendable, Equatable {
+    public internal(set) var rect: VisionRect
+    public internal(set) var texts: [VisionTextBox]
+
+    public init(rect: VisionRect, texts: [VisionTextBox]) {
+        self.rect = rect
+        self.texts = texts
+    }
+}
+
+public enum VisionTextBandLayer {
+    private static let verticalOverlapFraction: Double = 0.5
+    private static let minTextsPerBand: Int = 2
+    private static let minRepeatedBands: Int = 3
+    private static let pitchTolerance: Double = 0.28
+    private static let bandPaddingFraction: Double = 0.35
+
+    public static func bands(
+        from boxes: [VisionTextBox]
+    ) -> [VisionTextBand] {
+        let ordered = boxes.sorted { $0.rect.y < $1.rect.y }
+        var bands: [VisionTextBand] = []
+        for box in ordered {
+            let index = bands.firstIndex { band in
+                overlapFraction(band.rect, box.rect) >= verticalOverlapFraction
+            }
+            if let index {
+                bands[index].rect = bands[index].rect.union(box.rect)
+                bands[index].texts.append(box)
+            } else {
+                bands.append(VisionTextBand(rect: box.rect, texts: [box]))
+            }
+        }
+        for index in bands.indices { bands[index].texts.sort { $0.rect.x < $1.rect.x } }
+        return bands.sorted { $0.rect.y < $1.rect.y }
+    }
+
+    static func overlapFraction(_ lhs: VisionRect, _ rhs: VisionRect) -> Double {
+        let top = max(lhs.y, rhs.y)
+        let bottom = min(lhs.maxY, rhs.maxY)
+        let overlap = bottom - top
+        guard overlap > 0 else { return 0 }
+        let shorter = min(lhs.h, rhs.h)
+        guard shorter > 0 else { return 0 }
+        return overlap / shorter
+    }
+
+    public static func rowCandidates(
+        from boxes: [VisionTextBox]
+    ) -> [VisionCandidate] {
+        let all = bands(from: boxes)
+        let multi = all.filter { $0.texts.count >= minTextsPerBand }
+        guard multi.count >= minRepeatedBands else { return [] }
+
+        var bestRun: [VisionTextBand] = []
+        var index = 0
+        while index < multi.count - 1 {
+            var run = [multi[index], multi[index + 1]]
+            var pitch = multi[index + 1].rect.centerY - multi[index].rect.centerY
+            var cursor = index + 1
+            while cursor < multi.count - 1 {
+                let next = multi[cursor + 1].rect.centerY - multi[cursor].rect.centerY
+                guard pitch > 0, abs(next - pitch) <= pitch * pitchTolerance else { break }
+                run.append(multi[cursor + 1])
+                pitch = (pitch + next) / 2
+                cursor += 1
+            }
+            if run.count > bestRun.count { bestRun = run }
+            index = max(index + 1, cursor)
+        }
+        guard bestRun.count >= minRepeatedBands else { return [] }
+
+        let left = bestRun.map(\.rect.x).min() ?? 0
+        let right = bestRun.map(\.rect.maxX).max() ?? 0
+        return bestRun.map { band in
+            let pad = band.rect.h * bandPaddingFraction
+            let rect = VisionRect(
+                x: left,
+                y: max(0, band.rect.y - pad),
+                w: max(0, right - left),
+                h: band.rect.h + pad * 2
+            )
+            return VisionCandidate(
+                rect: rect,
+                sources: [.textBand],
+                boundsConfidence: 0.55,
+                fillLuminance: nil
+            )
+        }
+    }
+}

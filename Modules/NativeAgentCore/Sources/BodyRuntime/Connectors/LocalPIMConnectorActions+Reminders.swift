@@ -14,7 +14,6 @@ private final class ReminderReadResult<Value: Sendable> {
 }
 
 extension LocalPIMConnectorActions {
-    /// The root's part owns day presentation; native code owns permission, EventKit confinement and serialization.
     public static func remindersListDueToday(input: [String: JSONValue], dataRoot: URL, invocation: Parts.Invocation) async throws -> JSONValue {
         let packet: JSONValue = .object(["request": .object(input),
             "now": .string(iso(Date())), "timeZone": .string(TimeZone.current.identifier)])
@@ -66,15 +65,14 @@ extension LocalPIMConnectorActions {
         let query = input["query"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let listName = input["list_name"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines)
         let calendars = filteredCalendars(store.calendars(for: .reminder), matching: listName)
-        let offset = try MacAppleScriptBridge.clampedInt(input["offset"], defaultValue: 0, min: 0, max: Int.max)
-        let limit = try MacAppleScriptBridge.clampedInt(input["limit"], defaultValue: 20, min: 1, max: 200)
+        let offset = try ConnectorActions.connectorInputInt(input["offset"], default: 0, min: 0)
+        let limit = try ConnectorActions.connectorInputInt(input["limit"], default: 20, min: 1, max: 200)
         let access = reminderAuthorizationState()
         let timeZone = TimeZone.current.identifier
         let response = ReminderReadResult<JSONValue>()
         let finish: @Sendable (JSONValue) -> Void = { value in
             Task { @MainActor in response.value = value; response.done.resume() }
         }
-        // Fetch completed reminders too so finished-only matches cannot masquerade as an empty list.
         store.fetchReminders(in: calendars, incompleteOnly: false) { reminders in
             guard let reminders else {
                 finish(.object(["status": .string("failed"), "effects": .string("none"), "actionId": .string(actionId),
@@ -126,7 +124,6 @@ extension LocalPIMConnectorActions {
                     """)
             }
             if let split {
-                // Slice both pages from this fetch so a concurrent change cannot shift their offsets.
                 result["before"] = .object(page(matching.filter {
                     guard let due = reminderDueDate($0) else { return false }
                     return due < split
@@ -148,7 +145,6 @@ extension LocalPIMConnectorActions {
         return value
     }
 
-    /// Fetch each list's open count directly; individual reminder rows cannot establish totals.
     public static func remindersLists(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
         let actionId = "mac.reminders_lists"
         let store = LocalPIMStore()
@@ -472,6 +468,7 @@ extension LocalPIMConnectorActions {
         } catch {
             return .object([
                 "status": .string("failed"),
+                "effects": .string("unknown"),
                 "actionId": .string("mac.reminders_create"),
                 "reason": .string(error.localizedDescription),
             ])
@@ -533,7 +530,6 @@ extension LocalPIMConnectorActions {
         }
         var found = id.isEmpty ? nil : store.reminder(withIdentifier: id)
         if id.isEmpty {
-            // Require an exact open-title match: a containing title may express the opposite instruction.
             let wanted = title.lowercased()
             let open = try await openReminderTitles(store: store)
             let exact = open.filter { $0.title.lowercased() == wanted }
@@ -561,6 +557,7 @@ extension LocalPIMConnectorActions {
         } catch {
             return .object([
                 "status": .string("failed"),
+                "effects": .string("unknown"),
                 "actionId": .string("mac.reminders_complete"),
                 "reason": .string(error.localizedDescription),
             ])

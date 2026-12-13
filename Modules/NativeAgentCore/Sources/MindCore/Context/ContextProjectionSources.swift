@@ -75,14 +75,10 @@ public protocol ContextCompiledProjectionProvider: Sendable {
 
     var invalidationNamespaces: Set<String> { get }
 
-    /// Exact canonical file whose changes this projection consumes. A staged candidate under another root is not a mutation of the live source. Nil explicitly
-    /// declares a namespace-wide, non-file source.
     var invalidationSourceURL: URL? { get }
 
-    /// Point-of-use policy exclusions, including sources in retained generations.
     var excludedSourceOwners: Set<String> { get }
 
-    /// Check chosen atoms at selection and expansion against their canonical owner; name unverifiable content rather than trusting a retained generation.
     func verify(_ chosen: [ContextStoredAtom], in generation: ContextStoredGeneration,
                 surface: ContextSurface) async -> ContextTurnExclusion
     func didDeliver(_ items: [ContextPacketItem]) async

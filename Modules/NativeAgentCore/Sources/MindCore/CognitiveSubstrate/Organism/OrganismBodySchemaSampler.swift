@@ -27,14 +27,11 @@ public enum OrganismBodySchemaSampler {
             if let providersHealthy = belief.bodySchemaProvidersHealthy {
                 body.providersHealthy = providersHealthy
             } else if read.providersAvailable != nil {
-                // A Boolean cannot express unknown; require informative lifecycle evidence before calling a path healthy.
                 body.providersHealthy = false
             }
         }
         if let memoryIntegrityReading = read.memoryIntegrityReading {
             body.memoryIntegrityReading = memoryIntegrityReading
-            // Unknown here is a store that read fine with its upkeep unproven: it reads healthy, so a failed read taken before the store
-            // attached does not outlive the next good one.
             body.memoryHealthy = memoryIntegrityReading.compatibilityHealthy ?? true
         }
         if let dreamIntegrityReading = read.dreamIntegrityReading {
@@ -55,11 +52,9 @@ public enum OrganismBodySchemaSampler {
                 body.approvalChannelsOpen = open
             }
         }
-        // No delivery evidence means unknown; persisted continuity and contact presence cannot attest delivery.
         body.notificationDeliveryBelief = read.notificationDeliveryBelief
-        body.notificationPathHealthy = read.notificationDeliveryBelief?.compatibilityPathHealthy
+        body.notificationPathHealthy = read.notificationDeliveryBelief?.pathHealthy(at: now)
         if let notificationDeliveryBelief = read.notificationDeliveryBelief {
-            // Delivery freshness can describe a transport failure, not the device receipt.
             if notificationDeliveryBelief.deviceReceived,
                notificationDeliveryBelief.metrics.evidence.contains(where: {
                    $0.evidenceClass == .deviceProcessReceipt

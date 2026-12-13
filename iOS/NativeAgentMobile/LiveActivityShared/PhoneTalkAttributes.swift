@@ -13,7 +13,6 @@ struct PhoneTalkAttributes: ActivityAttributes, Sendable {
     let startedAt: Date
 }
 
-/// LiveActivityIntent executes in the app; the extension has neither microphone access nor copied call state.
 @MainActor enum PhoneTalkCommands {
     enum Command { case setMuted(Bool), end }
     static var handle: ((String, Command) -> Bool)?

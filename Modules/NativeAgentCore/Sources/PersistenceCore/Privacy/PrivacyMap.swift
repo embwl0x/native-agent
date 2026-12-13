@@ -10,7 +10,6 @@ public struct PrivacyCategory: Identifiable, Codable, Hashable, Sendable {
 }
 
 public struct PrivacyMap: Codable, Hashable, Sendable {
-    /// Derive export claims from the complete selected scopes; everything else is excluded.
     public static let productionExportRelativePaths: [String] = [
         "trust",
         "memory",
@@ -32,14 +31,12 @@ public struct PrivacyMap: Codable, Hashable, Sendable {
     public var categories: [PrivacyCategory]
     public var generatedAt: String
 
-    /// Inventory is not admission policy; backup traversal stays with its owner and phone scopes describe projections.
     public init(dataRoot: URL, generatedAt: String) {
         self.dataRoot = dataRoot.path
         self.categories = Self.categories(dataRoot: dataRoot)
         self.generatedAt = generatedAt
     }
 
-    /// Walk folders off the main actor because whole-root inventory takes seconds.
     private static func categories(dataRoot: URL) -> [PrivacyCategory] {
         struct Spec {
             var id: String
@@ -230,7 +227,8 @@ public struct PrivacyMap: Codable, Hashable, Sendable {
                 detail: "MakeStudio write and local-backup coordination; excluded from all backups, archive inputs and phone sync"),
             Spec(id: "experiences", title: "Experience Record", relativePath: "experiences/experiences.sqlite", detail: """
                 experiences, repair obligations and one-week body details, including turn events, audits, caring.appraisal, caring.dosing and \
-                feedback.reaction; the whole record takes the details' strictest scope: no local or off-disk backup, export, or raw phone sync; \
+                feedback.reaction; off-disk backup includes experiences, events, addresses and retained attention details; other details stay on the Mac; \
+                excluded from local backup, export and raw phone sync; \
                 phone work-activity projections contain no feedback details
                 """),
             Spec(id: "cognition", title: "Cognition", relativePath: "cognition", detail: """
@@ -298,7 +296,6 @@ public struct PrivacyMap: Codable, Hashable, Sendable {
                 NativeAgentWorkspaceRoot.relativePath(path, under: spec.relativePath) != nil ? path
                     : NativeAgentWorkspaceRoot.relativePath(spec.relativePath, under: path) != nil ? spec.relativePath : nil
             }
-            // Resolve persona through its owner because checkout data keeps it outside the data root.
             let path: URL
             switch spec.id {
             case "persona": path = PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot)

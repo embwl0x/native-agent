@@ -60,7 +60,6 @@ struct ResearchTextDecoding {
         }
     }
 
-    /// Split parameters only outside quoted strings; a filename containing ';charset=...' must never choose the response's text encoding.
     private static func charset(_ header: String) -> (value: String?, error: String?) {
         var pieces: [String] = []
         var current = ""
@@ -105,7 +104,6 @@ struct ResearchTextDecoding {
         return (values.first, nil)
     }
 
-    /// Accept only an actually incomplete terminal scalar. Dropping arbitrary trailing bytes could otherwise hide an invalid interior byte.
     private static func incompleteUTF8Suffix(_ data: Data) -> Int? {
         let suffix = Array(data.suffix(3))
         for index in suffix.indices {

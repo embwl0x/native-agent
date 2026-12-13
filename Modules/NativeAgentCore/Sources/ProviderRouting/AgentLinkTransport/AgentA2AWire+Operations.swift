@@ -109,7 +109,6 @@ extension AgentA2AWire {
         ["127.0.0.1", "::1", "[::1]"].contains(url.host?.lowercased() ?? "")
     }
 
-    /// The receiver is loopback-only; callback admission also requires a running receiver.
     public static func validatePushConfiguration(_ config: JSONValue, interface: Interface) throws {
         guard interface.version == "1.0", interface.pushNotifications else { throw WireError.unsupported("push notifications were not offered") }
         guard isLoopback(interface.endpoint), case .object(let object) = config,

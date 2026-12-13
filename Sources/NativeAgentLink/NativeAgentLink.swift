@@ -8,7 +8,6 @@ import PersistenceCore
 // Blueprint: | `NativeAgentLink.swift` | `NativeAgentLink`: authenticated bridge framing; credentials stay out of arguments, output and saved state |
 
 private enum LinkFailure: Error {
-    /// Missing descriptor or refused port proves the request never left this process; the app may be quit or restarting.
     case invalidArguments, descriptor(String, String), bridgeAbsent, transport, response, http(Int)
     var label: String {
         switch self {
@@ -21,7 +20,6 @@ private enum LinkFailure: Error {
         }
     }
 
-    /// Local owner evidence goes to stderr; rejected HTTP callers still learn nothing.
     @discardableResult func diagnose() -> [String: Any]? {
         let detail: String, remedy: JSONValue
         switch self {
@@ -46,10 +44,8 @@ private enum LinkFailure: Error {
     }
 }
 
-/// Credentials never enter command arguments, stdout, logs, or persisted state.
 private struct BridgeDescriptor {
     let endpoint: URL
-    /// Environment bearers never enter command arguments.
     let token: String
 
     static var path: String {
@@ -95,7 +91,6 @@ private struct BridgeDescriptor {
         func identity(_ name: String) -> String? {
             guard let raw = environment[name]?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !raw.isEmpty, raw.utf8.count <= 8192,
-                  // Printable ASCII prevents pasted values from injecting another header.
                   raw.unicodeScalars.allSatisfy({ $0.value >= 0x21 && $0.value <= 0x7e })
             else { return nil }
             return raw
@@ -109,7 +104,6 @@ private struct BridgeDescriptor {
                 bearer was not used.
                 """)
         }
-        // A connector sends its own bearer without identity headers or the shared token.
         if peerID != nil, let peerSecret {
             return Self(endpoint: endpoint, token: peerSecret)
         }
@@ -144,13 +138,10 @@ private enum BridgeHTTP {
         else { throw LinkFailure.response }
     }
 
-    /// One POST only: recover lost acknowledgements by ID, never resend. Forward SSE notifications while awaiting the final response.
-    /// `caller` names the host that started this relay; the one-shot commands name none.
     static func post(_ payload: [String: Any], descriptor: BridgeDescriptor, caller: ContactCaller? = nil,
                      forward: (@Sendable ([String: Any]) -> Void)? = nil) async throws -> [String: Any]? {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.connectionProxyDictionary = [:]
-        // Allow the app's 300 s reply wait even when it sends no bytes.
         configuration.timeoutIntervalForRequest = 330
         configuration.timeoutIntervalForResource = 330
         configuration.httpShouldSetCookies = false
@@ -175,7 +166,6 @@ private enum BridgeHTTP {
         guard (200...299).contains(http.statusCode) else { throw LinkFailure.http(http.statusCode) }
         if http.statusCode == 202 { return nil }
         func clean(_ object: [String: Any]) -> [String: Any]? {
-            // Remove the selected bearer even if a compromised local server echoes it.
             scrub(object, token: descriptor.token) as? [String: Any]
         }
         if http.mimeType == "text/event-stream" {
@@ -244,7 +234,6 @@ private struct NativeAgentLink {
 
     private static let outputLock = Mutex(())
 
-    /// One whole line per write, so concurrent relay requests never interleave.
     static func output(_ object: [String: Any]) {
         guard var data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return }
         data.append(10)
@@ -298,7 +287,6 @@ private struct NativeAgentLink {
                     } else if !exactUUID(value) { throw LinkFailure.invalidArguments }
                     arguments[key == "--session" ? "session_id" : "request_id"] = value
                 case "--contact":
-                    // Read the contact's credential from Keychain; it must never enter arguments, stdout or the host.
                     guard exactUUID(value), value == value.lowercased() else { throw LinkFailure.invalidArguments }
                     contact = value
                 case "--offset":
@@ -358,7 +346,6 @@ private struct NativeAgentLink {
         }
     }
 
-    /// Keep MCP semantics in the app; this adapter owns framing and authentication only.
     static func submitReply(peer: String) async {
         do {
             guard exactUUID(peer), peer == peer.lowercased() else { throw LinkFailure.invalidArguments }
@@ -375,7 +362,6 @@ private struct NativeAgentLink {
             let credential = try GrokLinkCredential.read(peer: peer)
             let local = try BridgeDescriptor.load(pathOverride: credential.descriptorPath, bearer: credential.replyToken)
             let endpoint = local.endpoint.deletingLastPathComponent().appendingPathComponent("grok-reply")
-            // Only the contact bearer crosses loopback; main credentials stay out of host traffic, stdout and arguments.
             let descriptor = BridgeDescriptor(endpoint: endpoint, token: credential.replyToken)
             _ = try await BridgeHTTP.post(["message_id": reply.message_id, "text": reply.text], descriptor: descriptor)
             output(["status": "reply_received", "automatically_resent": false])
@@ -386,10 +372,7 @@ private struct NativeAgentLink {
         }
     }
 
-    /// The app owns MCP semantics; framing/auth stay here. Concurrent requests keep pings live during reply waits; EOF waits for all answers.
     static func relay() async {
-        // Each host session starts its own relay: its parent names the conversation every call of this relay is in.
-        // A host whose process cannot be read names no caller: the relay still carries its calls, in the contact's own conversation.
         let caller: ContactCaller?
         do { caller = try ContactCaller.parent() }
         catch {
@@ -399,7 +382,6 @@ private struct NativeAgentLink {
         }
         await withDiscardingTaskGroup { group in
             var line = Data()
-            // An oversized line is refused once and skipped to its newline; the session carries on with the next request.
             var discarding = false
             var buffer = [UInt8](repeating: 0, count: 4096)
             while true {
@@ -437,7 +419,6 @@ private struct NativeAgentLink {
         }
         let id = payload["id"]
         do {
-            // Only requests wait across app restart; notifications cannot be held for a response.
             let response = try await id == nil ? postToBridge(payload, caller: caller) : postWhenBridgeReturns(payload, caller: caller)
             if let id {
                 guard let response, response["jsonrpc"] as? String == "2.0",
@@ -445,7 +426,6 @@ private struct NativeAgentLink {
                       responseID.isEqual(id) else { throw LinkFailure.response }
                 output(response)
             }
-            // HTTP 202 notifications must not produce JSON-RPC responses.
         } catch LinkFailure.bridgeAbsent {
             guard let id else { return }
             let text = "NativeAgent is not running (or restarting); nothing was sent — try again in a moment."
@@ -467,10 +447,8 @@ private struct NativeAgentLink {
         try await BridgeHTTP.post(payload, descriptor: BridgeDescriptor.load(), caller: caller, forward: { output($0) })
     }
 
-    /// Wait for descriptor republication across relaunch; stay inside the SDK's 60 s request and host's 30 s startup deadlines.
     private static func postWhenBridgeReturns(_ payload: [String: Any], caller: ContactCaller?) async throws -> [String: Any]? {
         do { return try await postToBridge(payload, caller: caller) } catch LinkFailure.bridgeAbsent {}
-        // Arm the initial retry edge before looking so relaunch cannot be missed.
         let changes = FileChangeEvents(paths: [URL(fileURLWithPath: BridgeDescriptor.path)])
         let budget: Duration = payload["method"] as? String == "initialize" ? .seconds(20) : .seconds(30)
         let deadline = Task { try? await Task.sleep(for: budget); changes.cancel() }

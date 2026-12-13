@@ -13,7 +13,6 @@ public final class FileSenseRegistry: Sendable {
         let metadata: JSONValue
         let identity = UUID().uuidString
     }
-    // Access only under AbilityStore.withLock; reselecting the same version begins a new lifetime.
     nonisolated(unsafe) private static var helperSelections: [String: [String: HelperSelection]] = [:]
 
     struct Version: Sendable {
@@ -40,7 +39,6 @@ public final class FileSenseRegistry: Sendable {
         var presentationRecord: SenseRecord {
             var shown = current.presentationRecord
             if let failure = previous?.sourceFailure {
-                // A broken retained version must remain visible without disabling the selected one.
                 shown.unavailableReason = [shown.unavailableReason, failure].compactMap { $0 }.joined(separator: "\n")
             }
             return shown
@@ -162,7 +160,6 @@ public final class FileSenseRegistry: Sendable {
 
     public func all() async throws -> [SenseRecord] { try await allChecked() }
 
-    /// Surface reads must not reconcile helper lifetimes.
     public func presentationRecords() throws -> [SenseRecord] {
         try abilities.withCatalog { try presentationRecords($0) }
     }
@@ -229,7 +226,6 @@ public final class FileSenseRegistry: Sendable {
         return published
     }
 
-    /// Exclude read bookkeeping and captured views so reads cannot change helper lifetimes.
     public func lifecycleRead(id: String) async throws -> JSONValue {
         try await withSelection { store, _ in
             let entry = store.senses[try Self.index(id, in: store)]
@@ -286,7 +282,6 @@ public final class FileSenseRegistry: Sendable {
                 _ = try self.sourceFiles(resumed)
             }
             store.senses[i].current.record.status = status
-            // The user's off-switch belongs to the user; the agent's off-switch belongs to the agent.
             store.senses[i].current.record.disabledBy = status == .off ? (ownerAuthorized ? "owner" : "hers") : nil
             store.senses[i].current.record.unavailableReason = nil
             if status == .on {
@@ -307,7 +302,6 @@ public final class FileSenseRegistry: Sendable {
 
     public func markUnavailable(id: String, selection: String, reason: String) async throws -> Bool {
         let changed = try await withStore { store in
-            // Reconcile under the publication lock so reports from replaced selections cannot mark their successors unavailable.
             if try self.selectHelpers(in: store)[id]?.identity != selection { return (false, false) }
             var fields = try self.abilities.states()[id]?.objectValue ?? [:]
             fields["unavailableReason"] = .string(reason)
@@ -429,7 +423,6 @@ public final class FileSenseRegistry: Sendable {
                         preserved.
                         """)
                     Self.report(failure)
-                    // Keep lifecycle and authority intact; unavailable read presentation must not persist through sibling writes.
                     return Version(record: record, files: nil, sourceFailure: failure.message)
                 }
             }
@@ -452,7 +445,6 @@ public final class FileSenseRegistry: Sendable {
         return store
     }
 
-    /// Capture live identity under the publication lock; caller-owned draft helpers never enter canonical retirement.
     func helperSelection(_ record: SenseRecord) throws -> String {
         let metadata = try Self.metadata(record)
         if record.status == .draft {

@@ -37,12 +37,12 @@ extension NativeCognitionRuntime {
         return substrate
     }
 
-    /// A read joins the opening the mind's owner started; it never opens the mind itself.
     public func observatoryDetail() async -> CognitiveObservatoryDetail {
         await bootstrapTask?.value
-        let (bodySample, inspectFixedAt) = await organismBodySample()
+        let (bodySample, inspectFixedAt, sample) = await organismBodySample()
         let organism = await organismKernel.refreshBodySchemaAndFrozenRead(
             bodySample,
+            sample: sample,
             canonicalAffect: await substrate.canonicalAffectProjection(at: inspectFixedAt), fixedAt: inspectFixedAt)
         let read = await substrate.frozenRead(at: inspectFixedAt)
         let configuration = read.configuration
@@ -119,7 +119,8 @@ extension NativeCognitionRuntime {
             backgroundEnabled: configuration.backgroundMicrocyclesEnabled,
             reflectionEnabled: configuration.reflectiveCallsEnabled,
             reflectionBudget: configuration.dailyReflectionCallBudget,
-            organismEnabled: organism.enabled
+            organismEnabled: organism.enabled,
+            suspended: configuration.enabled ? [] : Self.suspendedActivities(defaults: preferenceDefaults)
         )
     }
 

@@ -19,7 +19,6 @@ enum HumanConversationRead {
             return .init(title: "Conversations with you", content: result, items: [], actions: [])
         }
         if case .array(let conversations)? = row["conversations"] {
-            // Duplicate titles need sender and time for disambiguation.
             let rows = conversations.compactMap { value -> [String: JSONValue]? in
                 guard case .object(let item) = value, item["conversation_session_id"] != nil else { return nil }
                 return item

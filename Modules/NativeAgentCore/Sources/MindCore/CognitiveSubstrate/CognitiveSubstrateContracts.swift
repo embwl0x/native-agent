@@ -11,22 +11,15 @@ public struct CognitiveSubstrateDependencies: Sendable {
     public var makeUUID: @Sendable () -> UUID
     public var decisions: @Sendable () async -> CognitiveCueRead<[String: Experience]>
     public var remReplacements: @Sendable () async -> CognitiveCueRead<[String: String]>
-    /// Resolve address from profile.json `userName`; unset uses grammatical you/your and unreadable profile throws. Never hardcode a person's name.
     public var userName: @Sendable () throws -> String
-    /// Publish bounded immutable projections after mutation so turn preparation need not enter the substrate actor; ownership stays here.
     public var attentionProjectionSink: @Sendable (CognitiveAttentionSignals?) -> Void
     public var dynamics: @Sendable () throws -> PersonalityDynamicsConfiguration
-    /// Use warm local dream vectors only; spent phrases perform no lookup and never become memory or provider traffic.
     public var dreamThemes: @Sendable (_ message: String, _ spent: Set<String>) async -> CognitiveCueRead<[CognitiveDreamTheme]>
-    /// The warm local embedder. Nil means no resident model was requested; a resident inference or configuration failure throws its exact cause.
     public var embedTexts: @Sendable (_ texts: [String]) async throws -> CognitiveEmbeddingBatch?
     public var embeddingEpoch: @Sendable () async throws -> String?
     public var trustedPeers: @Sendable (_ peers: [String]) -> Set<String>
     public var carePersonAliases: @Sendable () throws -> [String: String]
-    /// Whether a surface is in the local-private disclosure tier (the memory disclosure law, `MemoryRecordDisclosurePolicy`). The agent's words from one
-    /// conversation reach another only on such a surface. Unbound, none is.
     public var surfaceIsPrivate: @Sendable (_ surface: String) -> Bool
-    /// Read actual gap events locally within the requested surface's disclosure boundary; no events returns empty.
     public var sinceGap: @Sendable (_ from: Date, _ to: Date, _ surface: String) async -> CognitiveCueRead<[String]>
 
     public init(
@@ -73,7 +66,6 @@ public struct CognitiveSubstrateDependencies: Sendable {
     public static let live = CognitiveSubstrateDependencies()
 }
 
-/// The memory owner's vector-space identity travels with its inference result. Kept here to avoid a dependency from the substrate back into MemoryV2.
 public struct CognitiveEmbeddingBatch: Sendable {
     public var epoch: String
     public var vectors: [[Float]]
@@ -84,7 +76,6 @@ public struct CognitiveEmbeddingBatch: Sendable {
     }
 }
 
-/// What a continuity source read, and each source it could not read with its cause: unreadable is never folded into "nothing came to mind".
 public struct CognitiveCueRead<Value: Sendable>: Sendable {
     public var value: Value
     public var unreadable: [String]
@@ -95,7 +86,6 @@ public struct CognitiveCueRead<Value: Sendable>: Sendable {
     }
 }
 
-/// Receipt reads must distinguish quiet, disabled and unreadable owners; failure cannot become an empty metric.
 public enum CognitiveReceiptReadUnavailability: String, Sendable, Equatable {
     case cognitionDisabled = "cognition_disabled"
     case persistenceDisabled = "persistence_disabled"

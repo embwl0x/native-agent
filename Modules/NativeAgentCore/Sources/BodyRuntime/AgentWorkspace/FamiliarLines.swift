@@ -6,7 +6,6 @@ import NativeAgentCore
 
 // Blueprint: | `FamiliarLines.swift` | `FamiliarLines`, `mind/familiar.bin`: first encounters alone prime recall |
 
-/// Habituate repeated app and self-authored words, never outside voices; normalize numbers so changing times do not defeat familiarity.
 public enum FamiliarLines {
     static let keep = 16_384
     private static let met = Mutex<(roots: [String: [UInt64: UInt64]], tick: UInt64)>(([:], 0))
@@ -17,29 +16,37 @@ public enum FamiliarLines {
 
     @discardableResult
     public static func firstMet(_ lines: some Sequence<String>, dataRoot: URL, recording: Bool = true) throws -> [String] {
-        do { return try met.withLock { state in
-            var seen: [UInt64: UInt64]
-            if let kept = state.roots[dataRoot.path] { seen = kept }
-            else { seen = try read(dataRoot, tick: &state.tick) }
-            var fresh: [String] = []
-            for line in lines {
-                state.tick += 1
-                if seen.updateValue(state.tick, forKey: key(line)) == nil { fresh.append(line) }
-            }
-            guard recording else { return fresh }
-            // Batch forgetting to avoid sorting once per line.
-            if seen.count > keep + keep / 8 {
-                for (key, _) in seen.sorted(by: { $0.value < $1.value }).prefix(seen.count - keep) {
-                    seen.removeValue(forKey: key)
+        try met.withLock { state in
+            var writing = false
+            do {
+                var seen: [UInt64: UInt64]
+                if let kept = state.roots[dataRoot.path] { seen = kept }
+                else { seen = try read(dataRoot, tick: &state.tick) }
+                let before = state.tick
+                var fresh: [String] = []
+                for line in lines {
+                    state.tick += 1
+                    if seen.updateValue(state.tick, forKey: key(line)) == nil { fresh.append(line) }
                 }
+                guard recording else { return fresh }
+                let prune = seen.count > keep + keep / 8
+                if prune {
+                    for (key, _) in seen.sorted(by: { $0.value < $1.value }).prefix(seen.count - keep) {
+                        seen.removeValue(forKey: key)
+                    }
+                }
+                if state.tick != before || prune {
+                    writing = true
+                    try write(dataRoot, seen)
+                }
+                state.roots[dataRoot.path] = seen
+                return fresh
+            } catch {
+                if writing { state.roots.removeValue(forKey: dataRoot.path) }
+                throw ToolFailureError("Familiarity could not be read or saved: \(error.localizedDescription)",
+                    effects: writing ? .unknown : .none, owner: url(dataRoot).path,
+                    instruction: "Preserve the complete eight-byte key sequence and repair its read/write access.", recovery: .repair)
             }
-            if !fresh.isEmpty { try write(dataRoot, seen) }
-            state.roots[dataRoot.path] = seen
-            return fresh
-        } } catch {
-            throw ToolFailureError("Familiarity could not be read or saved: \(error.localizedDescription). Saved keys were preserved.",
-                effects: .none, owner: url(dataRoot).path, instruction: "Preserve the complete eight-byte key sequence and repair its read/write access.",
-                    recovery: .repair)
         }
     }
 
@@ -70,6 +77,6 @@ public enum FamiliarLines {
         for (key, _) in seen.sorted(by: { $0.value < $1.value }) {
             withUnsafeBytes(of: key) { unsafe data.append(contentsOf: $0) }
         }
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: url(dataRoot))
+        try DurableFiles.writeDataAtomicDurable(data, to: url(dataRoot))
     }
 }

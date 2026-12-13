@@ -5,11 +5,8 @@ import Foundation
 import NativeAgentCore
 import Synchronization
 // Blueprint: | `DeskLiveStateMemo.swift` | Replay memo keyed by the canonical feed stamp |
-/// Key replay on the ops path and both files’ stat identities; serve hits only under the ops flock.
-/// Memoization skips decoding, preserving lock ordering and compaction isolation.
 actor DeskLiveStateMemo {
     typealias FeedStamp = SnapshotTailOpLog.FeedStamp
-    /// Bound retained roots so a long-lived process visiting temporary roots cannot grow the map indefinitely.
     static let maxEntries = 8
     private struct CachedPlan: Sendable {
         let computedAt: Date
@@ -27,7 +24,6 @@ actor DeskLiveStateMemo {
         let boardItems: [DeskItem]
         let boardCountSummary: String
         var plan: CachedPlan
-        var boardPlan: CachedPlan?
     }
     private struct Entry: Sendable {
         let stamp: FeedStamp
@@ -36,15 +32,36 @@ actor DeskLiveStateMemo {
     }
     private var entries: [String: Entry] = [:]
     private var order: [String] = []
+    private var inFlight: [String: (gate: LatestRead, count: Int)] = [:]
+
+    func reading<Value: Sendable>(
+        key: String, _ load: @Sendable (LatestRead.Ticket) async throws -> Value
+    ) async rethrows -> Value {
+        let gate = inFlight[key]?.gate ?? LatestRead()
+        inFlight[key] = (gate, (inFlight[key]?.count ?? 0) + 1)
+        let ticket = gate.begin()
+        defer {
+            gate.retire(ticket)
+            if let active = inFlight[key], active.count > 1 {
+                inFlight[key] = (gate, active.count - 1)
+            } else {
+                inFlight[key] = nil
+            }
+        }
+        return try await load(ticket)
+    }
+
     func lookup(key: String, stamp: FeedStamp?) -> DeskState? {
         guard let stamp, let entry = entries[key], entry.stamp == stamp else {
             return nil
         }
         return entry.state
     }
-    func lookupCirculation(key: String, stamp: FeedStamp?, lifeID: String, now: Date, timeZoneID: String) -> DeskCirculation? {
-        guard let stamp, var entry = entries[key], entry.stamp == stamp,
-              var derived = entry.derived, derived.lifeID == lifeID else {
+    func lookupCirculation(
+        key: String, ticket: LatestRead.Ticket, stamp: FeedStamp, lifeID: String, now: Date, timeZoneID: String,
+        isCurrent: @Sendable () -> Bool
+    ) -> DeskCirculation? {
+        guard var entry = entries[key], entry.stamp == stamp, var derived = entry.derived, derived.lifeID == lifeID else {
             return nil
         }
         let active: CachedPlan
@@ -57,68 +74,53 @@ actor DeskLiveStateMemo {
                 timeZoneID: timeZoneID,
                 plan: DeskSequencing.compute(derived.state, now: now)
             )
-            derived.plan = active
-            entry.derived = derived
-            entries[key] = entry
+            if let gate = inFlight[key]?.gate, isCurrent() {
+                gate.publish(ticket) {
+                    derived.plan = active
+                    entry.derived = derived
+                    entries[key] = entry
+                }
+            }
         }
         return DeskCirculation(
             state: derived.state, boardItems: derived.boardItems, boardCountSummary: derived.boardCountSummary,
             plan: active.plan,
-            stamp: entry.stamp, lifeID: derived.lifeID,
             computedAt: active.computedAt, nextDeferBoundary: active.nextDeferBoundary, timeZoneID: active.timeZoneID
         )
     }
-    func lookupBoardPlan(
-        key: String,
-        stamp: FeedStamp,
-        lifeID: String,
-        now: Date,
-        timeZoneID: String
-    ) -> DeskSequencing.Plan? {
-        guard var entry = entries[key], entry.stamp == stamp,
-              var derived = entry.derived, derived.lifeID == lifeID else {
-            return nil
+    func store(key: String, ticket: LatestRead.Ticket, stamp: FeedStamp, state: DeskState, isCurrent: @Sendable () -> Bool) {
+        guard let gate = inFlight[key]?.gate, isCurrent() else { return }
+        gate.publish(ticket) {
+            let kept = entries[key]?.stamp == stamp ? entries[key]?.derived : nil
+            touchOrder(key)
+            entries[key] = Entry(stamp: stamp, state: state, derived: kept)
         }
-        if let cached = derived.boardPlan, cached.matches(now: now, timeZoneID: timeZoneID) {
-            return cached.plan
-        }
-        let plan = DeskSequencing.compute(DeskState(items: derived.boardItems, generatedTs: ""), now: now)
-        derived.boardPlan = CachedPlan(
-            computedAt: now,
-            nextDeferBoundary: DeskCirculation.nextDeferBoundary(in: derived.boardItems, after: now),
-            timeZoneID: timeZoneID,
-            plan: plan
-        )
-        entry.derived = derived
-        entries[key] = entry
-        return plan
-    }
-    func store(key: String, stamp: FeedStamp, state: DeskState) {
-        let kept = entries[key]?.stamp == stamp ? entries[key]?.derived : nil
-        touchOrder(key)
-        entries[key] = Entry(stamp: stamp, state: state, derived: kept)
     }
     func storeCirculation(
         key: String,
+        ticket: LatestRead.Ticket,
         stamp: FeedStamp,
         raw: DeskState,
         lifeID: String,
         state: DeskState,
         now: Date,
-        timeZoneID: String
+        timeZoneID: String,
+        isCurrent: @Sendable () -> Bool
     ) -> DeskCirculation {
-        let built = DeskCirculation.build(state: state, stamp: stamp, lifeID: lifeID, now: now, timeZoneID: timeZoneID)
-        let derived = Derived(
-            lifeID: lifeID, state: built.state, boardItems: built.boardItems,
-            boardCountSummary: built.boardCountSummary,
-            plan: CachedPlan(
-                computedAt: built.computedAt, nextDeferBoundary: built.nextDeferBoundary,
-                timeZoneID: built.timeZoneID, plan: built.plan
-            ),
-            boardPlan: nil
-        )
-        touchOrder(key)
-        entries[key] = Entry(stamp: stamp, state: raw, derived: derived)
+        let built = DeskCirculation.build(state: state, now: now, timeZoneID: timeZoneID)
+        guard let gate = inFlight[key]?.gate, isCurrent() else { return built }
+        gate.publish(ticket) {
+            let derived = Derived(
+                lifeID: lifeID, state: built.state, boardItems: built.boardItems,
+                boardCountSummary: built.boardCountSummary,
+                plan: CachedPlan(
+                    computedAt: built.computedAt, nextDeferBoundary: built.nextDeferBoundary,
+                    timeZoneID: built.timeZoneID, plan: built.plan
+                )
+            )
+            touchOrder(key)
+            entries[key] = Entry(stamp: stamp, state: raw, derived: derived)
+        }
         return built
     }
     private func touchOrder(_ key: String) {
@@ -137,8 +139,6 @@ public struct DeskCirculation: Sendable {
     public let boardItems: [DeskItem]
     public let boardCountSummary: String
     public let plan: DeskSequencing.Plan
-    package let stamp: SnapshotTailOpLog.FeedStamp?
-    package let lifeID: String
     package let computedAt: Date
     package let nextDeferBoundary: Date?
     package let timeZoneID: String
@@ -151,7 +151,7 @@ public struct DeskCirculation: Sendable {
         planValid(at: now, timeZoneID: timeZoneID) ? plan : DeskSequencing.compute(state, now: now)
     }
 
-    static func nextDeferBoundary(in items: [DeskItem], after now: Date) -> Date? {
+    package static func nextDeferBoundary(in items: [DeskItem], after now: Date) -> Date? {
         var earliest: Date?
         for item in items {
             guard let raw = item.deferUntil?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -167,8 +167,6 @@ public struct DeskCirculation: Sendable {
 
     static func build(
         state: DeskState,
-        stamp: SnapshotTailOpLog.FeedStamp?,
-        lifeID: String,
         now: Date,
         timeZoneID: String
     ) -> DeskCirculation {
@@ -178,7 +176,6 @@ public struct DeskCirculation: Sendable {
         return DeskCirculation(
             state: state, boardItems: boardItems, boardCountSummary: state.boardCountSummary,
             plan: plan,
-            stamp: stamp, lifeID: lifeID,
             computedAt: now, nextDeferBoundary: boundary, timeZoneID: timeZoneID
         )
     }

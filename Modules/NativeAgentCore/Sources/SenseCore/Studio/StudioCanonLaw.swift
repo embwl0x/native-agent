@@ -6,7 +6,6 @@ import PersistenceCore
 
 public enum StudioCanonStanding: String, Sendable, CaseIterable, Equatable {
     case canon
-    /// Anti-canon requires an explicit agent decision; a judgment's tone never implies rejection.
     case antiCanon = "anti_canon"
 }
 
@@ -20,7 +19,6 @@ public enum StudioCanonEvidenceKind: String, Sendable, CaseIterable, Equatable {
     case silence
 }
 
-/// Append-only decisions preserve history; later rows supersede earlier rows for the same work.
 public struct StudioCanonRow: Sendable, Equatable {
     public var proposalID: String
     public var action: StudioCanonAction
@@ -29,7 +27,6 @@ public struct StudioCanonRow: Sendable, Equatable {
     public var workCreator: String?
     public var decidedAt: String
     public var decidedBy: String
-    /// Runtime-derived surface and turn identity prove where the decision occurred; caller assertions cannot establish provenance.
     public var decidedOnSurface: String
     public var decidedInTurn: String
     public var evidenceKind: StudioCanonEvidenceKind
@@ -142,12 +139,10 @@ public struct StudioCanonMember: Sendable, Equatable {
 }
 
 
-/// Graph recurrence and actual recall pulls supply evidence; judgment text cannot imply either.
 public struct StudioCanonWorkEvidence: Sendable, Equatable {
     public var title: String
     public var creator: String?
     public var recurrenceEntryIDs: [String]
-    /// Live-turn studio_recall pulls that returned this work; evidence, not a preference score.
     public var recallHits: Int
     public var lastActivityAt: String
 
@@ -168,8 +163,8 @@ public struct StudioCanonWorkEvidence: Sendable, Equatable {
     public var workKey: String { StudioCanonLaw.workKey(title: title, creator: creator) }
 }
 
-/// One thing to ASK the agent. Never a decision, and it carries no verdict of its own.
 public struct StudioCanonProposalDraft: Sendable, Equatable {
+    private static let silenceWindowComponent = "\u{1f}windows:"
     public var action: StudioCanonAction
     public var workTitle: String
     public var workCreator: String?
@@ -205,12 +200,10 @@ public struct StudioCanonProposalDraft: Sendable, Equatable {
         self.reasonLine = reasonLine
     }
 
-    /// One open card per work and direction prevents duplicate questions.
     public var key: String {
         "\(action.rawValue)|\(StudioCanonLaw.workKey(title: workTitle, creator: workCreator))"
     }
 
-    /// A denial settles its exact evidence, not the subject; new entries, pull counts or silence windows permit a new question.
     public var evidenceFingerprint: String {
         var parts = [key, evidenceKind.rawValue]
         switch evidenceKind {
@@ -220,16 +213,21 @@ public struct StudioCanonProposalDraft: Sendable, Equatable {
             parts.append("pulls:\(recallHits)")
         case .silence:
             parts.append("silent_since:\(lastActivityAt)")
-            parts.append("windows:\(elapsedSilenceWindows)")
+            return parts.joined(separator: "\u{1f}") + Self.silenceWindowComponent + String(elapsedSilenceWindows)
         }
         return parts.joined(separator: "\u{1f}")
+    }
+
+    package static func elapsedSilenceWindows(in fingerprint: String) -> Int? {
+        guard let suffix = fingerprint.range(of: silenceWindowComponent, options: [.backwards, .literal]),
+              let count = Int(fingerprint[suffix.upperBound...]), count >= 0 else { return nil }
+        return count
     }
 
 }
 
 
 public enum StudioCanonLaw {
-    /// Fixed ledger windows preserve decided argument identities when editable silence policy changes.
     public static let silenceIdentityWindow: TimeInterval = 90 * 24 * 60 * 60
     public static let maximumProposalsPerPass = 3
 
@@ -265,7 +263,6 @@ public enum StudioCanonLaw {
         return result
     }
 
-    /// Export neutral facts, then bind the part's references back to those facts. The part supplies no counts, entry ids, membership or identity.
     @concurrent public static func project(
         evidence: [StudioCanonWorkEvidence],
         membership: [String: StudioCanonMember],
@@ -339,7 +336,6 @@ public enum StudioCanonLaw {
 }
 
 
-/// Only the agent's live tool turn may decide canon membership; the user cannot approve it.
 public enum StudioCanonSeat {
     public static let agent = "studio_agent"
 
@@ -348,7 +344,6 @@ public enum StudioCanonSeat {
     }
 }
 
-/// Decision surface and identity come from the held live turn, never caller-supplied provenance.
 public struct StudioCanonTurnProvenance: Sendable, Equatable {
     public let surface: String
     public let turnID: String

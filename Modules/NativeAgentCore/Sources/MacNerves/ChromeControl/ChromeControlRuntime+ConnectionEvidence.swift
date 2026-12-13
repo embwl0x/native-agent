@@ -8,7 +8,6 @@ import DeskCore
 import NativeAgentShared
 // Blueprint: | `ChromeControlRuntime+ConnectionEvidence.swift` | `ChromeControlRuntime`; Historical facts never prove connection. |
 
-/// Historical observations only. Never used as connection or permission proof.
 struct ChromeConnectionFacts: Codable {
     var extensionReload: JSONValue?
     var extensionReloadAt: Date?
@@ -21,6 +20,10 @@ struct ChromeConnectionFacts: Codable {
     var handshakeReason: String?
     var extensionError: String?
     var extensionErrorAt: String?
+
+    func write(to url: URL) throws {
+        try DurableFiles.writeDataAtomicDurable(try JSONEncoder().encode(self), to: url)
+    }
 }
 
 final class ChromeBrowserLaunchObserver: Sendable {
@@ -43,20 +46,25 @@ final class ChromeBrowserLaunchObserver: Sendable {
 
 extension ChromeControlRuntime {
     public func setupConnectionStatus(fresh: Bool = false, context: MacOperationContext) async -> (state: ChromeControlConnectionState, enabled: Bool,
-        diagnostics: [String: JSONValue]) {
+        diagnostics: [String: JSONValue], pause: ChromeControlRuntimeError?) {
         let enabled = await transportAvailable()
+        let authorityFailure = enabled ? nil : transportAuthorityFailure
+        let pause = enabled ? nil : transportPause
         let browsers = await Self.runningChromeProcesses()
         readExtensionFiles(fresh: fresh, context: context)
         reconcileReloadBrowser(browsers)
         var diagnostics = connectionDiagnostics(browsers: browsers)
-        if let failure = transportAuthorityFailure {
+        if let failure = authorityFailure {
             diagnostics["authority_error"] = .string(failure.localizedDescription)
             diagnostics["chrome_control_enabled"] = failure is ToolFailureError ? .null : .bool(false)
             if let failure = failure as? ToolFailureError, let owner = failure.owner {
                 diagnostics["remedy"] = Repair.remedy(owner: owner, nextCall: nil, tap: failure.tap)
-            } else { diagnostics["remedy"] = (failure as? ChromeControlRuntimeError)?.remedy }
+            } else if let failure = failure as? ChromeControlRuntimeError {
+                diagnostics["remedy"] = failure.remedy
+                if case .paused = failure { diagnostics["chrome_control_enabled"] = .null }
+            }
         }
-        return (connectionState, enabled, diagnostics)
+        return (connectionState, enabled, diagnostics, pause)
     }
 
     public func verifySetup(since selectedAt: Date, context: MacOperationContext) async throws {
@@ -82,7 +90,15 @@ extension ChromeControlRuntime {
                let files = extensionFiles, files.path == ChromeExtensionFolder.visible.path,
                acceptedExtensionMatchesShipped == true { return true }
             if let at = handshakeAt, at >= selectedAt, facts.handshakeResult == "rejected" { break }
-            if await transportAvailable() == false { break }
+            if await transportAvailable() == false {
+                if let pause = transportPause {
+                    let remedy = pause.remedy?.objectValue
+                    throw ToolFailureError(pause.localizedDescription + " Chrome extension setup could not be verified.",
+                        effects: .occurred, owner: remedy?["owner"]?.stringValue, tap: remedy?["tap"]?.stringValue,
+                        personDecides: remedy?["kind"] == .string("person_decides"))
+                }
+                break
+            }
         }
         try Task.checkCancellation()
         return false
@@ -183,7 +199,6 @@ extension ChromeControlRuntime {
         return candidates.max { $0.recordedAt < $1.recordedAt }
     }
 
-    /// Register before inventory to close the startup gap; workspace events own later checks.
     public func observeBrowserLaunches() async {
         guard !runtimeStopped, browserObservationID == nil else { return }
         let policy = policyGeneration
@@ -202,7 +217,6 @@ extension ChromeControlRuntime {
     }
 
     private func checkBrowserSignature(_ pid: pid_t, observation: UUID) async {
-        // Recheck live inventory before treating a late launch event's Security lookup as a Chrome fault.
         guard browserObservationID == observation,
               await Self.runningChromeProcesses().contains(pid),
               browserObservationID == observation,
@@ -290,8 +304,7 @@ extension ChromeControlRuntime {
 
     func saveConnectionFacts() {
         do {
-            let data = try JSONEncoder().encode(facts)
-            try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: URL(fileURLWithPath: socketPath + ".connection-facts.json"))
+            try facts.write(to: URL(fileURLWithPath: socketPath + ".connection-facts.json"))
             factsStorageError = nil
         } catch {
             let message = "Chrome connection facts could not be saved: \(error.localizedDescription)"

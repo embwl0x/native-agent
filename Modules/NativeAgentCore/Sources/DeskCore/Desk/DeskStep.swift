@@ -4,36 +4,73 @@ import PersistenceCore
 import NativeAgentShared
 // Blueprint: | `DeskStep.swift` | Check step provenance, occurrence and stored identity |
 
-/// Inferred work keeps its source sentence; every step preserves peer steering.
 public struct DeskStep: Sendable, Equatable {
     public var lifeID: String?
-    public var status: String?
+    public var status: Status?
     public var reason: String?
     public var words: String
     public var when: String
     public var rhythm: JSONValue?
-    /// The carried clock anchor and job identity make interrupted imports idempotent.
     public var clockStart: String?
     public var scheduledJobID: String?
     public var until: String?
     public var say: String?
     public var card: String?
     public var action: JSONValue?
-    /// Rebinding a habit gives its next run a new identity even at the same scheduled instant.
     public private(set) var habitRevision: String?
     public var source: String?
-    /// Original moment/candidate identities survive refiling and closure so replay cannot recreate landed promises.
     public var promiseCaptures: [String]
     public var peers: [String]
     public var elevated: [String]
     public var fileAccessCeiling: ICloudChatFileAccessPolicy.Ceiling?
-    /// Resume with the originating conversation's context, never a later message's door.
     public var session: String?
     public var origin: String?
     public var filedAt: String?
-    /// Keep the originating turn's durable route so later messages cannot redirect carried work.
     public var replyRoute: JSONValue?
     package var causalWait: CausalWait?
+
+    public enum Status: Sendable, Equatable {
+        case stopped
+        case cardReleased(String)
+        case legacyCardReleased
+        case unreadable(String)
+
+        private static let releasePrefix = "card_released:"
+
+        fileprivate init?(_ value: JSONValue, condition: MyQueue.When) {
+            guard let text = value.stringValue else { return nil }
+            switch (text, condition) {
+            case ("stopped", _): self = .stopped
+            case ("card_released", .afterCard): self = .legacyCardReleased
+            case (_, .afterCard(let card)) where text == Self.releasePrefix + card: self = .cardReleased(card)
+            default: self = .unreadable(text)
+            }
+        }
+
+        fileprivate var stored: String {
+            switch self {
+            case .stopped: "stopped"
+            case .cardReleased(let card): Self.releasePrefix + card
+            case .legacyCardReleased: "card_released"
+            case .unreadable(let text): text
+            }
+        }
+
+        var isCardRelease: Bool {
+            switch self {
+            case .cardReleased, .legacyCardReleased: true
+            case .stopped, .unreadable: false
+            }
+        }
+    }
+
+    package var statusIsUnreadable: Bool { if case .unreadable? = status { true } else { false } }
+    package var canRun: Bool {
+        switch status {
+        case nil, .cardReleased?, .legacyCardReleased?: true
+        case .stopped?, .unreadable?: false
+        }
+    }
 
     package struct CausalWait: Sendable, Equatable {
         package enum Trigger: Sendable, Equatable {
@@ -52,6 +89,16 @@ public struct DeskStep: Sendable, Equatable {
                 } else if let handle = Self.address(fields["desk"]) {
                     self = .desk(handle)
                 } else { return nil }
+            }
+
+            package init?(declared value: JSONValue) {
+                var value = value
+                if case .object(var fields) = value, let at = fields["at"]?.stringValue,
+                   let day = NativeTimestampFormat.dateWordWindow(at) {
+                    fields["at"] = .string(NativeTimestampFormat.plainZulu(day.start))
+                    value = .object(fields)
+                }
+                self.init(value)
             }
 
             private static func address(_ value: JSONValue?) -> String? {
@@ -122,8 +169,8 @@ public struct DeskStep: Sendable, Equatable {
     init?(fields obj: [String: JSONValue]) {
         guard let words = obj["words"]?.stringValue, let when = obj["when"]?.stringValue,
               !when.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              MyQueue.When(when, card: obj["card"]?.stringValue) != nil,
-              DeskJSON.optionalStringsAreValid(obj, keys: ["card", "source", "session", "origin", "filedAt", "lifeID", "status", "reason", "until", "say",
+              let condition = MyQueue.When(when, card: obj["card"]?.stringValue),
+              DeskJSON.optionalStringsAreValid(obj, keys: ["card", "source", "session", "origin", "filedAt", "lifeID", "reason", "until", "say",
                   "clockStart", "scheduledJobID", "habitRevision"]),
               let peers = DeskJSON.strings(obj["peers"]),
               let promiseCaptures = DeskJSON.strings(obj["promiseCaptures"]),
@@ -131,7 +178,6 @@ public struct DeskStep: Sendable, Equatable {
         if let value = obj["replyRoute"] {
             guard case .object(let route) = value,
                   let surface = route["surface"]?.stringValue, !surface.isEmpty,
-                  // The route is TurnEnvelope.persistedMetadata(): text fields plus one Boolean, declaredRemote.
                   route.allSatisfy({ $0.key == "declaredRemote" ? $0.value.boolValue != nil : $0.value.stringValue != nil }) else { return nil }
         }
         if let filed = obj["filedAt"]?.stringValue, DeskClock.parseISO(filed) == nil { return nil }
@@ -155,7 +201,10 @@ public struct DeskStep: Sendable, Equatable {
                   clockStart: obj["clockStart"]?.stringValue, scheduledJobID: obj["scheduledJobID"]?.stringValue,
                   promiseCaptures: promiseCaptures, fileAccessCeiling: ceiling)
         lifeID = obj["lifeID"]?.stringValue
-        status = obj["status"]?.stringValue
+        if let value = obj["status"] {
+            guard let decoded = Status(value, condition: condition) else { return nil }
+            status = decoded
+        }
         reason = obj["reason"]?.stringValue
         habitRevision = obj["habitRevision"]?.stringValue
         causalWait = obj["causalWait"].flatMap(CausalWait.init)
@@ -164,8 +213,9 @@ public struct DeskStep: Sendable, Equatable {
     var fields: [String: JSONValue] {
         var obj: [String: JSONValue] = ["words": .string(words), "when": .string(when)]
         DeskJSON.put(("card", card), ("source", source), ("session", session), ("origin", origin), ("filedAt", filedAt),
-                     ("lifeID", lifeID), ("status", status), ("reason", reason), ("until", until), ("say", say),
+                     ("lifeID", lifeID), ("reason", reason), ("until", until), ("say", say),
                      ("clockStart", clockStart), ("scheduledJobID", scheduledJobID), ("habitRevision", habitRevision), in: &obj)
+        if let status { obj["status"] = .string(status.stored) }
         if !peers.isEmpty { obj["peers"] = .array(peers.map(JSONValue.string)) }
         if !promiseCaptures.isEmpty { obj["promiseCaptures"] = .array(promiseCaptures.map(JSONValue.string)) }
         if !elevated.isEmpty { obj["elevated"] = .array(elevated.map(JSONValue.string)) }
@@ -190,7 +240,6 @@ public struct DeskStep: Sendable, Equatable {
 
     public var actionText: String? { action.flatMap { try? $0.serialize(pretty: false) } }
 
-    /// Filing, attachment and approval resumption use the same visible words and peer provenance.
     public func title(dataRoot: URL) -> String {
         (peers + elevated).allSatisfy { CapabilityLifecycle.ownerTrusts(dataRoot, $0) } ? ownTitle : withheldTitle
     }
@@ -215,7 +264,6 @@ public struct DeskStep: Sendable, Equatable {
         replyRoute = previous.replyRoute
         scheduledJobID = previous.scheduledJobID
         causalWait = previous.causalWait
-        // Only a new action is a new habit; dropping the action keeps the occurrence its words were already said for.
         habitRevision = action == previous.action || action == nil ? previous.habitRevision : DeskClock.newRefId()
     }
 

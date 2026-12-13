@@ -76,7 +76,6 @@ public enum SystemPermissionCapability: String, CaseIterable, Sendable {
         }
     }
 
-    /// macOS Privacy & Security anchor; Notifications has its own pane.
     public var settingsAnchor: String? {
         switch self {
         case .speechRecognition: return "Privacy_SpeechRecognition"
@@ -135,11 +134,9 @@ public enum SystemPermissionPreflight {
         return URL(string: settingsPanePrefix + anchor)
     }
 
-    /// A grant macOS hands a process only when it launches: System Settings itself offers "Quit & Reopen" for these. Accessibility takes effect live.
     public static let appliesAtLaunch: Set<SystemPermissionCapability> =
         [.fullDiskAccess, .screenRecording, .inputMonitoring]
 
-    /// Capture launch-applied grants before later probes can observe settings this process has not acquired.
     public static let grantedAtLaunch = Set(appliesAtLaunch.filter(heldByThisProcess))
 
     static func heldByThisProcess(_ capability: SystemPermissionCapability) -> Bool {
@@ -151,11 +148,8 @@ public enum SystemPermissionPreflight {
     }
 
     static let grantProbeArgument = "--nativeagent-grant-probe"
-    /// The app's own executable, set by its entry point: only the app answers the grant probe, so only the app runs one.
     private static let grantProbeExecutable = Mutex<String?>(nil)
 
-    /// Executable-only mode, before anything else starts. A fresh process of the app holds what the next launch will hold: it prints the
-    /// launch-applied grants it holds and exits. Any other launch records this executable as the one that answers the probe.
     public static func runGrantProbeIfRequested() -> Bool {
         guard CommandLine.arguments.dropFirst().first == grantProbeArgument else {
             grantProbeExecutable.withLock { $0 = Bundle.main.executablePath }
@@ -209,7 +203,6 @@ public enum SystemPermissionPreflight {
         return held.contains(capability) ? .granted : .denied
     }
 
-    /// A launch-applied grant enabled after startup still requires a restart, regardless of its current probe.
     @concurrent public static func awaitingLaunch(_ ids: [String]) async -> [SystemPermissionCapability] {
         var cached: Set<SystemPermissionCapability>??
         var result: [SystemPermissionCapability] = []
@@ -246,8 +239,6 @@ public enum SystemPermissionPreflight {
         }
     }
 
-    /// The grants macOS never asks in place: their switch is only in System Settings, so a walk opens their pane. Any other grant the user already
-    /// declined joins them, read live.
     public static let keptInSettings: Set<SystemPermissionCapability> = [.accessibility, .screenRecording, .inputMonitoring, .fullDiskAccess]
 
     public static func cardSettingsInstructions(_ ids: [String]) -> [String] {
@@ -260,8 +251,6 @@ public enum SystemPermissionPreflight {
         }
     }
 
-    /// The card target that asks for exactly this macOS grant. A bare name can also mean a Trust switch (accessibility, contacts…), so a grant is
-    /// privacy:<grant>, or applescript:<bundle_id> for one app's Automation.
     public static func grantTarget(_ id: String) -> String? {
         guard let capability = cardSettingsCapability(id) else { return nil }
         return AppleScriptExecution.automationTarget(id).map { "applescript:" + $0 } ?? "privacy:" + capability.rawValue
@@ -274,7 +263,6 @@ public enum SystemPermissionPreflight {
     }
 
 
-    /// Keep probe evidence with its status so an unreadable source cannot be presented as a denied grant.
     @concurrent public static func snapshot(_ capability: SystemPermissionCapability) async -> SystemPermissionSnapshot {
         if capability == .fullDiskAccess { return fullDiskAccessSnapshot() }
         return SystemPermissionSnapshot(capability: capability, status: await statusAsync(capability))
@@ -297,7 +285,6 @@ public enum SystemPermissionPreflight {
         }
     }
 
-    /// Status reads must never prompt: a background consent request can resolve denied without presenting a usable prompt.
     public static func status(_ capability: SystemPermissionCapability) -> SystemPermissionStatus {
         switch capability {
         case .speechRecognition:
@@ -341,7 +328,6 @@ public enum SystemPermissionPreflight {
             @unknown default: return .unknown
             }
         case .accessibility:
-            // AX exposes only a boolean trust bit, so an untrusted process reads as denied without prompting.
             return AXIsProcessTrusted() ? .granted : .denied
         case .location:
             guard CLLocationManager.locationServicesEnabled() else { return .denied }
@@ -362,22 +348,23 @@ public enum SystemPermissionPreflight {
         case .reminders:
             return mapEKStatus(EKEventStore.authorizationStatus(for: .reminder))
         case .contacts:
-            switch CNContactStore.authorizationStatus(for: .contacts) {
-            case .authorized: return .granted
-            case .limited: return .granted
-            case .denied: return .denied
-            case .restricted: return .restricted
-            case .notDetermined: return .notDetermined
-            @unknown default: return .unknown
-            }
+            return contactsAuthorization().grant
         case .automation, .notifications:
-            // Automation needs a running target and may prompt; its per-app probe belongs to MacIntegrationFacade.refresh, which Trust's macOS grants
-            // rows draw. Notifications require an async bundled-app read.
             return .unknown
         }
     }
 
-    /// Opening the protected directory reads no messages. Only access errors establish denial.
+    static func contactsAuthorization() -> (grant: SystemPermissionStatus, limited: Bool) {
+        switch CNContactStore.authorizationStatus(for: .contacts) {
+        case .authorized: return (.granted, false)
+        case .limited: return (.granted, true)
+        case .denied: return (.denied, false)
+        case .restricted: return (.restricted, false)
+        case .notDetermined: return (.notDetermined, false)
+        @unknown default: return (.unknown, false)
+        }
+    }
+
     public static func fullDiskAccessSnapshot() -> SystemPermissionSnapshot {
         let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Messages").path
         guard let directory = opendir(path) else {
@@ -398,7 +385,6 @@ public enum SystemPermissionPreflight {
         case .notDetermined: return .notDetermined
         case .fullAccess: return .granted
         case .writeOnly:
-            // Write-only access cannot satisfy calendar reads; readiness must match the read boundary in MacPIMConnectorActions.
             return .denied
         @unknown default: return .unknown
         }
@@ -420,7 +406,6 @@ public enum SystemPermissionPreflight {
     }
 
 
-    /// TCC delivers Speech completion on an arbitrary queue. Keep the callback nonisolated to avoid a Swift 6 actor-isolation trap.
     public nonisolated static func awaitSpeechAuthorization(
         using request: SpeechAuthorizationRequest = { completion in
             SFSpeechRecognizer.requestAuthorization(completion)
@@ -433,8 +418,6 @@ public enum SystemPermissionPreflight {
         }
     }
 
-    /// Request Speech only in the foreground on the main actor while not determined: headless requests can resolve denied without showing consent.
-    /// Already-denied grants require System Settings.
     @MainActor
     public static func requestSpeechRecognitionIfNotDetermined() async -> SystemPermissionStatus {
         let current = status(.speechRecognition)
@@ -516,8 +499,6 @@ extension SystemPermissionPreflight {
         }
     }
 
-    /// The order a card walks its grants, least friction first: what macOS asks in-app (Automation targets included), then Accessibility, which takes
-    /// effect live, then the launch-applied grants one restart covers, Full Disk Access last. Ties keep the card's own order.
     public static func frictionOrder(_ ids: [String]) -> [String] {
         func rank(_ id: String) -> Int {
             switch cardSettingsCapability(id) {
@@ -620,7 +601,6 @@ extension SystemPermissionPreflight {
             : "System Settings → Privacy & Security → \(capability.displayName)"
     }
 
-    /// Only a real grant counts. A Calendar WRITE card is satisfied by macOS's write-only access as well as full access.
     private static func cardStatus(
         _ gate: SystemPermissionCapability,
         mode: InlineInteraction.AccessMode?,

@@ -6,7 +6,6 @@ import PersistenceCore
 
 public enum ChromeNativeHostRegistration {
     static let hostID = "com.nativeagent.chrome"
-    static let extensionID = ChromeHostIdentity.extensionID
 
     static func bundledRelayURL() -> URL {
         Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/NativeAgentChromeRelay")
@@ -27,16 +26,15 @@ public enum ChromeNativeHostRegistration {
             "description": "NativeAgent Chrome transport relay",
             "path": relay.path,
             "type": "stdio",
-            "allowed_origins": ["chrome-extension://\(extensionID)/"],
+            "allowed_origins": [ChromeHostIdentity.allowedOrigin],
             "nativeagent_bundle_id": paths.bundleIdentifier,
         ]
         let data = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
         try update(paths: paths) { destination in
-            try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: destination)
+            try DurableFiles.writeDataAtomicDurable(data, to: destination)
         }
     }
 
-    /// Only Chrome's registered install may refresh the extension it runs.
     public static func ownsOrUnclaimed() -> Bool {
         let paths = InstallPaths.current
         guard FileManager.default.fileExists(atPath: paths.chromeManifest.path) else { return true }
@@ -57,7 +55,6 @@ public enum ChromeNativeHostRegistration {
     private static func update(paths: InstallPaths, _ write: (URL) throws -> Void) throws {
         let directory = paths.chromeManifest.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        // The directory lock serializes ownership checks and atomic manifest replacement.
         let fd = unsafe Darwin.open(directory.path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { Darwin.close(fd) }

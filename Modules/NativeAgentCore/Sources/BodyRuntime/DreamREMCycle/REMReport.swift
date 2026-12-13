@@ -1,19 +1,18 @@
 import Foundation
 import CoreFoundation
 import MindCore
+import NativeAgentShared
 // Blueprint: | `REMReport.swift` | Internal REM results and encoded run-report payloads |
 
 
 public struct REMReport: Sendable, Codable, Equatable {
     public var proposalsGenerated: Int
-    /// The wire field counts supporting experiences or dream dates despite its date-oriented name.
     public var evidenceDatesMin: Int
     public var tombstoneSkips: Int
     public var growthMDEvicted: Int
     public var archivedEntries: Int
     public var personaTargetDrops: [String: Int]?
     public var passageBoundDrops: [String: Int]?
-    /// Distinguish skipped work from a quiet completed week.
     public var skipReason: String?
 
     public var outcome: REMRunReportPayload.Outcome {
@@ -21,13 +20,11 @@ public struct REMReport: Sendable, Codable, Equatable {
         if let unavailableDreamSections, !unavailableDreamSections.isEmpty { return .failed }
         return .completed
     }
-    /// Count dwelling separately; repeated dreams of one occasion are not recurrence.
     public var dweltOnKept: Int?
     public var provenanceUnavailableKept: Int?
-    /// Unreadable sections stay unconsumed while readable siblings proceed.
     public var unavailableDreamSections: [String]?
-    /// Keep committed causes transient and outside the counter-only ledger.
     public var reflectionMaterial: [String: CognitiveReflectionCause] = [:]
+    var completionEvidence: Experience.Ref? = nil
 
     private enum CodingKeys: String, CodingKey {
         case proposalsGenerated, evidenceDatesMin, tombstoneSkips, growthMDEvicted, archivedEntries
@@ -59,10 +56,8 @@ public struct REMReport: Sendable, Codable, Equatable {
     }
 }
 
-/// Persist only bounded counters, outcome and reason so run evidence survives restart without diary, persona or proposal text.
 public struct REMRunReportPayload: Sendable, Codable, Equatable {
     public enum Outcome: String, Sendable, Codable, Equatable {
-        /// Zero proposals still count as completion if every commit boundary was reached.
         case completed
         case skipped
         case disabled
@@ -121,13 +116,11 @@ extension REMRunReportPayload {
     }
 
     private static func nonnegativeInt(_ rawValue: Any?) -> Int? {
-        // Check CF type to distinguish real booleans while preserving numeric zero and one.
         if isBoolean(rawValue) { return nil }
         guard let value = rawValue as? Int, value >= 0 else { return nil }
         return value
     }
 
-    /// Reject numeric zero/one as booleans despite Foundation bridging.
     private static func isBoolean(_ rawValue: Any?) -> Bool {
         guard let number = rawValue as? NSNumber else { return false }
         return CFGetTypeID(number) == CFBooleanGetTypeID()

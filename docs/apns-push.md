@@ -14,16 +14,19 @@ publication and server record.
 
 | Event | Record | Renderer |
 | --- | --- | --- |
-| Ordinary notification | `NANotification` | CloudKit's creation-only visible subscription |
-| Notification with source `requested_result` | `NAChatMessage` | `NativeAgentBridgeNotificationScheduler` on the phone |
+| Notifications, including requested results | `NANotification` | CloudKit's creation-only visible subscription |
 | Other chat and control traffic | `NAChatMessage` | The matching consumer, with silent CloudKit wakeups |
 
 The visible subscription uses `direction == mac2ios` on creation and
 supplies the title, body, sound, and event identity. `NotificationService`
 can enrich the system request from its exact record, including subtitle and
-navigation metadata. `NativeAgentBridgeNotificationScheduler` acknowledges
-ordinary records and handles requested results through the signed reader.
+navigation metadata. It adds the cached communication sender and conversation
+identity only when the record's pairing fingerprint matches the cached pairing.
 Phone notification settings and Focus govern presentation.
+The bridge marks a verified notification for this phone as handled once the
+signed receipt is accepted or a possible submission is durably recorded in the
+action ledger. The phone keeps failed handoffs for retry during full receive
+drains, with the same receipt identity for each phone and event.
 [Notification actions](siri-notification-actions.md)
 
 `NativeAgentNotificationDelegate` suppresses foreground banner and sound
@@ -32,7 +35,7 @@ visible, still-sessionless pending exchange by correlation ID.
 
 ## Optional direct APNS configuration
 
-`SwiftNativeAPNSSender` can dispatch a background wake after the signed
+`APNSSender` can dispatch a background wake after the signed
 publication. This is optional for ordinary alerts. Work Live Activity pushes
 use a separate route and registration. Keep the signing key outside the app
 bundle and provide a private `<dataRoot>/config/apns.json` when configuring
@@ -53,6 +56,13 @@ leaves direct wakes unconfigured. An unreadable configuration or invalid
 key reports its cause. Individual wake outcomes accompany the publication
 receipt. The wake uses background priority 5 and a content-available
 payload. A missing HTTP response leaves the wake outcome unknown.
+
+When APNS rejects the current token with `TooManyProviderTokenUpdates`, the
+sender saves the minting hold with that token and its signing identity. After
+restart the same token can be reused during the hold, up to 58 minutes after
+issue. Existing token files without a hold keep the normal 50-minute reuse limit.
+If the hold write fails, sync reports the storage error and still handles the
+APNS response as an explicit rejection. The sender keeps the hold in memory.
 
 ## Delivery evidence
 

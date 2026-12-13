@@ -15,8 +15,6 @@ public struct ContextStoreHealthSnapshot: Sendable, Equatable {
     }
 }
 
-/// Canonical sources stay authoritative. This derived Context store is excluded from local backup, export and phone sync; off-disk backup includes it under
-/// PrivacyMap `context`.
 public actor ContextSQLiteStore {
     public static let diskStorageOwner = DiskStorageOwner.retained(id: "context", roots: ["context"],
         policy: "Kept to keep recall available; this active derived index cannot be safely dropped during cleanup.")
@@ -41,7 +39,6 @@ public actor ContextSQLiteStore {
         configuration.prepareDatabase { db in
             try db.execute(sql: "PRAGMA journal_size_limit = 4194304; PRAGMA temp_store = MEMORY")
         }
-        // The WAL pool lets turn-path reads run beside publication, pruning and vacuum.
         self.dbPool = try DatabasePool(path: databaseURL.path, configuration: configuration)
         try Self.openCurrentSchema(dbPool)
     }
@@ -59,7 +56,6 @@ public actor ContextSQLiteStore {
                 db,
                 sql: "SELECT id FROM context_generations WHERE status = 'completed' ORDER BY id DESC LIMIT 1"
             )
-            // The first generation can hold only persona mirrors, with no projected atoms yet.
             if parentID != nil, !associationTopologyChanged, draft.changedSources.isEmpty, draft.removedSourceIDs.isEmpty {
                 throw ContextFlowStoreError.emptyGeneration
             }
@@ -234,7 +230,6 @@ public actor ContextSQLiteStore {
         }
     }
 
-    // Baseline reads use the writer to wait for in-flight publication.
     public func activeGeneration() async throws -> ContextGenerationRecord? {
         try await dbPool.write { db in
             guard let id = try Int64.fetchOne(

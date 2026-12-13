@@ -4,7 +4,6 @@ import PersistenceCore
 // Blueprint: | `OwnedProgramRunner+ReadContent.swift` | Owner-declared read projections and replay dependency digests |
 
 extension OwnedProgramRunner {
-    /// Use owner-declared volatile projections for journal comparisons while returning the complete result to the script.
     public final class ReadContent: Sendable {
         private let declarations = Mutex<[(value: JSONValue, content: JSONValue)]>([])
         private let dependencies = Mutex<[JSONValue]>([])

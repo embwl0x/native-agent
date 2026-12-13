@@ -6,7 +6,6 @@ import PersistenceCore
 public struct ContextSurface: RawRepresentable, Codable, Hashable, Sendable, Comparable {
     public let rawValue: String
 
-    /// Normalize surface IDs at construction, including decoding, so persisted and requested IDs intersect.
     public init(rawValue: String) {
         let normalized = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if normalized.isEmpty { self.rawValue = "unknown"; return }
@@ -14,7 +13,6 @@ public struct ContextSurface: RawRepresentable, Codable, Hashable, Sendable, Com
             self.rawValue = "bridge"
             return
         }
-        // Studio Wander shares the workshop kernel and local-private sources while retaining its `studio_wander` route.
         if normalized == "studio_wander" {
             self.rawValue = WorkshopSurfaceVocabulary.canonical
             return
@@ -28,7 +26,6 @@ public struct ContextSurface: RawRepresentable, Codable, Hashable, Sendable, Com
     public static let slack = ContextSurface(rawValue: "slack")
     public static let workshop = ContextSurface(rawValue: WorkshopSurfaceVocabulary.canonical)
     public static let bridge = ContextSurface(rawValue: "bridge")
-    /// Standing bots use the agent's Trust.
     public static let bot = ContextSurface(rawValue: "bot")
 
     public static func < (lhs: Self, rhs: Self) -> Bool {

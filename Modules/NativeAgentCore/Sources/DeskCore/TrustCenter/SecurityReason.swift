@@ -11,7 +11,6 @@ public struct SecurityReason: Codable, Sendable, Equatable {
         self.sentence = sentence
     }
 
-    // Reasons persist as strings; only this boundary reads prefixes, while live decisions carry their kind.
     public var persistedValue: String { "\(kind.rawValue): \(sentence)" }
 
     public init(persistedValue: String) {

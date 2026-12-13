@@ -67,7 +67,6 @@ public struct MemoryMiss: Codable, Hashable, Sendable, Identifiable {
     public var id: String { "\(memoryId.utf8.count):\(memoryId)" + originId }
 }
 
-/// Count the full window before bounding examples to ten, newest first.
 public struct MemoryMissLesson: Codable, Hashable, Sendable, Identifiable {
     public var lesson: String
     public var countsByWeek: [String: Int]

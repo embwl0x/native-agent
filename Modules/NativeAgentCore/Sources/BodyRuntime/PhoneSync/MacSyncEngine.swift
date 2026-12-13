@@ -1,0 +1,143 @@
+import MindCore
+import AppKit
+import Foundation
+import Combine
+import NativeAgentShared
+import NativeAgentCore
+import PersistenceCore
+
+// Blueprint: | `MacSyncEngine.swift` | Snapshot/inbox lifecycle state; durable scoped Stop and active phone turns. |
+
+
+@MainActor
+public final class MacSyncEngine: ObservableObject {
+    unowned let sync: DeviceSync
+
+    @Published public internal(set) var isActive = false
+    @Published public var syncError: String? {
+        didSet { if oldValue != syncError { sync.bridge.refreshPhoneConnection() } }
+    }
+
+    var snapshotDir: URL?
+    var responsesDir: URL?
+    var transactionDir: URL?
+    var snapshotIntegrityWatcher: FileChangeWatcher?
+    var snapshotIntegrityReconcileTask: Task<Void, Never>?
+    var snapshotIntegrityReconcileQueued = false
+    var snapshotIntegrityRetryRequested = false
+    var snapshotIntegrityObservedSkips: [String: String]?
+    var presenceBeatRegistrationTask: Task<Void, Never>?
+    var presenceBeatRegistrationID = UUID()
+    var presenceBeatEvents: AsyncStream<Void>.Continuation?
+    var presenceBeatDue: Date?
+    var cognitionSnapshotObservationTask: Task<Void, Never>?
+    var helpersSnapshotWatcher: FileChangeWatcher?
+    var workActivityObservationTask: Task<Void, Never>?
+    var workActivityPublicationTask: Task<Void, Never>?
+    var liveTurnRelayTask: Task<Void, Never>?
+    var chatTurnCompletedObserver: NotificationCenter.ObservationToken?
+    var chatTranscriptDidChangeObserver: NSObjectProtocol?
+    var pageFacePublishedObserver: NotificationCenter.ObservationToken?
+    var turnSessionsFacePublishedObserver: NSObjectProtocol?
+    var connectorsSnapshotWatcher: FileChangeWatcher?
+    var connectorHealthState: JSONValue?
+    var activeDocsURL: URL?
+    var snapshotWriteInFlight = false
+    var snapshotFacesDirty = false
+    var snapshotWriteQueuedScope: SnapshotWriteScope?
+    var snapshotWriteQueuedNeedsHeavy = false
+    var snapshotWriteQueuedNeedsRepublish = false
+    var snapshotWriteQueuedRepairs: Set<String> = []
+    var snapshotWriteQueuedNeedsChatTranscripts = false
+    var snapshotLifecycleGeneration: UInt64 = 0
+    var snapshotFileDigests: [String: SnapshotFileDigest] = [:]
+    var processedMsgIds: Set<String> = []
+    var processedMsgIdsOrdered: [String] = []
+
+    public enum MacSyncChatCancelOutcome: String, Equatable {
+        case cancelled
+        case runMismatch
+        case noActiveTask
+    }
+
+    public enum ICloudChatOutcome: Sendable {
+        case undispatched
+        case steered(readBy: String)
+        case ran(Result<ChatResponse, any Error>, partial: String)
+    }
+
+    struct ActiveChatTask {
+        let task: Task<ICloudChatOutcome, Never>
+        let runID: String?
+    }
+
+    var activeChatTasks: [String: ActiveChatTask] = [:]
+
+    public func registerActiveChatTask(
+        _ task: Task<ICloudChatOutcome, Never>,
+        for sessionID: String,
+        runID: String? = nil
+    ) {
+        let trimmed = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let existing = activeChatTasks[trimmed] {
+            existing.task.cancel()
+        }
+        activeChatTasks[trimmed] = ActiveChatTask(task: task, runID: runID)
+    }
+
+    public func unregisterActiveChatTask(
+        for sessionID: String,
+        expecting task: Task<ICloudChatOutcome, Never>
+    ) {
+        let trimmed = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let existing = activeChatTasks[trimmed], existing.task == task {
+            activeChatTasks.removeValue(forKey: trimmed)
+        }
+    }
+
+    public func chatRunIDsForControlHandoff(for sessionID: String) -> [String] {
+        let active = activeChatTasks[sessionID]?.runID
+        return (active.map { [$0] } ?? []) + Array(waitingSteers[sessionID, default: [:]].keys)
+    }
+
+    var waitingSteers: [String: [String: @Sendable () -> Void]] = [:]
+
+    public func cancelActiveChatTask(for sessionID: String, runIDs: [String] = []) -> MacSyncChatCancelOutcome {
+        let trimmed = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .noActiveTask }
+        var stoppedSteer = false
+        let steerIDs = runIDs.isEmpty ? (waitingSteers[trimmed].map { Array($0.keys) } ?? []) : runIDs
+        for runID in steerIDs {
+            if let stop = waitingSteers[trimmed]?.removeValue(forKey: runID) {
+                stop()
+                stoppedSteer = true
+            }
+        }
+        if waitingSteers[trimmed]?.isEmpty == true { waitingSteers[trimmed] = nil }
+        guard let entry = activeChatTasks[trimmed] else {
+            return stoppedSteer ? .cancelled : .noActiveTask
+        }
+        if !runIDs.isEmpty, !runIDs.contains(where: { $0 == entry.runID }) {
+            return stoppedSteer ? .cancelled : .runMismatch
+        }
+        entry.task.cancel()
+        return .cancelled
+    }
+
+    let processedIdsCap = 5000
+    var _pairingSecret: Data?
+    enum PairingSecretRotation: Equatable { case writing, awaitingVerification }
+    var pairingSecretRotation: PairingSecretRotation?
+    var pairingSecretRotationInProgress: Bool { pairingSecretRotation != nil }
+    init(sync: DeviceSync) {
+        self.sync = sync
+    }
+
+    enum Folder {
+        static let snapshots = "snapshots"
+        static let responses = "responses"
+        static let transactions = "transactions/mac"
+    }
+}

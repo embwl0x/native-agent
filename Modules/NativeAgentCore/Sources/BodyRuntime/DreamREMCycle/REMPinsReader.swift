@@ -1,6 +1,8 @@
 import Synchronization
 import Foundation
-// Blueprint: | `REMPinsReader.swift` | `REMPinsReader`: checked mtime-cached pin reads; only absence is empty, unavailable bytes throw to the caller; `latest` |
+import Darwin
+import PersistenceCore
+// Blueprint: | `REMPinsReader.swift` | Certify saved pins against current GROWTH and proposal revisions before recall |
 
 
 public struct REMPin: Sendable, Codable, Equatable {
@@ -28,70 +30,91 @@ public enum REMPinsReader {
         }
     }
 
-    /// Only missing storage is empty; unreadable pins cannot reuse stale cached authority.
-    public static func read(dataRoot: URL) throws -> [String: [REMPin]] {
-        let url = dataRoot.appendingPathComponent("rem_pins.json")
-        return try REMPinsDecodedCache.shared.read(url: url)
+    public static func read(dataRoot: URL) throws -> [String: [REMPin]]? {
+        try REMPinsDecodedCache.shared.read(dataRoot: dataRoot)
     }
 
-    /// Bound newest-first pins across all targets so injection has one global limit.
     public static func latest(_ index: [String: [REMPin]], latestN: Int = 3) -> [REMPin] {
-        // Sort target keys so timestamp ties preserve cached prefix bytes across launches.
         let all = index.keys.sorted().flatMap { index[$0] ?? [] }
         return Array(all.sorted { $0.createdAt > $1.createdAt }.prefix(latestN))
     }
 }
 
-/// Stat every read to observe removal and replacement; cache only successful decodes and invalidate on failure.
 private final class REMPinsDecodedCache: Sendable {
     static let shared = REMPinsDecodedCache()
 
+    private typealias FileStamp = SnapshotTailOpLog.FileStamp
+
     private struct Entry {
-        let modifiedAt: Date
+        let revisions: [FileStamp]
+        let growthRevision: FileStamp?
         let index: [String: [REMPin]]
+
+        func matchesGrowth(at url: URL) -> Bool {
+            guard let growthRevision else { return true }
+            return SnapshotTailOpLog.fileStamp(url) == growthRevision
+        }
     }
 
     private let entries = Mutex<[String: Entry]>([:])
-    func read(url: URL) throws -> [String: [REMPin]] {
+    func read(dataRoot: URL) throws -> [String: [REMPin]]? {
+        let url = REMConsolidator.pinsIndexURL(dataRoot: dataRoot)
         let key = url.standardizedFileURL.path
         return try entries.withLock { entries in
             do {
-                // Retry once only when atomic replacement invalidates the stat/read identity.
-                for _ in 0..<2 {
-                    let modifiedAt = try modificationDate(url)
-                    if let entry = entries[key], entry.modifiedAt == modifiedAt {
-                        return entry.index
-                    }
-
-                    let data = try Data(contentsOf: url)
-                    let decoded = try JSONDecoder().decode([String: [REMPin]].self, from: data)
-                    guard try modificationDate(url) == modifiedAt else { continue }
-
-                    if entries[key] == nil, entries.count >= 64 {
-                        entries.remove(at: entries.startIndex)
-                    }
-                    entries[key] = Entry(modifiedAt: modifiedAt, index: decoded)
-                    return decoded
+                let savedRevision = try indexRevision(url)
+                guard savedRevision != .absent else {
+                    entries.removeValue(forKey: key)
+                    return nil
                 }
-                throw CocoaError(.fileReadUnknown)
+                let store = REMProposalStore(dataRoot: dataRoot)
+                let growthURL = REMConsolidator.pinsGrowthURL(dataRoot: dataRoot)
+                let sources = [store.proposalsURL, store.basePath]
+                let revisions = try [savedRevision] + sources.map(sourceRevision)
+                let previous = entries[key]
+                let entry: Entry
+                if let previous, previous.revisions == revisions, previous.matchesGrowth(at: growthURL) {
+                    entry = previous
+                } else {
+                    var growthRevision: FileStamp? = nil
+                    let index = try REMConsolidator.projectREMPins(store: store, growthURL: growthURL) {
+                        let revision = try sourceRevision(growthURL)
+                        guard revision != .absent else { throw CocoaError(.fileReadNoSuchFile) }
+                        growthRevision = revision
+                    }
+                    entry = Entry(revisions: revisions, growthRevision: growthRevision, index: index)
+                }
+                guard try [indexRevision(url)] + sources.map(sourceRevision) == entry.revisions,
+                      entry.matchesGrowth(at: growthURL) else {
+                    throw PersistenceCoreError.ioFailure("The pin index or its sources changed during validation.")
+                }
+                if previous == nil, entries.count >= 64 {
+                    entries.remove(at: entries.startIndex)
+                }
+                entries[key] = entry
+                return entry.index
             } catch {
                 entries.removeValue(forKey: key)
-                let cocoa = error as NSError
-                if cocoa.domain == NSCocoaErrorDomain,
-                   cocoa.code == NSFileReadNoSuchFileError || cocoa.code == NSFileNoSuchFileError {
-                    return [:]
-                }
                 throw REMPinsReader.ReadError.unavailable(url, error)
             }
         }
     }
 
-    private func modificationDate(_ url: URL) throws -> Date {
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-        guard attributes[.type] as? FileAttributeType == .typeRegular,
-              let date = attributes[.modificationDate] as? Date else {
-            throw CocoaError(.fileReadUnknown)
+    private func indexRevision(_ url: URL) throws -> FileStamp {
+        var info = stat()
+        if unsafe lstat(url.path, &info) != 0 {
+            let code = errno
+            if code == ENOENT { return .absent }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
         }
-        return date
+        guard info.st_mode & S_IFMT == S_IFREG else { throw CocoaError(.fileReadUnknown) }
+        return FileStamp(info)
+    }
+
+    private func sourceRevision(_ url: URL) throws -> FileStamp {
+        guard let stamp = SnapshotTailOpLog.fileStamp(url) else {
+            throw PersistenceCoreError.ioFailure("Cannot inspect the pin source at \(url.path).")
+        }
+        return stamp
     }
 }

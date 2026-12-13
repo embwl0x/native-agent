@@ -7,7 +7,6 @@ struct SharedChatItem: Codable, Identifiable, Sendable {
     let createdAt: Date
     let text: String
     let attachments: [MultimodalAttachment]
-    /// The peer visible when the share was accepted, never assigned on import.
     var pairingFingerprint: String? = nil
 }
 
@@ -47,9 +46,7 @@ enum SharedChatInbox {
             do { items.append((url, try JSONDecoder().decode(SharedChatItem.self, from: Data(contentsOf: url)))) }
             catch {
                 do {
-                    let directory = url.deletingLastPathComponent().appendingPathComponent("Unreadable", isDirectory: true)
-                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                    try FileManager.default.moveItem(at: url, to: directory.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent))
+                    try retain(url, in: "Unreadable")
                     errors.append("A shared item could not be read. Its original file was kept in ChatShareInbox/Unreadable: \(url.lastPathComponent)")
                 } catch {
                     errors.append("A shared item could not be moved aside and is still waiting: \(url.lastPathComponent) — \(error.localizedDescription)")
@@ -57,6 +54,21 @@ enum SharedChatInbox {
             }
         }
         return (items.sorted { $0.1.createdAt < $1.1.createdAt }, errors)
+    }
+
+    static func rejectUnbound(_ url: URL) throws -> String {
+        try retain(url, in: "Unbound")
+        return "This shared item had no saved pairing. Its file is in ChatShareInbox/Unbound. Share it again after connecting this iPhone."
+    }
+
+    static func retireTransferred(_ url: URL) throws {
+        try FileManager.default.removeItem(at: url)
+    }
+
+    private static func retain(_ url: URL, in folder: String) throws {
+        let directory = url.deletingLastPathComponent().appendingPathComponent(folder, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: url, to: directory.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent))
     }
 
     static func save(_ item: SharedChatItem) throws {
@@ -68,7 +80,6 @@ enum SharedChatInbox {
               item.attachments.allSatisfy({ $0.byteSize > 0 && $0.byteSize <= ChatAttachmentTypeResolver.fileByteLimit }) else {
             throw failure("This share is too large. Use less text or a smaller file.")
         }
-        // Reserve 16 KiB beyond encoded JSON/base64 for app-added controls, session identity and signing unknown to the extension.
         let envelope = BridgeMessage.make(
             id: item.id.uuidString, sender: "ios", text: item.text,
             metadata: ["shareEnvelopeReserve": String(repeating: "x", count: 16 * 1024)],

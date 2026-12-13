@@ -113,8 +113,6 @@ public struct OrganismField: Codable, Sendable, Equatable {
     public var nodes: [String: OrganismNode]
     public var edges: [String: OrganismEdge]
     public var lastUpdatedAt: Date?
-    /// Monotonic local mutation generation. Source timestamps remain provenance; repair acknowledgement uses this generation so delayed events cannot be lost
-    /// and repaired tissue is not replayed.
     public var mutationGeneration: UInt64
 
     public init(
@@ -173,7 +171,6 @@ public enum OrganismPlasticity {
         bodySchema: BodySchema,
         to field: OrganismField
     ) -> OrganismField {
-        // The kernel alone owns wall-clock decay; horizon refresh leaves the field and its mutation generation untouched.
         guard signal.kind != .horizonRefresh else { return field }
         var next = field
         next.mutationGeneration &+= 1
@@ -290,7 +287,6 @@ public enum OrganismPlasticity {
              .phoneDeliveryStarted, .deskItemCreated, .deskItemCancelled, .appWake, .appSleep:
             return .strengthen(0.7)
         case .horizonRefresh:
-            // No associations means nothing to learn; keep an explicit zero so adding associations cannot inherit another kind's multiplier.
             return .strengthen(0)
         }
     }

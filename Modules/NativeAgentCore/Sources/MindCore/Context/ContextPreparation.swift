@@ -23,7 +23,7 @@ public struct ContextFlowCoordinatorHealth: Sendable, Equatable {
     public let activeStoreGenerationID: Int64?
     public let activeArenaGenerationID: Int64?
     public let registeredSourceCount: Int
-    public let degradedSourceCount: Int
+    public let degradedSourceCount: Int?
     public let arenaMetrics: ContextArenaMetrics
     public let feedbackEventCount: Int
     public let lastReconciledAt: Date?
@@ -35,7 +35,7 @@ public struct ContextFlowCoordinatorHealth: Sendable, Equatable {
         activeStoreGenerationID: Int64?,
         activeArenaGenerationID: Int64?,
         registeredSourceCount: Int,
-        degradedSourceCount: Int,
+        degradedSourceCount: Int?,
         arenaMetrics: ContextArenaMetrics,
         feedbackEventCount: Int = 0,
         lastReconciledAt: Date?,
@@ -81,29 +81,24 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
     let vacuumInterval: TimeInterval = 24 * 3_600
     var activeStoredGeneration: ContextStoredGeneration?
     let feedbackReducer = ContextFeedbackReducer()
-    var feedbackEvents: [ContextFeedbackEvent] = [] { didSet { arena.healthEvents.signal() } }
-    var feedbackOrdinal: UInt64 = 0
-    /// The last feedback that applied; a failed update never replaces it.
+    let feedbackReadOrder = LatestRead()
+    var feedbackEvents: [ContextStoredFeedbackEvent] = [] { didSet { arena.healthEvents.signal() } }
+    var feedbackRestoredThrough: Int64 = 0
     var cachedFeedback: (
-        generationID: Int64, feedbackOrdinal: UInt64, timeBucket: Int64,
+        generationID: Int64, timeBucket: Int64,
         snapshot: ContextFeedbackSnapshot
     )?
-    // Newer batches include every unacknowledged request. Compilation may overlap, but only the freshest batch can enter the publication gate.
     var nextReconciliationRequestID: UInt64 = 0
     var pendingRegistrations: [ContextSourceID: PendingRegistration] = [:]
     var pendingProjectionReconciliationRequestIDs: [String: UInt64] = [:]
     var pendingMemoryIDs: [String: Set<String>] = [:]
     var pendingReconciliationReason = "source_change"
     private var publicationInProgress = false
-    /// ScopedWaiter parks without touching this actor's state. Admission leaves on cancellation or stop; stop drains entered publishers despite caller
-    /// cancellation.
     private var publicationDone = ScopedWaiter()
     var reconciliationClosed = false
     var lifecycleID: UInt64 = 0
-    /// One compile at a time. A request arriving during one waits, and only the newest waiter compiles: an older one's commit would be refused.
     var compileInProgress = false
     var compileDone = ScopedWaiter()
-    /// Housekeeping rebuilds a turn requested or launch started; no turn awaits it.
     private var backgroundReconciliation: Task<Void, Never>?
     enum SourceReadOwner: Hashable {
         case projection(String)
@@ -111,7 +106,6 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
     var sourceReadFailures: [SourceReadOwner: [ContextSourceID: String]] = [:] {
         didSet { if sourceReadFailures != oldValue { arena.healthEvents.signal() } }
     }
-    /// Cache only immutable generation derivations; keep feedback and live effects outside.
     var generationDerivedCache: [GenerationDerivedCacheKey: GenerationDerivedTurnState] = [:]
     var associationGraph: Result<ContextAssociationGraph, any Error>?
     let diagnostics: @Sendable (String) -> Void
@@ -149,12 +143,13 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
             await self?.reconcile(dirtyDirectories: directories)
         }
         self.coalescer = coalescer
-        let monitor = ContextSourceMonitor { [weak self] directory in
+        let monitor = ContextSourceMonitor(onWatchFailure: { [diagnostics] directory in
+            diagnostics("[context-flow] source watch could not be armed: \(directory.path)")
+        }) { [weak self] directory in
             await self?.observe(directory, lifecycleID: lifecycleID)
         }
         self.monitor = monitor
 
-        // Turns read the published generation and never wait for launch housekeeping.
         do {
             if let published = try await store.loadActiveGeneration() {
                 guard isCurrent(lifecycleID) else { return }
@@ -183,8 +178,6 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
     }
 
     public func stop() async {
-        // Close admission and invalidate compiled candidates before suspending. A publisher already inside the gate may finish, but replacement must not start
-        // until its durable and resident publications have drained.
         reconciliationClosed = true
         lifecycleID &+= 1
         nextReconciliationRequestID &+= 1
@@ -193,13 +186,11 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
         resumePublicationWaiters()
         let background = backgroundReconciliation
         background?.cancel()
-        // Passive watches close before joining any entered reconciliation.
         await monitor?.stop()
         await coalescer?.cancel()
         await background?.value
         backgroundReconciliation = nil
         if publicationInProgress {
-            // Its own task, so the caller's cancellation never cuts the drain short.
             let done = publicationDone
             await Task { await done.park() }.value
         }
@@ -223,10 +214,11 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
         await refreshWatchedDirectories()
     }
 
-    public func applyMemoryPressure(_ pressure: ContextArenaPressure) async throws {
+    public func applyMemoryPressure(_ pressure: ContextArenaPressure) throws {
+        guard !reconciliationClosed, !Task.isCancelled else { return }
         try arena.applyMemoryPressure(pressure)
         if pressure == .normal {
-            await reconcileAll(reason: "pressure_normal")
+            reconcileInBackground(reason: "pressure_normal")
         }
     }
 
@@ -235,7 +227,6 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
     }
 
     public func health() async -> ContextFlowCoordinatorHealth {
-        // An unread store is not a store with no degraded sources: the zero travels with the failed measurement as the health error.
         var storeHealth: ContextStoreHealthSnapshot?
         var measurementError: String?
         do { storeHealth = try await store.healthSnapshot() } catch {
@@ -248,7 +239,7 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
             activeStoreGenerationID: storeHealth?.activeGenerationID,
             activeArenaGenerationID: metrics.currentGenerationID,
             registeredSourceCount: await registry.allRegistrations().count,
-            degradedSourceCount: storeHealth?.degradedSources ?? 0,
+            degradedSourceCount: storeHealth?.degradedSources,
             arenaMetrics: metrics,
             feedbackEventCount: feedbackEvents.count,
             lastReconciledAt: lastReconciledAt,

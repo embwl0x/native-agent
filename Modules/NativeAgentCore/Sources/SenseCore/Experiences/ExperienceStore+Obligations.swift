@@ -1,16 +1,17 @@
+import Foundation
 import GRDB
 import NativeAgentShared
 // Blueprint: | `ExperienceStore+Obligations.swift` | Open obligations, repair work and unweighed happenings |
 
 extension ExperienceStore {
-    /// Pending input is retained by its committed weighing, never by its age or position in a page.
     func unweighedHappenings() throws -> [Experience] {
         try database().read {
             try Self.fold($0, matching: """
                 experience.id IN (
                     SELECT pending.id FROM experience AS pending
                     WHERE pending.kind = ?
-                      AND json_extract(pending.born, '$.happening.kind') IN (?, ?)
+                      AND (json_extract(pending.born, '$.happening.kind') IN (?, ?)
+                           OR json_extract(pending.born, '$.happening.settled') = 1)
                       AND NOT EXISTS (SELECT 1 FROM detail
                                       WHERE detail.source = ? AND detail.subject = pending.id AND detail.kind = ?)
                     ORDER BY pending.at, pending.rowid)
@@ -30,7 +31,6 @@ extension ExperienceStore {
         return try database().read { db in Set(try String.fetchAll(db, sql: "SELECT id FROM experience WHERE open")) }
     }
 
-    /// Open records addressed to one reader, selected before folding: a damaged record addressed elsewhere never closes this reader's view.
     public func open(addressedTo who: String) throws -> [Experience] {
         let address = Experience.addressSpellings(who)
         if let circulation = try warmCirculation(), circulation.unreadable.isEmpty {
@@ -52,47 +52,33 @@ extension ExperienceStore {
         }
     }
 
-    /// Open records whose birth claims one of these lines, selected before folding, for the same reason: a repair debt or a flow
-    /// reads the records it names.
-    func open(claiming lines: [String]) throws -> [Experience] {
+    func open(claiming lines: [String], idPrefix: String? = nil) throws -> [Experience] {
         guard !lines.isEmpty else { return [] }
-        if let circulation = try warmCirculation(), circulation.unreadable.isEmpty {
-            if lines.count == 1 { return circulation.openByBornClaim[lines[0]] ?? [] }
-            var matchedSlices: [[Experience]] = []
-            for line in lines {
-                if let slice = circulation.openByBornClaim[line], !slice.isEmpty { matchedSlices.append(slice) }
-            }
-            if matchedSlices.isEmpty { return [] }
-            if matchedSlices.count == 1 { return matchedSlices[0] }
-            var ids: Set<String> = []
-            for slice in matchedSlices {
-                for experience in slice { ids.insert(experience.id) }
-            }
-            return circulation.open.filter { ids.contains($0.id) }
-        }
-        return try database().read { try Self.open(claiming: lines, in: $0) }
+        return try database().read { try Self.open(claiming: lines, idPrefix: idPrefix, in: $0) }
     }
 
-    static func open(claiming lines: [String], in db: Database) throws -> [Experience] {
-        try fold(db, matching: """
-            experience.open AND experience.id IN (
-                SELECT experience.id FROM experience,
-                    json_each(CASE WHEN json_valid(experience.born) THEN experience.born ELSE '{}' END, '$.claims') AS line
-                WHERE experience.open AND CASE WHEN line.type = 'object' THEN json_extract(line.value, '$.claim') END
-                    IN (\(lines.map { _ in "?" }.joined(separator: ", "))))
-            """, arguments: StatementArguments(lines), order: "experience.at, experience.rowid")
+    private struct BirthClaims: Decodable {
+        struct Line: Decodable { let claim: String }
+        let claims: [Line]
     }
 
-    /// An exact repair retry needs the debt for its operation, independent of other open records.
-    func openRepair(operation: String) throws -> [Experience] {
-        if let circulation = try warmCirculation(), circulation.unreadable.isEmpty {
-            return circulation.openByBornDomain[operation] ?? []
+    static func open(claiming lines: [String], idPrefix: String? = nil, in db: Database) throws -> [Experience] {
+        guard !lines.isEmpty else { return [] }
+        let requested = Set(lines)
+        let rows = try Row.fetchCursor(db, sql: "SELECT id, born FROM experience WHERE open ORDER BY at, rowid")
+        var ids: [String] = []
+        while let row = try rows.next() {
+            let id: String = row["id"]
+            if let idPrefix, !id.hasPrefix(idPrefix) { continue }
+            let born: String = row["born"]
+            let birth: BirthClaims
+            do { birth = try decoder.decode(BirthClaims.self, from: Data(born.utf8)) }
+            catch { throw UnreadableBirth(id: id, detail: decodeFailure(error)) }
+            if birth.claims.contains(where: { requested.contains($0.claim) }) { ids.append(id) }
         }
-        return try database().read {
-            try Self.fold($0, matching: """
-                experience.open AND CASE WHEN json_valid(experience.born)
-                    THEN json_extract(experience.born, '$.outcome.domain') END = ?
-                """, arguments: [operation])
-        }
+        guard !ids.isEmpty else { return [] }
+        let selected = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
+        return try fold(db, matching: "experience.id IN (SELECT value FROM json_each(?))",
+                        arguments: [selected], order: "experience.at, experience.rowid")
     }
 }

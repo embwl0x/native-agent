@@ -39,8 +39,6 @@ extension DreamCycleRunner {
         return false
     }
 
-    /// Gather eligible conversation across sessions, oldest whole exchange first, until the budget is full. The returned mark is the last
-    /// exchange read, so what did not fit is the next dream's first material; tool/system rows are not identity input.
     func gatherRecentMessagesAcrossSessions(since mark: Date) throws -> (
         messages: [(sessionId: String, role: String, content: String, source: String?)],
         newest: Date?,
@@ -68,7 +66,6 @@ extension DreamCycleRunner {
             let url = messagesDir.appendingPathComponent(name)
             let attrs = try fm.attributesOfItem(atPath: url.path)
             let mtime = (attrs[.modificationDate] as? Date) ?? .distantPast
-            // Allow one hour of skew in file prefiltering; exact exchange timestamps remain authoritative.
             if mtime.addingTimeInterval(3600) <= mark { continue }
             let sid = (name as NSString).deletingPathExtension
             guard conversations.kind(sid)?.isOwnWork != true, !conversations.isHelper(sid) else { continue }
@@ -104,7 +101,6 @@ extension DreamCycleRunner {
                     throw PersistenceCoreError.ioFailure(
                         "Transcript occurrence time unavailable at \(url.path); preserve and repair its createdAt before dreaming it")
                 }
-                // Keep admitted origins until exchange grouping because a new reply may belong to an origin just before the mark.
                 all.append(Row(at: at, sid: sid, mid: messageId, runID: runID, role: role, content: content, lived: lived))
             }
         }
@@ -143,7 +139,6 @@ extension DreamCycleRunner {
                 newest = exchange.at
                 continue
             }
-            // An exchange larger than a whole dream is read first in its own night, as much of its end as fits; anything else waits.
             if pickedEntries.isEmpty {
                 for entry in exchange.rows.sorted(by: { $0.index > $1.index }) {
                     var length = rowLength(entry.row)
@@ -164,13 +159,10 @@ extension DreamCycleRunner {
             }
             break
         }
-        // An unread exchange ending at the same instant as the last one read stays eligible: the mark stops just before that instant and
-        // the exchanges read at it come again. When every exchange read shares that instant, the mark moves past it so the night advances.
         if let last = newest, stoppedAt == last, let first = firstAt, first < last {
             newest = last.addingTimeInterval(-0.001)
         }
         pickedEntries.sort { $0.index < $1.index }
-        // Rows remain citable without a run; only known runs establish exchange grouping.
         var sources: [DreamSourceRef] = []
         var material: [String: CognitiveReflectionCause] = [:]
         let messages = pickedEntries.map { index, row -> (sessionId: String, role: String, content: String, source: String?) in
@@ -190,7 +182,6 @@ extension DreamCycleRunner {
         return (messages, newest, sources, material, moreMessagesRemain)
     }
 
-    // Exclude tool-call rows before prompt assembly so tool-heavy days cannot dilute identity input.
     private static let identityRoles: Set<String> = ["user", "assistant"]
 
 

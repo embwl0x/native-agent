@@ -25,9 +25,10 @@ or {object:{want,form,seld,from}} descriptors. Absolute ordinals use
 Reads never prompt for Automation;
 permission cards use target applescript:<bundle_id> and require the owner's tap.
 File material has kind, path, bytes and data (Uint8Array). Accessibility
-material has kind and tree. Publish exactly one page with sense.publish:
-address, title, text, things, folded and optional more. Each thing has name,
-kind, address, optional detail and verbs. The runtime supplies the corner.
+material has kind and tree. A read publishes one page with sense.publish:
+address, title, text, things, folded and optional more. If a read publishes
+again, the last page is kept. Each thing has name, kind, address, optional
+detail and verbs. The runtime supplies the corner.
 
 NativeKit builds addresses and things and folds pages to 40,000 UTF-8 bytes
 (NativePage.maximumTextBytes). Keep a document's identities in its addresses:
@@ -53,8 +54,12 @@ door request. Define act(request) and call sense.act(existingActionID, address, 
 only during that request. Never act in read, watch or changed. Acts
 return the door's actual receipt; an authored act return value cannot replace
 it, and an act that makes no door request has no success receipt.
-Live senses may define watch() using sense.source.watch(), and changed(material) using
-sense.notify({address, summary}); keep notebook state small and nonsecret.
+In a live app or file sense, `watch()` must finish with a live subscription.
+Call `sense.source.watch()` in `watch()` if `read()` has not already subscribed.
+Use `changed(material)` to report changes with `sense.notify({address, summary})`.
+A successful `changed()` callback adds no synthesized change news; only what it
+notifies is announced. Absence, recovery and skipped links are still announced.
+Keep notebook state small and nonsecret.
 Before composing news, call `sense.redactText(text)` on each original source
 fragment, including addresses, URLs, titles, summaries, navigation endpoints,
 names, values and nested strings, before prefixes, whitespace folding,
@@ -93,7 +98,7 @@ navigate to a supplied URL, open a tab, or reach desktop actions.
 
 A site sense uses live mode. Subscribe in `watch()` with
 `sense.source.watch()`. DOM change events arrive in `changed(material)`;
-publish that material, compare its actual text and control state with the
+compare its actual text and control state with the
 read baseline, and notify its page address and actual text only for a
 material change. Ignore snapshot IDs and capture times in this comparison;
 use Chrome's stable element identities. Initial or identical snapshots are

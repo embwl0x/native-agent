@@ -5,21 +5,20 @@ import PersistenceCore
 // Blueprint: | `ResearchFetchRecord+Paragraphs.swift` | Select and page paragraphs from a retained web read |
 
 extension ResearchFetchRecord {
-    /// Select from the same extraction that was retained, never a second fetch. HTML paragraphs, list items and table rows are already newline-delimited.
     public func readJSON(find: String? = nil, around: Int = 1, full: Bool = false) throws -> JSONValue {
         guard (0...3).contains(around), find == nil || find?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
             throw ResearchClientError.malformedResponse("find needs words and around must be from 0 through 3")
         }
         guard case .object(var fields) = toJSON() else { return toJSON() }
+        let complete = coverage?.objectValue?["complete"] == .bool(true)
         if full {
-            fields["selection"] = .object(["mode": .string("full"), "whole_text_returned": .bool(true)])
+            fields["selection"] = .object(["mode": .string("full"), "whole_text_returned": .bool(complete)])
             return .object(fields)
         }
         try Task.checkCancellation()
         var selection: [String: JSONValue]
         let selected: String
         if let find {
-            // \r\n is one Character, never "\n": a CRLF page splits by isNewline, or it reads as one paragraph.
             let html = coverage?.objectValue?["extraction_status"] == .string("html_text")
             let paragraphs = text.split(whereSeparator: \.isNewline).filter { line in !html || line.contains { !$0.isWhitespace } }
             let terms = find.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -38,10 +37,11 @@ extension ResearchFetchRecord {
                     ranges[ranges.count - 1] = last.lowerBound...max(last.upperBound, range.upperBound)
                 } else { ranges.append(range) }
             }
+            let returned = matches.filter { index in ranges.contains { $0.contains(index) } }.count
             selected = ranges.map { text[paragraphs[$0.lowerBound].startIndex..<paragraphs[$0.upperBound].endIndex] }.joined(separator: "\n[…]\n")
             selection = ["mode": .string("passages"), "find": .string(find), "paragraphs_around": .int(Int64(around)),
-                "matching_paragraphs": .int(Int64(matches.count)), "returned_match_paragraphs": .int(Int64(shown.count)),
-                "has_more_matches": .bool(matches.count > shown.count),
+                "matching_paragraphs": .int(Int64(matches.count)), "returned_match_paragraphs": .int(Int64(returned)),
+                "has_more_matches": .bool(matches.count > returned),
                 "paragraph_ranges": .array(ranges.map { .object(["start": .int(Int64($0.lowerBound + 1)), "end": .int(Int64($0.upperBound + 1))]) }),
                 "note": .string(matches.isEmpty
                     ? """
@@ -50,18 +50,20 @@ extension ResearchFetchRecord {
                         """
                     : """
                         Case-insensitive matches containing every find word, in source order, with surrounding paragraphs. At most eight matching paragraphs \
-                        are selected; read source_receipt for the retained source.
+                        are centers; returned_match_paragraphs counts every match the returned ranges hold. Read source_receipt for the \
+                        retained source.
                         """)]
         } else {
             selected = text
+            let note = complete ? "The whole extracted text." : "This is all the text retained. Complete coverage is unconfirmed."
             selection = ["mode": .string("whole"),
-                "note": .string("""
-                    The whole extracted text. find selects the matching paragraphs and their surroundings instead. source_receipt names the retained source \
+                "note": .string(note + """
+                     find selects the matching paragraphs and their surroundings instead. source_receipt names the retained source \
                     without another fetch.
                     """)]
         }
         fields["text"] = .string(selected)
-        selection["whole_text_returned"] = .bool(selected == text)
+        selection["whole_text_returned"] = .bool(selected == text && complete)
         selection["returned_characters"] = .int(Int64(selected.count))
         fields["selection"] = .object(selection)
         return .object(fields)

@@ -3,9 +3,7 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `OwnedProgram.swift` | Sealed authored program identity, owner and material |
 
-/// Executable bytes grant no admission; the lifecycle owner checks selected version and authority before execution.
 public struct OwnedProgram: Codable, Sendable, Equatable {
-    /// Version digests seal their kind, so every part must retain its sealed kind.
     public enum Kind: String, Codable, Sendable { case sense, part = "ability", script, turn, tool, skill }
     public enum Entry: String, Codable, Sendable {
         case functionBody, run, verbs, face, sense
@@ -14,17 +12,14 @@ public struct OwnedProgram: Codable, Sendable, Equatable {
 
     public let kind: Kind
     public let id: String
-    /// Execution identity is caller-supplied; candidate identity seals all inputs.
     public let version: String
     public let source: String
-    /// Hash only source bytes so this digest remains distinct from candidate identity.
     public let digest: String
     public let entry: Entry
     public let schema: JSONValue
     public let dependencies: [String]
     public let permissions: [String]
     public let reach: SenseReach
-    /// Host waits must not spend the renewable no-progress window.
     public let seconds: Double
     private let resident: Bool?
     public var isResident: Bool { resident == true }

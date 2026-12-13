@@ -262,7 +262,7 @@ enum AgentWorkspaceActivity {
             var items: [AgentWorkspaceItem] = []
             for (rows, status) in [(overdue, "overdue"), (today, "due_today")] {
                 for value in rows {
-                    guard var row = value.objectValue else { continue } // Validated above.
+                    guard var row = value.objectValue else { continue }
                     row["due_status"] = .string(status)
                     items.append(item(row))
                 }

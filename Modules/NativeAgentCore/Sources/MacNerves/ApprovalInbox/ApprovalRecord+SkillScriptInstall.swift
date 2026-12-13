@@ -2,6 +2,6 @@
 
 extension ApprovalRecord {
     public var requiresExecutableReview: Bool {
-        SwiftNativeApprovalInbox.requiresExecutableReview(action: action)
+        ApprovalInbox.requiresExecutableReview(action: action)
     }
 }

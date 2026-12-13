@@ -4,7 +4,6 @@ import PersistenceCore
 
 
 public enum TrustCenterDefaultWorkspaceRoots {
-    /// Only the agent's workspace is seeded; Obsidian roots require connection or an existing saved grant.
     public static func defaultRoots(
         dataRoot: URL = defaultDataRoot()
     ) -> [URL] {

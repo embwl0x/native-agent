@@ -25,15 +25,16 @@ public struct MindClockResult: Sendable {
         return result
     }
 
-    /// Held because the owner is switched off; its beat carries the off prefix, so it is never felt.
     public static func off(_ reason: String) -> MindClockResult {
-        .init("held", OrganPulse.offPrefix + reason)
+        .init("off", reason)
     }
 
     public var pulseOutcome: OrganPulse.Outcome? {
         guard outcome != "pending", fields["preview"] != .bool(true) else { return nil }
         switch outcome {
         case "held": return .held
+        case "off": return .off
+        case "busy": return .busy
         case "stopped": return .stopped
         case "nothing": return .nothing
         default: return !ok ? .failed : yield == 0 ? .nothing : .worked
@@ -56,10 +57,8 @@ public enum MindClockVerb: String, Sendable {
 }
 
 extension NativeCognitionRuntime {
-    /// Satisfy only the selected scheduling wait; evidence, expiry, readiness and user-facing policy use actual time.
     public func runClockNow(verb: MindClockVerb, input: [String: JSONValue], parent: Turn) async -> MindClockResult {
         if input["preview"] == .bool(true) {
-            // Refuse preview before bootstrap, flight claims or deadlines because these owners interleave admission with durable effects.
             let why: String
             switch verb {
             case .canon: why = "Canon tending stages approval proposals inside its decision pass and records its audit."
@@ -132,7 +131,6 @@ extension NativeCognitionRuntime {
         return result.fields["run_id"] != nil ? result : Self.recordClockRun(owner, result, runID: runID)
     }
 
-    /// Preview cannot bootstrap, join unfinished restore or wait for future readiness.
     public func mindPreviewRefusal() async -> String? {
         guard bootstrapTask != nil, organismContinuityReadable, !doorHeld else {
             return "The agent's mind has not finished opening, or a lifecycle transition holds it. Preview did not wait or bootstrap it."
@@ -142,7 +140,6 @@ extension NativeCognitionRuntime {
         return await substrate.carePreviewRefusal()
     }
 
-    /// The owner's reply ends observation; cancellation withdraws this caller while the owner retains settlement.
     private func waitForClockOwner(_ verb: String, runID: String,
                                    start: (@escaping MindClockReply) -> Void) async -> MindClockResult {
         let reply = MindClockReplyGate(cancelled: .init("pending", "The wait was cancelled; the owner retains this run's settlement.",
@@ -160,7 +157,14 @@ extension NativeCognitionRuntime {
     private static func clockResult(_ outcome: LoopTickOutcome) -> MindClockResult {
         switch outcome {
         case .completed(let note): return .init("completed", note ?? "The owner completed.")
-        case .skipped(let why, _): return .init("held", why)
+        case .skipped(let why, _, let kind):
+            switch kind {
+            case .off: return .off(why)
+            case .busy: return .init("busy", why)
+            case .notNeeded: return .init("nothing", why)
+            case .unavailable: return .init("unavailable", why)
+            case .held, .coalesced, .notDue: return .init("held", why)
+            }
         case .failed(let why): return .init("failed", why)
         }
     }
@@ -168,8 +172,7 @@ extension NativeCognitionRuntime {
     public nonisolated static func recordClockRun(_ verb: String, _ result: MindClockResult,
                                                  runID: String = UUID().uuidString.lowercased()) -> MindClockResult {
         if let organ = MindClockVerb(rawValue: verb)?.organ, let outcome = result.pulseOutcome {
-            let off = outcome == .held && result.why.hasPrefix(OrganPulse.offPrefix)
-            OrganJudge.beat(organ, outcome, note: off ? result.why : "asked: " + result.why, yield: result.yield)
+            OrganJudge.beat(organ, outcome, note: outcome == .off ? result.why : "asked: " + result.why, yield: result.yield)
         }
         var result = result
         result.fields["run_id"] = .string(runID)

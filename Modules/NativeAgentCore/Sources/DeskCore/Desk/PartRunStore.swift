@@ -5,9 +5,6 @@ import PersistenceCore
 import Synchronization
 // Blueprint: | `PartRunStore.swift` | Sealed bounded checkpoints; rename claims bytes until explicit settlement |
 
-/// Seal bounded resumable checkpoints, retaining at most 50 waiting runs.
-/// The key prevents accidental edits, not a writer that controls the data root.
-/// Local export retains runs; phone sync excludes them.
 public enum PartRunStore {
     public static let keep = 50
     public static let byteLimit = 256 * 1024
@@ -39,7 +36,6 @@ public enum PartRunStore {
         }
     }
 
-    /// Discard waiting bytes. Moving claimed bytes requires claim ownership.
     public static func discard(_ id: String, root: URL) throws {
         _ = try discardWaiting(at: file(id, root: root))
     }
@@ -95,7 +91,7 @@ public enum PartRunStore {
                         instruction: "Resume or release an existing stopped run to free space. Keep the current receipt and do not repeat completed effects.",
                         recovery: .inspect)
                 }
-                try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: url)
+                try DurableFiles.writeDataAtomicDurable(data, to: url)
             }
         } catch let error as ToolFailureError { throw error }
         catch { throw failure("run_save_failed",
@@ -103,7 +99,6 @@ public enum PartRunStore {
             effects: .unknown) }
     }
 
-    /// A live claim and an explicit drop cannot own the same checkpoint at once.
     final class ClaimOwnership: Sendable {
         private static let owned = Mutex(Set<URL>())
         let waiting: URL
@@ -119,7 +114,6 @@ public enum PartRunStore {
             claimed = url
         }
 
-        // A reservation read cannot straddle a move between the two retained locations.
         static func withLocations<T: Sendable>(_ body: () throws -> T) rethrows -> T {
             try owned.withLock { _ in try body() }
         }
@@ -128,7 +122,6 @@ public enum PartRunStore {
             _ = Self.owned.withLock { $0.remove(claimed) }
         }
 
-        /// Retire an ownerless claim without erasing the record of what may have run.
         @discardableResult
         func abandon() throws -> Bool {
             guard try present(claimed) else { return try discardWaiting(at: waiting) }
@@ -168,7 +161,6 @@ public enum PartRunStore {
             "Could not release checkpoint at \(claimed.path): \(error.localizedDescription). Its bytes remain claimed.", at: claimed) }
     }
 
-    /// Claim one byte image before reading. Transient admission failures return it to waiting.
     public static func take(_ id: String, root: URL) async throws -> Claim {
         let ownership = try ClaimOwnership(id, root: root)
         let (waiting, claimed) = (ownership.waiting, ownership.claimed)
@@ -198,7 +190,6 @@ public enum PartRunStore {
         }
     }
 
-    /// Validate waiting bytes without claiming them so inspection cannot consume resumable work.
     public static func read(_ id: String, at url: URL? = nil, root: URL) async throws -> [String: JSONValue] {
         let url = url ?? file(id, root: root)
         do {
@@ -218,9 +209,9 @@ public enum PartRunStore {
             }
             let life = try DataRootLife.current(in: root)
             var projected = run
-            if DataRootLife.life(of: run["lifeID"]) != life {
+            if let reason = DataRootLife.stopReason(for: run["lifeID"], currentLife: life) {
                 projected["status"] = .string("stopped")
-                projected["reason"] = .string(DataRootLife.stoppedReason)
+                projected["reason"] = .string(reason)
             }
             return projected
         } catch let error as ToolFailureError { throw error }
@@ -228,9 +219,8 @@ public enum PartRunStore {
             "Checkpoint validation at \(url.path) failed: \(error.localizedDescription). Its bytes were preserved.", at: url) }
     }
 
-    /// Bind HMAC to the run domain so manifest signatures cannot authenticate checkpoints or vice versa.
     static func seal(_ run: [String: JSONValue], root: URL) async throws -> String {
-        let base = try await SwiftNativeManifestSigner(dataRoot: root).loadOrCreateSigningKey()
+        let base = try await ManifestSigner(dataRoot: root).loadOrCreateSigningKey()
         let body = try JSONValue.object(run.filter { $0.key != "seal" }).serializedData(pretty: false)
         let key = HMAC<SHA256>.authenticationCode(for: Data("nativeagent.skill_run.v1".utf8), using: base)
         return HMAC<SHA256>.authenticationCode(for: body, using: SymmetricKey(data: Data(key)))

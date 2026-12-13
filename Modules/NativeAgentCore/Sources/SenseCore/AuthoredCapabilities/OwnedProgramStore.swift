@@ -31,7 +31,6 @@ public struct OwnedProgramStore: Sendable {
         public let fixtures: JSONValue
         public let dependencyShapes: JSONValue
         public let prior: JSONValue
-        /// Seal every authored input so source identity alone cannot admit a candidate.
         public var digest: String { program.version }
         public var owned: OwnedProgram { program }
 
@@ -49,7 +48,6 @@ public struct OwnedProgramStore: Sendable {
         }
     }
 
-    /// Invoke writing at the boundary so an earlier refusal cannot claim a write occurred.
     public func stage(_ candidate: Candidate, turn: Turn?, writing: () -> Void = {}) throws {
         try CapabilityLifecycle.requireWrite(turn: turn)
         try check(candidate)
@@ -98,7 +96,6 @@ public struct OwnedProgramStore: Sendable {
             entry: .run, resident: true, analysis: analysis), manifest: .object(seed.record), fixtures: .array([]), dependencyShapes: .object([:]), prior: .null)
     }
 
-    /// Trusted bundle seals prove installation bytes, never a validation run.
     package func bundledSeed(_ candidate: Candidate, version: Int64, key: SymmetricKey) throws -> AbilityStore.File {
         try check(candidate)
         guard let kind = candidate.program.storeKind else {
@@ -195,7 +192,6 @@ public struct OwnedProgramStore: Sendable {
             .sorted { $0.digest < $1.digest }
     }
 
-    /// Rehearsals seal exact artifacts, fixtures, host API and dependency shapes; intercepted replies cannot prove live behavior.
     public func bind(_ candidate: Candidate, receipts: [JSONValue], key: SymmetricKey,
                      captured: JSONValue? = nil, turn: Turn?) throws -> JSONValue {
         try CapabilityLifecycle.requireWrite(turn: turn)
@@ -220,24 +216,20 @@ public struct OwnedProgramStore: Sendable {
         return try seal(candidate, evidence: evidence, key: key, turn: turn)
     }
 
-    /// Tape fixtures prove recorded calls rather than candidate output; reject mixed tape and handwritten fixtures.
     public static func tape(_ fixtures: JSONValue) -> [JSONValue]? {
         guard let cases = fixtures.arrayValue, !cases.isEmpty,
               cases.allSatisfy({ $0.objectValue?["tape"] == .bool(true) }) else { return nil }
         return cases
     }
 
-    /// Full Mac keep provides no rehearsal proof; the first live run supplies behavior evidence and owes repair on failure.
     public func kept(_ candidate: Candidate, key: SymmetricKey, turn: Turn?) throws {
         try CapabilityLifecycle.requireWrite(turn: turn)
         try AbilityStore.withLock {
-            // Recheck proofs at publication even for identical saves; keeping cannot replace failed evidence.
             if try existingProof(candidate, key: key) != nil { return }
             _ = try seal(candidate, evidence: ["domain": .string("owned-program-kept")], key: key, turn: turn)
         }
     }
 
-    /// A kept version that is the shipped part follows it: sealed as the bundle's, so launch treats it as the seed it is.
     public func follow(_ candidate: Candidate, key: SymmetricKey, turn: Turn?) throws {
         try CapabilityLifecycle.requireWrite(turn: turn)
         try AbilityStore.withLock {
@@ -246,11 +238,6 @@ public struct OwnedProgramStore: Sendable {
         }
     }
 
-    /// One part is another while it runs and declares the same: code, entry, actions, reach, residency and header, with what the agent
-    /// declared it learned. How it was kept (name, description, origin, prior selection, fixtures, dependency shapes, the stem's own trial
-    /// record inside `learned`) is not the part. Nor is its input schema:
-    /// the agent's own save path restates a schema with typed properties, so a copy saved unchanged never carries the shipped schema word
-    /// for word, and the packet a part is handed is the app's to describe.
     public static func samePart(_ a: Candidate, _ b: Candidate) throws -> Bool {
         func header(_ candidate: Candidate) throws -> [String: JSONValue] {
             var fields = (candidate.manifest.objectValue ?? [:]).filter { AbilityStore.partKeys.contains($0.key) }
@@ -266,7 +253,6 @@ public struct OwnedProgramStore: Sendable {
             && Set(a.program.permissions) == Set(b.program.permissions) && a.program.isResident == b.program.isResident
     }
 
-    /// Code is the same code whatever blank space ends it: the agent's own save drops a file's last newline.
     public static func sameCode(_ a: String, _ b: String) -> Bool {
         a.trimmingCharacters(in: .whitespacesAndNewlines) == b.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -300,7 +286,6 @@ public struct OwnedProgramStore: Sendable {
         return .object(fields)
     }
 
-    /// Use the same intercepting host and runner for capture and replay; a sealed candidate's capture cannot be refreshed.
     @concurrent public func validate(_ candidate: Candidate, key: SymmetricKey, capture: Bool = false, input: JSONValue? = nil,
                          faceSampleInput: JSONValue?, runner: any OwnedProgramRunning, host: @Sendable (JSONValue) -> any OwnedProgramHostProfile,
                          faceHost: any OwnedProgramHostProfile, ownerPages: [PartFaceSnapshot], execution: OwnedProgramExecution,
@@ -330,7 +315,6 @@ public struct OwnedProgramStore: Sendable {
                         """)
                 }
             }
-            // Only a sealed rehearsal is reusable; keep and seed seals do not prove fixtures ran. Verify exact candidate, fixtures, host and shapes.
             if (captured != nil || !capture && input == nil),
                (captured ?? candidate.fixtures).arrayValue?.isEmpty == false,
                saved.objectValue?["domain"] == .string("owned-program-validation"),
@@ -402,7 +386,6 @@ public struct OwnedProgramStore: Sendable {
                 let receipt = await runner.run(program, input: input, preview: false, replay: replay,
                     host: interceptor, execution: rehearsal)
                 final = receipt.objectValue ?? [:]
-                // A stopped rehearsal's journal stays private; the next pass replays it, and the sealed proof keeps only the receipt.
                 let held = OwnedProgramRunner.journal(final.removeValue(forKey: "journal_ref"))
                 receipts.append(.object(final.merging(["input": input]) { _, input in input }))
                 if final["status"] == .string("ok") { break }
@@ -470,9 +453,11 @@ public struct OwnedProgramStore: Sendable {
         do {
             let keys = try PartFace.Keys(packet: input)
             let documentRead = input.objectValue?["read"] != nil && keys.rows.values.contains { $0.read != nil }
-            let face = try PartFace.decode(receipt["returned"] ?? .null, documentRead: documentRead)
-            for block in face.sections.compactMap(\.block) where !["document", "form", "leaf"].contains(block.kind) {
-                throw PartCallError(code: "bad_face", message: "Block \(block.key) has unsupported kind \(block.kind). Use document, form or leaf.")
+            let face = try PartFace.decode(receipt["returned"] ?? .null, documentRead: documentRead, admitting: true)
+            for block in face.sections.compactMap(\.block)
+            where !["document", "form", "chart", "canvas", "leaf"].contains(block.kind) && block.composedReading == nil {
+                throw PartCallError(code: "bad_face", message: "Block \(block.key) has unsupported kind \(block.kind). Use document, form, chart, "
+                    + "canvas or leaf, or a composition holding its own fields: stat, gauge, table or timeline.")
             }
             let bound = try face.bound(to: keys, levers: [])
             for page in ownerPages {
@@ -536,7 +521,6 @@ public struct OwnedProgramStore: Sendable {
         try proof(decode(file), key: key)
     }
 
-    /// Nil means a checked file lacks proof; null, damaged evidence, missing authority and read failures must throw.
     public func existingProof(_ candidate: Candidate, key: SymmetricKey?) throws -> JSONValue? {
         guard let retained = try retained(id: candidate.id, matching: { $0 == candidate }) else {
             throw SenseFailure(code: "integrity", message: "The ability version is no longer retained.")
@@ -568,7 +552,6 @@ public struct OwnedProgramStore: Sendable {
         return .object(fields)
     }
 
-    /// Check the prior selection before publishing a replacement.
     public func keep(_ candidate: Candidate, key: SymmetricKey, ownerAuthorized: Bool = false, turn: Turn?,
                      select: @escaping @Sendable (inout JSONValue) throws -> Void) async throws {
         try CapabilityLifecycle.requireWrite(turn: turn)
@@ -634,7 +617,6 @@ public struct OwnedProgramStore: Sendable {
                     if matching(candidate) { return (slot, file, candidate) }
                 }
             } catch {
-                // A failed slot must not block exact requests for other retained candidates or select a different identity.
                 failures.append("Ability \(id), \(slot.rawValue): \(error.localizedDescription)")
             }
         }

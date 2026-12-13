@@ -3,10 +3,9 @@
 set -euo pipefail
 
 HOST_NAME="com.nativeagent.chrome"
-DEVELOPMENT_EXTENSION_ID="egdbijiogeeggnmjheomgnnkhmlepfcn"
 RELAY_PATH="$HOME/Applications/NativeAgent.app/Contents/MacOS/NativeAgentChromeRelay"
 UNINSTALL=0
-EXTENSION_IDS=()
+EXTENSION_ID=
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -16,8 +15,9 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --extension-id)
-      [[ $# -ge 2 ]] || { echo "missing value for --extension-id" >&2; exit 2; }
-      EXTENSION_IDS+=("$2")
+      [[ $# -ge 2 && -n "$2" ]] || { echo "missing value for --extension-id" >&2; exit 2; }
+      [[ -z "$EXTENSION_ID" ]] || { echo "only one --extension-id is supported" >&2; exit 2; }
+      EXTENSION_ID="$2"
       shift 2
       ;;
     --uninstall)
@@ -30,10 +30,10 @@ Usage: ./script/install_chrome_native_host.sh [options]
 
 Options:
   --relay ABSOLUTE_PATH       Relay executable inside NativeAgent.app.
-  --extension-id ID           Add an exact 32-letter Chrome extension id.
+  --extension-id ID           Require this exact extension id to match the relay.
   --uninstall                 Remove the registered native-host manifest.
 
-The pinned development extension id is always included on install.
+The selected relay supplies the one permitted origin.
 USAGE
       exit 0
       ;;
@@ -65,29 +65,14 @@ OWNER_BUNDLE_ID="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$RELAY_
 [[ "$OWNER_BUNDLE_ID" =~ ^[A-Za-z0-9._-]+$ ]] \
   || { echo "relay app has no valid CFBundleIdentifier" >&2; exit 2; }
 
-if (( ${#EXTENSION_IDS[@]} == 0 )); then
-  EXTENSION_IDS=("$DEVELOPMENT_EXTENSION_ID")
-else
-  EXTENSION_IDS=("$DEVELOPMENT_EXTENSION_ID" "${EXTENSION_IDS[@]}")
+ALLOWED_ORIGIN="$(NATIVEAGENT_CHROME_SOCKET_PATH=/dev/null/chrome.sock "$RELAY_PATH" --print-allowed-origin)" \
+  || { echo "relay could not report its supported extension origin: $RELAY_PATH" >&2; exit 2; }
+[[ "$ALLOWED_ORIGIN" =~ ^chrome-extension://([a-p]{32})/$ ]] \
+  || { echo "relay returned an invalid Chrome extension origin" >&2; exit 2; }
+if [[ -n "$EXTENSION_ID" && "$EXTENSION_ID" != "${BASH_REMATCH[1]}" ]]; then
+  echo "extension id does not match the relay's supported origin: $EXTENSION_ID" >&2
+  exit 2
 fi
-for extension_id in "${EXTENSION_IDS[@]}"; do
-  [[ "$extension_id" =~ ^[a-p]{32}$ ]] \
-    || { echo "invalid Chrome extension id: $extension_id" >&2; exit 2; }
-done
-
-UNIQUE_EXTENSION_IDS=()
-for extension_id in "${EXTENSION_IDS[@]}"; do
-  duplicate=0
-  for existing_id in "${UNIQUE_EXTENSION_IDS[@]:-}"; do
-    if [[ "$existing_id" == "$extension_id" ]]; then
-      duplicate=1
-      break
-    fi
-  done
-  if [[ "$duplicate" == "0" ]]; then
-    UNIQUE_EXTENSION_IDS+=("$extension_id")
-  fi
-done
 
 mkdir -p "$MANIFEST_DIR"
 chmod 0700 "$MANIFEST_DIR"
@@ -101,13 +86,7 @@ trap 'rm -f -- "$TEMP_MANIFEST"' EXIT
 /usr/bin/plutil -insert type -string "stdio" "$TEMP_MANIFEST"
 /usr/bin/plutil -insert nativeagent_bundle_id -string "$OWNER_BUNDLE_ID" "$TEMP_MANIFEST"
 /usr/bin/plutil -insert allowed_origins -json '[]' "$TEMP_MANIFEST"
-
-origin_index=0
-for extension_id in "${UNIQUE_EXTENSION_IDS[@]}"; do
-  origin="chrome-extension://$extension_id/"
-  /usr/bin/plutil -insert "allowed_origins.$origin_index" -string "$origin" "$TEMP_MANIFEST"
-  origin_index=$((origin_index + 1))
-done
+/usr/bin/plutil -insert allowed_origins.0 -string "$ALLOWED_ORIGIN" "$TEMP_MANIFEST"
 
 /usr/bin/plutil -convert json "$TEMP_MANIFEST"
 chmod 0600 "$TEMP_MANIFEST"

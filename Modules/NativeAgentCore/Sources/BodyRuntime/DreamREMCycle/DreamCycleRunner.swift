@@ -25,17 +25,14 @@ public actor DreamCycleRunner {
     let mindEpoch: @Sendable () async -> UInt64
     let receiptSink: DreamReceiptSink
     private let datedMoodSink: DreamDatedMoodSink?
-    /// An injected gate is authoritative for this call; absent injection requires a checked saved-policy read.
     private let gate: DreamREMGatePolicy?
     let fm = FileManager.default
 
     private static let deltaCharBudget: Int = 20_000
     private static let deltaCountLimit: Int = 150
     private static let feltCharBudget: Int = 600
-    // Retain bounded journal IDs from the felt population so diary provenance can lead back to actual entries.
     public static let studioCitationReceiptKind = "dream.studio_citation"
     private static let studioCitationLimit: Int = 4
-    private static let studioEntryIDMaxCharacters: Int = 120
 
     public init(
         dataRoot: URL = PersistenceCore.defaultDataRoot(),
@@ -45,8 +42,8 @@ public actor DreamCycleRunner {
         surpriseProvider: @escaping DreamSurpriseProvider = { _, _ in "" },
         feltSummaryProvider: @escaping DreamFeltSummaryProvider = { nil },
         feltOriginProvider: @escaping DreamFeltOriginProvider = { [] },
-        careNightProvider: @escaping DreamCareNightProvider = { throw PersistenceCoreError.ioFailure("care night evidence provider is unavailable") },
-        receiptSink: @escaping DreamReceiptSink = { _, _ in throw PersistenceCoreError.ioFailure("dream receipt delivery is unavailable") },
+        careNightProvider: @escaping DreamCareNightProvider = { _ in throw PersistenceCoreError.ioFailure("care night evidence provider is unavailable") },
+        receiptSink: @escaping DreamReceiptSink = { _, _, _ in throw PersistenceCoreError.ioFailure("dream receipt delivery is unavailable") },
         datedMoodSink: DreamDatedMoodSink? = nil,
         mindEpoch: @escaping @Sendable () async -> UInt64,
         gate: DreamREMGatePolicy? = nil,
@@ -100,7 +97,6 @@ public actor DreamCycleRunner {
         }
         defer { reservation?.release() }
 
-        // An unreadable mark stops with its named cause rather than rereading or skipping evidence.
         var report = DreamReport(trigger: trigger)
         let epoch = preview ? nil : await mindEpoch()
         var owedBefore: [(journal: URL?, words: String)] = []
@@ -131,16 +127,18 @@ public actor DreamCycleRunner {
     private func prepareNightlyDream(_ initial: DreamReport, preview: Bool, parent: Turn?, dateKey: String, outPath: URL) async throws
         -> (DreamReport, NightlyDreamDraft?) {
         var report = initial
+        let diary = FileBackedDreamDiary(dataRoot: dataRoot)
         let mark: Date
+        let materialMark: Date?
         do {
-            let committedMark = try ConversationHistory.dreamConsolidationMark(dataRoot: dataRoot)
-            mark = committedMark ?? now().addingTimeInterval(-Self.recencyWindow)
+            let cutoff = try diary.readCutoff()
+            mark = cutoff?.lastDreamedAt ?? now().addingTimeInterval(-Self.recencyWindow)
+            materialMark = cutoff?.materialThrough
         } catch {
-            report.errors.append("Dream cutoff could not be read at \(dreamMarkPath().path) (\(error)). Repair the saved cutoff before retrying.")
+            report.errors.append("Dream cutoff could not be read at \(diary.cutoffPath.path) (\(error)). Repair the saved cutoff before retrying.")
             return (report, nil)
         }
         let began = now()
-        let materialMark = Self.materialMark(dataRoot: dataRoot)
         let feltOrigins: [CognitiveFeltOrigin]
         do {
             feltOrigins = try await feltOriginProvider()
@@ -167,7 +165,8 @@ public actor DreamCycleRunner {
         report.moreMessagesRemain = moreMessagesRemain
         report.sessionsProcessed = Set(messages.map { $0.sessionId }).count
 
-        let materialSince = messages.isEmpty ? max(mark, materialMark ?? mark) : mark
+        let materialSince = max(mark, materialMark ?? mark)
+        let materialThrough = moreMessagesRemain ? newest ?? began : began
         let memoryDeltas: [String]
         do {
             memoryDeltas = try await memoryDeltaProvider(materialSince)
@@ -179,7 +178,7 @@ public actor DreamCycleRunner {
         }
         let surprises: String
         do {
-            let material = try await surpriseProvider(materialSince, began).trimmingCharacters(in: .whitespacesAndNewlines)
+            let material = try await surpriseProvider(materialSince, materialThrough).trimmingCharacters(in: .whitespacesAndNewlines)
             surprises = String(DreamPart.redact(material).prefix(2_400))
         } catch let stopped as CancellationError where !preview {
             throw stopped
@@ -187,7 +186,6 @@ public actor DreamCycleRunner {
             report.errors.append("surprise context read failed: \(error)")
             return (report, nil)
         }
-        // No new material means no empty entry and no mark change. Felt tone and cares are always there and are not a day's material.
         if messages.isEmpty, memoryDeltas.isEmpty, surprises.isEmpty {
             report.skipReason = "no_new_material"
             return (report, nil)
@@ -200,7 +198,6 @@ public actor DreamCycleRunner {
         let personaDocs = try await readDreamPersonaDocs(
             dataRoot: dataRoot, personaRoot: personaRoot, surface: "dream", preview: preview
         )
-        // Absent felt tone is silence; failed tone reads fail the run so the same window remains available for retry.
         let feltSummary: String?
         do {
             feltSummary = try await feltSummaryProvider()
@@ -211,7 +208,7 @@ public actor DreamCycleRunner {
             return (report, nil)
         }
         let careNight: CognitiveCareNight?
-        do { careNight = try await careNightProvider() }
+        do { careNight = try await careNightProvider(!preview) }
         catch let stopped as CancellationError where !preview { throw stopped }
         catch {
             report.errors.append("care night evidence unavailable; cutoff unchanged: \(error)")
@@ -222,11 +219,6 @@ public actor DreamCycleRunner {
         let dreamSystem = try Self.dreamSystemPrompt(personaDocs: personaDocs)
         let evidence = Self.dreamEvidence(dateKey: dateKey, messages: messages, memoryDeltas: memoryDeltas,
             feltSummary: feltSummary, surprises: surprises, careBlock: careNight?.block ?? "")
-        let identity = parent.map { Turn(dataRoot: $0.dataRoot, id: $0.id, run: $0.run, session: $0.session) }
-        var call = LLMCall(turn: identity, surface: "dream", purpose: "dream")
-        call.session = nil
-        call.preview = preview
-        let providerCall = call
         let llm = self.llm
         let sessionCount = report.sessionsProcessed
         let previousDiary: Data?
@@ -241,7 +233,15 @@ public actor DreamCycleRunner {
         let clock = now
         let required = ["world", "cares", "surprises"] + (citedStudioEntryIDs.isEmpty ? [] : ["felt"]) + (messages.isEmpty ? ["memories"] : [])
         let part = DreamPart(mode: .dream, evidence: evidence, required: required, preview: preview) { prompt in
-            let raw = try await llm.complete(prompt: prompt, system: dreamSystem, model: nil, tools: nil, call: providerCall)
+            func complete(_ prompt: String) async throws -> String {
+                let turn = parent?.with(\.admission, nil).with(\.providerChoice, nil)
+                    .with(\.tokenBudget, nil)
+                var call = LLMCall(turn: turn, surface: "dream", purpose: "dream")
+                call.session = nil
+                call.preview = preview
+                return try await llm.complete(prompt: prompt, system: dreamSystem, model: nil, tools: nil, call: call)
+            }
+            let raw = try await complete(prompt)
             let completion: DreamPayload
             do {
                 completion = try (try? JSONDecoder().decode(DreamPayload.self, from: Data(raw.utf8)))
@@ -251,7 +251,7 @@ public actor DreamCycleRunner {
                 try Task.checkCancellation()
                 let fault = String(DreamPart.redact(String(describing: error)).prefix(300))
                 let request = prompt + "\n\nYour last reply could not be read (\(fault)). Return one JSON object with the required fields."
-                let revised = try await llm.complete(prompt: request, system: dreamSystem, model: nil, tools: nil, call: providerCall)
+                let revised = try await complete(request)
                 do { completion = try JSONValue.decodeCompletion(revised, as: DreamPayload.self) }
                 catch {
                     throw PartCallError(code: "bad_dream_policy",
@@ -266,9 +266,10 @@ public actor DreamCycleRunner {
                 payload.drops.mergesMalformed += original.mergesMalformed
             }
             if let careNight { payload.bindSelfReading(to: careNight) }
-            let heading = addsSection ? "## Dreamt again — \(Self.sectionStamp(clock()))" : "# Dream — \(dateKey)"
+            payload.bindLessons(to: surprises)
+            let heading = addsSection ? DreamNight.againHeading + Self.sectionStamp(clock()) : DreamNight.firstHeading + dateKey
             let diaryBody = Self.renderDreamBody(sessionCount: sessionCount, payload: payload,
-                lessons: surprises.isEmpty ? [] : payload.lessons, studioEntryIDs: citedStudioEntryIDs)
+                lessons: payload.lessons, studioEntryIDs: citedStudioEntryIDs)
             let prose = try Self.renderCombinedEntry(heading: heading, body: diaryBody, claims: payload.claims,
                 sources: messageSources)
             return .dream(payload, prose: prose)
@@ -288,7 +289,7 @@ public actor DreamCycleRunner {
             report.repair = (error as? ProviderFailure.Diagnostic)?.repair?.remedy()
             return (report, nil)
         }
-        let lessons = surprises.isEmpty ? [] : payload.lessons
+        let lessons = payload.lessons
         report.droppedOptionalItems = payload.drops.total
         report.careNight = careNight.map {
             CognitiveCareNight(block: $0.block, readAt: $0.readAt, keys: $0.keys, answers: payload.cares, source: "dream_diary/\(dateKey).md",
@@ -307,7 +308,7 @@ public actor DreamCycleRunner {
             return (report, nil)
         }
         return (report, (payload, prose, previousDiary, lessons, careNight, newestIncluded, citedStudioEntryIDs, sourceMaterial,
-            feltSummary, began))
+            feltSummary, materialThrough))
     }
 
     private func publishNightlyDream(_ initial: DreamReport, draft: NightlyDreamDraft, trigger: DreamTrigger,
@@ -337,7 +338,6 @@ public actor DreamCycleRunner {
         else { entry = Data(markdown.utf8) }
         work.publication = .init(entry: entry, previousDiary: previousDiary, consumedThrough: newestIncluded, materialThrough: began)
         let capturedWork = work
-        // Returned writing must settle even when Stop races the response.
         let saved = await settle {
             await self.commitDream(capturedWork)
         }
@@ -355,9 +355,8 @@ public actor DreamCycleRunner {
         return report
     }
 
-    /// Use memory.commit's admission, duplicate and forgetting rules; Stop cannot cut settlement of returned dream writing.
     func commitLesson(_ lesson: DreamLesson, dateKey: String, sourcePeerIds: [String]?) async throws {
-        let memory = SwiftNativeMemoryV2.resolvedOwner(dataRoot: dataRoot)
+        let memory = MemoryStore.resolvedOwner(dataRoot: dataRoot)
         _ = try await memory.store(content: lesson.lesson, source: "dream:\(dateKey)", metadata: .object([
             "kind": .string(lesson.kind == "how" ? "skill" : "fact"),
             "lesson_kind": .string(lesson.kind),
@@ -403,43 +402,9 @@ public actor DreamCycleRunner {
 
     private func isDreamEnabled() throws -> Bool {
         if let gate { return gate.dreamEnabled }
-        return try DreamREMGatePolicy(policy: SwiftNativeTrustCenter(dataRoot: dataRoot).loadSavedPolicyChecked()).dreamEnabled
+        return try DreamREMGatePolicy(policy: TrustCenter(dataRoot: dataRoot).loadSavedPolicyChecked()).dreamEnabled
     }
 
-
-    private func dreamMarkPath() -> URL {
-        Self.dreamMarkPath(dataRoot: dataRoot)
-    }
-
-    static func dreamMarkPath(dataRoot: URL) -> URL {
-        dataRoot.appendingPathComponent("dream_diary", isDirectory: true)
-            .appendingPathComponent(".dream_state.json")
-    }
-
-    static func materialMark(dataRoot: URL) -> Date? {
-        let data: Data
-        do { data = try Data(contentsOf: dreamMarkPath(dataRoot: dataRoot)) }
-        catch { return nil }
-        let raw: JSONValue
-        do { raw = try JSONValue.parse(data) }
-        catch { return nil }
-        return NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(
-            raw.objectValue?["materialThrough"]?.stringValue
-        )
-    }
-
-    func advanceDreamMark(to date: Date, materialThrough: Date?) throws {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let existing = try ConversationHistory.dreamConsolidationMark(dataRoot: dataRoot)
-        let mark = (existing.map { max($0, date) }) ?? date
-        // The mark for what is not conversation moves forward only, beside the message mark; a file without it reads as the message mark.
-        let saved = Self.materialMark(dataRoot: dataRoot)
-        var fields: [String: JSONValue] = ["lastDreamedAt": .string(iso.string(from: mark))]
-        if let material = [saved, materialThrough].compactMap({ $0 }).max() { fields["materialThrough"] = .string(iso.string(from: material)) }
-        let body = JSONValue.object(fields)
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(body.serializedData(pretty: false), to: dreamMarkPath())
-    }
 
     private static func dreamEvidence(
         dateKey: String,
@@ -483,7 +448,6 @@ public actor DreamCycleRunner {
         ])
     }
 
-    /// Attribute feeling only when a felt section exists; without it, journal citations would assert a cause the dream never claimed.
     static func studioEntryCitations(
         from origins: [CognitiveFeltOrigin],
         feltSummary: String?
@@ -493,16 +457,14 @@ public actor DreamCycleRunner {
         var seen = Set<String>()
         var cited: [String] = []
         for origin in origins {
-            guard let id = origin.studioEntryID, DreamPart.redact(id) == id else { continue }
-            let bounded = String(id.prefix(studioEntryIDMaxCharacters))
-            guard seen.insert(bounded).inserted else { continue }
-            cited.append(bounded)
+            guard let id = origin.studioEntryID, id.count <= CognitiveSubjectReference.studioEntryCitationLimit,
+                  DreamPart.redact(id) == id, seen.insert(id).inserted else { continue }
+            cited.append(id)
             if cited.count >= studioCitationLimit { break }
         }
         return cited
     }
 
-    /// Keep journal IDs verbatim so diary citations resolve exactly to journal.jsonl.
     static func studioCitationLine(_ entryIDs: [String]) -> String {
         guard !entryIDs.isEmpty else { return "" }
         let refs = entryIDs.map { "(studio entry \($0))" }.joined(separator: " ")
@@ -528,7 +490,6 @@ public actor DreamCycleRunner {
         out += "\(payload.summary)\n\n"
         out += "_Mood: \(payload.mood)_\n\n"
         if let affect = payload.affect { out += "_Affect: \(affect)_\n\n" }
-        // Write felt-source provenance beside mood after generation; it supplies no extra prompt context.
         out += Self.studioCitationLine(studioEntryIDs)
         if !payload.emergingThemes.isEmpty {
             out += "**Emerging themes:**\n"
@@ -550,7 +511,6 @@ public actor DreamCycleRunner {
         return out
     }
 
-    /// Give each section its own peers and claim lines so provenance binds to that dream rather than the entire day.
     private static func renderCombinedEntry(heading: String, body: String, claims: [DreamClaim],
                                             sources: [DreamSourceRef]) throws -> String {
         var out = "\(heading)\n\n" + body

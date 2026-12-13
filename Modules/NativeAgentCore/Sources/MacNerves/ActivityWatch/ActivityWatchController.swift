@@ -36,18 +36,23 @@ public final class ActivityWatchController {
         case deleted(rows: Int)
         case failed(message: String)
     }
+    public enum ExclusionResult: Sendable {
+        case saved(bundleID: String, purge: DeletionResult)
+        case unconfirmed(message: String)
+    }
 
-    /// Persist policy before propagating it so a crash cannot leave capture running under unrecorded consent.
+    private enum PolicySave {
+        case saved
+        case failed(String)
+    }
+
     public private(set) var policy: ActivityPolicy
-    /// `policy` retains its last checked values on failure; these are not current authority.
     public private(set) var policyAvailability: PolicyAvailability = .loading
     public var isPolicyAvailable: Bool { policyAvailability == .available }
-    /// Initial UI defaults are not consent; tighten external changes against the first checked saved policy.
     private var hasCheckedPolicy = false
 
     public private(set) var isCapturing = false
 
-    /// Bound failure history without letting a later benign notice erase capture-stop or purge evidence.
     public private(set) var issues: [ActivityCaptureIssue] = []
 
     public var lastError: String? { primaryIssue?.message }
@@ -55,7 +60,6 @@ public final class ActivityWatchController {
         presentationIssues.first
     }
 
-    /// Sort by impact then recency so harmless notices cannot bury consequential failures.
     public var presentationIssues: [ActivityCaptureIssue] {
         issues.sorted {
             $0.severity == $1.severity
@@ -72,7 +76,7 @@ public final class ActivityWatchController {
     private let errorCause: @MainActor (Error, String) -> String
     private let criticalIssueNotifier: @MainActor (ActivityCaptureIssue) -> Void
     private var spanStore: ActivitySpanStore?
-    @ObservationIgnored private var policyTask: Task<Bool, Never>?
+    @ObservationIgnored private var policyTask: Task<Void, Never>?
     private var shuttingDown = false
     private var watcher: ActivityWatcher?
     private var startupTask: Task<Void, Never>?
@@ -98,18 +102,15 @@ public final class ActivityWatchController {
                 policy = try await Task.detached(priority: .utility) { try policyStore.loadChecked() }.value
                 hasCheckedPolicy = true
                 policyAvailability = .available
-                return true
             } catch {
                 let message = errorMessage(error, "read the activity policy")
                 policyAvailability = .unavailable(message)
                 await recordIssue(message, severity: .critical)
-                return false
             }
         }
     }
 
 
-    /// Gate before store construction as well as observer installation: capture-off must create no activity database.
     public func startAtLaunch() {
         guard !shuttingDown else { return }
         if policyEventsTask == nil {
@@ -152,7 +153,7 @@ public final class ActivityWatchController {
         startupTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.startupTask = nil }
-            _ = await self.policyTask?.value
+            await self.policyTask?.value
             guard !Task.isCancelled, !self.shuttingDown, self.isPolicyAvailable,
                   self.policy.captureEnabled else { return }
             guard let watcher = await self.ensureWatcher(), !Task.isCancelled,
@@ -175,7 +176,6 @@ public final class ActivityWatchController {
         refreshCapturingFlag()
     }
 
-    /// Start watcher settlement before termination blocks the main actor; scheduling teardown there would deadlock.
     public func makeTerminationDrain() -> Task<Void, Never> {
         if let terminationDrain { return terminationDrain }
         shuttingDown = true
@@ -203,7 +203,7 @@ public final class ActivityWatchController {
                 await events?.value
                 await retention?.value
                 await retentionEvents?.value
-                _ = await policy?.value
+                await policy?.value
             }
         }
         terminationDrain = drain
@@ -257,8 +257,8 @@ public final class ActivityWatchController {
     private func reloadPolicy() async {
         let previous = policyTask
         let task = Task { [self] in
-            _ = await previous?.value
-            guard !shuttingDown else { return false }
+            await previous?.value
+            guard !shuttingDown else { return }
             let loaded: ActivityPolicy
             do {
                 let policyStore = policyStore
@@ -269,52 +269,45 @@ public final class ActivityWatchController {
                 await watcher?.policyUnavailable()
                 refreshCapturingFlag()
                 await recordIssue(message, severity: .critical)
-                return false
+                return
             }
-            guard !shuttingDown else { return false }
+            guard !shuttingDown else { return }
             if !hasCheckedPolicy {
                 policy = loaded
                 hasCheckedPolicy = true
                 policyAvailability = .available
                 if loaded.captureEnabled { startCapture() }
                 scheduleRetention()
-                return true
+                return
             }
             let wasAvailable = isPolicyAvailable
             let admitted = ActivityWatcher.safelyPolled(loaded, current: policy, currentlyEnabled: policy.captureEnabled)
-            // Queries read the file, so it holds the policy in force: an outside edit this refused or trimmed is written back out of it.
             let inForce = admitted ?? policy
             if loaded != inForce {
                 do {
                     let policyStore = policyStore
                     try await Task.detached(priority: .utility) {
-                        // Only over the bytes this decision read: a newer outside edit is its own reload's to judge, never this one's to
-                        // overwrite (an outside disable must not be lost to an older trim).
                         guard try policyStore.loadChecked() == loaded else { return }
                         try policyStore.save(inForce)
                     }.value
                 } catch { await recordIssue(errorMessage(error, "restore the activity policy in force"), severity: .critical) }
             }
             guard let safe = admitted else {
-                // A readable external enable is still not consent. Keep the
-                // existing choices and require a settings decision to enable.
                 policyAvailability = .available
                 scheduleRetention()
-                return true
+                return
             }
             policyAvailability = .available
             scheduleRetention()
-            guard safe != policy || !wasAvailable else { return true }
+            guard safe != policy || !wasAvailable else { return }
             policy = safe
             watcher?.updatePolicy(safe)
             refreshCapturingFlag()
-            return true
         }
         policyTask = task
-        _ = await task.value
+        await task.value
     }
 
-    /// Open only an existing store: checking for rows to purge must not create a database before capture consent.
     private func existingStore() async throws -> ActivitySpanStore? {
         if let spanStore { return spanStore }
         let store = try await ActivitySpanStore.acquire(dataRoot: dataRoot, existingOnly: true)
@@ -323,26 +316,30 @@ public final class ActivityWatchController {
     }
 
 
-    /// Settings readers await the same serialized policy owner; stale checked
-    /// choices are never presented as current consent while authority is unavailable.
     public func checkedPolicy() async throws -> ActivityPolicy {
-        _ = await policyTask?.value
-        guard isPolicyAvailable else {
-            if case .unavailable(let detail) = policyAvailability {
-                throw ActivityPolicyStore.StoreError.unavailable(detail)
-            }
-            throw ActivityPolicyStore.StoreError.unavailable("the initial read has not completed")
-        }
-        return policy
+        await policyTask?.value
+        return try policyRead.get()
     }
 
-    /// Persist before propagating: failed writes must never leave capture under consent absent from disk.
+    public func settingsReading() async -> (
+        policy: Result<ActivityPolicy, ActivityPolicyStore.StoreError>, issues: [ActivityCaptureIssue], purged: Int?
+    ) {
+        await policyTask?.value
+        return (policyRead, presentationIssues, lastPurgedRowCount)
+    }
+
+    private var policyRead: Result<ActivityPolicy, ActivityPolicyStore.StoreError> {
+        switch policyAvailability {
+        case .available: .success(policy)
+        case .unavailable(let detail): .failure(.unavailable(detail))
+        case .loading: .failure(.unavailable("the initial read has not completed"))
+        }
+    }
+
     @discardableResult
     public func apply(expecting baseline: ActivityPolicy? = nil, _ change: @escaping @MainActor (inout ActivityPolicy) -> Void) async -> Bool {
         guard !shuttingDown else { return false }
-        let previous = policyTask
-        let task = Task { [self] in
-            _ = await previous?.value
+        return await enqueuePolicyEdit { [self] in
             guard isPolicyAvailable else { return false }
             if let baseline, baseline != policy {
                 await recordIssue("Activity settings changed while editing. Read them and apply the edit again.", severity: .critical)
@@ -350,37 +347,44 @@ public final class ActivityWatchController {
             }
             var next = policy
             change(&next)
-            return await persist(next)
+            guard case .saved = await persist(next) else { return false }
+            return true
         }
-        policyTask = task
-        return await task.value
     }
 
-    private func persist(_ next: ActivityPolicy) async -> Bool {
-        if next == policy { return true }
+    private func enqueuePolicyEdit<Value: Sendable>(_ edit: @escaping @MainActor () async -> Value) async -> Value {
+        await withCheckedContinuation { completion in
+            let previous = policyTask
+            policyTask = Task {
+                await previous?.value
+                completion.resume(returning: await edit())
+            }
+        }
+    }
+
+    private func persist(_ next: ActivityPolicy) async -> PolicySave {
+        if next == policy { return .saved }
         do {
             let policyStore = policyStore
             try await Task.detached(priority: .utility) { try policyStore.save(next) }.value
         } catch {
-            await recordIssue(errorMessage(error, "save the activity policy"), severity: .critical)
-            return false
+            let message = errorMessage(error, "save the activity policy")
+            await recordIssue(message, severity: .critical)
+            return .failed(message)
         }
         policy = next
         hasCheckedPolicy = true
         policyAvailability = .available
-        guard !shuttingDown else { return true }
+        guard !shuttingDown else { return .saved }
 
         if let watcher {
-            // The watcher fences capture immediately, before asynchronous teardown.
             watcher.updatePolicy(next)
         } else if next.captureEnabled {
             startCapture()
         }
-        // Lifecycle invalidations keep this exact after asynchronous teardown;
-        // this immediate read covers the mutation edge itself without a timer.
         refreshCapturingFlag()
         scheduleRetention()
-        return true
+        return .saved
     }
 
     public func setCaptureEnabled(_ enabled: Bool) async {
@@ -397,43 +401,43 @@ public final class ActivityWatchController {
     }
 
 
-    /// Hold policy order through purge and physical WAL/VACUUM cleanup; logically hidden rows are not private deletion.
-    public func addExclusion(bundleID: String) async {
-        guard !shuttingDown else { return }
-        lastPurgedRowCount = nil
+    public func addExclusion(bundleID: String) async -> ExclusionResult {
+        guard !shuttingDown else { return .unconfirmed(message: "Activity settings are shutting down.") }
         let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let previous = policyTask
-        let task = Task { [self] in
-            _ = await previous?.value
-            guard isPolicyAvailable else { return false }
-            var next = policy
-            next.excludedBundleIDs.insert(trimmed)
-            // Never purge rows unless the exclusion first became durable.
-            guard await persist(next) else { return false }
-            do {
-                if let watcher {
-                    lastPurgedRowCount = try await watcher.purgeExcluded(bundleID: trimmed)
-                } else {
-                    lastPurgedRowCount = try await existingStore()?.purge(bundleID: trimmed) ?? 0
-                }
-            } catch {
-                await recordIssue(
-                    "Excluded \(trimmed), but couldn't delete what was already recorded. " + errorCause(error, "delete excluded activity rows"),
-                    severity: .critical
-                )
+        guard !trimmed.isEmpty else { return .unconfirmed(message: "The chosen app has no readable bundle identity.") }
+        return await enqueuePolicyEdit { [self] in
+            lastPurgedRowCount = nil
+            var next: ActivityPolicy
+            switch policyRead {
+            case .success(let checked): next = checked
+            case .failure(let error): return .unconfirmed(message: error.localizedDescription)
             }
-            return true
+            next.excludedBundleIDs.insert(trimmed)
+            if case .failed(let message) = await persist(next) {
+                return .unconfirmed(message: message)
+            }
+            do {
+                let rows: Int
+                if let watcher {
+                    rows = try await watcher.purgeExcluded(bundleID: trimmed)
+                } else {
+                    rows = try await existingStore()?.purge(bundleID: trimmed) ?? 0
+                }
+                lastPurgedRowCount = rows
+                return .saved(bundleID: trimmed, purge: .deleted(rows: rows))
+            } catch {
+                let cause = errorCause(error, "delete excluded activity rows")
+                let message = "Excluded \(trimmed), but couldn't delete what was already recorded. " + cause
+                await recordIssue(message, severity: .critical)
+                return .saved(bundleID: trimmed, purge: .failed(message: message))
+            }
         }
-        policyTask = task
-        _ = await task.value
     }
 
     public func removeExclusion(bundleID: String) async {
         await apply { $0.excludedBundleIDs.remove(bundleID) }
     }
 
-    /// Hide non-overridable exclusions so the UI cannot offer a control that silently does nothing.
     public var removableExclusions: [String] {
         policy.excludedBundleIDs
             .subtracting(ActivityPolicy.alwaysExcludedBundleIDs)
@@ -441,7 +445,6 @@ public final class ActivityWatchController {
     }
 
 
-    /// Wiping history preserves settings so forgetting observations cannot reset the user’s consent.
     @discardableResult
     public func wipeAll() async -> DeletionResult {
         lastPurgedRowCount = nil
@@ -481,7 +484,6 @@ public final class ActivityWatchController {
                 case .paused:
                     return
                 case .retry:
-                    // A failed pass still owes work; retain its stamp and avoid spinning on an already-past due time.
                     delay = ActivityRetentionRunner.defaultInterval
                 case .checked:
                     do { delay = try ActivityRetentionRunner(dataRoot: self.dataRoot).nextRunDelay() }
@@ -500,7 +502,7 @@ public final class ActivityWatchController {
     }
 
     private func runRetention() async -> RetentionPass {
-        _ = await policyTask?.value
+        await policyTask?.value
         guard isPolicyAvailable, !Task.isCancelled else { return .paused }
         let runner = ActivityRetentionRunner(dataRoot: dataRoot)
         do {
@@ -514,7 +516,6 @@ public final class ActivityWatchController {
             )
             return .checked
         } catch {
-            // Retention failure leaves older local history in place and must remain visible.
             await recordIssue(
                 """
                 Activity retention could not complete this pass; cleanup will retry in six hours. Repair its policy, cadence or store \
@@ -536,10 +537,8 @@ public final class ActivityWatchController {
         if issue.severity == .critical {
             criticalIssueNotifier(issue)
         }
-        await ExperienceStore.record(dataRoot, issue.id.uuidString) { store in
-            try await store.begin(Experience(id: issue.id.uuidString, kind: .run,
-                outcome: .init(domain: "activity_watch", status: "failed", effects: .unknown),
-                face: .init(words: issue.message, artifacts: [])))
-        }.value
+        await ExperienceStore.record(dataRoot, issue.id.uuidString, [.begin(Experience(id: issue.id.uuidString, kind: .run,
+            outcome: .init(domain: "activity_watch", status: "failed", effects: .unknown),
+            face: .init(words: issue.message, artifacts: [])))]).value
     }
 }

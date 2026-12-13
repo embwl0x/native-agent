@@ -12,7 +12,6 @@ public actor TurnTraceThinkingReader {
     }
     public struct Snapshot: Sendable {
         public let today: Counts
-        /// Today and the preceding six days, using the trace writer's calendar.
         public let week: Counts
     }
     private struct Day {

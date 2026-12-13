@@ -2,7 +2,6 @@ import Synchronization
 import Foundation
 // Blueprint: | `SenseTurnReads.swift` | `SenseTurnReads`: bounded turn-local served-version evidence |
 
-/// The execution owner passes this accumulator to parallel reads; the next execution makes its own.
 public final class SenseTurnReads: Sendable {
     private struct State {
         var reads: [SenseProvenance] = []

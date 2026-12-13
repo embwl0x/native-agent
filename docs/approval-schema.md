@@ -20,8 +20,8 @@ the message ID when the transaction ID is absent. `MacSyncEngine` verifies the
 inner HMAC before it consults any transaction state. It checks freshness for
 new admission using the outer timestamp (at most 24 hours old and at most
 15 minutes ahead) and requires readable inner `createdAt`. A retained
-identity is bound to the message ID and inner body digest. Conflicting or
-unreadable bindings refuse without replacement.
+identity is bound to the message ID and inner body digest. A conflicting binding
+or an unreadable record, including an unknown ledger state, refuses without replacement.
 Retries keep the retained signed envelope. `MacSyncEngine` returns retained
 evidence for a matching completed transaction even after the freshness window,
 without dispatching again. A dispatched reservation without a retained
@@ -34,8 +34,10 @@ uses HMAC-SHA256 over sorted-key JSON after removing only `signature`, and
 accepts case-insensitive hex. `DeviceApprovalSignature` separately verifies
 the phone's Ed25519 signature over sorted JSON with both signature fields
 removed. Its public-key fingerprint is the device ID.
-`PairedPhoneStore` checks the locally authorized phone identity; a phone
-can request pairing before the user grants it. See
+`PairedPhoneStore` checks the locally authorized phone identity. A signed
+`pairDevice` request awaiting the user's approval returns `status: pending`,
+`ok: false`, and a pairing instruction in `message`. Its `result_class: succeeded`
+records receipt of the request. The phone waits for the Mac's acceptance. See
 [iPhone approval pairing](ios-device-pairing.md) for the user flow.
 
 ## Action names
@@ -49,8 +51,11 @@ can request pairing before the user grants it. See
 
 `MacSyncActionRouter` sends approval levers to the Mac's decision owner.
 Inbox approval rows route `approve`, `approve_task` and `reject` to that
-same owner. Other actions go to the matter's displayed lever or the
-inline-interaction owner.
+same owner. `InboxActionVocabulary.ApprovalAction` supplies the IDs for
+displayed approval choices, the Mac's Inbox action bindings, the iPhone's
+confirmed approval shortcut, signed routing, authority checks and dispatch.
+`deny` remains an alias for `reject`. Other actions go to the matter's
+displayed lever or the inline-interaction owner.
 
 The phone sends this inner `InboxAction` for a drawn approval.
 
@@ -74,15 +79,15 @@ The phone sends this inner `InboxAction` for a drawn approval.
 }
 ```
 
-`MacSyncActionRouter` requires a decodable `expectedCall` and an operation UUID
-when `answers` is `"true"`. It checks `undoOf` as a UUID when supplied and
-decodes `values` as a JSON object of named form fields. `values` and
-`formRevision` require the drawn-call path. [Phone Face revisions](mobile_companion.md#remote-actions-and-snapshots)
+`MacSyncActionRouter` requires `answers: "true"`, a decodable `expectedCall`
+and an operation UUID for every `faceAction`. It checks `undoOf` as a UUID
+when supplied and decodes `values` as a JSON object of named form fields.
+[Phone Face revisions](mobile_companion.md#remote-actions-and-snapshots)
 describes the publication check.
 
 ## Resolution and execution
 
-`SwiftNativeApprovalInbox` owns the durable record.
+`ApprovalInbox` owns the durable record.
 `ApprovalExecution` resolves the exact row using
 `ApprovalResolutionProvenance`. Taps carry their verified door. The agent
 can carry the user's decision from an eligible opening message in a local
@@ -95,13 +100,20 @@ reads and approval decisions, including Inbox `archive`, `dismiss` and
 authority. Telegram's eligible channel case is checked explicitly. A displayed
 row projects the approval's user-addressed matter.
 
-Approved effects go to their domain executor or through exact tool replay
-with the [door's authority checks](ONE_DOOR.md#authority-and-receipts).
+Approved effects go to their domain executor, through exact tool replay, or
+through the live call that filed a local Desk click approval. The
+[door's authority checks](ONE_DOOR.md#authority-and-receipts) apply, and
+`ApprovalExecution` submits the Desk call's outcome to the shared receipt owner.
 While `ApprovalExecutionOwners` holds a returned outcome in process, a
 matching authorized decision can save its owed receipt without dispatching
-again. A process loss before durable receipt storage leaves a spent effect
-unknown. The spend fence prevents replay of that effect. [Stop](STOP.md)
-governs settlement after cancellation.
+again. A Desk click reports a receipt-save failure with the available effect
+evidence. The local approval row in Inbox offers **Save receipt** while that
+outcome remains in process. The Desk call executes inline, and exiting before
+the receipt is saved loses the retained outcome. For exact tool replay, the
+durable spend fence prevents repeating a spent effect whose outcome was lost.
+The inbox checks for an existing result under its write lock before recording
+interrupted or blocked replay evidence. A stale scan keeps the saved result.
+[Stop](STOP.md) governs settlement after cancellation.
 
 ## Approval receipts
 
@@ -114,12 +126,17 @@ approved action's `result_class` and `executionStatus`. Legacy responses
 can include canonical approval and Inbox readbacks, with readback errors
 reported separately from the committed decision.
 
+`ContactThread` inserts healed conversation receipts before newer transcript
+rows or updates the existing receipt by approval ID. Other saved rows keep
+their original bytes. Receipt healing removes an interrupted final append under
+the transcript lock. Malformed committed rows leave the receipt write unavailable.
+
 `MacSyncEngine` signs the string-valued response with the pairing HMAC and
 retains completed results at `responses/<msgId>.json` before `iCloudBridge`
 publishes `icloud_action_response`. See the
 [phone's signature and correlation checks](mobile_companion.md#remote-actions-and-snapshots).
 
-`SwiftNativeApprovalInbox` owes a reporting turn to an originating approval
+`ApprovalInbox` owes a reporting turn to an originating approval
 conversation or a retained reporting claim. Mirroring a review card creates
 no reporting obligation. At 300 records it evicts the oldest eligible
 terminal rows. Current-life pending approvals, approvals awaiting execution

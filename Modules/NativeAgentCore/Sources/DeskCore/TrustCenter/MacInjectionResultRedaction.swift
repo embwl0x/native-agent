@@ -4,9 +4,7 @@ import PersistenceCore
 import NativeAgentShared
 // Blueprint: | `MacInjectionResultRedaction.swift` | Mask returned secret values recursively |
 
-/// Echoed secrets are redacted at the source and every downstream result-preview boundary.
 public enum MacInjectionResultRedaction {
-    /// Result keys that can echo an injected secret back. Deliberately the value-bearing names only: counts, digests, roles, and frames are safe.
     public static let secretResultKeys: Set<String> = ["value", "text"]
 
     public static func redactedSecret(_ secret: String) -> JSONValue {
@@ -17,7 +15,6 @@ public enum MacInjectionResultRedaction {
         ])
     }
 
-    /// Idempotently walk injection results so already-redacted objects survive downstream boundaries.
     public static func redacted(tool: String, result: JSONValue, turn: Turn?, catalog: [String: AppActionBinding]? = nil) -> JSONValue {
         guard MacInjectionToolNames.isInjectionTool(tool)
             || MacInjectionArgRedaction.carriesSecretArgs(tool: tool, turn: turn, catalog: catalog) else { return result }

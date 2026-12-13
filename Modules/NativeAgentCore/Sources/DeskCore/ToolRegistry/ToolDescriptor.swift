@@ -6,7 +6,6 @@ import PersistenceCore
 // Blueprint: | `ToolDescriptor.swift` | `ToolDescriptor`, `AppActionBinding`: one call/effect declaration |
 
 
-/// Register categories beside dispatcher names so a new built-in cannot silently become an unreviewed presentation catch-all.
 public enum ChatToolCatalogBucket: String, CaseIterable, Sendable {
     case shell
     case system
@@ -59,7 +58,6 @@ public struct ToolDescriptor: Sendable {
     public var name: String { schema.name }
 }
 
-/// Core reads declared app policy without importing its executor.
 public struct AppActionBinding: Sendable {
     public let tool: String
     public let fixedInput: [String: JSONValue]
@@ -70,7 +68,6 @@ public struct AppActionBinding: Sendable {
     public struct Lever: Sendable, Equatable {
         public let why: String
         public let asks: Bool
-        /// Arguments under which the call is the agent's own: it only narrows what the agent has.
         public let freely: [String: JSONValue]
         public let name: String
         public init(why: String, asks: Bool, freely: [String: JSONValue] = [:], name: String = "") {
@@ -86,19 +83,14 @@ public struct AppActionBinding: Sendable {
     public var read: Bool
     public let readWhen: [String: JSONValue]
     public let secretArgs: [String]
-    /// Evidence binds through the execution owner's argument contract before applying content redaction.
     public let boundArguments: @Sendable ([String: JSONValue]) throws -> [String: JSONValue]
     public let lifecycle: CapabilityLifecycle.Action?
     public let toolClass: ToolClass
     public let reach: ToolReach
     public let capabilities: CapabilitySet
-    /// Subject arguments distinguish debts so success settles only its own target.
     public let subject: [String]
-    /// The page the action lives on, as the door names it; "*" when every page shares it.
     public let page: String
     public let declaredArguments: Set<String>
-    /// The agent's own words to the user (`chat.post`): no act on anyone's world and no send to a third party, so no posture and no
-    /// steering of the turn holds it on a card.
     public let voice: Bool
 
     public init(lever: Lever?, irreversible: Bool, read: Bool, secretArgs: [String],
@@ -118,11 +110,9 @@ public struct AppActionBinding: Sendable {
         self.declaredArguments = declaredArguments
         self.toolClass = toolClass
         self.reach = reach
-        // A door action writes the app's own data unless it says otherwise.
         self.capabilities = capabilities ?? (toolClass == .read ? toolClass.baseCapabilities : toolClass.baseCapabilities.union(.appDataWrite))
     }
 
-    /// Repair identity must preserve the declared subject across door argument renaming.
     public static func repairOperation(_ action: String, _ args: [String: JSONValue]) -> String {
         let binding = declaredBinding(action)
         let subject = (binding?.subject ?? []).compactMap { (args[$0] ?? binding?.rename[$0].flatMap { args[$0] })?.stringValue }
@@ -149,8 +139,10 @@ public struct AppActionBinding: Sendable {
         return "page:" + page + (item.map { $0.isEmpty ? "" : "/" + $0 } ?? "")
     }
 
+    public var mayRead: Bool { toolClass == .read || (!readWhen.isEmpty && Self.builtInToolName(tool)) }
+
     public func readOnly(args: [String: JSONValue]) -> Bool {
-        read || (!readWhen.isEmpty && readWhen.allSatisfy { (args[$0.key] ?? .null) == $0.value })
+        mayRead && (read || (!readWhen.isEmpty && readWhen.allSatisfy { (args[$0.key] ?? .null) == $0.value }))
     }
 
     public typealias PartLookup = @Sendable (String, Turn?) throws -> AppActionBinding?
@@ -198,7 +190,6 @@ public struct AppActionBinding: Sendable {
     public static func declaredSchema(_ tool: String) -> LLMToolSchema? { descriptor(tool)?.schema }
     public static func declaredBucket(_ tool: String) -> ChatToolCatalogBucket? { descriptor(tool)?.bucket }
 
-    /// A door binding may execute this tool only under the action's current argument contract.
     public static func bindsTool(_ tool: String) -> Bool {
         let name = tool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return projected { try declarations.actions.get().values.contains { $0.tool.lowercased() == name } } == true
@@ -219,25 +210,21 @@ public struct AppActionBinding: Sendable {
         return policy
     }
 
-    /// A part runs a verb its header answers under the part's own tool with the verb in its input; that verb's binding judges the call.
     public static func answeredVerb(tool: String, input: [String: JSONValue], turn: Turn?, catalog: [String: AppActionBinding]? = nil, parts: PartLookup? = nil) throws -> String? {
         guard case .string(let verb)? = input["verb"], let answered = try binding(verb, turn: turn, catalog: catalog, parts: parts),
               answered.tool == tool, answered.fixedInput["verb"] == .string(verb) else { return nil }
         return verb
     }
 
-    /// Every action maps door names to its host's through `rename` alone; a folded action's rename already carries its tool's door names.
     public func arguments(_ args: [String: JSONValue]) -> [String: JSONValue] {
         var call: [String: JSONValue] = [:]
         for key in args.keys.sorted() {
             let name = rename[key] ?? key
-            // Conflicting spellings stay visible to validation, never one picked arbitrarily.
             if name != key, rename[name] == nil, let other = args[name], other != args[key] { call[key] = args[key] } else { call[name] = args[key] }
         }
         return call.merging(fixedInput) { _, fixed in fixed }
     }
 
-    /// Pure declaration lookup for name/receipt projection. Runtime admission uses `binding`, which also checks the authored owner and can fail.
     public static func declaredBinding(_ id: String) -> AppActionBinding? {
         projected { try declarations.actions.get()[id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] }
     }

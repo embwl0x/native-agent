@@ -3,7 +3,6 @@ import PersistenceCore
 import NativeAgentShared
 // Blueprint: | `DeskNotify.swift` | `DeskNotificationRead`, `DeskNotificationProposal`: native consent and locked settlement |
 
-/// Part decisions are proposals; native policy retains write authority.
 public struct DeskNotificationProposal: Codable, Sendable {
     public struct Notification: Codable, Sendable {
         public let handle: String
@@ -34,12 +33,13 @@ public struct DeskNotificationRead: Sendable {
     public let now: Date
     public let unmute: Bool
     private let facts: [String: (parking: (parked: Bool, until: Date?), observed: DeskNagObservation)]
+    private var allowsAutomaticReminders: Bool { config.enabled }
 
     public static func read(dataRoot: URL, now: Date, unmute: Bool = false) async throws -> Self {
-        let store = SwiftNativeDeskStore(dataRoot: dataRoot)
-        let state = try await SwiftNativePersistenceCore.withFileLock(store.opsPath) {
+        let store = DeskStore(dataRoot: dataRoot)
+        let state = try await DurableFiles.withFileLock(store.opsPath) {
             let feed = try await store.readFeedUnlocked()
-            return SwiftNativeDeskStore.compact(base: feed.base, feed.ops)
+            return DeskStore.compact(base: feed.base, feed.ops)
         }
         let config = try await DeskNagConfigStore(dataRoot: dataRoot).loadChecked()
         let plan = DeskSequencing.compute(state, now: now)
@@ -52,7 +52,6 @@ public struct DeskNotificationRead: Sendable {
         return Self(state: state, config: config, now: now, unmute: unmute, facts: facts)
     }
 
-    /// Keep notes, refs and work receipts outside the policy boundary.
     public var input: JSONValue {
         func seconds(_ date: Date?) -> JSONValue { date.map { .double($0.timeIntervalSince1970) } ?? .null }
         var facts: [String: JSONValue] = [:]
@@ -79,38 +78,39 @@ public struct DeskNotificationRead: Sendable {
                 "notify": item.notify.toJSON(),
             ])
         }
+        var policyConfig = config
+        policyConfig.enabled = unmute ? config.enabled : allowsAutomaticReminders
         return .object([
             "availability": .string("ready"), "mode": .string(unmute ? "unmute" : "tick"),
             "now": .double(now.timeIntervalSince1970), "items": .array(items),
-            "facts": .object(facts), "config": config.toJSON(),
+            "facts": .object(facts), "config": policyConfig.toJSON(),
             "graphDepth": .int(Int64(deskMaxGraphDepth)), "myQueue": .string(MyQueue.project),
-            "muteSet": .bool(config.mutedUntil?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false),
-            "muteEnd": seconds(config.mutedUntil.flatMap(DeskSequencing.parseDeferStamp)),
+            "muteSet": .bool(config.muteStamp != nil),
+            "muteEnd": seconds(config.muteEnd),
         ])
     }
 
-    /// Part answers cannot override native consent or ceilings.
     public func validate(_ proposal: DeskNotificationProposal) throws {
         func unique(_ handles: [String]) -> Bool { Set(handles).count == handles.count }
         guard unique(proposal.notifications.map(\.handle)), unique(proposal.nags.map(\.handle)),
               unique(proposal.consume), proposal.deadline.map({ $0.isFinite && $0 > now.timeIntervalSince1970 }) ?? true,
               (!unmute || proposal.openWindow),
-              !proposal.openWindow || unmute || (config.enabled && config.muteHasElapsed(now: now)) else { throw InvalidProposal() }
+              !proposal.openWindow || unmute || (allowsAutomaticReminders && config.muteHasElapsed(now: now)) else { throw InvalidProposal() }
         for notification in proposal.notifications {
             guard let item = state.items.first(where: { $0.handle == notification.handle }),
                   notification.observedUpdatedAt == item.updatedAt,
                   facts[item.handle]?.parking.parked == false,
                   let level = NotifyLevel(rawValue: notification.level), [.direct, .urgent].contains(level),
                   let ceiling = notificationConsent(item), level != .urgent || ceiling == .urgent,
-                  notification.oneTimeAnnouncement == Self.explicit(item) else { throw InvalidProposal() }
+                  notification.oneTimeAnnouncement == item.notify.isExplicitOnly else { throw InvalidProposal() }
             if let last = item.notify.lastNotifiedAt.flatMap(DeskClock.parseISO) {
                 let revision = item.status.isTerminal
                     ? item.closedAt.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap(DeskClock.parseISO) : DeskClock.parseISO(item.updatedAt)
-                guard !Self.explicit(item), let revision, revision > last else { throw InvalidProposal() }
+                guard !item.notify.isExplicitOnly, let revision, revision > last else { throw InvalidProposal() }
             }
         }
         for nag in proposal.nags {
-            guard config.enabled, !config.isMuted(now: now), !proposal.openWindow,
+            guard allowsAutomaticReminders, !config.isMuted(now: now), !proposal.openWindow,
                   let item = state.items.first(where: { $0.handle == nag.handle }),
                   facts[item.handle]?.parking.parked == false,
                   !item.status.isTerminal, item.project != MyQueue.project, config.scopeEnabled(for: item),
@@ -120,23 +120,20 @@ public struct DeskNotificationRead: Sendable {
         for handle in proposal.consume {
             guard let item = state.items.first(where: { $0.handle == handle }), !item.status.isTerminal,
                   config.scopeEnabled(for: item),
-                  unmute || config.enabled && (!config.isMuted(now: now) || proposal.openWindow) else { throw InvalidProposal() }
+                  unmute || allowsAutomaticReminders && (!config.isMuted(now: now) || proposal.openWindow) else { throw InvalidProposal() }
         }
     }
 
-    /// Compare both sources under native locks; consume expiry windows only after delivery.
-    /// Execute no JavaScript while locked; stale reads fail visibly without replay.
     public func commit(_ proposal: DeskNotificationProposal, dataRoot: URL, digestAccepted: Bool = false) async throws -> DeskNagConfig {
         try validate(proposal)
         try Task.checkCancellation()
-        let store = SwiftNativeDeskStore(dataRoot: dataRoot)
-        return try await SwiftNativePersistenceCore.withFileLock(store.opsPath) {
+        let store = DeskStore(dataRoot: dataRoot)
+        return try await DurableFiles.withFileLock(store.opsPath) {
             try Task.checkCancellation()
             let feed = try await store.readFeedUnlocked()
-            let currentState = SwiftNativeDeskStore.compact(base: feed.base, feed.ops)
+            let currentState = DeskStore.compact(base: feed.base, feed.ops)
             guard currentState.items == state.items else { throw ChangedRead() }
-            // Delivery holds belong to the router; Desk retains only its own mute and digest rules.
-            if !unmute && (!config.enabled
+            if !unmute && (!allowsAutomaticReminders
                 || proposal.openWindow && !proposal.digest.isEmpty && !digestAccepted) {
                 guard try await DeskNagConfigStore(dataRoot: dataRoot).loadChecked() == config else { throw ChangedRead() }
                 return config
@@ -157,7 +154,6 @@ public struct DeskNotificationRead: Sendable {
         }
     }
 
-    /// Failed delivery must leave movement and attention available for a later attempt.
     public func recordNagDelivery(_ nag: DeskNotificationProposal.Nag, dataRoot: URL) async throws {
         guard let observed = facts[nag.handle]?.observed else { throw InvalidProposal() }
         _ = try await DeskNagConfigStore(dataRoot: dataRoot).updating { current in
@@ -177,10 +173,6 @@ public struct DeskNotificationRead: Sendable {
         var errorDescription: String? { "The Desk notification proposal exceeds its native consent or source bounds; this proposal was not published." }
     }
 
-    private static func explicit(_ item: DeskItem) -> Bool {
-        Set(item.notify.on.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }) == ["explicit"]
-    }
-
     private func notificationConsent(_ item: DeskItem) -> NotifyLevel? {
         if [.direct, .urgent].contains(item.notify.level) { return item.notify.level }
         guard item.notify.level == .quiet, item.notify.on.isEmpty,
@@ -190,7 +182,7 @@ public struct DeskNotificationRead: Sendable {
         while let handle = parent, seen.count <= deskMaxGraphDepth, seen.insert(handle).inserted {
             guard let ancestor = state.items.first(where: { $0.handle == handle }) else { return nil }
             if [.direct, .urgent].contains(ancestor.notify.level) {
-                return Self.explicit(ancestor) ? nil : ancestor.notify.level
+                return ancestor.notify.isExplicitOnly ? nil : ancestor.notify.level
             }
             parent = ancestor.parent
         }

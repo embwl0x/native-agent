@@ -10,25 +10,26 @@ public extension MaintenanceBackgroundWork {
         "telegram_poll", "slack_socket_mode", "doctor_auto_run",
     ]
 
-    /// Rebuild only config-bound registrations; a relaunch-bound loop cannot
-    /// report a restart without changing its captured configuration.
     @discardableResult
     static func restartLoop(
         id: String,
         manager: SenseCore.BackgroundLoopLifetimes,
         replacementLoop: @escaping @Sendable (String) -> LoopRegistration?
     ) async -> LoopRestartOutcome {
-        let registered = await manager.registered().contains(id)
         guard hotReloadableLoopIDs.contains(id) else {
+            let registered = await manager.registered().contains(id)
             return registered ? .requiresRelaunch(loopId: id) : .unknown(loopId: id)
         }
-        await manager.restartLoop(id: id) { replacementLoop(id) }
-        return await manager.registered().contains(id)
-            ? .restarted(loopId: id)
-            : .unknown(loopId: id)
+        switch await manager.restartLoop(id: id, newLoop: { replacementLoop(id) }) {
+        case .registered(.enabled): return .restarted(loopId: id)
+        case .registered(.disabled(_, let reason)), .registered(.unreadable(_, let reason)):
+            return .unavailable(loopId: id, reason: loopFailureCause(reason))
+        case .removed: return .unknown(loopId: id)
+        case .deferred: return .unavailable(loopId: id, reason: "Its configuration is queued for startup.")
+        case .interrupted: return .unavailable(loopId: id, reason: "The replacement did not complete.")
+        }
     }
 
-    /// A failed run alone is an observation, not a durable fault to repair.
     static func fileLoopFailureNotice(dataRoot: URL, loopId: String, error: String) async {
         let fix = loopSettingFix(loopId: loopId, error: error)
         await DoctorReadout.recordReadings([CheckResult(source: fix?.step ?? "Background loop registration: " + loopId,
@@ -37,7 +38,6 @@ public extension MaintenanceBackgroundWork {
             human_action: fix?.step, ask: fix?.ask, owner: nil)], dataRoot: dataRoot)
     }
 
-    /// Redact the first plain error clause so NSError metadata cannot leak through the card.
     static func loopFailureCause(_ error: String) -> String {
         if isTelegramTokenRejected(error) { return "Telegram rejected the bot token" }
         var text = NativeAppSecretRedactor.redactText(error)
@@ -54,8 +54,6 @@ public extension MaintenanceBackgroundWork {
         return text.isEmpty ? "it reported no reason" : String(text.prefix(160))
     }
 
-    /// Telegram answers a bad bot token with 401, which the poll reports as
-    /// `TelegramBotError.notConfigured` ("Telegram long poll: notConfigured").
     static func isTelegramTokenRejected(_ error: String) -> Bool {
         error.lowercased().contains("telegram") && error.contains("notConfigured")
     }

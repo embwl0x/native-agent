@@ -7,16 +7,12 @@ import NativeAgentShared
 // Blueprint: | `KnowledgeGraphContext.swift` | `KnowledgeGraphContext`: bounded selectable graph atoms; canonical verification |
 
 
-/// Keep relations selectable rather than always injected; adaptive policy and the relationship cap bound packet mass. Per-entity and total caps prevent hub
-/// entities from flooding the index; bodies stay short pointers to structure. An unreadable graph retains rebuild inputs but withholds unverified relations,
-/// leaving other context sources available. A missing graph starts empty; an unreadable graph cannot fail unrelated persona, memory or work context.
 struct KnowledgeGraphContext: ContextCompiledProjectionProvider, ContextAssociationProjecting, Sendable {
     static let owner = "nativeagent.knowledge-graph"
     static let schemaVersion = "knowledge-graph-context-projection-v1"
     static let maximumRelations = 192
     static let maximumRelationsPerEntity = 4
 
-    /// Personal-surface disclosure keeps local-private graph relations off Slack.
     static let surfaces: Set<ContextSurface> = Set(
         MemoryRecordDisclosurePolicy.localPrivateSurfaces.map(ContextSurface.init(rawValue:))
     )
@@ -33,7 +29,7 @@ struct KnowledgeGraphContext: ContextCompiledProjectionProvider, ContextAssociat
               let locator = change.canonicalLocator else { return false }
         let expected = switch change.namespace {
         case "persona": dataRoot.appendingPathComponent("memory/profile.json")
-        case StudioContext.invalidationNamespace: SwiftNativeStudioStore(dataRoot: dataRoot).journalPath
+        case StudioContext.invalidationNamespace: StudioStore(dataRoot: dataRoot).journalPath
         default: sqlite
         }
         return expected.standardizedFileURL == URL(fileURLWithPath: locator).standardizedFileURL
@@ -50,14 +46,12 @@ struct KnowledgeGraphContext: ContextCompiledProjectionProvider, ContextAssociat
         self.dataRoot = dataRoot
     }
 
-    /// Speak an edge only while its supporting memory is active, unchanged since compilation and disclosed on this surface.
     func verify(_ chosen: [ContextStoredAtom], in generation: ContextStoredGeneration,
                 surface: ContextSurface) async -> ContextTurnExclusion {
         let relations = chosen.filter { atom in
             generation.sources(id: atom.draft.sourceID).contains { $0.descriptor.owner == Self.owner }
         }
         guard !relations.isEmpty else { return ContextTurnExclusion() }
-        // Supporting memories cannot prove the graph is readable; selection and expansion must reread its canonical owner.
         let current: (sources: [ContextCompiledSource], failures: [ContextSourceID: String])
         do { current = Self.prepare(try await readRelations(), sourceIDs: Set(relations.map(\.draft.sourceID))) }
         catch {
@@ -89,7 +83,7 @@ struct KnowledgeGraphContext: ContextCompiledProjectionProvider, ContextAssociat
         guard !supported.isEmpty else { return exclusion }
         do {
             let ids = supported.map(\.1)
-            let memory = SwiftNativeMemoryV2.resolvedOwner(dataRoot: dataRoot)
+            let memory = MemoryStore.resolvedOwner(dataRoot: dataRoot)
             let byID = try await memory.uniqueContextRecords(ids: ids)
             exclusion.atomIDs.formUnion(supported.lazy.filter { _, id, compiled in
                 !MemoryContext.speakable(byID[MemoryStorage.contextRecordID(id)], compiledAt: compiled, on: surface)
@@ -120,7 +114,6 @@ struct KnowledgeGraphContext: ContextCompiledProjectionProvider, ContextAssociat
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            // Last known good remains rebuild input, never a claim of freshness.
             nativeLog("%@", "[context-kg] relation read failed: \(String(describing: error))")
             let ids = Set(previousSources.ids(owner: Self.owner))
             let unavailable = ids.isEmpty ? [ContextStableID.source(owner: Self.owner, locator: "knowledge-graph")] : Array(ids)
@@ -135,15 +128,15 @@ struct KnowledgeGraphContext: ContextCompiledProjectionProvider, ContextAssociat
     }
 
     private func readRelations() async throws -> [KnowledgeGraphContextRelation] {
-        let indexer = try SwiftNativeKnowledgeGraphIndexer(memorySQLitePath: sqlite)
+        let indexer = try KnowledgeGraphIndexer(memorySQLitePath: sqlite)
         return try await indexer.contextRelations(perSubjectLimit: Self.maximumRelationsPerEntity,
                                                 maximumRelations: Self.maximumRelations)
     }
 
     func associationGraph(in generation: ContextStoredGeneration) async throws -> ContextAssociationGraph {
         guard try MemoryPolicyGate.knowledgeGraphEnabled(dataRoot: dataRoot) else { return .init([]) }
-        let storage = try await SwiftNativeMemoryV2.resolvedStorage(dataRoot: dataRoot)
-        let input = try await SwiftNativeKnowledgeGraphIndexer.associationInputs(
+        let storage = try await MemoryStore.resolvedStorage(dataRoot: dataRoot)
+        let input = try await KnowledgeGraphIndexer.associationInputs(
             storage: storage, perSubject: Self.maximumRelationsPerEntity, total: Self.maximumRelations)
         var records: [String: ContextAtomID] = [:]
         for source in generation.sources where source.descriptor.owner == MemoryContext.owner {
@@ -202,7 +195,7 @@ struct KnowledgeGraphContext: ContextCompiledProjectionProvider, ContextAssociat
     }
 
     func verifiedRecords(_ ids: [String: ContextAtomID], in generation: ContextStoredGeneration, need: NeedSignal,
-                         audience: AssociationAudience, memory: SwiftNativeMemoryV2) async throws -> Set<ContextAtomID> {
+                         audience: AssociationAudience, memory: MemoryStore) async throws -> Set<ContextAtomID> {
         guard try MemoryPolicyGate.knowledgeGraphEnabled(dataRoot: dataRoot) else { return [] }
         let records = try await memory.uniqueContextRecords(ids: Array(ids.keys))
         let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, records.values.map(\.extras))
@@ -220,7 +213,6 @@ struct KnowledgeGraphContext: ContextCompiledProjectionProvider, ContextAssociat
 }
 
 extension KnowledgeGraphContext {
-    /// Group by subject so maximumAtomsPerSource prevents one entity consuming the packet's relationship budget.
     static func prepare(_ relations: [KnowledgeGraphContextRelation], sourceIDs: Set<ContextSourceID>? = nil)
         -> (sources: [ContextCompiledSource], failures: [ContextSourceID: String]) {
         let usable = relations.filter { relation in
@@ -267,7 +259,6 @@ extension KnowledgeGraphContext {
         return (sources, failures)
     }
 
-    /// Keep the body a short structural pointer so graph context cannot become a second memory block.
     static func body(_ relation: KnowledgeGraphContextRelation) -> String {
         let subject = NativeContextProjectionText.clean(relation.subject)
         let predicate = NativeContextProjectionText.clean(relation.predicate)
@@ -294,7 +285,6 @@ extension KnowledgeGraphContext {
         if let failure = relation.sourceDateFailure { throw MemoryV2Error.underlying(failure) }
         let body = self.body(relation)
         let atomID = relationAtomID(relation, sourceID: sourceID)
-        // Only named endpoints establish eligibility; predicates would let generic questions pull unrelated edges.
         let entities = [ContextEntity(kind: supportKind, id: Self.support(relation), label: "")] + [
             ContextEntity(
                 kind: ContextCorrectionScope.relationshipEntityKind,

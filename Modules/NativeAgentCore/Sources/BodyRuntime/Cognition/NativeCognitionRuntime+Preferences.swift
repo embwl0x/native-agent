@@ -10,12 +10,11 @@ import NativeAgentShared
 // Blueprint: | `NativeCognitionRuntime+Preferences.swift` | `NativeCognitionRuntime` preferences, checked configuration refresh and onboarding transitions |
 
 extension NativeCognitionRuntime {
-    /// An unreadable existing profile throws rather than inventing an onboarding name.
     public nonisolated static func resolveUserName(dataRoot: URL) throws -> String {
         let path = dataRoot
             .appendingPathComponent("memory", isDirectory: true)
             .appendingPathComponent("profile.json")
-        return try SwiftNativeKnowledgeGraphIndexer.profileNames(profileURL: path).user ?? ""
+        return try KnowledgeGraphIndexer.profileNames(profileURL: path).user ?? ""
     }
 
     var backgroundThinkingEnabled: Bool {
@@ -29,7 +28,7 @@ extension NativeCognitionRuntime {
         sourceWakes.horizonDirty = true
         if NativeAgentPublicSafety.hasCompletedOnboarding(dataRoot: dataRoot),
            preferenceDefaults.object(forKey: Self.enabledKey) == nil {
-            let routing = SwiftNativeProviderRouting(dataRoot: dataRoot)
+            let routing = ProviderRouter(dataRoot: dataRoot)
             if let snapshot = try? await routing.checkedRoutingSnapshot(),
                let providerID = snapshot.activeProviders["chat"],
                let provider = try? await routing.getProvider(id: providerID),
@@ -47,29 +46,26 @@ extension NativeCognitionRuntime {
             environment: configurationEnvironment
         )
         do {
-            let routing = SwiftNativeProviderRouting(dataRoot: dataRoot)
+            let routing = ProviderRouter(dataRoot: dataRoot)
             _ = try await routing.checkedRoutingSnapshot()
             providerRoutingFailure = nil
         } catch {
-            // Provider files own reflection routing; corrupt files close that route rather than reviving stale defaults.
             configuration.reflectiveCallsEnabled = false
             providerRoutingFailure = "cognitive provider state unavailable: \(error.localizedDescription)"
         }
         await substrate.configure(configuration)
-        // Only the canonical-root runtime may install the process-wide interpretation binding and callbacks.
         if dataRoot.standardizedFileURL == PersistenceCore.defaultDataRoot().standardizedFileURL {
             await AdaptiveMemoryPromoter.shared.configureInterpretation(
                 isIdle: { [weak self] in
                     guard let self else { return false }
                     return await !self.liveTurnInFlight
                 },
-                finish: { [weak self] context, interpretation, momentID in
-                    await self?.foldTurnMoment(context, interpretation: interpretation, momentID: momentID) ?? false
+                finish: { [weak self] context, momentID, parts in
+                    await self?.foldTurnMoment(context, momentID: momentID, parts: parts) ?? false
                 },
                 door: livedMomentDoor()
             )
         }
-        // A verdict refused by the mind never reaches the body, so amend its appraisal receipt at this boundary.
         await substrate.setCaringRefusalRecorder { [weak self] session, turn, why in
             guard let self else { return }
             await self.caringReceiptLog.amendReceiptRefused(
@@ -84,7 +80,6 @@ extension NativeCognitionRuntime {
             defaults: preferenceDefaults
         )
         await organismKernel.configure(organismConfiguration)
-        // Invalidate after replacing the clock so a concurrent read cannot consume invalidation before the new state exists.
         sourceWakes.clockDirty = true
         await somaticSignalBus.configure(organismConfiguration)
         await resumeAttentionIfEnabled()
@@ -134,20 +129,13 @@ extension NativeCognitionRuntime {
         publishRuntimeChange(reason: "configuration:reflection_budget")
     }
 
-    public func setSubconsciousMasterEnabled(
-        _ enabled: Bool,
-        reflectionBudget: Int
-    ) async -> NativeSubconsciousRuntimeState {
-        Self.writeInnerLifePreferences(
-            enabled: enabled, reflectionBudget: reflectionBudget,
-            defaults: preferenceDefaults, onlyMissing: false
-        )
+    public func setSubconsciousMasterEnabled(_ enabled: Bool) async -> NativeSubconsciousRuntimeState {
+        preferenceDefaults.set(enabled, forKey: Self.enabledKey)
 
         let alreadyBootstrapped = bootstrapTask != nil
         await refreshConfiguration()
         if enabled {
             if alreadyBootstrapped {
-                // Read dormant substrate once on waking; never reload resident substrate or the body already restored during opening.
                 await bootstrap()
                 await enterDoor()
                 defer { leaveDoor() }
@@ -166,7 +154,6 @@ extension NativeCognitionRuntime {
                 }
                 await refreshOrganismBodySchema(reason: "subconscious enabled")
                 await persistOrganismContinuity(reason: "subconscious enabled")
-                // Refresh Desk on waking because disabled-time edits did not reach its projection.
                 await startPursuitRefresh()
             } else {
                 await bootstrap()
@@ -201,26 +188,27 @@ extension NativeCognitionRuntime {
         guard NativeAgentPublicSafety.hasCompletedOnboarding(dataRoot: dataRoot),
               defaults.object(forKey: enabledKey) == nil else { return }
         NativeContextFlowConfiguration.initializeMissingInnerLifeMode(defaults: defaults)
-        writeInnerLifePreferences(
-            enabled: true, reflectionBudget: 2, defaults: defaults, onlyMissing: true
-        )
+        for key in [capsuleKey, backgroundKey, reflectionKey, organismKernelEnabledKey] where defaults.object(forKey: key) == nil {
+            defaults.set(true, forKey: key)
+        }
+        if defaults.object(forKey: reflectionBudgetKey) == nil {
+            defaults.set(2, forKey: reflectionBudgetKey)
+        }
+        defaults.set(true, forKey: enabledKey)
     }
 
-    private nonisolated static func writeInnerLifePreferences(
-        enabled: Bool, reflectionBudget: Int, defaults: UserDefaults, onlyMissing: Bool
-    ) {
-        for key in [capsuleKey, backgroundKey, reflectionKey, organismKernelEnabledKey] {
-            if !onlyMissing || defaults.object(forKey: key) == nil {
-                defaults.set(enabled, forKey: key)
-            }
-        }
-        if !onlyMissing || defaults.object(forKey: reflectionBudgetKey) == nil {
-            defaults.set(enabled ? max(1, reflectionBudget) : 0, forKey: reflectionBudgetKey)
-        }
-        // Write the master preference last so interrupted initialization can resume.
-        if !onlyMissing || defaults.object(forKey: enabledKey) == nil {
-            defaults.set(enabled, forKey: enabledKey)
-        }
+    nonisolated static func innerLifeIsOn(
+        defaults: UserDefaults, environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        defaults.object(forKey: enabledKey) == nil || defaults.bool(forKey: enabledKey)
+            || environment["NATIVE_AGENT_COGNITION_ENABLED"] == "1"
+    }
+
+    nonisolated static func suspendedActivities(defaults: UserDefaults) -> [String] {
+        [(capsuleKey, "thought summary"), (backgroundKey, "background thinking"), (reflectionKey, "reflection"),
+         (organismKernelEnabledKey, "moods and energy"), (StudioWanderLane.enabledDefaultsKey, "my hour")]
+            .filter { defaults.object(forKey: $0.0) as? Bool ?? true }
+            .map { $0.1 }
     }
 
     static func loadConfiguration(
@@ -228,9 +216,7 @@ extension NativeCognitionRuntime {
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> CognitiveConfiguration {
         let env = environment
-        let enabled = (defaults.object(forKey: enabledKey) == nil
-            || defaults.bool(forKey: enabledKey))
-            || env["NATIVE_AGENT_COGNITION_ENABLED"] == "1"
+        let enabled = innerLifeIsOn(defaults: defaults, environment: env)
         let capsuleEnabled = enabled && (
             defaults.object(forKey: capsuleKey) as? Bool ?? true
         )
@@ -267,9 +253,9 @@ extension NativeCognitionRuntime {
         if NativeAgentPublicSafety.shouldForceNeutralOrganism(dataRoot: dataRoot, environment: environment) {
             return .disabled
         }
-        let explicitOrganism = defaults.object(forKey: organismKernelEnabledKey) as? Bool
-        let enabled = (explicitOrganism ?? false)
-            || environment["NATIVE_AGENT_ORGANISM_KERNEL_ENABLED"] == "1"
+        let enabled = innerLifeIsOn(defaults: defaults, environment: environment)
+            && ((defaults.object(forKey: organismKernelEnabledKey) as? Bool ?? true)
+                || environment["NATIVE_AGENT_ORGANISM_KERNEL_ENABLED"] == "1")
         return OrganismConfiguration(enabled: enabled)
     }
 

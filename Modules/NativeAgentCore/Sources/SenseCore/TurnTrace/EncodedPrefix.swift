@@ -2,7 +2,6 @@ import Foundation
 // Blueprint: | `EncodedPrefix.swift` | Fits the largest encodable prefix under a byte budget |
 
 public enum EncodedPrefix {
-    /// Measures the caller's complete envelope; encoded size grows with the prefix.
     public static func largestPrefix(count: Int, maximumEncodedBytes: Int,
                                      encode: (Int) throws -> Data) throws -> (data: Data, included: Int) {
         let fullData = try encode(count)

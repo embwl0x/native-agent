@@ -2,9 +2,7 @@ import PersistenceCore
 import Foundation
 // Blueprint: | `SkillRunContext.swift` | Hand-back refusal for authored program runs |
 
-/// Validation hands requests back without filing a card or opening a macOS permission prompt.
 public enum SkillRunContext {
-    /// Throwing-only filing points hand requests back instead of filing cards.
     public struct HandBack: Error, LocalizedError {
         public let why: String
         public init(_ why: String) { self.why = why }

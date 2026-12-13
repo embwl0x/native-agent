@@ -5,24 +5,18 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `TrustCenter+PolicyLoading.swift` | One checked generation; only proven fresh policy bootstraps. |
 
-/// One checked byte generation prevents effect-time gates from splicing concurrent policies.
 public struct TrustPolicyAuthorizationSnapshot: Sendable, Equatable {
     public let policy: [String: JSONValue]
 
 }
 
-extension SwiftNativeTrustCenter {
+extension TrustCenter {
     public nonisolated static func policyURL(dataRoot: URL) -> URL {
         dataRoot.appendingPathComponent("trust", isDirectory: true).appendingPathComponent("policy.json")
     }
 
-    /// Synchronous consumers use the same checked read as authorization, retaining saved values before normalization.
     public nonisolated func loadSavedPolicyChecked() throws -> [String: JSONValue] {
         try Self.loadRawPolicyChecked(at: Self.policyURL(dataRoot: dataRoot), defaults: defaultTrustPolicy())
-    }
-
-    public nonisolated func savedPolicyFlag(block: String, key: String, default defaultValue: Bool) throws -> Bool {
-        try Self.policyFlag(loadSavedPolicyChecked(), block: block, key: key, default: defaultValue)
     }
 
     public nonisolated static func policyFlag(
@@ -48,9 +42,12 @@ extension SwiftNativeTrustCenter {
             code: code, instruction: "Ask the owner to preserve the damaged policy and authorize Safe.")
     }
 
-    /// Only absence may bootstrap; damaged saved authority remains unavailable.
     public nonisolated static func loadRawPolicyChecked(at path: URL, defaults: [String: JSONValue]) throws -> [String: JSONValue] {
-        guard let data = try policyBytesChecked(at: path) else { return [:] }
+        try readPolicyIfPresentChecked(at: path, defaults: defaults) ?? [:]
+    }
+
+    private nonisolated static func readPolicyIfPresentChecked(at path: URL, defaults: [String: JSONValue]) throws -> [String: JSONValue]? {
+        guard let data = try policyBytesChecked(at: path) else { return nil }
         return try decodeRawPolicyChecked(data, defaults: defaults)
     }
 
@@ -69,7 +66,6 @@ extension SwiftNativeTrustCenter {
     }
 
     nonisolated static func policyBytesChecked(at path: URL) throws -> Data? {
-        // Inspect the entry without following its final symlink. A dangling link is saved but unreadable authority, never bootstrap.
         var metadata = stat()
         if unsafe lstat(path.path, &metadata) != 0 {
             guard errno == ENOENT else {
@@ -104,7 +100,6 @@ extension SwiftNativeTrustCenter {
         return data
     }
 
-    /// Canonical defaults define authority field types; unknown metadata is retained without granting authority.
     public nonisolated static func validateKnownAuthorityPolicyTypes(
         _ policy: [String: JSONValue],
         against defaults: [String: JSONValue]
@@ -179,20 +174,13 @@ extension SwiftNativeTrustCenter {
     }
 
     public nonisolated func loadAuthorizationSnapshotChecked() throws -> TrustPolicyAuthorizationSnapshot {
-        let sourcePresent = FileManager.default.fileExists(atPath: trustPolicyURL.path)
         let defaults = defaultTrustPolicy()
-        let saved = try loadSavedPolicyChecked()
+        let saved = try Self.readPolicyIfPresentChecked(at: Self.policyURL(dataRoot: dataRoot), defaults: defaults)
         return TrustPolicyAuthorizationSnapshot(
-            // Setup's validated empty object is fresh state, like an absent policy.
-            policy: normalizedTrustPolicy(saved: saved, defaults: defaults, freshInstall: !sourcePresent || saved.isEmpty)
+            policy: normalizedTrustPolicy(saved: saved ?? [:], defaults: defaults, freshInstall: saved?.isEmpty ?? true)
         )
     }
 
-    private nonisolated var trustPolicyURL: URL {
-        Self.policyURL(dataRoot: dataRoot)
-    }
-
-    /// Workspace autonomy defaults apply only to absent or validated empty policies, never missing keys or fail-closed state.
     static let freshInstallTrustPolicyAdditions: [String: JSONValue] = [
         "enableAutonomy": .bool(true),
         "autonomyDefault": .string("workspace_autonomous"),
@@ -222,7 +210,6 @@ extension SwiftNativeTrustCenter {
         return Self.normalizeTrustPolicy(merged)
     }
 
-    /// Validate closed posture values before normalization; only missing fields receive defaults and developer gates stay enforced.
     nonisolated static func normalizeTrustPolicy(
         _ policy: [String: JSONValue]
     ) -> [String: JSONValue] {
@@ -240,8 +227,8 @@ extension SwiftNativeTrustCenter {
             return false
         }()
         if !developerModeEnabled, case .object(var macPolicy)? = out["macControlPolicy"] {
-            macPolicy["shell_allowed"] = .bool(false)
-            macPolicy["system_control_allowed"] = .bool(false)
+            macPolicy[MacControlPolicyWireSnapshot.CodingKeys.shellAllowed.rawValue] = .bool(false)
+            macPolicy[MacControlPolicyWireSnapshot.CodingKeys.systemControlAllowed.rawValue] = .bool(false)
             out["macControlPolicy"] = .object(macPolicy)
         }
 

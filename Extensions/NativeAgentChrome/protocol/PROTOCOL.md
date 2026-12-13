@@ -230,13 +230,14 @@ No replacement read or empty-content retry runs. Completion and newer reads
 fence publication, including cancellation of a superseded layout observation.
 
 `summary.gaps` names unread parts with frame id, URL, code and message.
-The app projects only those gaps as `status:partial`, retaining `gaps`.
-Missing or malformed gap metadata retains captured content and raw evidence;
-coverage remains unknown rather than refusing the read or asserting completion.
+The app projects those gaps as `status:partial`, retaining `gaps`.
+Missing or malformed gap metadata also makes a window with readable content
+`status:partial`. The text reports unknown coverage and the receipt retains
+any raw gap evidence.
 Embedding gaps preserve the parent's observed cause without substitute prose.
 Node/text/transport limits are pagination: `has_more` and `next`/`element_more`
-carry the existing exact offset-bearing continuation. A window without
-readable material is `empty_window`, with `read_window_empty` or
+carry the existing exact offset-bearing continuation. A window with no readable
+material and no named gap is `empty_window`, with `read_window_empty` or
 `find_not_observed` and no `ok:false`; it proves no page-wide absence.
 There are no settled/unsettled read fields or labels.
 
@@ -324,6 +325,8 @@ else article bodies (`article`, `[role=article]`, `[role=document]`, or
 filter excludes navigation in every case; visible modals remain included.
 `page` includes navigation too. `reading.mainContentAvailable` means a visible
 main or article region was declared, before including the document body.
+When a request omits `scope`, the extension uses the tab's saved scope, or
+`page` if the tab has none. The Mac leaves the field omitted across reconnects.
 
 `readMore` and node `more` addresses can be
 supplied as `readCursor`, carrying `tabId`, top `documentId`, `readLayer`
@@ -461,7 +464,9 @@ title, URL or audibility drive subsequent observations. Title and URL are
 nullable and both are null if their metadata would exceed the frame budget.
 The payload is `null` when the extension can see no focused tab, including
 `WINDOW_ID_NONE`, focus outside Chrome, or an incognito window. Incognito
-access is disabled. Disconnect clears the app's observation to `nil`.
+access is disabled. The app stamps the checked observation when it receives it
+and uses that time for body evidence of a nonempty front tab title. A null or
+empty title stays unknown. Disconnect clears the app's observation to `nil`.
 
 `tabs.changed` supplies a deduplicated current `tabs` group projection when
 group membership, tab metadata or user ownership changes. It queries only

@@ -62,7 +62,6 @@ public final class ContextQueryEmbeddingTicket: Sendable {
 
 public struct NativeSemanticQueryError: Error, LocalizedError, Sendable {
     public let detail: String
-    /// A pending read or cold model is not evidence of a fault. The reader classifies its own cause.
     public let repairRequired: Bool
     public init(detail: String, repairRequired: Bool = true) {
         self.detail = detail
@@ -73,13 +72,9 @@ public struct NativeSemanticQueryError: Error, LocalizedError, Sendable {
 
 public struct ContextQueryEmbeddingValue: Sendable, Equatable {
     public let values: [Float]
-    /// Embed both voices together and keep the better cosine; matching voices or unknown names supply no alternate reading.
     public fileprivate(set) var alternateValues: [Float]?
-    /// Score a follow-up's own words and their other voice separately from its contextual query so prior exchanges cannot dilute a self-contained subject.
-    /// Empty when the query is the message itself.
     public fileprivate(set) var ownWordsValues: [[Float]]
     public let modelFingerprint: String
-    /// Read model ID and fingerprint from one runtime snapshot so selection uses the matching semantic floor.
     public let modelID: String
 
     public init(

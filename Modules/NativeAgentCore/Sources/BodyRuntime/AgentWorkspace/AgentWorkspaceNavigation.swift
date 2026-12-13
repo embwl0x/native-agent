@@ -21,6 +21,7 @@ package actor AgentWorkspaceNavigation {
         var arrivals: AgentWorkspaceArrivals.State?
         var watched: [AgentWorkspaceLocation] = []
         var observations: [AgentWorkspaceChanges.Stamp] = []
+        var preview: (catalog: [LLMToolSchema]?, rooms: [String: (text: String, at: Date)]) = (nil, [:])
     }
     var sessions: [String: Session] = [:]
     private let capacity = 64

@@ -28,7 +28,11 @@ package enum AgentWorkspace {
         let operation = try await navigation.begin(key: key)
         do {
             await navigation.refreshArrivals(workspace: workspace, key: key, scope: scope, dataRoot: dataRoot)
-            let catalog: Catalog = { let schemas = try await catalog(); AgentWorkspaceScreenPreview.keep(catalog: schemas, dataRoot: dataRoot); return schemas }
+            let catalog: Catalog = {
+                let schemas = try await catalog()
+                await navigation.keepPreview(catalog: schemas, key: key)
+                return schemas
+            }
             var sent: JSONValue?
             var resolved: String?
             var result = try await run(workspace: workspace, input: input, key: key, scope: scope, dataRoot: dataRoot, navigation: navigation,
@@ -256,7 +260,7 @@ package enum AgentWorkspace {
             || { if case .conversations = location { return true }; return false }(),
            let room = await AgentScreen.room(workspace: workspace, location, dataRoot: dataRoot, scope: scope,
                                            observed: { roomObservation = ($0, $1, $2) }) {
-            await AgentScreen.markRoomSeen(workspace: workspace, location, dataRoot: dataRoot, observation: roomObservation)
+            await AgentScreen.markRoomSeen(workspace: workspace, location, dataRoot: dataRoot, shown: room, observation: roomObservation)
             return .string(room)
         }
         if case .arrivals = source {
@@ -371,7 +375,7 @@ package enum AgentWorkspace {
             projection: recoveredProjection,
                                            observed: { roomObservation = ($0, $1, $2) }) {
             _ = await navigation.observe(location: location, result: value, key: key)
-            await AgentScreen.markRoomSeen(workspace: workspace, location, dataRoot: dataRoot, observation: roomObservation)
+            await AgentScreen.markRoomSeen(workspace: workspace, location, dataRoot: dataRoot, shown: room, observation: roomObservation)
             var fields: [String: JSONValue] = if issue != nil, case .object(let row) = value { row } else { [:] }
             fields["status"] = outcome
             fields["content"] = .string(room)
@@ -410,7 +414,7 @@ package enum AgentWorkspace {
         }
         let room = AgentScreen.textRoomName(place) ?? "items"
         let text = AgentScreen.textRoom(workspace: workspace, room, place: place, projection: projection, status: outcome, dataRoot: dataRoot, scope: scope)
-        if case .area = place { AgentWorkspaceScreenPreview.keep(room: room, text: text, dataRoot: dataRoot) }
+        if case .area = place { await navigation.keepPreview(room: room, text: text, key: key) }
         if AgentScreen.textRoomName(place) == nil {
             var frame: [String: JSONValue] = ["status": outcome, "content": projection.content]
             if !projection.items.isEmpty { frame["view"] = .string(text) }

@@ -2,10 +2,8 @@ import Foundation
 import NativeAgentCore
 import SenseCore
 import PersistenceCore
-// Blueprint: | `DataRootDiskHygieneCheck.swift` | Reserve the daily disk reading and deliver its notice |
+// Blueprint: | `DataRootDiskHygieneCheck.swift` | Record daily disk accounting completion, or its partial reading, after handling its notice |
 
-/// Shared daily reservation prevents BGTask and in-app drivers from duplicating a scan.
-/// The persisted day books local midnight; an unreserved day keeps the hourly failure retry.
 public struct DataRootDiskHygieneCheck: EventDeadlineLoopRunner {
     public let loopId: String = "data_root_disk_hygiene"
     public let wake: OrganWake = .every(24 * 60 * 60)
@@ -28,8 +26,6 @@ public struct DataRootDiskHygieneCheck: EventDeadlineLoopRunner {
     }
 
     public func physiologyEvents() -> AsyncStream<Void> {
-        // Do not watch the reservation itself: a failed notice restores it,
-        // and that self-write must not become an immediate retry loop.
         EventDeadlinePhysiology.storeAndFileEvents(
             paths: [],
             notifications: [.NSSystemTimeZoneDidChange, .NSSystemClockDidChange],
@@ -38,7 +34,7 @@ public struct DataRootDiskHygieneCheck: EventDeadlineLoopRunner {
     }
 
     public func nextMeaningfulDeadline(after now: Date) async -> Date? {
-        guard (try? String(contentsOf: marker, encoding: .utf8)) == NativeTimestampFormat.calendarDay(now) else {
+        guard (try? isComplete(at: now)) == true else {
             return now.addingTimeInterval(60 * 60)
         }
         let calendar = Calendar.current
@@ -46,40 +42,46 @@ public struct DataRootDiskHygieneCheck: EventDeadlineLoopRunner {
     }
 
     public func tickOutcome() async -> LoopTickOutcome {
-        let now = Date()
         do {
-            try FileManager.default.createDirectory(
-                at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
+            return try await DurableFiles.withFileLock(marker) { () async throws -> LoopTickOutcome in
+                try Task.checkCancellation()
+                let now = Date()
+                guard try !isComplete(at: now) else { return .notNeeded("disk hygiene already ran today") }
+                let report = DataRootDiskHygiene.scan(dataRoot: dataRoot)
+                guard !report.readFailed else {
+                    return .failed(error: "Disk accounting incomplete; prior notice preserved and day still owed. "
+                        + report.readFailures.joined(separator: "; "))
+                }
+                try Task.checkCancellation()
+                guard await fileNotice(report) else {
+                    return .failed(error: "Disk hygiene notice delivery failed; accounting remains owed.")
+                }
+                let partial = report.truncated || report.depthTruncated
+                try DurableFiles.writeDataAtomicDurable(Data(((partial ? "partial:" : "completed:") + day(now)).utf8), to: marker)
+                let counted = DataRootDiskHygiene.humanSize(report.totalBytes)
+                guard report.tripped else {
+                    guard !partial else {
+                        return .skipped(reason: "disk accounting partial: a scan bound was reached after \(counted); "
+                            + "the rest went uncounted and the prior notice was kept")
+                    }
+                    return .skipped(reason: "disk clean (\(counted))")
+                }
+                return .completed(result:
+                    "disk hygiene flagged \(report.largeFiles.count) large file(s), "
+                    + "\(report.largeDirectories.count) large director(ies), "
+                    + (partial ? "partial accounting: a scan bound was reached after \(counted)" : "total \(counted)"))
+            }
+        } catch is CancellationError {
+            return .skipped(reason: "disk hygiene cancelled")
         } catch {
-            return .failed(error: "disk hygiene marker directory: \(error)")
+            return .failed(error: "disk hygiene completion receipt: \(error.localizedDescription)")
         }
-        let rollback: @Sendable () async -> Void
-        switch await reserveOncePerPeriod(key: NativeTimestampFormat.calendarDay(now), at: marker) {
-        case .alreadyReserved:
-            return .notNeeded("disk hygiene already ran today")
-        case .failed(let error):
-            return .failed(error: "disk hygiene reservation: \(error)")
-        case .reserved(_, let rb):
-            rollback = rb
-        }
-        let report = DataRootDiskHygiene.scan(dataRoot: dataRoot)
-        // A bound is not a transient read failure: consume the day and retain the partial findings.
-        guard !report.readFailed else {
-            await rollback()
-            return .failed(error: "Disk accounting incomplete; prior notice preserved and day not consumed. "
-                + report.readFailures.joined(separator: "; "))
-        }
-        guard await fileNotice(report) else {
-            await rollback()
-            return .failed(error: "disk hygiene notice delivery failed; reservation rolled back")
-        }
-        guard report.tripped else {
-            return .skipped(reason: (report.truncated || report.depthTruncated ? "disk accounting partial (a bound was reached); prior notice kept; "
-                : "") + "disk clean (\(DataRootDiskHygiene.humanSize(report.totalBytes)))")
-        }
-        return .completed(result:
-            "disk hygiene flagged \(report.largeFiles.count) large file(s), "
-            + "\(report.largeDirectories.count) large director(ies), "
-            + "total \(DataRootDiskHygiene.humanSize(report.totalBytes))")
     }
+
+    private func isComplete(at date: Date) throws -> Bool {
+        do { return try ["completed:", "partial:"].map { $0 + day(date) }.contains(String(contentsOf: marker, encoding: .utf8)) }
+        catch CocoaError.fileReadNoSuchFile { return false }
+    }
+
+    private func day(_ date: Date) -> String { NativeTimestampFormat.calendarDay(date) }
 }

@@ -7,9 +7,6 @@ import DeskCore
 // Blueprint: | `REMProposalStore.swift` | Store, deduplicate and compact REM proposals, cards and decisions |
 
 
-// Use one proposal store for REM and approval decisions; derive pins from its rows.
-// Hold the sibling lock for mutations; lock-free reads must tolerate appends and atomic rewrites.
-
 
 public struct REMProposalRow: Codable, Sendable, Equatable {
     public var id: String
@@ -21,12 +18,9 @@ public struct REMProposalRow: Codable, Sendable, Equatable {
     public var status: String
     public var approvalId: String?
     public var supportingPassages: [REMSupportingPassage]?
-    /// Count recurrence by source-lived dates, independently of dream dates.
     public var livedDates: [String]?
     public var support: REMSupportKind?
-    /// Keep circumstance out of authored GROWTH.
     public var whatChanged: String?
-    /// Missing displaced-content evidence means unknown rather than no alternative.
     public var replaced: REMReplacement?
 
     public init(
@@ -62,7 +56,6 @@ public struct REMProposalRow: Codable, Sendable, Equatable {
     public var supportingExperienceReferences: [String]? {
         let passages = supportingPassages ?? []
         guard !passages.isEmpty, passages.allSatisfy({ $0.claimBound == true }) else { return nil }
-        // Folding changes recollection IDs; count canonical exchanges/messages once by stable identity.
         return passages.flatMap(\.sourceRefs).filter {
             $0.hasPrefix("exchange:") || $0.hasPrefix("message:")
         }
@@ -75,9 +68,6 @@ public struct REMProposalRow: Codable, Sendable, Equatable {
     public var dreamDateCount: Int { Set(evidenceDates).count }
 }
 
-/// Inject staging so this module does not depend on ApprovalInbox.
-/// Nil is an explicit Trust block; thrown failures retain unstamped proposal identity and remain owed.
-/// Nil support count means claim-bound evidence is unavailable.
 public typealias REMApprovalStager = @Sendable (REMProposalRow, Int?) async throws -> String?
 
 public enum REMProposalStoreError: Error, LocalizedError, Equatable {
@@ -105,7 +95,6 @@ public struct REMProposalStore: Sendable {
     public let dataRoot: URL
 
     static let compactionThreshold = 512
-    /// Retain a recent tail for recency and torn-read margin.
     static let compactionKeepTail = 256
 
     public init(dataRoot: URL) {
@@ -131,7 +120,6 @@ public struct REMProposalStore: Sendable {
         return Self.fold(feedRows: read.feed, baseRows: read.base)
     }
 
-    /// Read feed before base because compaction publishes base before truncation.
     private func readChecked() -> (lines: [Data], feed: [REMProposalRow], base: [REMProposalRow], unreadable: [String]) {
         var unreadable: [String] = []
         func read(_ url: URL) -> Data? {
@@ -152,7 +140,6 @@ public struct REMProposalStore: Sendable {
         return (lines, feed, base, unreadable)
     }
 
-    /// Incomplete evidence grants no write authority; preserve damaged bytes.
     private func readStrictly() throws -> (lines: [Data], feed: [REMProposalRow], base: [REMProposalRow], unreadable: [String]) {
         let read = readChecked()
         guard read.unreadable.isEmpty else {
@@ -167,7 +154,6 @@ public struct REMProposalStore: Sendable {
         var order: [String] = []
         for r in baseRows where byID[r.id] == nil { order.append(r.id); byID[r.id] = r }
         for r in feedRows {
-            // Terminal base decisions outrank pending feed rows; newer terminal feed decisions take precedence.
             if let existing = byID[r.id],
                existing.status == "approved" || existing.status == "denied",
                r.status == "pending" {
@@ -183,7 +169,6 @@ public struct REMProposalStore: Sendable {
     public struct AppendReceipt: Sendable, Equatable, Codable {
         public let appended: Int
         public let droppedByTarget: [String: Int]
-        /// Refuse rather than truncate over-bound passages; carry the reason into the next REM pass.
         public let droppedOverBound: [String: Int]
 
         public init(
@@ -229,8 +214,7 @@ public struct REMProposalStore: Sendable {
         _ proposals: [REMProposalRow]
     ) async throws -> AppendReceipt {
         guard !proposals.isEmpty else { return AppendReceipt(appended: 0) }
-        return try await SwiftNativePersistenceCore.withFileLock(proposalsURL) {
-            // Finish fallible compaction before committing new proposals.
+        return try await DurableFiles.withFileLock(proposalsURL) {
             let feedRows = try await self.compactIfNeededLocked()
             var seen = Set(feedRows.map(\.id))
             var buffer = Data()
@@ -255,7 +239,7 @@ public struct REMProposalStore: Sendable {
                 appended += 1
             }
             if !buffer.isEmpty {
-                try SwiftNativePersistenceCore.appendLines(buffer, to: self.proposalsURL)
+                try DurableFiles.appendLines(buffer, to: self.proposalsURL)
             }
             let receipt = AppendReceipt(
                 appended: appended,
@@ -269,7 +253,6 @@ public struct REMProposalStore: Sendable {
     }
 
 
-    /// Hold one critical section across scan, stage and stamp so concurrent drivers cannot duplicate approval cards.
     @discardableResult
     public func stagePendingApprovals(_ stage: @escaping REMApprovalStager,
         resolver: ConversationHistory.ExperienceResolver? = nil, limit: Int = .max
@@ -283,7 +266,7 @@ public struct REMProposalStore: Sendable {
         }
         let result: (staged: Result<Int, any Error>, repair: Task<Void, Never>?)
         do {
-            result = try await SwiftNativePersistenceCore.withFileLock(proposalsURL) { () -> (Result<Int, any Error>, Task<Void, Never>?) in
+            result = try await DurableFiles.withFileLock(proposalsURL) { () -> (Result<Int, any Error>, Task<Void, Never>?) in
                 do {
                     let read = try self.readStrictly()
                     var lines = read.lines
@@ -294,29 +277,27 @@ public struct REMProposalStore: Sendable {
                         return (i, row)
                     }
                     var staged = 0
-                    var stopped: CancellationError?
-                    for (i, row) in pending.prefix(max(0, limit)) {
-                        let approvalId: String?
-                        do {
+                    var stagingError: (any Error)?
+                    do {
+                        for (i, row) in pending.prefix(max(0, limit)) {
                             try Task.checkCancellation()
                             let identities = try await resolver.resolve(
                                 for: row.supportingExperienceReferences ?? [], includingSourceRows: false).identities
-                            approvalId = try await stage(row, row.supportingExperienceCount(identities: identities))
-                        } catch let cancellation as CancellationError {
-                            stopped = cancellation
-                            break
+                            guard let approvalId = try await stage(row, row.supportingExperienceCount(identities: identities)) else { continue }
+                            var stamped = row
+                            stamped.approvalId = approvalId
+                            lines[i] = Data(try Self.encodeRow(stamped).utf8)
+                            feed[i] = stamped
+                            staged += 1
                         }
-                        guard let approvalId else { continue }
-                        var stamped = row
-                        stamped.approvalId = approvalId
-                        lines[i] = Data(try Self.encodeRow(stamped).utf8)
-                        feed[i] = stamped
-                        staged += 1
+                    } catch {
+                        stagingError = error
                     }
                     if staged > 0 {
-                        try Self.writeLines(lines, to: self.proposalsURL)
+                        let stampedLines = lines
+                        try await settle { try Self.writeLines(stampedLines, to: self.proposalsURL) }
                     }
-                    if let stopped { throw stopped }
+                    if let stagingError { throw stagingError }
                     let settled = Self.fold(feedRows: feed, baseRows: read.base).allSatisfy {
                         $0.status != "pending" || $0.approvalId != nil || !Self.supportsProposalTarget($0.targetDoc)
                     }
@@ -340,9 +321,8 @@ public struct REMProposalStore: Sendable {
         return staged
     }
 
-    /// Clear a cancelled card's stamp so still-pending work can receive a fresh decision rather than remain stranded.
     public func clearApprovalStamp(proposalId: String) async throws {
-        try await SwiftNativePersistenceCore.withFileLock(proposalsURL) {
+        try await DurableFiles.withFileLock(proposalsURL) {
             let read = try self.readStrictly()
             var lines = read.lines
             for (i, original) in read.feed.enumerated() where original.id == proposalId {
@@ -363,10 +343,9 @@ public struct REMProposalStore: Sendable {
         public let stale: Bool
     }
 
-    /// Use matching completed effects as recovery progress; check eligibility before new effects rather than rejecting already-landed work.
     public func applyApprovedLesson(proposalId: String, expectedProposalText: String,
                                     context: MemoryWriteContext) async throws -> LessonApplication {
-        try await SwiftNativePersistenceCore.withFileLock(proposalsURL.appendingPathExtension("application")) {
+        try await DurableFiles.withFileLock(proposalsURL.appendingPathExtension("application")) {
             guard let row = try self.loadAllStrictly().first(where: { $0.id == proposalId }) else {
                 throw REMProposalStoreError.notFound(proposalId)
             }
@@ -381,19 +360,18 @@ public struct REMProposalStore: Sendable {
                 ])
             }
             let personaRoot = PersistenceCore.defaultPersonaRoot(dataRoot: self.dataRoot)
-            let growth = try SwiftNativePersonaEngine.readPersonaDocument(at: personaRoot.appendingPathComponent("GROWTH.md"))
+            let growth = try PersonaEngine.readPersonaDocument(at: personaRoot.appendingPathComponent("GROWTH.md"))
             let landed = REMGrowthWriter.containsEntryParagraph(growth, row.proposalText.trimmingCharacters(in: .whitespacesAndNewlines))
             let graduating = (row.support == .standing ? row.supportingPassages ?? [] : []).flatMap { passage in
                 passage.sourceRefs.filter { $0.hasPrefix("memory:") }
                     .map { (id: String($0.dropFirst("memory:".count)), quote: passage.quote) }
             }
-            let storage = try await SwiftNativeMemoryV2.resolvedStorage(dataRoot: self.dataRoot)
+            let storage = try await MemoryStore.resolvedStorage(dataRoot: self.dataRoot)
             for item in graduating {
                 let memory = try await storage.memory(id: item.id)
                 let eligible = memory.map { $0.status == "active" && MemoryLifecycle.isRecallEligible($0.lifecycle) } == true
                 let graduated = landed && memory?.lifecycle == MemoryLifecycle.graduated
                 guard let memory, memory.content == item.quote, eligible || graduated else {
-                    // A landed lesson cannot become stale denial during recovery; later source changes owe owner repair.
                     if landed || row.status == "approved" {
                         throw NSError(domain: "REMProposalApprove", code: 409, userInfo: [
                             NSLocalizedDescriptionKey: """
@@ -413,7 +391,7 @@ public struct REMProposalStore: Sendable {
             }
             let appended = try await REMGrowthWriter.appendApprovedLesson(personaRoot: personaRoot, proposalText: row.proposalText)
             for item in graduating {
-                try await SwiftNativeMemoryV2.resolvedOwner(dataRoot: self.dataRoot).graduateMemory(
+                try await MemoryStore.resolvedOwner(dataRoot: self.dataRoot).graduateMemory(
                     id: item.id, reviewedContent: item.quote, context: context)
             }
             let approved = try await self.applyApproval(proposalId: proposalId)
@@ -432,8 +410,6 @@ public struct REMProposalStore: Sendable {
         return row
     }
 
-    /// Persist tombstones before denial so a later failure cannot re-propose refused text.
-    /// Stale-card closure skips tombstoning because it does not refuse the lesson.
     @discardableResult
     public func applyDenial(proposalId: String, reason: String, tombstone: Bool = true) async throws -> REMProposalRow {
         guard let current = try loadAllStrictly().first(where: { $0.id == proposalId }) else {
@@ -456,8 +432,7 @@ public struct REMProposalStore: Sendable {
         to newStatus: String,
         requireSupportedTarget: Bool = false
     ) async throws -> REMProposalRow {
-        try await SwiftNativePersistenceCore.withFileLock(proposalsURL) {
-            // Base rows are already terminal; permit only matching idempotent decisions without rewriting the feed.
+        try await DurableFiles.withFileLock(proposalsURL) {
             let read = try self.readStrictly()
             if let baseRow = read.base.first(where: { $0.id == proposalId }) {
                 if baseRow.status == newStatus { return baseRow }
@@ -484,9 +459,6 @@ public struct REMProposalStore: Sendable {
     }
 
 
-    /// The caller must hold the feed lock.
-    /// Keep mutable pending rows and a recent tail in the feed; fold only older terminal rows.
-    /// Publish base before truncation so interruption and lock-free readers can replay safely.
     @discardableResult
     private func compactIfNeededLocked() async throws -> [REMProposalRow] {
         let read = try readStrictly()
@@ -535,7 +507,6 @@ public struct REMProposalStore: Sendable {
 
     public static let growthPassageScalarCap = 240
 
-    /// Share one bound sentence between prompts and refusals so policy wording cannot drift.
     public static let growthPassageBoundSentence =
         "one line, under \(growthPassageScalarCap) characters, a reference over a description"
 
@@ -569,7 +540,7 @@ public struct REMProposalStore: Sendable {
             body.append(line)
             body.append(0x0A)
         }
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(body, to: url)
+        try DurableFiles.writeDataAtomicDurable(body, to: url)
     }
 }
 

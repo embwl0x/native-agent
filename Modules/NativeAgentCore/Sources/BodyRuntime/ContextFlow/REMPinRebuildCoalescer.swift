@@ -2,7 +2,6 @@ import Foundation
 import MindCore
 // Blueprint: | `REMPinRebuildCoalescer.swift` | Coalesce REM pin rebuild requests |
 
-/// Coalesce GROWTH.md writes without a timer; writes during rebuilding request another pass.
 actor REMPinRebuildCoalescer {
     static let shared = REMPinRebuildCoalescer()
 

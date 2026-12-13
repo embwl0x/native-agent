@@ -39,12 +39,9 @@ public struct ContextPacketItem: Codable, Equatable, Sendable {
     public let representation: ContextPacketRepresentation
     public let mandatory: Bool
     public let characterCount: Int
-    /// Carry the summary with its body so renderers can lead with the rule without a second store read; normalize blank summaries to nil for all readers.
     public let summary: String?
-    /// Only a memory's recorded timestamp supports an age tag; missing source time claims no age.
     public let recordedAt: Date?
     public let roots: [MemoryRoot]?
-    /// Untrusted sources of the selected text, retained from its exact atom.
     public let untrustedSources: [String]?
 
     public init(
@@ -91,17 +88,14 @@ extension ContextPacketItem {
     public func isExpandable(thresholdChars: Int) -> Bool {
         representation == .deterministicSummary || expansionLead(thresholdChars: thresholdChars) != nil
     }
-    /// The renderer's lead, only when it saves text. Empty means pointer-only.
     public func expansionLead(thresholdChars: Int) -> String? {
         guard thresholdChars > 0, text.count > thresholdChars else { return nil }
         let summary = self.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
         let source = summary.flatMap { $0.isEmpty ? nil : $0 } ?? text
-        // Memory keeps its complete decision clause; other atoms use safe sentences/words.
         let lead = pointer.kind == .memory || pointer.kind == .correction
             ? source : Self.firstSentences(of: source)
         return lead.count < text.count ? lead : nil
     }
-    /// Never cut inside inline code or a URL; an unbroken token has no safe lead.
     private static func firstSentences(of text: String) -> String {
         let limit = 240
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -123,7 +117,6 @@ extension ContextPacketItem {
                 tokenStart = next
             } else if character == "." || character == "!" || character == "?" {
                 let endsToken = next == window.endIndex || window[next].isWhitespace
-                // A scheme in the token means its terminator may belong to the URL.
                 let tokenIsURL = window[tokenStart..<next].contains("://")
                 if endsToken, !insideCodeSpan, !tokenIsURL {
                     lastSentenceBoundary = next
@@ -151,7 +144,6 @@ public struct ContextPacket: Codable, Equatable, Sendable {
     public let expandablePointers: [ContextAtomPointer]
     public let degradedSources: [ContextDegradedSourceNotice]
     public let budget: ContextBudgetUsage
-    /// Original selection evidence; outcome feedback retains these IDs while serve feedback credits only the verified delivered items.
     public let receipt: ContextSelectionReceipt
     package var associationWalkMicroseconds: Int?
 

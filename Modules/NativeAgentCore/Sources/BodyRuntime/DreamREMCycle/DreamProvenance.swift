@@ -6,7 +6,6 @@ import MindCore
 
 // Blueprint: | `DreamProvenance.swift` | `DreamEntryProvenance`, `DreamClaimSection`, `DreamSourceRef`. |
 
-/// A malformed claim makes only its own section unavailable; siblings remain readable.
 public struct DreamClaimSection<Claim: Sendable>: Sendable {
     public let content: String
     public let claims: [Claim]
@@ -33,7 +32,6 @@ public struct DreamSourceRef: Sendable, Equatable {
     }
 }
 
-/// Bind support only to experiences named by the claim block; other diary prose establishes no lineage.
 public struct DreamEntryProvenance: Sendable, Codable, Equatable {
     public var quote: String
     public var sourceRefs: [String]
@@ -47,10 +45,13 @@ public struct DreamEntryProvenance: Sendable, Codable, Equatable {
     private static let peersPrefix = "<!-- dream-peers "
 
     static func peerIds(in content: String) -> [String]? {
-        let lines = content.components(separatedBy: "\n").filter { $0.hasPrefix(peersPrefix) }
-        // A dream without a peer marker leaves the whole day's peer provenance unknown.
-        guard !lines.isEmpty, lines.count >= max(1, DreamNight(content).dreams.count) else { return nil }
-        return CognitiveReflectionCause.unionPeerIds(lines.map { line in
+        let lines = DreamNight.lines(in: content)
+        guard !lines.contains(where: { $0.first?.isWhitespace == true && DreamNight.hasReservedHeading($0) }) else {
+            return nil
+        }
+        let markers = lines.filter { $0.hasPrefix(peersPrefix) }
+        guard !markers.isEmpty, markers.count >= max(1, DreamNight(content).dreams.count) else { return nil }
+        return CognitiveReflectionCause.unionPeerIds(markers.map { line in
             guard line.hasSuffix(" -->") else { return nil }
             return try? JSONDecoder().decode([String].self, from: Data(line.dropFirst(peersPrefix.count).dropLast(4).utf8))
         })
@@ -63,11 +64,9 @@ public struct DreamEntryProvenance: Sendable, Codable, Equatable {
     static func transcriptCause(_ row: [String: JSONValue]) -> CognitiveReflectionCause? {
         guard case .string(let role)? = row["role"] else { return nil }
         guard ["user", "assistant"].contains(role), case .string(let content)? = row["content"] else { return nil }
-        // The agent cites rows from conversations it took part in. Each cited row names no outside source and records who spoke.
         return CognitiveReflectionCause(text: "\(role):\n\(content)", sourcePeerIds: [])
     }
 
-    /// Resolve exact cited rows; exchange identity groups recurrence without defining its material.
     static func resolveSources(_ refs: Set<String>, dataRoot: URL,
         messages: [String: (session: String, row: [String: JSONValue])]
     ) async throws -> [String: CognitiveReflectionCause] {
@@ -78,19 +77,13 @@ public struct DreamEntryProvenance: Sendable, Codable, Equatable {
                 material[ref] = transcriptCause(message.row)
                 continue
             }
-            let parts = ref.split(separator: ":", maxSplits: 1).map(String.init)
-            guard parts.count == 2 else { continue }
-            let path = parts[1].split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)[0]
-                .split(separator: "/", maxSplits: 1).map(String.init)
-            switch parts[0] {
-            case "studio_entry":
-                guard path.count == 1 else { continue }
-                if journal == nil { journal = try await SwiftNativeStudioStore(dataRoot: dataRoot).journalEntriesIncludingArchive() }
-                if let entry = journal?.first(where: { $0.id == path[0] }) {
-                    material[ref] = CognitiveReflectionCause(text: String(decoding: try entry.toJSON().serializedData(pretty: true), as: UTF8.self),
-                        sourcePeerIds: [])
-                }
-            default: break
+            let parts = undated(ref).split(separator: ":", maxSplits: 1)
+            guard parts.count == 2, String(parts[0]) == CognitiveSubjectReference.studioEntryType else { continue }
+            let entryID = String(parts[1])
+            if journal == nil { journal = try await StudioStore(dataRoot: dataRoot).journalEntriesIncludingArchive() }
+            if let entry = journal?.first(where: { $0.id == entryID }) {
+                material[ref] = CognitiveReflectionCause(text: String(decoding: try entry.toJSON().serializedData(pretty: true), as: UTF8.self),
+                    sourcePeerIds: [])
             }
         }
         return material
@@ -114,7 +107,7 @@ public struct DreamEntryProvenance: Sendable, Codable, Equatable {
     static func checkProse(_ content: String) throws {
         guard !content.contains("<!-- claim-sources"), !content.contains("<!-- dream-peers"),
               !content.contains(DreamPendingWork.identityPrefix),
-              !content.components(separatedBy: "\n").dropFirst().contains(where: { $0.hasPrefix(DreamNight.againHeading) }) else {
+              !DreamNight.lines(in: content).dropFirst().contains(where: DreamNight.hasReservedHeading) else {
             throw NSError(domain: "NativeAgent.DreamEntryProvenance", code: 1, userInfo: [NSLocalizedDescriptionKey:
                 """
                     The dream's claim check refused the model's reply: its prose contains reserved dream metadata or a section heading. Nothing was written; \
@@ -123,10 +116,8 @@ public struct DreamEntryProvenance: Sendable, Codable, Equatable {
         }
     }
 
-    /// Leave unsupported claims without lineage and name them as dropped without discarding the night.
     static func renderBlock(_ claims: [DreamClaim], content: String, sources: [DreamSourceRef], dropped: inout [String]) throws -> String {
         try checkProse(content)
-        // Bind the dream's own reference and date rather than trusting a model-repeated date tail.
         let canonical = Dictionary(sources.map { (undated($0.reference), $0.reference) }, uniquingKeysWith: { first, _ in first })
         let prose = plain(content)
         var result = ""
@@ -148,11 +139,10 @@ public struct DreamEntryProvenance: Sendable, Codable, Equatable {
         return result
     }
 
-    /// Absent claim blocks are unknown; damaged current blocks are named gaps.
     static func readClaims(in content: String) -> [DreamClaimSection<DreamClaim>] {
         let decoder = JSONDecoder()
-        let lines = content.components(separatedBy: "\n")
-        let starts = [0] + lines.indices.filter { $0 > 0 && lines[$0].hasPrefix(DreamNight.againHeading) }
+        let lines = DreamNight.lines(in: content)
+        let starts = [0] + lines.indices.filter { $0 > 0 && DreamNight.againStamp(in: lines[$0]) != nil }
         return starts.enumerated().map { sectionIndex, start in
             let end = sectionIndex + 1 < starts.count ? starts[sectionIndex + 1] : lines.count
             let body = lines[start..<end].filter { !$0.hasPrefix(DreamPendingWork.identityPrefix) }.joined(separator: "\n")

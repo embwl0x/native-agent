@@ -4,7 +4,6 @@ import PersistenceCore
 
 // Blueprint: | `SecurityToolAdmission.swift` | Exact-call consent carried from the approval membrane to the app dispatcher |
 
-/// An admitted invocation carries its owner's decision, never authority for a nested or changed call.
 public struct SecurityToolAdmission: ~Copyable, Sendable {
     private let envelope: SecurityToolEnvelope
     package let input: [String: JSONValue]

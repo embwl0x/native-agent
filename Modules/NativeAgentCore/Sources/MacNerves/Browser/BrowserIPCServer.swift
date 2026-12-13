@@ -17,6 +17,8 @@ public final class BrowserIPCServer: BridgeHTTPServer {
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var connectionTimeouts: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var connectionOperations: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var responseClaims: Set<ObjectIdentifier> = []
+    private var stopped = false
     private var startCompletion: AsyncStream<String>.Continuation?
     public private(set) var ipcToken: String = ""
     public private(set) var ipcPort: UInt16 = 0
@@ -31,11 +33,8 @@ public final class BrowserIPCServer: BridgeHTTPServer {
         return (discoveryFailure ?? health.failure, ready ? health.boundPort : nil, ready, health.port)
     }
 
-    /// Bound incomplete requests so stalled peers cannot accumulate connections indefinitely.
     private static let ipcIdleTimeout: Duration = .seconds(15)
 
-    // The descriptor owns endpoint and token discovery for external clients. Credential-filtered from all backups/archives; no phone copy; PrivacyMap:
-    // browser_ipc.
     private var descriptorFileURL: URL {
         dataRoot.appendingPathComponent("browser_ipc.json")
     }
@@ -51,7 +50,7 @@ public final class BrowserIPCServer: BridgeHTTPServer {
             "writtenAt": ISO8601DateFormatter().string(from: Date()),
         ]
         let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted])
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: descriptorFileURL)
+        try DurableFiles.writeDataAtomicDurable(data, to: descriptorFileURL)
     }
 
     private func removeDiscoveryFile() throws {
@@ -68,7 +67,7 @@ public final class BrowserIPCServer: BridgeHTTPServer {
     public func start(settled: AsyncStream<String>.Continuation? = nil) {
         if let settled { startCompletion = settled }
         defer { if ipcToken.isEmpty || ipcPort != 0 { finishStarting() } }
-        guard !transport.isActive, ipcToken.isEmpty else { return }
+        guard !stopped, !transport.isActive, ipcToken.isEmpty else { return }
 
         guard let token = BridgeCore.generateToken() else {
             discoveryFailure = "Browser IPC could not generate a secure discovery token."
@@ -125,10 +124,10 @@ public final class BrowserIPCServer: BridgeHTTPServer {
         ipcPort = 0
         for connection in connections.values { connection.cancel() }
         connections.removeAll()
+        responseClaims.removeAll()
         for timeout in connectionTimeouts.values { timeout.cancel() }
         connectionTimeouts.removeAll()
         for operation in connectionOperations.values { operation.cancel() }
-        connectionOperations.removeAll()
         do { try removeDiscoveryFile() }
         catch {
             let detail = "Browser IPC could not remove its discovery descriptor: \(error.localizedDescription)"
@@ -138,9 +137,14 @@ public final class BrowserIPCServer: BridgeHTTPServer {
         finishStarting()
     }
 
-    public func stop() {
-        handleIPCListenerTerminated(token: ipcToken)
-        transport.stop()
+    public func stop() -> Task<Void, Never> {
+        if !stopped {
+            stopped = true
+            handleIPCListenerTerminated(token: ipcToken)
+            transport.stop()
+        }
+        let admitted = Array(connectionOperations.values)
+        return Task { for operation in admitted { await operation.value } }
     }
 
     private func acceptIPC(_ conn: NWConnection, token: String) {
@@ -170,8 +174,9 @@ public final class BrowserIPCServer: BridgeHTTPServer {
 
     private func dropIPCConnection(_ key: ObjectIdentifier) {
         connections.removeValue(forKey: key)
+        responseClaims.remove(key)
         connectionTimeouts.removeValue(forKey: key)?.cancel()
-        connectionOperations.removeValue(forKey: key)?.cancel()
+        connectionOperations[key]?.cancel()
     }
 
 
@@ -183,20 +188,19 @@ public final class BrowserIPCServer: BridgeHTTPServer {
 
     private func routeIPC(conn: NWConnection, path: String, headers: [String: String], body: Data) {
         let timeoutKey = ObjectIdentifier(conn)
-        guard connections[timeoutKey] === conn, connectionOperations[timeoutKey] == nil else { return }
-        // Allow routed operations 120s rather than the 15s idle limit so slow navigation can finish. A hung callback still releases the connection and task;
-        // expiry cannot prove an effect stopped.
+        guard connections[timeoutKey] === conn, connectionOperations[timeoutKey] == nil,
+              !responseClaims.contains(timeoutKey) else { return }
         connectionTimeouts[timeoutKey]?.cancel()
         connectionTimeouts[timeoutKey] = Task { [weak self, weak conn] in
             try? await Task.sleep(for: .seconds(120))
             guard !Task.isCancelled else { return }
             guard let self, let conn, self.connections[timeoutKey] === conn else { return }
-            self.connectionOperations.removeValue(forKey: timeoutKey)?.cancel()
-            // Keep the socket owned while the unknown-outcome response drains. A peer that does not read still loses the socket at the idle limit.
             self.connectionTimeouts[timeoutKey] = Task { [weak conn] in
                 do { try await Task.sleep(for: Self.ipcIdleTimeout) } catch { return }
                 conn?.cancel()
             }
+            guard self.responseClaims.insert(timeoutKey).inserted else { return }
+            self.connectionOperations[timeoutKey]?.cancel()
             BridgeCore.writeJSON(conn, status: 500, obj: [
                 "error": "outcome_unknown",
                 "detail": "Browser operation exceeded its deadline; its outcome is unknown."
@@ -204,12 +208,13 @@ public final class BrowserIPCServer: BridgeHTTPServer {
         }
         let token = ipcToken
         connectionOperations[timeoutKey] = Task {
+            defer { self.connectionOperations.removeValue(forKey: timeoutKey) }
             let response = await BrowserActionRoutes.authenticatedIPCRoute(
                 path: path, headers: headers, body: body,
                 token: token, effects: effects
             )
-            guard !Task.isCancelled, self.connections[timeoutKey] === conn else { return }
-            self.connectionOperations.removeValue(forKey: timeoutKey)
+            guard !Task.isCancelled, self.connections[timeoutKey] === conn,
+                  self.responseClaims.insert(timeoutKey).inserted else { return }
             guard JSONSerialization.isValidJSONObject(response.object) else { conn.cancel(); return }
             BridgeCore.writeJSON(conn, status: response.status, obj: response.object)
         }

@@ -17,8 +17,7 @@ extension ConnectorOAuthRegistry {
             ])
         }
         let path = connectorRegistryPath(root: root)
-        return try await SwiftNativePersistenceCore.withFileLock(path) {
-            // Finish the pending Slack publication before another mutation advances the registry generation.
+        return try await DurableFiles.withFileLock(path) {
             try SlackCredentials.recoverPendingSave(dataRoot: root)
             var rows = try readRegistry(at: path)
             let index = rows.firstIndex { connectorRow($0, matches: providerID) }

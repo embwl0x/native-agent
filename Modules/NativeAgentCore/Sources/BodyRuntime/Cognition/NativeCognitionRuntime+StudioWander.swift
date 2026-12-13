@@ -8,7 +8,7 @@ import PersistenceCore
 import DeskCore
 // Blueprint: | `NativeCognitionRuntime+StudioWander.swift` | The hour's presence opportunity, material and wondering inside its ordinary thought |
 
-public struct HourOpportunity: Sendable {
+public struct HourOpportunity: Codable, Sendable {
     public let words: String
     let encounter: String
     let cares: [UUID]
@@ -16,7 +16,6 @@ public struct HourOpportunity: Sendable {
 }
 
 extension NativeCognitionRuntime {
-    /// The presence source has committed an away edge. The happening itself owns the local day's one opportunity.
     func senseHour(_ edge: Experience) async {
         while let held = sourceWakes.hourReading {
             await held.park()
@@ -40,11 +39,11 @@ extension NativeCognitionRuntime {
             let parts = calendar.dateComponents([.year, .month, .day], from: at)
             guard let year = parts.year, let month = parts.month, let day = parts.day else { throw CocoaError(.coderReadCorrupt) }
             let once = "hour:\(year)-\(month)-\(day)"
-            guard try await ExperienceStore.at(dataRoot).experience("happening:" + once) == nil else { return }
+            let id = Happening.id(once: once)
+            guard try await ExperienceStore.at(dataRoot).experience(id) == nil else { return }
             let body = await organismSnapshot()
             let shows = try JSONValue.object(["edge": .string(edge.id), "rest": rest,
                 "curiosity": body.enabled ? .double(body.chemicalState.curiosity) : .null]).serialize(pretty: false)
-            // Settings and presence may change while the owners are read.
             guard !isAdmissionClosed, !Task.isCancelled,
                   Self.studioWanderInstallationNow(dataRoot: dataRoot).isInstalled,
                   let current = PersonPresence.read(dataRoot: dataRoot, now: now()).transition,
@@ -52,8 +51,8 @@ extension NativeCognitionRuntime {
             await Attention.post(Happening(.`self`, subject: "hour", door: "sense:hour", who: "self",
                 words: "The user stepped away during their active hours. This time is mine, with nothing asked of it.",
                 once: once, shows: shows), dataRoot: dataRoot).value
-            if try await ExperienceStore.at(dataRoot).experience("happening:" + once) != nil {
-                RepairOwed.settle(dataRoot, operation: "attention.hour", evidence: .init(source: "happening", id: "happening:" + once))
+            if try await ExperienceStore.at(dataRoot).experience(id) != nil {
+                RepairOwed.settle(dataRoot, operation: "attention.hour", evidence: .init(source: "happening", id: id))
             }
         } catch is CancellationError {
             return
@@ -63,7 +62,6 @@ extension NativeCognitionRuntime {
         }
     }
 
-    /// The live switches own installation; no cached copy can outlive a change in Settings.
     public static func studioWanderIsInstalled(dataRoot: URL) async -> Bool {
         studioWanderInstallationNow(dataRoot: dataRoot).isInstalled
     }
@@ -72,8 +70,7 @@ extension NativeCognitionRuntime {
         StudioWanderLane.resolveInstallation(
             enabled: UserDefaults.standard.object(forKey: StudioWanderLane.enabledDefaultsKey) as? Bool,
             forcedNeutral: NativeAgentPublicSafety.shouldForceNeutralOrganism(dataRoot: dataRoot),
-            subconsciousEnabled: UserDefaults.standard.object(forKey: "cognitiveSubstrateEnabled") == nil
-                || UserDefaults.standard.bool(forKey: "cognitiveSubstrateEnabled"))
+            subconsciousEnabled: innerLifeIsOn(defaults: .standard))
     }
 
     public func hourOpportunity() async throws -> HourOpportunity {
@@ -86,7 +83,6 @@ extension NativeCognitionRuntime {
         return HourOpportunity(words: words, encounter: encounter, cares: cares, generation: generation)
     }
 
-    /// True only when this thought's returned question is durable in a new or continued care; no question supplies no care effect.
     public func keepHourWondering(_ output: String, opportunity: HourOpportunity, thought: String) async throws -> Bool {
         guard let question = Self.studioWanderQuestion(output) else { return false }
         let (asked, continuing) = Self.studioWanderContinuing(question, offered: opportunity.cares)
@@ -105,7 +101,6 @@ extension NativeCognitionRuntime {
             .flatMap { $0.isEmpty ? nil : String($0.prefix(240)) }
     }
 
-    /// Let an explicit question key select the continued care; no key creates an independent care.
     static func studioWanderContinuing(_ question: String, offered: [UUID]) -> (question: String, care: UUID?) {
         guard question.hasPrefix("[w"), let close = question.firstIndex(of: "]"),
               let number = Int(question[question.index(question.startIndex, offsetBy: 2)..<close]),
@@ -118,7 +113,7 @@ extension NativeCognitionRuntime {
     private func composeStudioWanderMaterial() async -> (
         material: StudioWanderLane.Material, sourceFailures: [String], offeredCares: [UUID], careGeneration: UInt64
     ) {
-        let store = SwiftNativeStudioStore(dataRoot: dataRoot)
+        let store = StudioStore(dataRoot: dataRoot)
         var sourceFailures: [String] = []
         let (cares, careGeneration) = await substrate.caresForHour()
 
@@ -135,7 +130,7 @@ extension NativeCognitionRuntime {
         }
         do {
             let journaled = try await store.journaledWorkIdentities()
-            let indexer = try SwiftNativeKnowledgeGraphIndexer(
+            let indexer = try KnowledgeGraphIndexer(
                 memorySQLitePath: dataRoot
                     .appendingPathComponent("memory/memory.sqlite")
                     .standardizedFileURL
@@ -176,7 +171,6 @@ extension NativeCognitionRuntime {
             invitationLines = try JSONDecoder().decode([String].self, from: result.serializedData(pretty: false))
         } catch { sourceFailures.append("studio invitations: \(error.localizedDescription)") }
         let material = StudioWanderLane.Material(
-            // Include consult IDs and their read action so the agent can receive actual artifact references rather than judge summaries alone.
             invitations: invitationLines,
             recentJournalTitles: Array(recentTitles),
             cares: cares.enumerated().map { "[w\($0.offset + 1)] \($0.element.about) — \($0.element.open ?? "")" }

@@ -21,14 +21,14 @@ Calendar consent. `script/verify_release_artifact.sh` requires the grant in
 the signed app. See [Release setup](release_setup.md) for bundle and package
 assembly.
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/NativeAgentCore/NativeAgentCore/ProcessPipeDrain.swift -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/NativeAgentCore/ProcessIO/ProcessPipeDrain.swift -->
 | Location | Responsibility |
 |---|---|
 | `Sources/NativeAgentApp/` | SwiftUI app, Mac platform adapters and live engine assembly |
 | `Sources/NativeAgentFace/` | Independent window process, Shared feed client and window-call routing |
 | `Sources/NativeAgentSenseHost/` | Shared isolated JavaScriptCore executor for senses, tools, skills and ad hoc scripts; app supplies source/material and owns supervision |
 | `Modules/NativeAgentCore/Sources/` | Engine, turn execution, domain stores, tools and policy |
-| `Modules/NativeAgentCore/Sources/NativeAgentCore/NativeAgentCore/ProcessPipeDrain.swift` | Nonblocking pipe reads and EOF settlement |
+| `Modules/NativeAgentCore/Sources/NativeAgentCore/ProcessIO/ProcessPipeDrain.swift` | Nonblocking pipe reads and EOF settlement |
 | `Modules/NativeAgentShared/Sources/NativeAgentShared/` | Shared Mac/iPhone declarations |
 | `iOS/NativeAgentMobile/Sources/` | iPhone UI and sync adapters |
 <!-- END GENERATED BLUEPRINT -->
@@ -37,12 +37,12 @@ assembly.
 
 | Behavior | Follow the owners |
 |---|---|
-| A message arrives | `MacChatTurnRuntime` on Mac, `ICloudIncomingTurnForwarder` for the phone, `TelegramPollLoop`, `SlackSocketModeLoop` and `ClaudeBridgeMessageRuntime` connect their surfaces to the resident chat path. `TurnAdmission` holds admission and arrivals. `SwiftNativeChatOrchestrationClient` carries the admitted `Turn` through request assembly, tool rounds and settlement. See [Anatomy of a Turn](ANATOMY_OF_A_TURN.md) for state keyed by `NativeAgentCore.TurnPart` and [Stop](STOP.md) for settlement. |
-| The agent acts | `SwiftToolDispatcher` exposes `app` to the model. `AppToolExecutor` routes Home, page and item reads and uses `AppActions` for discovery and action binding. `AppActionEnvironment` carries admission to execution through the Trust and domain owners. See [One Door](ONE_DOOR.md) for discovery, authority, cards and receipts. |
+| A message arrives | `MacChatTurnRuntime` on Mac, `ICloudIncomingTurnForwarder` for the phone, `TelegramPollLoop`, `SlackSocketModeLoop` and `ClaudeBridgeMessageRuntime` connect their surfaces to the resident chat path. `TurnAdmission` holds admission and arrivals. `TurnRunner` carries the admitted `Turn` through request assembly, tool rounds and settlement. See [Anatomy of a Turn](ANATOMY_OF_A_TURN.md) for state keyed by `NativeAgentCore.TurnPart` and [Stop](STOP.md) for settlement. |
+| The agent acts | `ToolDispatcher` exposes `app` to the model. `AppToolExecutor` routes Home, page and item reads and uses `AppActions` for discovery and action binding. `AppActionEnvironment` carries admission to execution through the Trust and domain owners. See [One Door](ONE_DOOR.md) for discovery, authority, cards and receipts. |
 | A part runs | `AbilityStore` owns part files and run state. `Parts` owns authored publication and execution, `AppScriptRunner` binds ad hoc scripts to the door, and BodyRuntime's `TurnProgram` runs the selected turn program. They reach `OwnedProgramRunner` for JavaScript execution. See [the part contract](skill_manifest_spec.md#the-one-form). |
 | Something happens | Sources post a `Happening` through `Attention`. The intake commits it in `ExperienceStore` before handing it to `NativeCognitionRuntime`. The selected turn program supplies `weigh` for attention. `OrganismKernel` folds the body's share of lived moments. See [Experience](EXPERIENCE.md), [Attention](SUBCONSCIOUS.md#attention) and [Organism](ORGANISM.md). |
-| Time or a watched source is due | `OneClock` holds declared deliveries for each data root, including Calendar's next window entry. `NativeAgentEngine.registerClockOwners` connects scheduled work, `ConnectorReadiness` coalesces EventKit changes for the Calendar and Reminders catalog watches, and `EnginePartWake` routes matching signals to parts. See [Intentions](INTENTIONS.md#what-stays-a-rhythm). |
-| The user reads or answers | `FaceFeedSource` carries typed slots and `EngineFaceActs` returns commands to body owners. `BodyFaceConnection` serves the Mac Face. `MacSyncEngine` publishes phone snapshots that `iCloudSyncEngine` reads. `ForPerson` holds experience-backed matters and `AttentionRouter` owns delivery. See [Face Link](../Modules/NativeAgentCore/FACE_LINK.md), [Mobile companion](mobile_companion.md#transport-architecture) and [Experience](EXPERIENCE.md#delivery-and-face). |
+| Time or a watched source is due | `OneClock` holds declared deliveries for each data root, including Calendar's next window entry. `NativeAgentEngine.registerClockOwners` connects scheduled work, `ConnectorReadiness` coalesces EventKit changes for the Calendar and Reminders catalog watches, and `PartWakeCoordinator` routes matching signals to parts. See [Intentions](INTENTIONS.md#what-stays-a-rhythm). |
+| The user reads or answers | `FaceFeedSource` carries typed slots and `FaceActRouter` returns commands to body owners. `BodyFaceConnection` serves the Mac Face. `MacSyncEngine` publishes phone snapshots that `iCloudSyncEngine` reads. `ForPerson` holds experience-backed matters and `AttentionRouter` owns delivery. See [Face Link](../Modules/NativeAgentCore/FACE_LINK.md), [Mobile companion](mobile_companion.md#transport-architecture) and [Experience](EXPERIENCE.md#delivery-and-face). |
 
 `BotRunnerScheduler` admits helper jobs to `BotRunner`. The engine supplies the
 helper's chat driver through `NativeAgentEngine.standingBotSession`. Each helper
@@ -97,8 +97,16 @@ Shared's `TranscriptPress`, which owns per-reader scripts. For a cold
 transcript, `TranscriptsFacade` requests the last 64 message rows, or the
 opening viewport's paragraph count if larger. `SessionHistoryReader` reads
 backward through JSONL and discards a leading row cut by the byte boundary.
-The facade exposes the displayed extent through `isComplete`. An explicit
-complete read removes the row limit and keeps that demand on later refreshes.
+The facade exposes the displayed extent through `isComplete`. A read that is
+not of the displayed extent (a turn's preparation, an export, a window's
+refresh) is complete and holds nothing for later refreshes; a turn's admission
+uses the complete rows it read itself. A refresh of what is displayed (the
+store watcher, a reader's opening) reads the opening extent unless a reader
+holds the complete history. Only a reader's own request holds it (reading near
+the beginning, a command that needs it, a detached window, which keeps its
+whole history), held per reader by the facade and released on that reader's
+release, its connection's disconnect or its offscreen capture's end; a
+complete read that merely reached a reader holds nothing.
 `ChatTranscriptCache` caches untruncated reads. `TranscriptsFacade` memoizes
 decoded rows by path, selection limit and file stamp and prepares cards and
 attachment previews for each projection.
@@ -107,23 +115,510 @@ with zero messages.
 
 `TranscriptDocumentController` requests completeness near the loaded
 beginning, when the applied tail fits in the viewport, or for commands such
-as Find, Select All, message Copy, Remember and revealing older messages.
+as Find, Select All and revealing a message the document does not hold. Copy,
+Copy as Markdown, Remember and Revise act on the message at once when the
+document holds it whole, and ask for the complete history only for the
+document's first message, which the opening page may cut. A reveal carries its
+conversation and the search words: it lands on that message's paragraph whose
+text contains them, else its first paragraph, with the text view's find
+indicator; a complete document without the message, an empty one included,
+settles as missing, and a reveal for another conversation never lands here. A
+window's `TranscriptDocumentHandle` keeps, in memory only, each conversation's
+reading place: when the user leaves a conversation scrolled away from its end
+(switching conversations, or the transcript view closing, as for an empty
+conversation), the top visible block and its message; leaving it at the end
+keeps nothing. Returning follows the end as before, or lands on that block,
+aligned to the top with no find indicator, if the opening page or the loaded
+document that follows it holds it visible; otherwise it stays at the end. That
+restoration is not a reveal: it never opens a fold, never asks for more history
+and is not a reader move, so the near-beginning completeness request does not
+fire; any reader move or explicit reveal before it lands drops it.
+A transcript command's error clears when that same operation next succeeds, and
+an opening-read error when the reader next receives a valid transcript.
+The user's own message shows at Enter: the window mints its id, draws it in the
+body's own Mac look (`TranscriptLook.mac`, in Shared) after the document's last
+block and follows the end; it gives way in the same edit that brings the
+document's block of that message, or when the body refuses the send.
+A width change never reaches the body: the press renders at the room column and
+the window fits each user bubble to its own width, in the viewport at once and
+elsewhere in the short layout passes or when a live resize ends, keeping the line
+under the user's eye (or the end, when following); while the user drags the scroller nothing
+moves the clip or resizes the document under it.
+The user's own message says what became of it from what is saved, on a line
+under its bubble, apart from the tag above that says where it came from:
+**Waiting** only while that conversation has a turn working and the row is
+saved awaiting its turn (`awaitingConsumption`), so with no turn working it never
+shows, even for a row a Stop left unconsumed. Only a message sent while a turn
+holds the conversation is saved awaiting; one that starts its own turn is saved
+without the flag, so its turn takes it without rewriting the transcript; **Stopped partway** when its turn's
+reply row (same `runId`) was saved cancelled. A live user bubble that stands in
+for the saved row carries the saved row's `awaitingConsumption` and `runId`.
+`BodyFaceTranscripts` reads both from the conversation it projects; nothing
+else is claimed.
 `BodyFaceTranscripts` sets `waitingForPerson` to `true` for a visible pending
 approval or inline card needing attention. With neither visible, a partial
 read yields `nil` and a complete read yields `false`. See
 [Face Link](../Modules/NativeAgentCore/FACE_LINK.md) for the reader lifecycle.
 
-<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentApp/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentApp/FaceConnection/ -->
 | File | Owns |
 |---|---|
-| `ActivityWatchController.swift` | `ActivityWatchController`: Capture watch binding and privacy-safe issue notifications |
-| `AppApprovalTransactionEffects.swift` | Approval factory and live effect bindings; canonical browser outcomes |
-| `AppConnectorPlatform.swift` | Voice, notification, Mac control, EventKit and device-sync platform bindings |
-| `AppDelegate+BackgroundTasks.swift` | `AppDoctorPort`: Doctor platform, the renderer's Inspector and discovery-admitted browser health |
-| `AppDelegate+Launch.swift` | `AppDelegate`: Launch, turn-safe quit, ingress retirement and shared sleep settlement |
-| `AppDelegate+ProcessLifecycle.swift` | `AppDelegate`: Single-instance checks, launch alerts and login registration |
-| `AppInlineInteractionControlPort.swift` | Control resolution and checked credential and capability requests |
-| `AppInlineInteractionPlatformPort.swift` | Mac permission and native service port for inline interactions |
+| `BodyCardActions.swift` | Body-owned inline interaction answers and verified-control settlement |
+| `BodyFaceConnection.swift` | Body pipe endpoint: attach, feed receipts, act dispatch and correlated window calls |
+| `BodyFaceDoctor.swift` | Doctor reads the only Inspector and binds subscription repair to its connection and view |
+| `BodyFaceMotor.swift` | Connection-held motor acknowledgments and driving feedback for the separate face |
+| `BodyFaceNotifications.swift` | Native notification effects retain their originating renderer and canonical body action owner; a card's notification lands on that card's transcript row |
+| `BodyFacePalette.swift` | Connection-owned global search using the canonical inventory, ranking and saved-result owners |
+| `BodyFacePresentation.swift` | Connection-bound tool presentations and applied-frame page screenshots |
+| `BodyFaceProcess.swift` | Body-owned child process, inherited pipes and explicit window reopening; process exit owns retirement; orphans end |
+| `BodyFaceServices.swift` | Body-owned contact, Desk, graph and resource acts for the separate window |
+| `BodyFaceTranscripts.swift` | Connection-owned press readers, live conversation projections and checked transcript resource grants |
+| `BodyFaceVoice.swift` | Body microphone, speech and attachment reads publish operation-bound values to the window |
+| `BodyFollowHistory.swift` | Last eight follow outcomes per origin and the pages the window leaves in place |
+| `BodyInboxCardActions.swift` | Copied Inbox effects return through its pipe; draft receipts confirm the applied renderer edit |
+| `BodyOAuthPlatform.swift` | Body OAuth protocol adapter; only authentication-session presentation crosses the pipe |
+| `BodyQuietChatCommands.swift` | Connection-held quiet composer snapshots, CAS edits and canonical session commands |
+| `BodySettingsActHandler.swift` | Body platform acts, mounted presentation demands and pipe-owned reverse calls |
+| `BodySettingsPreferences.swift` | Body dispatcher preference projection and declaration reads |
+| `CommandPaletteInventory.swift` | Saved palette destinations, shared inventory and deterministic ranking |
+| `QuietSelfAdminRender.swift` | Body page-owner text reads, card facts, catalog and renderer-bound screenshots |
+| `SettingsNavigation.swift` | Body navigation requests opening the renderer's canonical Settings pages |
+| `TodayView.swift` | Activity section names for body navigation requests |
+<!-- END GENERATED BLUEPRINT -->
+
+### Face
+
+Directory: `Sources/NativeAgentFace/Chat/`
+
+`NativeAgentFaceApp` mounts the window from `FaceSession`.
+`TranscriptDocumentController` applies the mounted reader's paragraph
+scripts. See [Face Link](../Modules/NativeAgentCore/FACE_LINK.md).
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Chat/ -->
+| File | Owns |
+|---|---|
+| `ChatFaceCalls.swift` | Mounted conversation, detached-window, composer and acknowledged chat-draft reverse calls |
+| `ChatFocusedCommands.swift` | `ChatFocusedCommands`: Visible-window commands |
+| `ChatInboxStrip.swift` | `InboxStripContainer`: Inbox projection; reads do not resolve |
+| `ChatShellPresentation.swift` | `ChatShellStatus`, `ChatShellCopy`; waiting/failure status and composer/greeting copy |
+| `ChatShellViews.swift` | Shared header, conversation slot rows, title selections, row-local relative age, the empty room's greeting, the conversation's waiting line and `chatNotice`, the surface a transcript notice sits on (HUD glass inside the HUD) |
+| `ChatView+Attachments.swift` | `ChatView`: `endDictation`, `toggleVoice`, `captureScreen` |
+| `ChatView+Conversation.swift` | Conversation, read availability, composer and cross-surface observation |
+| `ChatView+DetachedSessionMenu.swift` | `DetachedSessionMenu`: conversation window commands |
+| `ChatView+PinnedSessions.swift` | `ChatView`: feed pin presentation, body pin acts and local drop intake |
+| `ChatView+SessionActions.swift` | Session rename and export acts; saved transcript and speech remain body-owned |
+| `ChatView+ShellColumn.swift` | `ChatView`: identity-only conversation sections, archive and row commands |
+| `ChatView+SlashCommands.swift` | Draft-preserving sends and slash command dispatch |
+| `ChatView.swift` | `ChatView`: local composer state, feed demands and mounted lifecycle; stale-panel notice leaves |
+| `ChatViewStateCoordinators.swift` | Composer clearance, one-shot clear, occurrence-preserving toasts and Shotgun's turn-steps face |
+| `DetachedChatPanel.swift` | `DetachedChatWindowController`: session windows, pins, frames, focus and teardown |
+| `DetachedChatPanelView.swift` | `DetachedChatPanelView`: session transcript/composer through shared owners |
+| `MacChatOtherSessionsBanner.swift` | Shared cross-conversation movement with existing navigation; its Stop names the turn it shows |
+| `SessionDragSourceView.swift` | `SessionDragSource`: AppKit desktop-detach bridge and monitor teardown |
+| `SessionRow.swift` | `SessionRenameRow`, `ChatRenameStateMachine`: exactly-once rename settlement |
+| `TurnFace+View.swift` | Session-keyed turn slot reads and rendering of encoded preview images |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Accounts
+
+Directory: `Sources/NativeAgentFace/Accounts/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Accounts/ -->
+| File | Owns |
+|---|---|
+| `AnthropicSetupTokenInput.swift` | A protected shared form sends transient setup-token bytes to the Anthropic owner |
+| `AppConnectorPlatform.swift` | Protected account windows requested by the body |
+| `ConnectorWizardView.swift` | Protected shared Slack setup retains public edits and sends token bytes only to its native owner |
+| `GrokSecureSetupCard.swift` | Shared protected routine entry sends transient credentials to the native Grok owner |
+| `NativeOAuthPlatform+SessionRunner.swift` | Authentication callbacks, explicit cancellation and one session settlement |
+| `NativeOAuthPlatform.swift` | Authentication-session presentation scoped to the body's operation |
+| `OAuthSignInButton.swift` | `OAuthSignInButton`: sign-in, CLI consent and persisted credential presentation |
+| `ProtectedFaceEntry.swift` | Credential-sheet content appears only after its actual window is excluded by the body |
+| `ProviderConfigSheet.swift` | Protected provider drafts and committed account readbacks |
+<!-- END GENERATED BLUEPRINT -->
+
+#### AppModel
+
+Directory: `Sources/NativeAgentFace/AppModel/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/AppModel/ -->
+| File | Owns |
+|---|---|
+| `AppModel+ChatActions.swift` | Chat acts, slash-command mutations (the draft clears at once and comes back with the reason if refused) and typed admission receipts naming the accepted turn; a send holding a preparing attachment is refused; the body owns execution and settlement |
+| `AppModel+ChatSessions.swift` | Local drafts with attachments held from the moment they arrive, one submission per session, each sent message shown from Enter until its conversation carries it or the body refuses it, body-confirmed selection and composer compare-and-set calls |
+| `AppModel+ChatState.swift` | Drawing selections and explicit body refreshes; mounted views hold observations |
+| `AppModel+CountsFace.swift` | Per-control selections of the agent's finished counts and panel freshness |
+| `AppModel+GraphCapabilityActions.swift` | Research commands consume typed body replies |
+| `AppModel+MacChatTurnPort.swift` | Renderer Stop requests naming the displayed turn; execution, continuations and turn settlement belong to the body |
+| `AppModel+Onboarding.swift` | Onboarding commands and durable disposition readback through the body |
+| `AppModel+PanelRefresh.swift` | Scoped body refresh acts and selected panel freshness presentation |
+| `AppModel+PersonalitySelfImprovement.swift` | Persona forms and document refresh through checked body acts |
+| `AppModel+ProviderCommands.swift` | Provider presentation and commands over FaceClient; save replies carry the committed choice |
+| `AppModel+Refresh.swift` | Checked refresh replies and user-request feedback |
+| `AppModel+SchedulerActions.swift` | Desk creation through the body act owner |
+| `AppModel+SettingsFeed.swift` | Finished settings readers and scene-held preference write admission |
+| `AppModel+ShellLayout.swift` | Checked shell layout selection from the layout face |
+| `AppModel+SkillsIntegrations.swift` | Doctor and Inbox acts; the body owns their effects |
+| `AppModel+TrustActions.swift` | Trust, backup and Mac control requests through the body dispatcher |
+| `AppModel.swift` | Renderer selections, shared edit drafts, each page's ask bar record, each live pane's one session (`PaneSessions`) and the pipe client's finished face values |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Cards
+
+Directory: `Sources/NativeAgentFace/Cards/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Cards/ -->
+| File | Owns |
+|---|---|
+| `CardChrome.swift` | Shared protected card forms retain nonsecret edits and route secret bytes to the card's own control |
+| `CardControls.swift` | Native card presentations and checked verification; mounted hosts own return work and feedback |
+| `SimpleSetupPanel.swift` | Setup hosts hold conversation-bound return verification, cancellation and dismissible feedback |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Chat/Composer
+
+Directory: `Sources/NativeAgentFace/Chat/Composer/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Chat/Composer/ -->
+| File | Owns |
+|---|---|
+| `ChatClipboardAndAttachmentSupport.swift` | Picker, paste and drop transfers held in the draft while the body validates them; capture and voice acts |
+| `ChatComposerChrome.swift` | `ComposerKeys`: editor-scoped Tab, slash, Shift-Return and attachment paste interception; shared composer chrome |
+| `ChatComposerDraft.swift` | `ChatComposerDraft`: Session-owned draft shared by composers |
+| `ChatComposerInput.swift` | `ChatComposerInput`: draft-local text entry, slash menu, recipient chip and command-key handling |
+| `ChatComposerSettings.swift` | Native composer menus, context receipt and view-held control requests with checked feedback |
+| `ChatContextFillBar.swift` | `ContextFillPresentation` window and percent words over the Shared usage; missing measurements remain unavailable |
+| `ChatPlatformAdapters.swift` | Chat platform adapters: attachment drops with mounted-page visibility |
+| `ComposerContextReceipt.swift` | Shared receipt rows and demand-read context disclosure from the body |
+| `ComposerControlCommand.swift` | Checked native composer requests retain their conversation and real body result |
+| `ComposerShellState.swift` | Mounted menus, context receipt, Trust confirmation and ordered composer control requests |
+| `FaceComposerFocus.swift` | Accessibility identifiers for mounted native composers |
+| `FaceDictationObservation.swift` | Mounted dictation feed and delivery to the active input |
+| `FaceVoiceInput.swift` | Operation-scoped renderer dictation actions and readback |
+| `QuietComposerCommands+Presentation.swift` | Feed-only composer labels and body-owned routing transactions; window card call endpoints |
+| `SlashCommandMenu.swift` | Filtered selection from the shared slash command registry |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Connection
+
+Directory: `Sources/NativeAgentFace/Connection/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Connection/ -->
+| File | Owns |
+|---|---|
+| `ApplicationLifetime.swift` | Scene mounting and navigation; the window follows attention and learns which pages the user takes back |
+| `FaceCallRouter.swift` | Renderer reverse-call dispatch and the applied-frame page capture callback |
+| `FaceReports.swift` | Ordered scene and Inspector reports from renderer lifecycle events |
+| `NativeAgentFaceApp.swift` | Copied window bootstrap; its only agent owner is the inherited pipe client; it ends with its body's process |
+| `PipeFaceClient.swift` | Renderer act correlation, frame application and body-call dispatch over the inherited pipes |
+| `RendererProtection.swift` | Whole-renderer protected windows, lifecycle notifications and ordered acknowledged publication |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Design
+
+Directory: `Sources/NativeAgentFace/Design/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Design/ -->
+| File | Owns |
+|---|---|
+| `AgentMarkAlive.swift` | `AgentMarkAlive`: the agent's one living mark, the same everywhere it appears; eases between states and draws only while it moves and its window shows |
+| `AgentMarkField.swift` | `AgentMarkField`: the living mark's drawing, one light field (halo, core, orbiting motes) shaped by `AgentMarkUniforms`, a plain pulse below the field's floor, and every tunable |
+| `AgentMarkState.swift` | `AgentMarkState`, `AgentMarkUniforms`: the one pure mapping from the face's turn and Desk values to the living mark's state and field uniforms |
+| `AlivePageKit.swift` | Shared page styles (the window's `.mac`, the HUD page's `.hud`, whose section headings step in to their content's edge, the agent's HUD pane window's `.hudPane`, its face's rows on the pane's own edge and its sections one sheet, as far apart across and down as the pane's own inset, and `.hudLevers`, its strip's levers in the bar's quiet worded control with no hover band, each handing faces the house figure and caption type, the shell's calm, trouble and needsYou inks, the motion glide and the HUD status well), native header and accessibility-aware card surface |
+| `MoodTint.swift` | Feed warmth drives local display damping; window visibility owns the animation timer |
+| `NativeAgentDesign.swift` | Shell layout values and shared surfaces: the house inset, glass surface and sheet ground, the `shellCard`, `shellPlate` and `shellControlSurface` recipes, and the room's sheet and lamp |
+| `NativeAgentDesignTokens.swift` | Mac values: `NativeAgentShell` inks and fills, the card palette, `ShellRadius`, `ShellSheetSize`, page metrics, the older `NativeAgentTheme` statuses and brand; spacing lives in Shared |
+| `NativeAgentMotion.swift` | `NativeAgentMotion`: shared transitions and named durations, loop periods, curves and springs (the thinking glow reads its own here); Reduce Motion stops layout, retains fades |
+| `NativeSearchField.swift` | `NativeSearchField`: NSSearchField bridge at the label role, following the Mac's text size, that publishes text edits |
+| `SheetCloser.swift` | A sheet's frame and way out: `ShellSheetHeader` (title, Done and Esc), `shellSheetFrame(_:)` at a `ShellSheetSize`, and `closable(_:)` for a headerless sheet: a close button, Esc, and a click anywhere outside it |
+| `ShellControls.swift` | The Mac's control treatments: `.shellPlain` words and `.shellGlyph` glyphs (quiet ink that lifts on hover, a fill on press, eased unless Reduce Motion is on; inside the HUD a wash of the HUD's ink for both), `.shellProminent` and `.shellAnswer` fills, and `ShellCloseGlyph`, the one close glyph for bars too tight for a word |
+| `ShellStates.swift` | The Mac's two waiting faces: `NativeEmptyState` (a title, a line and at most one `ShellStateAction`, which may carry the own-control name the agent rings it by) and `ShellLoadingState` (a small spinner and what is being read) |
+| `ShellType.swift` | `ShellType`: the Mac's type scale from caption to page title with its AppKit twin, scaling together with the Mac's text size and an optional reader zoom, plus the page-row and older system-style roles at their exact recipes; `NativeAgentFont` names those older roles |
+| `ThinkingGlow.swift` | `ThinkingGlow`: leaf-layer working shimmer and composer rim driven by turn state, fading when reply text begins |
+| `WindowHaze.swift` | Mac window haze palette, controls and shared `HazeView` presentation |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Desk
+
+Directory: `Sources/NativeAgentFace/Desk/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Desk/ -->
+| File | Owns |
+|---|---|
+| `DeskDebugPanels.swift` | Finished body Desk diagnostics |
+| `DeskFaceEditors.swift` | Mounted Desk editors await chat draft receipts; notes commit through the body owner |
+| `NewDeskTaskSheet.swift` | Shared task form with retained drafts, field validation and owner settlement |
+<!-- END GENERATED BLUEPRINT -->
+
+#### HUD
+
+Directory: `Sources/NativeAgentFace/HUD/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/HUD/ -->
+| File | Owns |
+|---|---|
+| `ConversationPaneView.swift` | One of the agent's panes: the shared FaceView over its page slot and door, its leaves drawn as a page's are, its line a caption directly under the bar's or tab's title and above its sections, which scroll above its levers held as a fixed strip at its foot that no filter hides (under a bar that carries its title and Close, the strip draws neither, its levers in the bar's own quiet words, and every part of the face starts on the pane's one inset, the first a row-gap under the bar, its drawn structure changing (a section, its block's kind, its rows or the columns) crossfading in place in a HUD pane unless Reduce Motion is on, while it tells its host its natural height for the presentation it draws: the face's full height, at least one row, with the strip and insets, once the body and the strip of that revision have each measured), each act through its door told to its host as the user's touch, its session the pane's one (`PaneSessions`, so drafts, selection, folds and scroll go with the pane between its hosts; made only while its slot holds the pane, and a private one when drawn offscreen or once the pane is gone), its scroll position held there as a page's is, the presentation it draws handed to that session while it is the host that took the pane last (so Send, Keep and asks set the pane's pending edits first) and, when it is on screen, named to `PaneLook` as mounted, a link on it followed as a page follows one (an approval opening its detail sheet) and one that fails said in place, and what keeps it from drawing (its reader refused, or its face not ready) told to its host, its end told to its host with the page it was kept as, if it was, its last face held while its host lets it go; a HUD pane window and the Work pane's Pane tab host it |
+| `HUDController+Clear.swift` | Where a new pane given no place opens: the spot nearest the one it would take, inside the visible frame, its glass one margin clear of every rectangle it avoids (the other panes' glass, the chat's composer with it, the pointer's resting spot, the frontmost app's windows), or none when the screen holds no such spot; the frontmost app's windows, read from the window list, are another live app's with usable bounds: the frontmost app's, or when this app is in front the app's whose window stands frontmost behind it, so a pane opened while the user types in the HUD clears the window the user works in; never this app's own, and none when no such window shows |
+| `HUDController.swift` | `HUDController`: HUD mode entry (telling the body it is up, so the panes kept until closed come back, each opened quietly where the user last left it, its hand-made size kept) and exit (the Work pane turned to its Pane tab when the pane it holds for the open conversation, the one the agent showed last, showed in its own window, so the pane continues there), the panes' panels, each placed before it arrives and let go through `HUDMotion` (a leaving page or Work pane keeps drawing what it showed), chat fold, page pane with its peek and its kept frame, the Work pane beside it (Look, Make, Sense), the agent's pane windows (opened, placed, sized and tossed by `framePane`, which answers a show once the presentation revision it asked for has measured at the pane's own width and been hugged, or with the plain reason it cannot (`settledRoom`: replaced by a newer show, every wait of a presentation the pane's published one displaced settled once, drawn or not, unable to hug, unable to draw, closed or cancelled; what keeps it from drawing named in the room, `undrawn`), and answers every room with the HUD's glass as this window resolved it and whether Reduce Transparency draws it solid, each as tall as its drawing until a height the agent gives or the user's resize makes it exact (`hug`: its natural height, between one row and the lesser of 70% of the display and the room between its resting edge and the display's far edge, held on the visible frame, its resting edge held as it was placed or dropped, snapped while it arrives, else eased on the glide unless another kind of move is under way, a glide in flight retargeted on the stage it was given over its whole reach, its speed carried, the clicks then routed afresh), whether the user has hold of one whose presentation is leaving, the room it answers with, each pane's own glass look in it, a kept one's window, which keeps the glass look the pane had at Keep beside its frame), the HUD's glass look (the standing `nativeagent.hudGlass` preference), the places' hover region, and `HUDLayout` memory |
+| `HUDGlass.swift` | `HUDGlass`: the one material every HUD pane and every surface inside one is drawn in (a ground, resting sheen, a 1 pt rim; painted, or system Liquid Glass tinted by the look and dimmed by its clearness behind one switch), coated by the look in force (`Coat`: today's black at 0.67 with a white sheen and rim when no look is set, else the legible ground `GlassLook` draws, its rim, sheen, lifted outline, shadow and status well taking their colour from it, crossfading to a new look unless Reduce Motion is on), with depth by state (flat at rest; the surface under the pointer in the pane that owns the click risen a hair; deepest while lifted, its outline concentric with the glass; set down from raised to rest over the glide), each surface's rim lit at its point nearest the pointer (`HUDGlassFeel`, the pointer in the pane's own coordinates), animating only while its window is shown and Reduce Motion is off, the look's solid ground under Reduce Transparency and in offscreen reads, one plain white 1 pt line under Increase Contrast, the resting rim under Reduce Motion; the words' dark edge (`hudInk`, today's faint halo, deepening and widening with a clearer look as `GlassLook.edge` says, the edge the legibility law counts on), their white ink at three levels, the third no fainter than the second so every word on the glass keeps the legibility law's 4.5:1 (`hudWords`, for a live pane and its drawn capture alike, naming the secondary level as the drawings' quiet ink so a chart's or canvas's captions and a pane's title wear it exactly) and a dark well that keeps status words legible over any desktop (`hudStatusWell`, at least as deep as the words' edge, nothing outside the HUD) |
+| `HUDMotion.swift` | `HUDMotion`: the one motion every HUD pane shares: arriving and leaving in place (fade and a 0.97 scale on the glide spring, a plain fade under Reduce Motion, ordered out only after; a quiet arrival ordered in behind its level, raising nothing), hold, lift, magnet, ghost, haptic, a drop telling the pane the edge it now rests on, spring settle on the shared settle values, a size change eased on a still stage (staged once over its whole reach; a glide retargeted mid-flight keeps its animator and stage and carries its speed into the new target, its drawn frame kept inside the stage, so a pane following its growing drawing flows rather than steps), chat and page resize |
+| `HUDPanel.swift` | `HUDPanel`: one clear-glass panel per HUD pane, the agent's own panes each one by its key; the panes typed in (chat, page, Work, the agent's panes) are app windows a click activates, Presence, Views and the orb are non-activating; drawn at the presence (opacity and scale of glass and content) and on the still stage `HUDMotion` steps it through; tells its glass (`HUDGlassFeel`) the pointer in the pane's own coordinates on each move and each change of its geometry except while an edge is held, whether it is shown, and when it is set down (arriving, settling toward a destination, or let go after a lift); a press, key or scroll in the page keeps a peek; it marks itself handled once the user's hand has moved or resized it or acted in its pane, and sized once the user's hand has changed its size (an agent's pane then keeps its height); it holds the drawing its pane last reported (`Drawing`: its natural glass height, the presentation revision it measured and the width it measured at), what keeps its pane from drawing (`issue`, until it reports a height), and whoever awaits a show's settled height (`drawn`, keyed by the revision shown and let go by `drew`: settled once that revision's drawing at the pane's own width has been hugged, or with the plain reason it cannot be: replaced by a newer show: the presentation the pane's slot publishes is the one identity that retires the waits on every other revision, each settled once, drawn or not, and a late ask for a displaced revision answers at once without touching a newer wait, unable to hug, unable to draw, closed or cancelled) and whether it rests on the bottom (`low`, set where it was placed or dropped, never by an automatic resize); its glass wears the HUD's look (`hudCoat`) |
+| `HUDPanes.swift` | The HUD pane views: presence card with its places dropdown (the card's tap, named Places to accessibility) and, as Simple's card does, the newest question waiting on the user on its line, which opens that question's own detail, view switch, chat with its conversation menu and fold (an approval waiting on the user takes the menu's place), the orb with its waiting dot, the page, the Work pane (a thing looked at, shown only for the open conversation and closed when the conversation changes, Make or Sense), and each of the agent's pane windows (a live pane, whose Close is its own Close lever's tap and the control `pane close` names, its strip below leaving title and Close to the bar, or the page it was kept as, whose Close hides it; a live pane whose shown presentation turns leaving is closed through that same Close unless the user has hold of it, each try bound to the presentation revision that turned leaving, so a replacement ends it; a live pane tells the controller the presentation its slot publishes, the one identity that settles the waits of every presentation it displaced, and its drawing: its natural glass height, its bar and its body's, measured for the presentation revision it shows, and the width it measured at, so the window can be as tall as its drawing and a show can answer once that revision has settled), a live pane's glass its own look over the HUD's when its presentation carries one (held through its leaving and handed on at Keep), a kept page's the look it was kept with, under one title bar with the grip and a worded Close (`HUDPaneBar`, on the 4-point grid: 12 above, 8 below and between, its title a header in the glass's named secondary ink on the pane's one 20-point inset and Close's word on the same inset from the right, which the pane's drawn capture wears too) |
+| `HUDTouch.swift` | `HUDTouch`: wherever the pointer is, a pane is solid to clicks over its glass and passes them through over its margin; a pane the agent sets down under the resting pointer passes clicks through until the pointer leaves it; a leaving pane is no longer followed; each move reaches the places' hover region; each move and each change of a pane's geometry tells every followed pane's glass where the pointer is and whether that pane owns the click (the frontmost pane under it that is not passing clicks through), without changing which windows take clicks |
+| `PaneSessions.swift` | `PaneSessions`: each live pane's one `FacePageSession` by its page (drafts, selection, folds and scroll), held by `AppModel` so the pane continues from its HUD window to the Work pane's Pane tab and back; made only while the pane's slot holds it, so a host still drawing on its way out never makes it again; the host that mounted it last presents it (only that host hands the session the presentation it draws, so a leaving window still drawing never writes over the host that took the pane; a host presenting a face takes a pane no host presents), and its leaving clears the presentation; retired when the face feed removes the pane's slot, mounted or not: its presentation cleared first, so a waiting edit settlement wakes, then the session and its presenter dropped |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Inbox
+
+Directory: `Sources/NativeAgentFace/Inbox/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Inbox/ -->
+| File | Owns |
+|---|---|
+| `InboxItemDetailSheet.swift` | Shared capsule-note rows/documents and retained actions, the heading keeping and following the row's link; the typed Inbox owner settles every outcome |
+| `InboxNotesCapsule.swift` | Shared unread-note capsule/list, bounded continuations and checked batch read outcomes |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Inspector
+
+Directory: `Sources/NativeAgentFace/Inspector/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Inspector/ -->
+| File | Owns |
+|---|---|
+| `CognitionObservatoryView.swift` | Shared cognition page, context and Desk evidence with retained user commands |
+| `CognitionProposalsView.swift` | Canonical proposal lineage uses the shared page rows and its held cognition read |
+| `ContextFlowObservatoryPanel.swift` | Shared context rows retain the separately held context health owner |
+| `InspectorView.swift` | Selected Inspector faces, held view/subscription identities and checked source-health replies |
+| `MindFaceCalls.swift` | Inspector reverse calls read and rearm the mounted renderer subscription |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Make
+
+Directory: `Sources/NativeAgentFace/Make/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Make/ -->
+| File | Owns |
+|---|---|
+| `BoardGeometry.swift` | The Mac board editor's system font at the current camera scale |
+| `BoardPainter.swift` | `BoardPalette`: the Mac board's native appearance colours |
+| `MakeBoardView.swift` | Mac board host: inline editor and wheel navigation, element-scoped Table writes, versioned Make saves; one text-edit contract on both boards: a card's words are laid only over the text the editor opened on, and when another writer changed it first the user's wording is kept per card, shown beside the wording that won (Use yours, Keep theirs), until a save of it is confirmed or the user discards it |
+| `MakeSheetView.swift` | A Make table version drawn as a native table; a changed cell is laid as the next version by the user's tap; each piece's words to the user and, per board and card, the wording a text edit could not lay because another writer changed that text first, kept until a save of it is confirmed or the user discards it |
+| `TableBoardTools.swift` | The standing table's named tools, element actions and live card picker |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Memory
+
+Directory: `Sources/NativeAgentFace/Memory/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Memory/ -->
+| File | Owns |
+|---|---|
+| `EmbeddingModelDownloadRow.swift` | Embedding-model download progress and checked pause and resume |
+| `KGGraphCanvas.swift` | Graph drawing, selection and hit testing |
+| `KGGraphCanvasLayout.swift` | Checked graph admission, label placement and geometry |
+| `KnowledgeGraphPresentation.swift` | Local graph view and recency choices; canvas edge drawing identity |
+| `KnowledgeGraphRows.swift` | Graph canvas colors for the shared entity-kind vocabulary |
+| `KnowledgeGraphView.swift` | Shared graph collection and selected item demands; the native canvas is a page leaf |
+| `MemoriesFaceNavigation.swift` | Memory and helper document demands; existing correction/Forget controls and local graph/upkeep destinations |
+| `MemoryView.swift` | Memory upkeep acts, full text, feed read status and scoped face observations |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Onboarding
+
+Directory: `Sources/NativeAgentFace/Onboarding/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Onboarding/ -->
+| File | Owns |
+|---|---|
+| `OnboardingProfileRepair.swift` | Profile-only repair and completion; preserves persona and skips fresh-install work |
+| `OnboardingRecovery.swift` | Recovery uses the durable disposition returned by an act, never the drawing feed |
+| `OnboardingTourOverlay.swift` | Stable rail-stop identity from the layout face; local overlay progress |
+| `OnboardingWizard.swift` | Shared onboarding pages with native identity commands, recovery and OAuth leaves |
+| `OnboardingWizardState.swift` | Local name/progress drafts; the Providers face supplies Chat readiness |
+<!-- END GENERATED BLUEPRINT -->
+
+#### PageCapture
+
+Directory: `Sources/NativeAgentFace/PageCapture/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/PageCapture/ -->
+| File | Owns |
+|---|---|
+| `PaneLook.swift` | `PaneLook`: the agent's pane (or kept page) drawn for the agent alone, by the shared FaceView with its Send/Keep/Close strip held at its foot as the live pane holds it (on the HUD look the bar carries the title and Close, so the strip draws neither, and a live pane's face and strip take its window's insets and lever look, a kept page's the page window's), a drawing taller than the cap keeping the strip whole and cutting the face above it, in an offscreen borderless window never ordered in, on the HUD page pane's look (its own bar, ink and glass, the glass in the solid ground its look, the pane's own over the HUD's, takes under Reduce Transparency) or the Work pane's, at its window's own width and height when it shows in the HUD (its width in the Work pane), at 2x, its view blocks drawn in their frames by the page's own view renderer and their admitted pictures loaded before it draws; never a capture of the screen; and the agent's pane shown where it goes (its HUD window, placed and sized as asked, or the Work pane's Pane tab) with the room it answers with, once a new hugging pane's first drawn height has settled; the one presentation of a pane, read from what the window shows and the presentation a live host has mounted, with the asking turn (in its own HUD window, still drawing, on the Work pane's Pane tab, held there behind another pane, tab, closed Work pane or hidden window, held for another conversation, waiting for Advanced, closed by the user this turn, closed, or unable to draw), answered to a show, a room and a look alike; and the live pages a pane holds, read for pane.read |
+| `QuietCaptureSession.swift` | Read-only capture assets, native preview completion receipts and scoped resource settlement |
+| `QuietSelfAdminRender.swift` | Offscreen bitmap drawing, local page routing and composer presentation |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Pages
+
+Directory: `Sources/NativeAgentFace/Pages/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Pages/ -->
+| File | Owns |
+|---|---|
+| `AdvancedPageComponents.swift` | `PageReadStatus`, a page's read in the shared `ShellLoadingState`, and checked display words for item status |
+| `AgentScreenView.swift` | Read-only Home and room slots with live navigation |
+| `FacePageView.swift` | Page slots, answering doors and document demands, a leaf or view block handed to what draws it; MacFaceLinks owns destinations |
+| `FaceSourceView+Movie.swift` | A view's movie: one player for its admitted file (through its grant) or address (no cookies), muted unless the user turns its sound up, looping on loop, its controls quiet until the pointer is over it (none on controls:false), playing by itself only while muted, its window shows it and Reduce Motion is off, paused whenever it is not seen (its window covered, the block scrolled away, or it leaves) and playing on when it shows again if it was, and a play it started itself paused when Reduce Motion turns on; its poster over it until it first plays; a movie with no length, a load that fails or an item that fails while playing said in place and noted for the agent's pane.read; its looper stopped before its queue is emptied |
+| `FaceSourceView+Web.swift` | A view's live page: one web view per view block the user scrolls and clicks, JavaScript on, its own non-persistent store (no cookies of the user's or the app's, not the built-in browser's session), only http(s) followed (new windows, downloads, file: and every other scheme refused, no camera, microphone, file picker or dialogs), media only on the user's gesture and suspended (once, and released once) while it is not seen; a first load that answers with a picture or a movie shown as one, a first load the page refuses or that fails said in place, a superseded navigation's answer ignored; and `FaceSourcePages`, the failure each view of a pane noted as it loads or plays and what each held page shows now (from one snapshot of its address, title and the text in its viewport, or why not: not seen, failed) with the address it was admitted for, for the agent's pane.read |
+| `FaceSourceView.swift` | `FaceSourceView`: a view block drawn in the face's content layer at its section's width, its frame from aspect or height before any pixel arrives, continuous corners (by default the pane's own less its inset, never under the inline radius) and no border (a hairline under Increase Contrast), what its source was admitted as (a picture fading in, a movie, a live page, a document through Quick Look, a Make piece) or a quiet named state saying what and why (a failure to load noted for the agent's pane.read), its caption beneath, one VoiceOver label; each source owned by its own view, released when the source changes; a movie, page or animated picture is told whether it is seen (its window shown and uncovered, and the block scrolled into view), and an offscreen drawing shows an admitted picture and names the rest |
+| `MacWorkOverviewDetail.swift` | Shared work facts and document body; approvals and Inbox draw the Inbox page |
+| `PageSheetHost.swift` | Shared page sheet framing and the focused Desk research sheet |
+| `ResearchView.swift` | Shared research form and result rows over the existing search owner |
+| `RunDetailSheet.swift` | Saved run detail uses the shared document demand and TextKit renderer |
+| `ShellPageContent.swift` | Page drawing for shell destinations |
+| `ThingOpening.swift` | Every thing the window shows opens: click to look (the Look tab in Advanced, the Work pane in the HUD, in place of the conversation in Simple, with Close), bound to the conversation whose transcript drew it, as that renderer says, and opened in its own app instead when no window shows that conversation's look (a detached conversation that is not the open one), double-click to its own app, right-click, drag out |
+| `TodayView.swift` | Today's posted face and Activity destinations; opening the page starts no source reads |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Personality
+
+Directory: `Sources/NativeAgentFace/Personality/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Personality/ -->
+| File | Owns |
+|---|---|
+| `DreamsView.swift` | Shared diary selection, owner-held entry demands and the diary's checked cycle levers |
+| `PersonalityEditor.swift` | Shared starter and identity forms, field settlement and document conflicts; memory owns USER |
+| `PersonalityFaceDestinations.swift` | Personality face links open its existing identity editor and Dreams |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Settings
+
+Directory: `Sources/NativeAgentFace/Settings/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Settings/ -->
+| File | Owns |
+|---|---|
+| `FacePreference.swift` | Preference leaf selections and explicit read availability; user edits reach the settings owner |
+| `SettingsDock.swift` | Permission guidance from body slots, with the grant-holding body bundle as its drag source |
+| `SettingsFaceCalls.swift` | Mounted settings presentations, bundle-root references, native pickers and disconnect cancellation |
+| `UpdateController.swift` | Sparkle's native user driver; the body owns checking, download and installation |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Shell
+
+Directory: `Sources/NativeAgentFace/Shell/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Shell/ -->
+| File | Owns |
+|---|---|
+| `AppShellMenuPresentation.swift` | Renderer rail shortcuts and profile selection |
+| `AppearanceController.swift` | `AppearanceController`: one explicit light/dark answer applied consistently to SwiftUI and AppKit |
+| `CommandPalette.swift` | Finished global and Desk search results; mounted keyboard navigation |
+| `CommandPaletteInventory.swift` | Local saved navigation and mounted Desk palette callbacks |
+| `ContentView.swift` | `ContentView`: shell, scene navigation, first-run and window navigation |
+| `FaceWindowAction.swift` | Window commands and shared preference edits retain ordered, checked requests through their mounted scene |
+| `MainWindowContent.swift` | Renderer main-window content and opening |
+| `SettingsNavigation.swift` | SettingsLink routes to canonical pages; ShellPageFrame supplies shared page layout |
+| `ShellAskBar.swift` | `ShellAskBar`: the line under every page but Chat that sends the user's words about it, then follows the turn that received them |
+| `ShellFaceCalls.swift` | Scene, Desk, Work pane (in the HUD, Make and Sense on its own glass; refused where nothing would show it) and clipboard reverse presentations |
+| `ShellRailPages.swift` | Checked layout display, tab matching and saved selection, Diagnostics page |
+| `ShellSidebarRail.swift` | The rail; place rows shared with Simple, the Desk row's waiting mark, selection bar and focus ring |
+| `ShellSurface.swift` | Mac place layout and last tab; `ShellSurfaceTabs` and `ShellPlacePage` draw the tabs, page and ask bar |
+| `ShellTabs.swift` | Shell page/tab components: shared scroll gutter and tabbed page layout |
+| `ShellWindowChrome.swift` | `ShellWindowChrome`, `ShellFrame`, `WindowFrame`: chrome, kept frames, split layout, keyboard order |
+| `SimpleViewMode.swift` | `ViewModeSwitch`: Simple/Advanced/Agent/HUD selection and shared top chrome placement |
+| `SystemToastBar.swift` | Platform notice rendering; values, queue and timers belong to NativeAgentShared |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Shotgun
+
+Directory: `Sources/NativeAgentFace/Shotgun/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Shotgun/ -->
+| File | Owns |
+|---|---|
+| `AgentMark.swift` | `AgentMark`: the ring the agent points with; click-through, out of the agent's captures, gone at the user's next click, scroll or app switch |
+| `AgentOverlayReport.swift` | `AgentOverlayReport`: every visible agent overlay (pointer, mark) reported as one set, so the body excludes them from captures and obstruction |
+| `Shotgun.swift` | `ShotgunController`: user-only driving chat; scoped Stop/Resume, placement and fade settlement |
+| `ShotgunController+FaceCalls.swift` | Reverse calls for step-aside, driving feedback, pointer passage and the agent's ring |
+| `ShotgunPointer.swift` | `AgentPointerOverlay`: noninteractive pointer and fades; excluded from agent captures |
+| `ShotgunView.swift` | `ShotgunView`: driving-session transcript/composer, live step and Stop/Resume/Watch controls through existing owners |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Simple
+
+Directory: `Sources/NativeAgentFace/Simple/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Simple/ -->
+| File | Owns |
+|---|---|
+| `AgentPresence.swift` | Agent presence card: the agent's name, its living mark and what it is doing, from shared turn state; where the live sidebar asks for it, the quiet card's line is the newest question waiting on the user, a sibling control that opens that matter's Inbox row in its own detail sheet (in the HUD too, where the card's own tap is Places and says so to accessibility) |
+| `ContactPortraits.swift` | Finished portrait bytes and local initial tints; Clawd and helper tile drawing |
+| `SimpleContactThread.swift` | Finished contact-thread lines, links, pending rows and body-owned action receipts |
+| `SimpleHelperThread.swift` | Helper run rows, full documents and helper-contact messages use body DTOs and acts |
+| `SimpleShellView.swift` | Simple's local selection draws contact and helper slots beside chat, and a thing the user clicked to look at in their place, for the conversation or contact thread whose transcript drew it, until Close or the conversation or slot changes (an offscreen drawing never reads or changes it); every other page shows in place, the covered chat held at the size it last showed at |
+| `SimpleSidebar.swift` | The agent's card, the places, and the folded Agents and Helpers lists in the layout's order; `SimplePlaces` is shared with the HUD presence dropdown, which peeks a place's page on hover |
+| `SimpleThreadComposer.swift` | Thread-bound drafts clear at send and come back if the send is refused; shared send and accessibility |
+| `SimpleThreadPresentation.swift` | Thread typography, line formatting and local geometry |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Transcript
+
+Directory: `Sources/NativeAgentFace/Transcript/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Transcript/ -->
+| File | Owns |
+|---|---|
+| `ChatMarkdownTable.swift` | `ChatMarkdownTableView`: a parsed transcript table (`ChatMarkdownTable`, NativeAgentShared) as a Grid |
+| `MessageAttachments.swift` | Granted transcript resources: image previews, file chips and off-main bookmark resolution |
+| `MessageBubbleActions.swift` | Bubble hover controls and canonical message JSON sheet |
+| `TranscriptAttachmentViews.swift` | Resolved conversation attachments, Inbox acts and contact-thread feed presentation |
+| `TranscriptAttachments.swift` | The Mac's hosted attachment views on the Shared hosts: conversation data, box, host and model, and a sent message's chips until the conversation carries them |
+| `TranscriptDocumentController+Interactions.swift` | Hit testing, hover, reveal, find and message actions |
+| `TranscriptDocumentController+Sent.swift` | The user's sent messages drawn at Enter in the body's own look, after the document's end, until the conversation carries them |
+| `TranscriptDocumentController+TurnLine.swift` | The turn line's place in the document: hosted below the last paragraph for the whole running turn, its height part of the document's end, ticking only while its window is on screen |
+| `TranscriptDocumentController.swift` | Mac transcript geometry, layout, painting, reader receipts and each conversation's reading place |
+| `TranscriptDocumentView.swift` | `TranscriptDocumentView`: any run of a conversation as one document, telling the things it shows which conversation they belong to; hover bar, sheets, host handle |
+| `TranscriptFragments.swift` | The Mac's user bubble (with its provenance line above and what became of it below) and code fragments; the shared delegate picks them |
+| `TranscriptStyle.swift` | Layout tokens, the transcript's text zoom and its one scale and font, and `transcriptFont`, the same font for composers and transcript-hosted views |
+| `TranscriptTextView.swift` | The one NSTextView (TextKit 2) and its scroll view: menu, pasteboard, keys, hover, folds and the soft edges |
+| `TranscriptTurnLine+Plan.swift` | Under the turn line: the agent's plan as a quiet checklist, the steps taken this turn opened in place with the turn's own Withdraw unstarted steps lever, and that request kept readable with its Check after the turn ends until it settles or is dismissed |
+| `TranscriptTurnLine+Row.swift` | The turn line's one row at the transcript's type: the agent's living mark, words that slide in place, elapsed time that stops once the turn stalls, the trail of finished steps, the running step's glimpse, the opener and Stop; words and Stop keep their room as the row narrows |
+| `TranscriptTurnLine.swift` | `TranscriptTurnLine`: for the whole running turn the conversation ends in one line of what the agent is doing (mark, words, elapsed, trail, glimpse, the steps it opens, Stop), its plan beneath; a withdrawal still unsettled when the turn ends stays readable with its Check |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Trust
+
+Directory: `Sources/NativeAgentFace/Trust/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Trust/ -->
+| File | Owns |
+|---|---|
+| `AppTrustFaceActions.swift` | Native Trust workbench and confirmed app-exclusion picker |
+| `MacControlWorkbenchView.swift` | Shared Mac control forms, policy availability and retained owner outcomes |
+<!-- END GENERATED BLUEPRINT -->
+
+#### WorkPane
+
+Directory: `Sources/NativeAgentFace/WorkPane/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/WorkPane/ -->
+| File | Owns |
+|---|---|
+| `WorkPane.swift` | Pane state and native Make/Sense hosts; shared Steps, Screen facts and read documents; the Pane tab while the conversation holds a pane, showing the one the agent showed last; the thing the user looks at, held with the conversation whose transcript drew it and shown only in that one (on the Look tab, or in place in Simple), let go with the Look tab falling back to Steps once that conversation is no longer the open one, and never read or changed by an offscreen drawing |
+| `WorkPaneMakeView.swift` | Shared Make page, retained version-bound actions, granted native leaves, checked exports and the Make read status |
+| `WorkPaneSenseView.swift` | Shared Sense page and sealed revision-bound WebKit event leaf |
+<!-- END GENERATED BLUEPRINT -->
+
+### Models
+
+See [App](#app) for the body-side `AppModel`.
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentApp/Models/ -->
+| File | Owns |
+|---|---|
+<!-- END GENERATED BLUEPRINT -->
+
+#### AppModel
+
+Directory: `Sources/NativeAgentApp/AppModel/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentApp/AppModel/ -->
+| File | Owns |
+|---|---|
 | `AppModel+ChatActions.swift` | Chat mutations, regeneration and turn admission through `MacChatTurnRuntime`. |
 | `AppModel+ChatSessions.swift` | `AppModel`: Checked chat session transactions |
 | `AppModel+ChatState.swift` | `AppModel`: Checked profile and transcript reads, pinning and pruning |
@@ -138,252 +633,91 @@ read yields `nil` and a complete read yields `false`. See
 | `AppModel+SkillsIntegrations.swift` | `AppModel`: connector updates, Telegram status/test/clear through the Telegram owner, Doctor runs |
 | `AppModel+TrustActions.swift` | `AppModel`: Trust policy, backups, approval resolution and Mac control commands |
 | `AppModel.swift` | `AppModel`: Composition and owner-derived UI state |
+| `QuietComposerCommands+Presentation.swift` | Quiet composer command port, checked routing projection and mounted-page effects |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Launch
+
+Directory: `Sources/NativeAgentApp/Launch/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentApp/Launch/ -->
+| File | Owns |
+|---|---|
+| `AppDelegate+BackgroundTasks.swift` | `AppDoctorPort`: Doctor platform, the renderer's Inspector and discovery-admitted browser health |
+| `AppDelegate+Launch.swift` | `AppDelegate`: Launch, turn-safe quit, ingress retirement and shared sleep settlement |
+| `AppDelegate+ProcessLifecycle.swift` | `AppDelegate`: Single-instance checks, launch alerts and login registration |
+| `AppShellMenuPresentation.swift` | `MenuBarStatusPresentation`: Body reachability words and checked rail selection |
+| `MenuBarOpenButton.swift` | Body menu-bar action that opens the main window |
+| `NativeAgentApp.swift` | App lifecycle, runtime composition and clean system delivery-repair births |
+| `NativeAgentAppCoordinator.swift` | `ApplicationLifetime`: bootstrap and scene navigation; delivery proves acceptance only |
+| `SensesAssembly.swift` | `SensesAssembly`: gated hub bindings; scoped readiness and repair; quiet reads borrow no authority |
+| `SystemPermissionPreflight.swift` | Shared consent; scoped failures, activation and Bluetooth event waits, checked cleanup |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Platform
+
+Directory: `Sources/NativeAgentApp/Platform/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentApp/Platform/ -->
+| File | Owns |
+|---|---|
+| `ActivityWatchController.swift` | `ActivityWatchController`: Capture watch binding and privacy-safe issue notifications |
+| `AppApprovalTransactionEffects.swift` | Approval factory and live effect bindings; canonical browser outcomes |
+| `AppConnectorPlatform.swift` | Voice, notification, Mac control, EventKit and device-sync platform bindings |
+| `AppInlineInteractionControlPort.swift` | Control resolution and checked credential and capability requests |
+| `AppInlineInteractionPlatformPort.swift` | Mac permission and native service port for inline interactions |
+| `AppToolExecutor+MacPlatform.swift` | Native browser, notification, away and Doctor bindings |
+| `BrowserWindow.swift` | MainActor WebKit event waits; interruptions retire exact views, preserving unknown outcomes |
+| `ChromeExtensionFolder.swift` | App-bound `ChromeExtensionFolder.setUp`, `setupMessage` |
+| `InboxCardActions.swift` | `AppInboxCardActionEffects`: native navigation for core inbox transactions |
+| `InlinePreviewCards.swift` | Notification approval resolution, approval refresh and durable-decision toasts |
+| `MemoryView.swift` | Canonical Spotlight reindex operation and checked outcome words |
+| `NativeAgentNotificationActions.swift` | Native response mapping and mounted dispatch; EngineNotificationActions owns effects |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Settings
+
+Directory: `Sources/NativeAgentApp/Settings/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentApp/Settings/ -->
+| File | Owns |
+|---|---|
 | `AppQuietLowerOnly.swift` | `AppQuietSettingsHost`, `AppQuietToolHost`: Connector commands; Full Mac ownership |
 | `AppQuietSettingsHost.swift` | Owner-declared settings; phone rows use signed requests, with no Mac copies |
 | `AppQuietToolHost+Mind.swift` | `AppQuietToolHost`: Separate real and inert dream calls; part management |
 | `AppQuietToolHost.swift` | `AppQuietToolHost`: `inboxFence`, `inbox`, `provider` |
 | `AppSettingsFace.swift` | Settings face platform rows and their Mac verbs: the updater, data reference, clipboard and live app status |
-| `AppShellMenuPresentation.swift` | `MenuBarStatusPresentation`: Body reachability words and checked rail selection |
-| `AppToolExecutor+MacPlatform.swift` | Native browser, notification, away and Doctor bindings |
 | `AppTrustFaceActions.swift` | Mac hosts for Trust, Settings, contact and capability face actions |
 | `AppearanceController.swift` | Body-owned appearance preference name; appearance is applied by the window |
-| `BodyCardActions.swift` | Body-owned inline interaction answers and verified-control settlement |
-| `BodyFaceConnection.swift` | Body pipe endpoint: attach, feed receipts, act dispatch and correlated window calls |
-| `BodyFaceDoctor.swift` | Doctor reads the only Inspector and binds subscription repair to its connection and view |
-| `BodyFaceMotor.swift` | Connection-held motor acknowledgments and driving feedback for the separate face |
-| `BodyFaceNotifications.swift` | Native notification effects retain their originating renderer and canonical body action owner |
-| `BodyFacePalette.swift` | Connection-owned global search using the canonical inventory, ranking and saved-result owners |
-| `BodyFacePresentation.swift` | Connection-bound tool presentations and applied-frame page screenshots |
-| `BodyFaceProcess.swift` | Body-owned child process, inherited pipes and explicit window reopening; process exit owns retirement; orphans end |
-| `BodyFaceServices.swift` | Body-owned contact, Desk, graph and resource acts for the separate window |
-| `BodyFaceTranscripts.swift` | Connection-owned press readers, live conversation projections and checked transcript resource grants |
-| `BodyFaceVoice.swift` | Body microphone, speech and attachment reads publish operation-bound values to the window |
-| `BodyFollowHistory.swift` | Last eight follow outcomes per origin and the pages the window leaves in place |
-| `BodyInboxCardActions.swift` | Copied Inbox effects return through its pipe; draft receipts confirm the applied renderer edit |
-| `BodyOAuthPlatform.swift` | Body OAuth protocol adapter; only authentication-session presentation crosses the pipe |
-| `BodyQuietChatCommands.swift` | Connection-held quiet composer snapshots, CAS edits and canonical session commands |
-| `BodySettingsActHandler.swift` | Body platform acts, mounted presentation demands and pipe-owned reverse calls |
-| `BodySettingsPreferences.swift` | Body dispatcher preference projection and declaration reads |
-| `BodyUpdateUserDriver.swift` | Sparkle user-driver events and user replies held by their originating renderer |
-| `BrowserWindow.swift` | MainActor WebKit event waits; interruptions retire exact views, preserving unknown outcomes |
-| `ChromeExtensionFolder.swift` | App-bound `ChromeExtensionFolder.setUp`, `setupMessage` |
-| `CommandPaletteInventory.swift` | Saved palette destinations, shared inventory and deterministic ranking |
-| `InboxCardActions.swift` | `AppInboxCardActionEffects`: native navigation for core inbox transactions |
-| `InlinePreviewCards.swift` | Notification approval resolution, approval refresh and durable-decision toasts |
-| `MemoryAppIntents.swift` | `QueryMemoryIntent` struct; `perform`; pending proposals use the engine's review-eligible reader |
-| `MemoryView.swift` | Canonical Spotlight reindex operation and checked outcome words |
-| `MenuBarController.swift` | `GlobalHotkey`: Carbon summon registration and tap/hold push-to-talk state with cancellable voice lifecycle |
-| `MenuBarOpenButton.swift` | Body menu-bar action that opens the main window |
-| `NativeAgentApp.swift` | App lifecycle, runtime composition and clean system delivery-repair births |
-| `NativeAgentAppCoordinator.swift` | `ApplicationLifetime`: bootstrap and scene navigation; delivery proves acceptance only |
-| `NativeAgentDesign.swift` | AppKit transcript preparation tokens shared with the window's typography and geometry |
-| `NativeAgentIntents.swift` | Named resident-agent Shortcuts; NativeAgentDoctorIntent admits and settles runs through the live DoctorFacade |
-| `NativeAgentNotificationActions.swift` | Native response mapping and mounted dispatch; EngineNotificationActions owns effects |
-| `QuietComposerCommands+Presentation.swift` | Quiet composer command port, checked routing projection and mounted-page effects |
-| `QuietSelfAdminRender.swift` | Body page-owner text reads, card facts, catalog and renderer-bound screenshots |
-| `SensesAssembly.swift` | `SensesAssembly`: gated hub bindings; scoped readiness and repair; quiet reads borrow no authority |
 | `SettingsDock.swift` | Body-owned permission guidance readings; the window draws and closes the native card |
-| `SettingsNavigation.swift` | Body navigation requests opening the renderer's canonical Settings pages |
-| `Shotgun.swift` | Body-owned global Shotgun shortcut and actual motor-event forwarding to the only window |
-| `SystemPermissionPreflight.swift` | Shared consent; scoped failures, activation and Bluetooth event waits, checked cleanup |
-| `TodayView.swift` | Activity section names for body navigation requests |
-| `TranscriptStyle.swift` | The Mac's transcript look (AppKit tokens at the reader's text scale) for the press's Shared renderer |
 | `TrustActions.swift` | Shared Trust preset commands and action outcomes; Trust draws its core face |
-| `UpdateController.swift` | Body Sparkle lifecycle, probes and update requests |
-| `VoiceInputCapture+Chat.swift` | Mac chat voice capture and consent |
 | `WorkPane.swift` | Preference names for body-owned Work pane settings; window owns visibility and selection |
 <!-- END GENERATED BLUEPRINT -->
 
-### Face
+#### Shortcuts
 
-Directory: `Sources/NativeAgentFace/`
+Directory: `Sources/NativeAgentApp/Shortcuts/`
 
-`NativeAgentFaceApp` mounts the window from `FaceSession`.
-`TranscriptDocumentController` applies the mounted reader's paragraph
-scripts. See [Face Link](../Modules/NativeAgentCore/FACE_LINK.md).
-
-<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentApp/Shortcuts/ -->
 | File | Owns |
 |---|---|
-| `AdvancedPageComponents.swift` | Inline page-read status and checked display words for item status |
-| `AgentPresence.swift` | Agent presence card and Core Animation breathing orb reflect shared turn state and motion preferences |
-| `AgentScreenView.swift` | Read-only Home and room slots with live navigation |
-| `AlivePageKit.swift` | Shared page style, native header and accessibility-aware card surface |
-| `AnthropicSetupTokenInput.swift` | A protected shared form sends transient setup-token bytes to the Anthropic owner |
-| `AppConnectorPlatform.swift` | Protected account windows requested by the body |
-| `AppModel+ChatActions.swift` | Chat acts and typed admission receipts; the body owns execution and settlement |
-| `AppModel+ChatSessions.swift` | Local drafts, body session acts and composer compare-and-set calls |
-| `AppModel+ChatState.swift` | Drawing selections and explicit body refreshes; mounted views hold observations |
-| `AppModel+CountsFace.swift` | Per-control selections of the agent's finished counts and panel freshness |
-| `AppModel+GraphCapabilityActions.swift` | Research commands consume typed body replies |
-| `AppModel+MacChatTurnPort.swift` | Renderer Stop requests; execution, continuations and turn settlement belong to the body |
-| `AppModel+Onboarding.swift` | Onboarding commands and durable disposition readback through the body |
-| `AppModel+PanelRefresh.swift` | Scoped body refresh acts and selected panel freshness presentation |
-| `AppModel+PersonalitySelfImprovement.swift` | Persona forms and document refresh through checked body acts |
-| `AppModel+ProviderCommands.swift` | Provider presentation and commands over FaceClient; save replies carry the committed choice |
-| `AppModel+Refresh.swift` | Checked refresh replies and user-request feedback |
-| `AppModel+SchedulerActions.swift` | Desk creation through the body act owner |
-| `AppModel+SettingsFeed.swift` | Finished settings readers and scene-held preference write admission |
-| `AppModel+ShellLayout.swift` | Checked shell layout selection from the layout face |
-| `AppModel+SkillsIntegrations.swift` | Doctor and Inbox acts; the body owns their effects |
-| `AppModel+TrustActions.swift` | Trust, backup and Mac control requests through the body dispatcher |
-| `AppModel.swift` | Renderer selections, shared edit drafts, each page's ask bar record and the pipe client's finished face values |
-| `AppShellMenuPresentation.swift` | Renderer rail shortcuts and profile selection |
-| `AppTrustFaceActions.swift` | Native Trust workbench and confirmed app-exclusion picker |
-| `AppearanceController.swift` | `AppearanceController`: one explicit light/dark answer applied consistently to SwiftUI and AppKit |
-| `ApplicationLifetime.swift` | Scene mounting and navigation; the window follows attention and learns which pages the user takes back |
-| `BoardGeometry.swift` | The Mac board editor's system font at the current camera scale |
-| `BoardPainter.swift` | `BoardPalette`: the Mac board's native appearance colours |
-| `CardChrome.swift` | Shared protected card forms retain nonsecret edits and route secret bytes to the card's own control |
-| `CardControls.swift` | Native card presentations and checked verification; mounted hosts own return work and feedback |
-| `ChatClipboardAndAttachmentSupport.swift` | Picker, paste and drop transfers; body attachment validation, capture and voice acts |
-| `ChatComposerChrome.swift` | `ComposerKeys`: editor-scoped Tab, slash, Shift-Return and attachment paste interception; shared composer chrome |
-| `ChatComposerDraft.swift` | `ChatComposerDraft`: Session-owned draft shared by composers |
-| `ChatComposerInput.swift` | `ChatComposerInput`: draft-local text entry, slash menu, recipient chip and command-key handling |
-| `ChatComposerSettings.swift` | Native composer menus, context receipt and view-held control requests with checked feedback |
-| `ChatContextFillBar.swift` | `ContextFillPresentation` window and percent words over the Shared usage; missing measurements remain unavailable |
-| `ChatFaceCalls.swift` | Mounted conversation, detached-window, composer and acknowledged chat-draft reverse calls |
-| `ChatFocusedCommands.swift` | `ChatFocusedCommands`: Visible-window commands |
-| `ChatInboxStrip.swift` | `InboxStripContainer`: Inbox projection; reads do not resolve |
-| `ChatMarkdownTable.swift` | `ChatMarkdownTableView`: a parsed transcript table (`ChatMarkdownTable`, NativeAgentShared) as a Grid |
-| `ChatPlatformAdapters.swift` | Chat platform adapters: attachment drops with mounted-page visibility |
-| `ChatShellPresentation.swift` | `ChatShellStatus`, `ChatShellCopy`; waiting/failure status and composer/greeting copy |
-| `ChatShellViews.swift` | Shared header, conversation slot rows, title selections and row-local relative age |
-| `ChatView+Attachments.swift` | `ChatView`: `endDictation`, `toggleVoice`, `captureScreen` |
-| `ChatView+Conversation.swift` | Conversation, read availability, composer and cross-surface observation |
-| `ChatView+DetachedSessionMenu.swift` | `DetachedSessionMenu`: conversation window commands |
-| `ChatView+PinnedSessions.swift` | `ChatView`: feed pin presentation, body pin acts and local drop intake |
-| `ChatView+SessionActions.swift` | Session rename and export acts; saved transcript and speech remain body-owned |
-| `ChatView+ShellColumn.swift` | `ChatView`: identity-only conversation sections, archive and row commands |
-| `ChatView+SlashCommands.swift` | Draft-preserving sends and slash acts; execution and route validation belong to the body |
-| `ChatView.swift` | `ChatView`: local composer state, feed demands and mounted lifecycle; stale-panel notice leaves |
-| `ChatViewStateCoordinators.swift` | Card clearance, one-shot clear and occurrence-preserving toasts |
-| `CognitionObservatoryView.swift` | Shared cognition page, context and Desk evidence with retained user commands |
-| `CognitionProposalsView.swift` | Canonical proposal lineage uses the shared page rows and its held cognition read |
-| `CommandPalette.swift` | Finished global and Desk search results; mounted keyboard navigation |
-| `CommandPaletteInventory.swift` | Local saved navigation and mounted Desk palette callbacks |
-| `ComposerContextReceipt.swift` | Shared receipt rows and demand-read context disclosure from the body |
-| `ComposerControlCommand.swift` | Checked native composer requests retain their conversation and real body result |
-| `ComposerShellState.swift` | Mounted menus, context receipt, Trust confirmation and ordered composer control requests |
-| `ConnectorWizardView.swift` | Protected shared Slack setup retains public edits and sends token bytes only to its native owner |
-| `ContactPortraits.swift` | Finished portrait bytes and local initial tints; Clawd and helper tile drawing |
-| `ContentView.swift` | `ContentView`: shell, scene navigation, first-run and window navigation |
-| `ContextFlowObservatoryPanel.swift` | Shared context rows retain the separately held context health owner |
-| `DeskDebugPanels.swift` | Finished body Desk diagnostics |
-| `DeskFaceEditors.swift` | Mounted Desk editors await chat draft receipts; notes commit through the body owner |
-| `DetachedChatPanel.swift` | `DetachedChatWindowController`: session windows, pins, frames, focus and teardown |
-| `DetachedChatPanelView.swift` | `DetachedChatPanelView`: session transcript/composer through shared owners |
-| `DreamsView.swift` | Shared diary selection, owner-held entry demands and the diary's checked cycle levers |
-| `EmbeddingModelDownloadRow.swift` | Embedding-model download progress and checked pause and resume |
-| `FaceCallRouter.swift` | Renderer reverse-call dispatch and the applied-frame page capture callback |
-| `FaceComposerFocus.swift` | Accessibility identifiers for mounted native composers |
-| `FaceDictationObservation.swift` | Mounted dictation feed and delivery to the active input |
-| `FacePageView.swift` | Page slots, answering doors and document demands; MacFaceLinks owns destinations |
-| `FacePreference.swift` | Preference leaf selections and explicit read availability; user edits reach the settings owner |
-| `FaceReports.swift` | Ordered scene and Inspector reports from renderer lifecycle events |
-| `FaceVoiceInput.swift` | Operation-scoped renderer dictation actions and readback |
-| `FaceWindowAction.swift` | Window commands and shared preference edits retain ordered, checked requests through their mounted scene |
-| `GrokSecureSetupCard.swift` | Shared protected routine entry sends transient credentials to the native Grok owner |
-| `InboxItemDetailSheet.swift` | Shared capsule-note rows/documents and retained actions; the typed Inbox owner settles every outcome |
-| `InboxNotesCapsule.swift` | Shared unread-note capsule/list, bounded continuations and checked batch read outcomes |
-| `InspectorView.swift` | Selected Inspector faces, held view/subscription identities and checked source-health replies |
-| `KGGraphCanvas.swift` | Graph drawing, selection and hit testing |
-| `KGGraphCanvasLayout.swift` | Checked graph admission, label placement and geometry |
-| `KnowledgeGraphPresentation.swift` | Local graph view and recency choices; canvas edge drawing identity |
-| `KnowledgeGraphRows.swift` | Graph canvas colors for the shared entity-kind vocabulary |
-| `KnowledgeGraphView.swift` | Shared graph collection and selected item demands; the native canvas is a page leaf |
-| `MacChatOtherSessionsBanner.swift` | Shared cross-conversation movement with existing navigation and Stop owners |
-| `MacChatTurnCard.swift` | `MacChatTurnCard`: main/detached display of the shared turn face |
-| `MacControlWorkbenchView.swift` | Shared Mac control forms, policy availability and retained owner outcomes |
-| `MacWorkOverviewDetail.swift` | Shared work facts and document body; approvals and Inbox draw the Inbox page |
-| `MainWindowContent.swift` | Renderer main-window content and opening |
-| `MakeBoardView.swift` | Mac board host: inline editor and wheel navigation, element-scoped Table writes, versioned Make saves |
-| `MakeSheetView.swift` | A Make table version drawn as a native table; a changed cell is laid as the next version by the user's tap |
-| `MemoriesFaceNavigation.swift` | Memory and helper document demands; existing correction/Forget controls and local graph/upkeep destinations |
-| `MemoryView.swift` | Memory upkeep acts, full text, feed read status and scoped face observations |
-| `MessageAttachments.swift` | Granted transcript resources: image previews, file chips and off-main bookmark resolution |
-| `MessageBubbleActions.swift` | Bubble hover controls and canonical message JSON sheet |
-| `MindFaceCalls.swift` | Inspector reverse calls read and rearm the mounted renderer subscription |
-| `MoodTint.swift` | Feed warmth drives local display damping; window visibility owns the animation timer |
-| `NativeAgentDesign.swift` | Centered shell layout and shared surfaces |
-| `NativeAgentDesignTokens.swift` | Mac fonts, layout, status colours and brand palette; geometry lives in Shared |
-| `NativeAgentFaceApp.swift` | Copied window bootstrap; its only agent owner is the inherited pipe client; it ends with its body's process |
-| `NativeAgentMotion.swift` | `NativeAgentMotion`: shared transitions; Reduce Motion stops layout, retains fades |
-| `NativeOAuthPlatform+SessionRunner.swift` | Authentication callbacks, explicit cancellation and one session settlement |
-| `NativeOAuthPlatform.swift` | Authentication-session presentation scoped to the body's operation |
-| `NativeSearchField.swift` | `NativeSearchField`: NSSearchField bridge that publishes text edits |
-| `NewDeskTaskSheet.swift` | Shared task form with retained drafts, field validation and owner settlement |
-| `OAuthSignInButton.swift` | `OAuthSignInButton`: sign-in, CLI consent and persisted credential presentation |
-| `OnboardingProfileRepair.swift` | Profile-only repair and completion; preserves persona and skips fresh-install work |
-| `OnboardingRecovery.swift` | Recovery uses the durable disposition returned by an act, never the drawing feed |
-| `OnboardingTourOverlay.swift` | Stable rail-stop identity from the layout face; local overlay progress |
-| `OnboardingWizard.swift` | Shared onboarding pages with native identity commands, recovery and OAuth leaves |
-| `OnboardingWizardState.swift` | Local name/progress drafts; the Providers face supplies Chat readiness |
-| `PageSheetHost.swift` | Shared page sheet framing and the focused Desk research sheet |
-| `PersonalityEditor.swift` | Shared starter and identity forms, field settlement and document conflicts; memory owns USER |
-| `PersonalityFaceDestinations.swift` | Personality face links open its existing identity editor and Dreams |
-| `PipeFaceClient.swift` | Renderer act correlation, frame application and body-call dispatch over the inherited pipes |
-| `ProtectedFaceEntry.swift` | Credential-sheet content appears only after its actual window is excluded by the body |
-| `ProviderConfigSheet.swift` | Protected provider drafts and committed account readbacks |
-| `QuietCaptureSession.swift` | Read-only capture assets, native preview completion receipts and scoped resource settlement |
-| `QuietComposerCommands+Presentation.swift` | Feed-only composer labels and body-owned routing transactions; window card call endpoints |
-| `QuietSelfAdminRender.swift` | Offscreen bitmap drawing, local page routing and composer presentation |
-| `RendererProtection.swift` | Whole-renderer protected windows, lifecycle notifications and ordered acknowledged publication |
-| `ResearchView.swift` | Shared research form and result rows over the existing search owner |
-| `RunDetailSheet.swift` | Saved run detail uses the shared document demand and TextKit renderer |
-| `SessionDragSourceView.swift` | `SessionDragSource`: AppKit desktop-detach bridge and monitor teardown |
-| `SessionRow.swift` | `SessionRenameRow`, `ChatRenameStateMachine`: exactly-once rename settlement |
-| `SettingsDock.swift` | Permission guidance from body slots, with the grant-holding body bundle as its drag source |
-| `SettingsFaceCalls.swift` | Mounted settings presentations, bundle-root references, native pickers and disconnect cancellation |
-| `SettingsNavigation.swift` | SettingsLink routes to canonical pages; ShellPageFrame supplies shared page layout |
-| `ShellAskBar.swift` | `ShellAskBar`: the line under every page but Chat that sends the user's words about it, then follows that turn |
-| `ShellFaceCalls.swift` | Scene, Desk, Work pane and clipboard reverse presentations |
-| `ShellPageContent.swift` | Page drawing for shell destinations |
-| `ShellRailPages.swift` | Checked layout display, tab matching and saved selection, Diagnostics page |
-| `ShellSidebarRail.swift` | The rail; place rows shared with Simple, the Desk row's waiting mark, selection bar and focus ring |
-| `ShellSurface.swift` | Mac place layout and last tab; `ShellSurfaceTabs` and `ShellPlacePage` draw the tabs, page and ask bar |
-| `ShellTabs.swift` | Shell page/tab components: shared scroll gutter and tabbed page layout |
-| `ShellWindowChrome.swift` | `ShellWindowChrome`, `ShellFrame`, `WindowFrame`: chrome, kept frames, split layout, keyboard order |
-| `Shotgun.swift` | `ShotgunController`: user-only driving chat; scoped Stop/Resume, placement and fade settlement |
-| `ShotgunController+FaceCalls.swift` | Reverse calls for step-aside, driving feedback and pointer passage |
-| `ShotgunPointer.swift` | `AgentPointerOverlay`: noninteractive pointer and fades; excluded from agent captures |
-| `ShotgunView.swift` | `ShotgunView`: driving-session transcript/composer, live step and Stop/Resume/Watch controls through existing owners |
-| `SimpleContactThread.swift` | Finished contact-thread lines, links, pending rows and body-owned action receipts |
-| `SimpleHelperThread.swift` | Helper run rows, full documents and helper-contact messages use body DTOs and acts |
-| `SimpleSetupPanel.swift` | Setup hosts hold conversation-bound return verification, cancellation and dismissible feedback |
-| `SimpleShellView.swift` | Simple's local selection draws contact and helper slots beside chat; every other page shows in place |
-| `SimpleSidebar.swift` | The agent's card, the places, and the folded Agents and Helpers lists in the layout's order |
-| `SimpleThreadComposer.swift` | Thread-bound drafts clear only on acceptance; shared send and accessibility |
-| `SimpleThreadPresentation.swift` | Thread typography, line formatting and local geometry |
-| `SimpleViewMode.swift` | `ViewModeSwitch`: Simple/Advanced/Agent selection and shared top chrome placement |
-| `SlashCommandMenu.swift` | Filtered selection from the shared slash command registry |
-| `SystemToastBar.swift` | Platform notice rendering; values, queue and timers belong to NativeAgentShared |
-| `TableBoardTools.swift` | The standing table's named tools, element actions and live card picker |
-| `ThinkingGlow.swift` | `ThinkingGlow`: leaf-layer working shimmer and composer rim driven by turn state, fading when reply text begins |
-| `TodayView.swift` | Today's posted face and Activity destinations; opening the page starts no source reads |
-| `TranscriptAttachmentViews.swift` | Resolved conversation attachments, Inbox acts and contact-thread feed presentation |
-| `TranscriptAttachments.swift` | The Mac's hosted attachment views on the Shared hosts: conversation data, box, host and model |
-| `TranscriptDocumentController+Interactions.swift` | Hit testing, hover, reveal, find and message actions |
-| `TranscriptDocumentController.swift` | Mac transcript geometry, layout, painting, and reader receipts |
-| `TranscriptDocumentView.swift` | `TranscriptDocumentView`: any run of a conversation as one document; hover bar, sheets, host handle |
-| `TranscriptFragments.swift` | The Mac's user bubble (with its provenance line) and code fragments; the shared delegate picks them |
-| `TranscriptStyle.swift` | Layout tokens and text scale |
-| `TranscriptTextView.swift` | The one NSTextView (TextKit 2) and its scroll view: menu, pasteboard, keys, hover, folds and the soft edges |
-| `TurnFace+View.swift` | Session-keyed turn slot reads and rendering of encoded preview images |
-| `UpdateController.swift` | Sparkle's native user driver; the body owns checking, download and installation |
-| `WindowHaze.swift` | Mac window haze palette, controls and shared `HazeView` presentation |
-| `WorkPane.swift` | Pane state and native Make/Sense hosts; shared Steps, Screen facts and read documents |
-| `WorkPaneMakeView.swift` | Shared Make page, retained version-bound actions, granted native leaves and checked exports |
-| `WorkPaneSenseView.swift` | Shared Sense page and sealed revision-bound WebKit event leaf |
+| `MemoryAppIntents.swift` | `QueryMemoryIntent` struct; `perform`; pending proposals use the engine's review-eligible reader |
+| `MenuBarController.swift` | `GlobalHotkey`: Carbon summon registration and tap/hold push-to-talk state with cancellable voice lifecycle |
+| `NativeAgentIntents.swift` | Named resident-agent Shortcuts; NativeAgentDoctorIntent admits and settles runs through the live DoctorFacade |
+| `PointerAsk.swift` | `PointerAsk`: the user's global "What is this?" shortcut; asks the agent about what is under the pointer, with a picture of that spot |
+| `Shotgun.swift` | Body-owned global Shotgun shortcut and actual motor-event forwarding to the only window |
+| `VoiceInputCapture+Chat.swift` | Mac chat voice capture and consent |
 <!-- END GENERATED BLUEPRINT -->
 
-### Models
+#### Updates
 
-See [App](#app) for the body-side `AppModel`.
+Directory: `Sources/NativeAgentApp/Updates/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentApp/Models/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentApp/Updates/ -->
 | File | Owns |
 |---|---|
+| `BodyUpdateUserDriver.swift` | Sparkle user-driver events and user replies held by their originating renderer; progress coalesced between transitions |
+| `UpdateController.swift` | Body Sparkle lifecycle, probes and update requests |
 <!-- END GENERATED BLUEPRINT -->
 
 ### Chrome Relay
@@ -420,26 +754,12 @@ Directory: `Modules/NativeAgentCore/`
 
 ### NativeAgentCore
 
-Directory: `Modules/NativeAgentCore/Sources/NativeAgentCore/NativeAgentCore/`
+Directory: `Modules/NativeAgentCore/Sources/NativeAgentCore/ModelContracts/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/NativeAgentCore/NativeAgentCore/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/NativeAgentCore/ModelContracts/ -->
 | File | Owns |
 |---|---|
-| `AgentBridgeCompletionRoute.swift` | Persist completion routes, map surfaces to route kinds and distinguish redelivery from durable acceptance |
-| `AgentHostACP.swift` | `AgentHostACP`: stdio contracts and version admission |
-| `AgentHostCommandLines.swift` | `AgentHostCommandLines`: CLI contracts and scrubbed launches |
-| `AgentPeerTransport.swift` | Canonical contact transport vocabulary shared by contact storage and checked security effect profiling |
-| `BridgeCore.swift` | Shared HTTP framing, bearer comparison, loopback/authentication admission and response transport |
-| `BridgeRoutingPrefix.swift` | `BridgeRoutingPrefix`: bounded stored-prefix parsing/stripping; caller retains provenance admission |
-| `CallLife.swift` | Describe call liveness and assess URLSession task state |
-| `CapabilityLifecycle.swift` | `CapabilityLifecycle`: shared lifecycle and keep authority |
-| `CausalTransitionEvidence.swift` | `CausalTransitionEvidence.opaqueIdentity`: SHA-256 identities for outcome evidence |
-| `ChatToolInvocation.swift` | `ChatToolInvocation`: explicit tool-operation state with owner-declared parts |
-| `ContactCaller.swift` | `ContactCaller`: who calls through a contact's door, its own conversation id, its name and whether it still runs |
 | `ContextSecretContentPolicy.swift` | Shared credential redaction and nested URL decoding |
-| `DerivedStateInvalidation.swift` | `DerivedStateInvalidationCenter`: writes wake derived readers |
-| `Expectation.swift` | `Expectation`: confidence and measured-cost admission |
-| `HeldHandle.swift` | `HeldHandle`: a Core Foundation or AppKit handle held under a Mutex by the thread that owns it |
 | `LLMCall.swift` | `LLMCall`: explicit call identity and request shape shared by all `LLMClient` methods |
 | `LLMClient.swift` | Provider completion, streaming and measured routing contract |
 | `LLMCompatibilityPrompt.swift` | `llmCompatibilityPrompt` |
@@ -448,51 +768,120 @@ Directory: `Modules/NativeAgentCore/Sources/NativeAgentCore/NativeAgentCore/`
 | `LLMStreamCallInput.swift` | Input for a structured model stream |
 | `LLMStreamToolCall.swift` | Streamed tool call shape |
 | `LLMToolSchema.swift` | Tool schema and declared local effects |
-| `LifecyclePrimitives.swift` | `ScopedWaiter`, `BoundedWait`: parking and bounded waits |
-| `MacIntegrationAccess.swift` | `MacIntegrationAccess`, `MacIntegrationPermissionMode`: a tool's declared integration and axis |
-| `ManagedProcess.swift` | Launch, observe and settle a managed process |
-| `MemoryDisplayText.swift` | `MemoryDisplayText`: prompt rendering and coverage keys |
-| `MemoryPressureSense.swift` | One OS pressure source; ContextFlow and retained ACP conversations subscribe to observed levels |
-| `MemoryStrength.swift` | Five-minute feedback buckets and checked ACT-R use reachability |
-| `MotorActionReadModel.swift` | `MotorActionReadModel`: progress projection; domain authority stays native |
-| `NativeActionRecord.swift` | Native action identity, kind, risk and dry-run support |
-| `NativeAgentBuildIdentity.swift` | checked process-cached current app stamps; incomplete identity unavailable; `writeLaunchStamp` refuses it |
-| `NativeAgentChatSessionID.swift` | `NativeAgentChatSessionID`: colon IDs without traversal |
-| `NativeLoopbackListener.swift` | Bind, cancel, drain and diagnose the fixed loopback listener |
-| `NativeLoopbackListenerParameters.swift` | Fixed IPv4 loopback parameters and address-in-use classification |
-| `NativeTimestampFormat.swift` | Core alias to Shared's wire timestamp owner |
-| `NetworkAddress.swift` | Shared loopback and private-network address classification |
-| `NetworkSense.swift` | One path monitor; network-return waits, body wakes and attention follow dated path edges |
-| `OperationDeadlines.swift` | Hold enclosing deadlines and pause them for user waits |
-| `OrganBody.swift` | `OrganBody`: the one body projection (each organ's line, deviation and last completed pass), the felt-memory rule, told faults a pass cleared, and the body read hook |
-| `OrganPulse.swift` | `OrganPulse` beats and recording hook; `OrganRecord` derives deviation from the record's newest beats |
-| `OwnedFD.swift` | Own and close a file descriptor |
-| `OwnedProcessGroup.swift` | Hold, terminate and reap an owned process group |
-| `PersonOnlyWindows.swift` | `PersonOnlyWindows`: capture exclusion and input coordination |
-| `ProcessTreeReaper.swift` | `ProcessTreeReaper`, `OwnedProcessGroup`: identity-bound process evidence |
 | `ProviderCallEvidence.swift` | Payload-free provider lifecycle evidence |
 | `ProviderFamilyIdentity.swift` | `ProviderFamilyIdentity` enum; `normalize` |
 | `ProviderRequestLifetime.swift` | Provider request activity receipts |
 | `ProviderStreamContext.swift` | Trace-only provider stream capture |
-| `REMReplacement.swift` | Source-bound displaced REM content and shared review wording; missing history is not recorded |
-| `RecallLexicalNormalization.swift` | `characterEditDistance`, `RecallLexicalNormalization`, and Core forwarding to Shared's `fnv1a64` |
 | `SSEEvent.swift` | Framed server-sent event |
 | `SSEEventParser.swift` | Decode server-sent event bytes into frames |
 | `SSEEventStream.swift` | Iterate async server-sent event frames |
-| `Settle.swift` | `settle`, `WorkDrain`: the Stop law's settlement primitive and lock-held joinable task drain (docs/STOP.md) |
 | `SystemPromptSegments.swift` | Stable and volatile system prompt segments |
+<!-- END GENERATED BLUEPRINT -->
+
+#### ActionContracts
+
+Directory: `Modules/NativeAgentCore/Sources/NativeAgentCore/ActionContracts/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/NativeAgentCore/ActionContracts/ -->
+| File | Owns |
+|---|---|
+| `CapabilityLifecycle.swift` | `CapabilityLifecycle`: shared lifecycle and keep authority |
+| `CausalTransitionEvidence.swift` | `CausalTransitionEvidence.opaqueIdentity`: SHA-256 identities for outcome evidence |
+| `ChatToolInvocation.swift` | `ChatToolInvocation`: explicit tool-operation state with owner-declared parts |
+| `Expectation.swift` | `Expectation`: confidence and measured-cost admission |
+| `MacIntegrationAccess.swift` | `MacIntegrationAccess`, `MacIntegrationPermissionMode`: a tool's declared integration and axis |
+| `MotorActionReadModel.swift` | `MotorActionReadModel`: progress projection; domain authority stays native |
+| `NativeActionRecord.swift` | Native action identity, kind, risk and dry-run support |
 | `ToolFailureAndEffects.swift` | Owner-supplied failures, remedies and declared effects |
+<!-- END GENERATED BLUEPRINT -->
+
+#### BodySenses
+
+Directory: `Modules/NativeAgentCore/Sources/NativeAgentCore/BodySenses/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/NativeAgentCore/BodySenses/ -->
+| File | Owns |
+|---|---|
+| `MemoryPressureSense.swift` | One OS pressure source; ContextFlow and retained ACP conversations subscribe to observed levels |
+| `NetworkSense.swift` | One path monitor; network-return waits, body wakes and attention follow dated path edges |
+| `OrganBody.swift` | `OrganBody`: the one body projection (each organ's line, deviation and last completed pass), the felt-memory rule, told faults a pass cleared, and the body read hook |
+| `OrganPulse.swift` | `OrganPulse` beats and recording hook; `OrganRecord` derives deviation from the record's newest beats |
+| `PersonOnlyWindows.swift` | `PersonOnlyWindows`: capture exclusion and input coordination |
+<!-- END GENERATED BLUEPRINT -->
+
+#### ContactContracts
+
+Directory: `Modules/NativeAgentCore/Sources/NativeAgentCore/ContactContracts/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/NativeAgentCore/ContactContracts/ -->
+| File | Owns |
+|---|---|
+| `AgentBridgeCompletionRoute.swift` | Persist completion routes, map surfaces to route kinds and distinguish redelivery from durable acceptance |
+| `AgentHostACP.swift` | `AgentHostACP`: stdio contracts and version admission |
+| `AgentHostCommandLines.swift` | `AgentHostCommandLines`: CLI contracts and scrubbed launches |
+| `AgentPeerTransport.swift` | Canonical contact transport vocabulary shared by contact storage and checked security effect profiling |
+| `ContactCaller.swift` | `ContactCaller`: who calls through a contact's door, its own conversation id, its name and whether it still runs |
+| `WorkshopWireVocabulary.swift` | The `workshop` surface spelling and trimmed event-kind matching |
+<!-- END GENERATED BLUEPRINT -->
+
+#### MemoryPrimitives
+
+Directory: `Modules/NativeAgentCore/Sources/NativeAgentCore/MemoryPrimitives/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/NativeAgentCore/MemoryPrimitives/ -->
+| File | Owns |
+|---|---|
+| `DerivedStateInvalidation.swift` | `DerivedStateInvalidationCenter`: writes wake derived readers |
+| `MemoryDisplayText.swift` | `MemoryDisplayText`: prompt rendering and coverage keys |
+| `MemoryStrength.swift` | Five-minute feedback buckets and checked ACT-R use reachability |
+| `REMReplacement.swift` | Source-bound displaced REM content and shared review wording; missing history is not recorded |
+| `RecallLexicalNormalization.swift` | `characterEditDistance`, `RecallLexicalNormalization`, and Core forwarding to Shared's `fnv1a64` |
+| `UserMDAutogenMarkers.swift` | `UserMDAutogenMarkers`, `promptByteCap`: markers and picture bound |
+| `VectorMath.swift` | `requireUsable`, `cosine`, `standout`, `chanceBar`: vector gates and attention thresholds |
+| `VectorMatrix.swift` | `VectorMatrix`: snapshot vectors, batched cosines and eligible population pull |
+<!-- END GENERATED BLUEPRINT -->
+
+#### ProcessIO
+
+Directory: `Modules/NativeAgentCore/Sources/NativeAgentCore/ProcessIO/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/NativeAgentCore/ProcessIO/ -->
+| File | Owns |
+|---|---|
+| `BridgeCore.swift` | Shared HTTP framing, bearer comparison, loopback/authentication admission and response transport |
+| `BridgeRoutingPrefix.swift` | `BridgeRoutingPrefix`: bounded stored-prefix parsing/stripping; caller retains provenance admission |
+| `HeldHandle.swift` | `HeldHandle`: a Core Foundation or AppKit handle held under a Mutex by the thread that owns it |
+| `ManagedProcess.swift` | Launch, observe and settle a managed process |
+| `NativeAgentBuildIdentity.swift` | checked process-cached current app stamps; incomplete identity unavailable; `writeLaunchStamp` refuses it |
+| `NativeLoopbackListener.swift` | Bind, cancel, drain and diagnose the fixed loopback listener |
+| `NativeLoopbackListenerParameters.swift` | Fixed IPv4 loopback parameters and address-in-use classification |
+| `NetworkAddress.swift` | Shared loopback and private-network address classification |
+| `OwnedFD.swift` | Own and close a file descriptor |
+| `OwnedProcessGroup.swift` | Hold, terminate and reap an owned process group |
+| `ProcessTreeReaper.swift` | `ProcessTreeReaper`, `OwnedProcessGroup`: identity-bound process evidence |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Turn
+
+Directory: `Modules/NativeAgentCore/Sources/NativeAgentCore/Turn/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/NativeAgentCore/Turn/ -->
+| File | Owns |
+|---|---|
+| `CallLife.swift` | Describe call liveness and assess URLSession task state |
+| `LifecyclePrimitives.swift` | `ScopedWaiter`, `BoundedWait`: parking and bounded waits |
+| `NativeAgentChatSessionID.swift` | `NativeAgentChatSessionID`: colon IDs without traversal |
+| `NativeTimestampFormat.swift` | Core alias to Shared's wire timestamp owner |
+| `OperationDeadlines.swift` | Hold enclosing deadlines and pause them for user waits |
+| `Settle.swift` | `settle`, `WorkDrain`: the Stop law's settlement primitive and lock-held joinable task drain (docs/STOP.md) |
 | `Turn+CallLife.swift` | Attach the enclosing call watch to a turn |
 | `Turn.swift` | `Turn`: one identity handed to everything serving it; `TurnPart` keys each owner's state |
 | `TurnBodyLifetime.swift` | Retain an admitted body through shutdown and settlement |
 | `TurnDeadline.swift` | Watch call silence, renewal and settlement |
 | `TurnPresentation.swift` | `TurnPresentationReducer`: bounded lifecycle evidence without payloads; only the agent's acts are steps, each one identity from start to end |
-| `TurnTokenBudget.swift` | `TurnTokenBudget` class; `take`, `beginRequest` |
+| `TurnPresentationPlan.swift` | Hold and edit the running turn's declared plan until settlement |
+| `TurnTokenBudget.swift` | Per-turn output allowance, attempt charges and next-request admission |
 | `URLSession+CallLife.swift` | Attach request tasks and byte progress to a call watch |
-| `UserMDAutogenMarkers.swift` | `UserMDAutogenMarkers`, `promptByteCap`: markers and picture bound |
-| `VectorMath.swift` | `requireUsable`, `cosine`, `standout`, `chanceBar`: vector gates and attention thresholds |
-| `VectorMatrix.swift` | `VectorMatrix`: snapshot vectors, batched cosines and eligible population pull |
-| `WorkshopWireVocabulary.swift` | The `workshop` surface spelling and trimmed event-kind matching |
 <!-- END GENERATED BLUEPRINT -->
 
 ### NativeAgentChromeRelayCore
@@ -518,64 +907,41 @@ attempts to re-arm on vnode replacement before delivering the change. The
 callback can still run if re-arming fails. Readiness waits for arming or stop with
 subscription and registry locks free. `FileChangeEvents.waitUntilArmed()`
 returns readiness, and failed arming finishes the stream.
+`ContextSourceMonitor` reports arming failures as they occur and retries unarmed
+subscriptions on refresh. A successfully rearmed watch invalidates the directory
+so edits made during the outage are read. The watched-directory list reads checked arming state.
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/PersistenceCore/PersistenceCore/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/PersistenceCore/Storage/ -->
 | File | Owns |
 |---|---|
-| `CallBound.swift` | Call liveness, enclosing and default door deadlines, and interruption receipts |
-| `CallLedger.swift` | `CallLedger`: the metadata a receipt's nested call keeps, its result's measured identity and its artifacts |
 | `CapabilityLifecycle+FileAdmission.swift` | CapabilityLifecycle file-write admission, peer-content protection, user off-switch reconciliation |
-| `CheckedFixedSizeSecretFile.swift` | `CheckedFixedSizeSecretFile`; Missing-only creation; invalid bytes preserved. |
 | `CodexHandoff.swift` | `CodexHandoff.path`; One explicit handoff identity. |
-| `ConnectorActionReceipt.swift` | Sole capped receipt writer; health projects outcomes. |
-| `ConnectorInputValue.swift` | Checked transport scalars and allowlists; damaged authority throws. |
-| `ConnectorOAuthRegistry.swift` | `writeRegistry`, `connectionDecision`; Only user actions record consent. |
-| `CredentialFileLock.swift` | Own synchronous credential locking and shared sidecar acquisition |
 | `DataRootLife+Stamp.swift` | Resolve data root life from its stored stamp |
 | `DataRootLife.swift` | `DataRootLife`, `first`, `life(of:)`; Stamp work at birth; restore stops cross-life work. |
 | `DataRootPaths.swift` | Build canonical chat and memory paths beneath a data root |
-| `DeviceSecretKeychain.swift` | Device-only writes retain unverified outcomes for exact-item repair. |
 | `DiskStorageOwner.swift` | `DiskStorageOwner`; Contained retention moves preserve history in Trash. |
+| `DurableFiles+FileLock.swift` | Acquire and release asynchronous sidecar locks with cancellation |
+| `DurableFiles+JSONL.swift` | Append, decode and read checked JSONL and transcript tails |
+| `DurableFiles.swift` | Read and write checked JSON and settle durable byte writes |
 | `FeedPolicy.swift` | `JSONLLineCaps`, `JSONLPathOwnedCapPolicy`; Path-owned retention budgets. |
 | `FileChangeEvents.swift` | `FileChangeEvents`: bounded cancellable async vnode event bridge with one initial edge only after successful arming |
 | `FileChangeWatcher.swift` | `FileChangeWatcher`, `Entry`; Shared vnode, independent cancellation. |
 | `FileLockError.swift` | Report checked file lock sidecar failures |
 | `FileLockScope.swift` | Track exact held file locks along a call stack |
-| `GrokLinkCredential.swift` | `GrokLinkCredential`, `GrokReplyInput` |
-| `InlineInteraction.swift` | Check durable card and continuation state and decoding |
-| `InlineInteractionDescriptor.swift` | A card's control binding and `InlineCardField` vocabulary, beside the record its owners keep; no executable descriptors |
-| `InlineInteractionWire.swift` | Encode and decode the inline-card transcript vocabulary |
 | `InstallPaths.swift` | Install-owned ports, bridge paths and Chrome relay identity. |
 | `JSONLReadReport.swift` | Report physical-line damage and JSONL selection coverage |
 | `JSONLRetention.swift` | Path-owned envelope, capped append and retention cadence. |
-| `JSONRow.swift` | `JSONRow` checked stored-object reads; required/optional typed fields and named malformed-row errors |
-| `JSONValue+Accessors.swift` | Typed JSON extraction, explicit defaults and coercion, and unknown-field handling. |
-| `JSONValue+Document.swift` | Decode exact stored documents and describe differences |
-| `JSONValue+Schema.swift` | Validate JSON schemas and values |
-| `JSONValue+Serialization.swift` | Encode canonical JSON bytes, escaping and serialized digests |
-| `JSONValue.swift` | Parse exact JSON bytes and project JSON values and Codable shapes |
-| `Keyring.swift` | `Keyring`, `kept`, `{{secret:<name>}}`; Secret storage and grant identity only. |
-| `MemoryRoot.swift` | `MemoryRoot`: a telling, its attested teller and steering principals; codec, union, lines and short lead form |
 | `ModuleLogging.swift` | `nativeLog`: module-local `ModuleLog` category for PersistenceCore diagnostics |
-| `NativeActionWire+RouteSupport.swift` | `NativeActionWire` enum; `jsonValueBody`, `notImplemented` |
 | `NativeAgentWorkspaceRoot.swift` | Byte-exact containment and entry identity; callers own admission. |
 | `NativePrivateFile.swift` | `NativePrivateFile.write`: atomic private-file replacement with 0600 at creation, without a chmod exposure window |
-| `NotificationChannelPreference.swift` | Shared delivery-admission preferences. |
-| `NotificationDeliveryOutcome.swift` | One door's delivery or quiet-hours deferral; recorded intent is not transport acceptance |
 | `OncePerPeriodReservation.swift` | `OncePerPeriodReservation`; Locked durable periodic admission. |
 | `PersistenceCoreError.swift` | Checked persistence failures and error wording |
-| `PersistenceDataRoot.swift` | Resolve process data roots, checkout stamps and required conversation folders |
-| `PhonePlaceHistory.swift` | Read and retain bounded phone place history |
-| `PhoneSenseHistory.swift` | Bounded phone evidence preserves each source and first movement. |
+| `PersistenceDataRoot.swift` | Resolve process data roots, checkout stamps, the checkout persona destination and required conversation folders |
 | `PhysiologySelfWriteRegistry.swift` | `PhysiologySelfWriteRegistry`: loop snapshots and bounded, descriptor-verified file mutation generations |
 | `RegistryTimestampSortKey.swift` | Absent dates stay undated; malformed dates throw. |
 | `Repair.swift` | Owner-issued remedies, reconciliation and honest terminal outcomes. |
 | `SnapshotTailOpLog.swift` | `SnapshotTailOpLog`: shared base-plus-tail replay, feed integrity and bounded compaction bookkeeping |
 | `StoreChangeBus.swift` | `StoreChangeBus`: process-local multicast store invalidations; files remain authoritative |
-| `SwiftNativePersistenceCore+FileLock.swift` | Acquire and release asynchronous sidecar locks with cancellation |
-| `SwiftNativePersistenceCore+JSONL.swift` | Append, decode and read checked JSONL and transcript tails |
-| `SwiftNativePersistenceCore.swift` | Read and write checked JSON and settle durable byte writes |
-| `ToolSchema.swift` | Check tool schema requirements |
 | `VerifiedPath.swift` | VerifiedPath owns symlink-refusing descriptor-relative path walks, opens and file transfers |
 <!-- END GENERATED BLUEPRINT -->
 
@@ -587,6 +953,8 @@ Directory: `Modules/NativeAgentCore/Sources/PersistenceCore/DeviceSyncState/`
 | File | Owns |
 |---|---|
 | `ICloudSyncStatePaths.swift` | `ICloudSyncStatePaths`; Local bookkeeping and read-only bridge health. |
+| `PhonePlaceHistory.swift` | Read and retain bounded phone place history |
+| `PhoneSenseHistory.swift` | Bounded phone evidence preserves each source and the first movement after known Mac input. |
 <!-- END GENERATED BLUEPRINT -->
 
 #### Privacy
@@ -601,6 +969,93 @@ Directory: `Modules/NativeAgentCore/Sources/PersistenceCore/Privacy/`
 | `PrivacyMap.swift` | Owner-aligned inventory and export scopes; phone projections stay distinct. |
 <!-- END GENERATED BLUEPRINT -->
 
+#### CallEvidence
+
+Directory: `Modules/NativeAgentCore/Sources/PersistenceCore/CallEvidence/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/PersistenceCore/CallEvidence/ -->
+| File | Owns |
+|---|---|
+| `CallBound.swift` | Call liveness, enclosing and default door deadlines, and interruption receipts |
+| `CallLedger.swift` | `CallLedger`: the metadata a receipt's nested call keeps, its result's measured identity and bounded shape (types, counts and identifier-shaped key names, never content), and its artifacts |
+<!-- END GENERATED BLUEPRINT -->
+
+#### ConnectorRecords
+
+Directory: `Modules/NativeAgentCore/Sources/PersistenceCore/ConnectorRecords/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/PersistenceCore/ConnectorRecords/ -->
+| File | Owns |
+|---|---|
+| `ConnectorActionReceipt.swift` | Sole capped receipt writer; health projects outcomes. |
+| `ConnectorInputValue.swift` | Checked transport scalars and allowlists; damaged authority throws. |
+| `ConnectorOAuthRegistry.swift` | `writeRegistry`, `connectionDecision`; Only user actions record consent. |
+| `NativeActionWire+RouteSupport.swift` | `NativeActionWire` enum; `jsonValueBody`, `notImplemented` |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Credentials
+
+Directory: `Modules/NativeAgentCore/Sources/PersistenceCore/Credentials/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/PersistenceCore/Credentials/ -->
+| File | Owns |
+|---|---|
+| `CheckedFixedSizeSecretFile.swift` | `CheckedFixedSizeSecretFile`; Missing-only creation; invalid bytes preserved. |
+| `CredentialFileLock.swift` | Own synchronous credential locking and shared sidecar acquisition |
+| `DeviceSecretKeychain.swift` | Device-only writes retain unverified outcomes for exact-item repair. |
+| `GrokLinkCredential.swift` | `GrokLinkCredential`, `GrokReplyInput` |
+| `Keyring.swift` | `Keyring`, `kept`, `{{secret:<name>}}`; Secret storage and grant identity only. |
+<!-- END GENERATED BLUEPRINT -->
+
+#### InlineInteraction
+
+Directory: `Modules/NativeAgentCore/Sources/PersistenceCore/InlineInteraction/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/PersistenceCore/InlineInteraction/ -->
+| File | Owns |
+|---|---|
+| `InlineInteraction.swift` | Check durable card and continuation state and decoding |
+| `InlineInteractionDescriptor.swift` | A card's control binding and `InlineCardField` vocabulary, beside the record its owners keep; no executable descriptors |
+| `InlineInteractionWire.swift` | Encode and decode the inline-card transcript vocabulary |
+<!-- END GENERATED BLUEPRINT -->
+
+#### JSON
+
+Directory: `Modules/NativeAgentCore/Sources/PersistenceCore/JSON/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/PersistenceCore/JSON/ -->
+| File | Owns |
+|---|---|
+| `JSONRow.swift` | `JSONRow` checked stored-object reads; required/optional typed fields and named malformed-row errors |
+| `JSONValue+Accessors.swift` | Typed JSON extraction, explicit defaults and coercion, and unknown-field handling. |
+| `JSONValue+Document.swift` | Decode exact stored documents and describe differences |
+| `JSONValue+Schema.swift` | Validate JSON schemas and values |
+| `JSONValue+Serialization.swift` | Encode canonical JSON bytes, escaping and serialized digests |
+| `JSONValue.swift` | Parse exact JSON bytes and project JSON values and Codable shapes |
+| `ToolSchema.swift` | Check tool schema requirements |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Memory
+
+Directory: `Modules/NativeAgentCore/Sources/PersistenceCore/Memory/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/PersistenceCore/Memory/ -->
+| File | Owns |
+|---|---|
+| `MemoryRoot.swift` | `MemoryRoot`: a telling, its attested teller and steering principals; codec, union, lines and short lead form |
+<!-- END GENERATED BLUEPRINT -->
+
+#### PersonDelivery
+
+Directory: `Modules/NativeAgentCore/Sources/PersistenceCore/PersonDelivery/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/PersistenceCore/PersonDelivery/ -->
+| File | Owns |
+|---|---|
+| `NotificationChannelPreference.swift` | Shared delivery-admission preferences. |
+| `NotificationDeliveryOutcome.swift` | One door's delivery or quiet-hours deferral; recorded intent is not transport acceptance |
+<!-- END GENERATED BLUEPRINT -->
+
 ### SenseCore
 
 #### AuthoredCapabilities
@@ -611,14 +1066,15 @@ Directory: `Modules/NativeAgentCore/Sources/SenseCore/AuthoredCapabilities/`
 | File | Owns |
 |---|---|
 | `AbilityRounds.swift` | Turn-local tracking of in-flight and completed ability rounds |
-| `AbilityStore+Accounting.swift` | Ability accounting, durable run evidence and learned input projection |
+| `AbilityStore+Accounting.swift` | Ability accounting, durable run evidence, scheduled wake claims and learned input projection |
 | `AbilityStore+Catalog.swift` | Checked inventory and redacted identity-matched accounting projections |
 | `AbilityStore+File.swift` | Sealed ability file reads, hashing and filesystem validation |
 | `AbilityStore+Notebook.swift` | Keyed notebook state, default part entry, TTL, revision and change notices |
 | `AbilityStore+Seed.swift` | `AbilityStore.seedFunction`: one function of a shipped seed, as its source shows it |
+| `AbilityStore+StateRepair.swift` | Check, preserve and restore ability accounting without changing ability authority |
 | `AbilityStore+Storage.swift` | Checked identity-matched file/state encoding and recovery validation |
 | `AbilityStore.swift` | Sealed ability files, lifecycle, selection and state publication |
-| `CardCause.swift` | Reason a request drew an approval card |
+| `CardCause.swift` | Identity of the approval card that authorized execution |
 | `JSONValue+ExactInteger.swift` | Exact JSON integer extraction without number coercion |
 | `JSONValue+PartCall.swift` | JSON normalization for authored part calls |
 | `OpenURLClassification.swift` | Exact app URL request, declared scheme reach and shared shell-level classification |
@@ -641,12 +1097,20 @@ Directory: `Modules/NativeAgentCore/Sources/SenseCore/AuthoredCapabilities/`
 | `OwnedProgramStore.swift` | Sealed program candidates, selection proofs and rehearsal lifecycle |
 | `OwnedProgramThought.swift` | Authored program thought output and retained notebook effects |
 | `OwnedProgramToolHost.swift` | Tool host admission, execution and nested thought port |
+| `PartFace+AskValidation.swift` | An ask's validation: a row's {label, tell?} that holds no control, a canvas item's {tell?, label?} named by its id, label or text, tell at most 2 KB, at most 40 asking items a canvas, its unknown keys, label and tell each a fault of its own at its path |
 | `PartFace+Call.swift` | Face call input projection |
-| `PartFace+PacketValidation.swift` | Face packet validation and argument checks |
+| `PartFace+CanvasCraftValidation.swift` | Canvas craft validation: paints and gradients, glow, shadow, blur, blend, dash, text design, width, fit, lines (and the line breaks they allow) and leading, a smooth path's points, group placement and clip (and its fade), motions, unique ids (never echoed) and the moving and asking tally, each cross-field problem of an item its own |
+| `PartFace+CanvasValidation.swift` | Canvas block validation: its space and stretch line, and each item's kind, fields, numbers, colours, words and a path's points (a line, quadratic or cubic per point; an image's src and fit among them), groups nested within, its asking and image items counted, every fault collected by index path and field, an item that is no object or of no kind skipped alone |
+| `PartFace+ChartValidation.swift` | Chart block validation: its mark, axis words and series (points given, or a bind into one list of its reads on a line, bar, area or point chart), a sector's one series of parts, its stack, its grid, legend and tick hints, and its reference lines and bands, each fault collected at its path with the shape it takes, a series or reference that is not an object skipped alone, an invalid series list skipping none of the checks beside it, and a bound series' name and bind, each tick axis, and a reference's label and tone each judged on its own |
+| `PartFace+CompositionValidation.swift` | Composition block validation (stat, gauge, status table, timeline; a new face's block of those kinds refused at admission without its payload, a saved packet's still decoded as before): each field's kind and bounds, a value or a bind for what it must show, a stat's trace a list of numbers or a bind into one list, a gauge's warn and critical within each end it gives (a min left out being 0) with critical past warn (judged only when low_is_bad is a Boolean or left out), each bind's field and path, a table's or timeline's rows given or taken from one list (never both, never two lists), every fault collected at its path, naming what is wrong (never a supplied value or path) and then the composition's whole shape with one example |
+| `PartFace+Faults.swift` | The faults one walk of a proposed face finds: each at its structured path in the face (keys and indexes, formatted only to be said, a key never read as navigation and quoted JSON-escaped), saying only what kind of thing was given there (never its content) and what that part takes, each teaching said once; one per path, a decode fault dropped where a walk fault already covers its place, the first 12 by location kept with a count of all up to 64, past which no more paths are held and the count reads more than 64; refused as one `bad_face` whose `path` is the first fault's |
+| `PartFace+PacketValidation.swift` | Face packet validation (a view's among it) and argument checks as one walk of the whole proposed face that collects every fault (`PartFace.Faults`) rather than stopping at the first: a part refused for its shape (an unknown key, a missing required field, a value of the wrong kind, the kinds decoding would stop on among them) named at its path with the keys that part takes, a part that is not an object or list skipped alone and no invalid sibling skipping an independent check, then each section the walk found clean decoded apart for a fault only decoding finds (a refused subtree never decoded); `admitted` also gives the first fault's path; `admitting` also refuses a new face's composition block without its payload, so a show, its dry run and a page's admission refuse in one pass |
 | `PartFace+SecretStatus.swift` | Projects protected field status from the keyring |
 | `PartFace+Value.swift` | Face value projection from authored content |
-| `PartFaces+Acts.swift` | Drawn-call admission, protected entry, inverse receipts and effect reconciliation |
+| `PartFace+ViewValidation.swift` | View block validation: its one src (or the read it binds src from), fit, aspect or height, radius, caption, alt and a movie's controls, loop, muted and poster, each fault collected at its path with what is wrong and then the view's whole shape; and the views a face holds, and the live pages and movies among them, counted against their limits at the first view past each |
+| `PartFaces+Acts.swift` | Drawn-call admission (an ask's `page.ask` matched to the face as shown), protected entry, inverse receipts and effect reconciliation |
 | `PartFaces+Demands.swift` | Held item and body demands, request-scoped reads and document projection |
+| `PartFaces+Sight.swift` | Which pages a window reader holds on screen now, told to the one owner that asks when a page comes into or leaves sight, and the feeder an agent's own page's notebook passes through before its face reads it |
 | `PartFaces.swift` | Face page registration, catalog and snapshot publication, with actor-held sources and demands |
 | `PartReachGrant.swift` | Sealed part file reach grants and their path checks |
 | `PartTrial.swift` | `PartTrial`: the trial judge over two version tallies, decidability and the candidate test; pure, no I/O |
@@ -675,14 +1139,14 @@ Directory: `Modules/NativeAgentCore/Sources/SenseCore/BackgroundLoops/`
 | `LoopFailureReceipts.swift` | Loop failure occurrence details, read-time incident folding, classification and result accounting |
 | `LoopRegistration.swift` | Interval, wake-driven and deadline registration shapes |
 | `LoopRunner.swift` | Loop runner execution and stop port |
+| `LoopScheduler+History.swift` | LoopScheduler durable run/completion history, first-seen stamps, organ pulses and ordered checkpoints |
+| `LoopScheduler.swift` | Loop registration, timer lifecycle and tick scheduling |
 | `LoopStatusEvidence.swift` | WatchdogStatus wire encoding, scheduler LoopState, LoopStatus and event-listener health evidence |
 | `LoopTickAccounting.swift` | Per-tick accounting for progress, beats and failure |
 | `LoopTickOutcome.swift` | Loop results, pending work and failure receipts |
 | `ManagedLoopExecution.swift` | Held managed loop execution and accounting |
 | `ManagedLoopRunner.swift` | Runs admitted managed-loop ticks and reports their outcome |
 | `OrganWake.swift` | Wake inputs and their observed reason |
-| `SwiftNativeLoopScheduler+History.swift` | SwiftNativeLoopScheduler durable run/completion history, first-seen stamps, organ pulses and ordered checkpoints |
-| `SwiftNativeLoopScheduler.swift` | Loop registration, timer lifecycle and tick scheduling |
 <!-- END GENERATED BLUEPRINT -->
 
 #### Experiences
@@ -695,18 +1159,21 @@ Directory: `Modules/NativeAgentCore/Sources/SenseCore/Experiences/`
 | `Attention.swift` | Intake, posting and settlement of happenings, batches and thoughts |
 | `AttentionIntake.swift` | Port that receives written happenings and arrivals |
 | `Door.swift` | Conversation delivery destination and route identity |
-| `ExperienceStore+Attention.swift` | Committed happenings, causal moment writes and weighing evidence |
+| `ExperienceStore+Attention.swift` | Committed happenings and causal moment writes |
+| `ExperienceStore+AttentionSettlement.swift` | Checked attention membership, reading claims and atomic terminal settlement. |
 | `ExperienceStore+Circulation.swift` | Cached circulation projections over committed experience and obligations |
 | `ExperienceStore+ConversationLife.swift` | Conversation life, birth queries, spoken evidence and delivery acceptance |
-| `ExperienceStore+Detail.swift` | `ExperienceStore`: ordered detail writes, checked durable flush and retained attention provenance |
-| `ExperienceStore+Fold.swift` | Validates experience births and folds checked changes into readable rows |
+| `ExperienceStore+Detail.swift` | `ExperienceStore`: ordered detail writes that stand once committed, maintenance at a quiet moment that compacts only when the disk has room, its own storage accounting, bounded indexed reads, retained attention provenance and the off-disk snapshot of the record |
+| `ExperienceStore+Fold.swift` | Validates experience births and folds checked changes into readable rows, collecting each obligation's dated phases when asked |
 | `ExperienceStore+Obligations.swift` | Open obligations, repair work and unweighed happenings |
+| `ExperienceStore+Owed.swift` | Queued writes as values; one storage refuses stays owed in `owed_writes.jsonl` and lands first; an unreadable journal holds every newer write durably behind it |
 | `ExperienceStore.swift` | Experience actor, committed writes and delivery, observation and database setup |
 | `Flow.swift` | Records and reopens unfinished work by scope, preserves landed positions and settles completion or abandonment |
-| `ForPerson.swift` | Delivery queue, acceptance and destination-bound settlement |
+| `ForPerson+Reading.swift` | What ForPerson's reading holds: open matters and Inbox rows not put away whatever their age, then the 500 most recently touched settled rows and 500 of delivery traffic, chosen in one read at launch and kept incrementally; every matter born from one source, read whole |
+| `ForPerson.swift` | Delivery queue, acceptance and destination-bound settlement; a matter keeps the destination it was first committed to; one reading of what is addressed to the user, an exact matter resolved durably by id |
 | `Matter.swift` | Inbox matter projection and its available delivery routes |
 | `Owed.swift` | Nonperson obligation births preserve supplied steering; existing debt settles independently |
-| `RepairDebt.swift` | `RepairDebt`: typed repair owed by an experience, with one codec to persisted claim lines |
+| `RepairDebt.swift` | Repair debt claim codec, shared readout and next-call decoding |
 | `RepairOwed.swift` | Repair births preserve supplied steering and settle on owner evidence |
 <!-- END GENERATED BLUEPRINT -->
 
@@ -767,9 +1234,9 @@ Directory: `Modules/NativeAgentCore/Sources/SenseCore/Studio/`
 | `StudioConsult.swift` | Immutable consults and checked errors |
 | `StudioJournalEntry.swift` | Strict encounter rows and projected amendments |
 | `StudioRecall.swift` | Read-only recall and encounter-intake values |
+| `StudioStore+Canon.swift` | Studio canon store, proposal transactions and recall counts |
+| `StudioStore.swift` | `encounterIntakePage`, `namedEncounterIntake`, `Resources/abilities/studio-intake.js`: Append-only checked intake |
 | `StudioWorkingShelf.swift` | Shelf quotes preserve corrections and read gaps |
-| `SwiftNativeStudioStore+Canon.swift` | Studio canon store, proposal transactions and recall counts |
-| `SwiftNativeStudioStore.swift` | `encounterIntakePage`, `namedEncounterIntake`, `Resources/abilities/studio-intake.js`: Append-only checked intake |
 | `Turn+Make.swift` | Turn-held count of user edits |
 <!-- END GENERATED BLUEPRINT -->
 
@@ -790,18 +1257,18 @@ Directory: `Modules/NativeAgentCore/Sources/SenseCore/Transcripts/`
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/SenseCore/Transcripts/ -->
 | File | Owns |
 |---|---|
-| `ChatCancelFlag.swift` | `ChatCancelFlag`: Run-tagged Stop survives later acceptance |
+| `ChatCancelFlag.swift` | `ChatCancelFlag`: Owns live Stop registration, durable named intent and the Quit verdict |
 | `ChatExportError.swift` | Transcript export failures |
 | `ChatExportResult.swift` | Transcript export location and counts |
 | `ChatSessionIndexFile.swift` | `recordContinuityParticipant`, `recordConversationChange`: Durable index and continuity transactions |
 | `ChatSessionRetention+ArchiveHistory.swift` | Checked archive restoration under index → transcript locks |
 | `ChatSessionRetention+PinnedChats.swift` | Durable pins protect navigation and retention |
 | `ChatSessionRetention+StateExpiry.swift` | Bounded orphan state expiry preserves history |
-| `ChatSessionRetention.swift` | Locked archival preserves acknowledged transcript bytes |
+| `ChatSessionRetention.swift` | Locked archival preserves acknowledged transcript bytes; every reason archives through one checked transcript read |
 | `ChatSessionScratch.swift` | Locked conversation scratch and one private working-memory slot; off-disk backup only |
 | `ContactThread.swift` | Locked contact transcript storage, lookup and append operations |
 | `ConversationAnchor.swift` | `ConversationAnchor`, `mayAnchor`: Direct-user anchor; unknown protection holds retention |
-| `ConversationHistory.swift` | Exchange pairing, transcript provenance and dream consumption marks |
+| `ConversationHistory.swift` | Exchange pairing and transcript provenance |
 | `DelegatedReplyEnvelope.swift` | Delegated reply marking, parsing and transcript projection |
 | `SessionConversation.swift` | `SessionConversation`: Row-backed kind and stamped index reads |
 | `TranscriptRowStamp.swift` | Verified speaker and steering stamps; imports attest none |
@@ -823,20 +1290,20 @@ Directory: `Modules/NativeAgentCore/Sources/SenseCore/TurnTrace/`
 | `SessionIdentityLedger.swift` | Retained session identity evidence, source flapping and diagnostics |
 | `SessionIdentityTrace.swift` | Session identity events, mint sites and trace attribution |
 | `Turn+Trace.swift` | `Turn` parts TurnTrace owns: the reply row the surface already draws and a reader of the envelope's trace route |
-| `TurnCheckpoint.swift` | Persisted checkpoint, turn identity and terminal trace for interrupted work |
+| `TurnCheckpoint.swift` | Persisted checkpoint and turn identity for interrupted work |
 | `TurnFirstRenderRegistry.swift` | Bounded single-claim first-render correlation and publication |
 | `TurnInspectorFeed.swift` | Actor-owned checked evidence, grouping, selection-keyed faces and phone summaries through LatestRead |
 | `TurnInspectorGrouping.swift` | Inspector grouping and bounded redacted row preparation from persisted evidence |
 | `TurnSummaryComputer.swift` | Content-free phone summary projection and transport budgets |
 | `TurnSummarySource.swift` | Reads the retained turn summary source and proof availability |
-| `TurnTraceBus.swift` | Bounded live/disk queues; durable terminals and scoped flush |
+| `TurnTraceBus.swift` | Bounded live/disk queues; durable terminals and scoped flush; dispatch ordinals sealed at closure |
 | `TurnTraceContext.swift` | Trace-only correlation; reply-row identity is held on `Turn.replyRow` |
 | `TurnTraceEvent.swift` | Canonical events; bounded envelopes retain receipt evidence |
 | `TurnTraceGrouping.swift` | Stable grouping and exact metrics with coverage gaps |
 | `TurnTracePersistLane.swift` | The one trace writer and reader of the record's details; terminal and dispatch notices; the agent's done verbs (`Deed`) |
 | `TurnTraceRecentReader.swift` | Recent trace queries and bounded session summaries |
 | `TurnTraceRedactor.swift` | Redacts trace text and structured fields for retained evidence |
-| `TurnTraceReplayReader.swift` | Record queries and positive terminal evidence |
+| `TurnTraceReplayReader.swift` | Record queries for trace summaries |
 | `TurnTraceThinkingReader.swift` | `TurnTraceThinkingReader`: Recorded model/turn counts in local day buckets |
 <!-- END GENERATED BLUEPRINT -->
 
@@ -858,6 +1325,8 @@ Directory: `Modules/NativeAgentCore/Sources/DeskCore/Desk/`
 | `DeskFeed.swift` | Load Desk feed integrity and availability |
 | `DeskHolds.swift` | Stopped-run reservations backed by retained checkpoints under the Desk feed lock |
 | `DeskItem.swift` | Derived work and explicit progress; statusDescription shares persisted wait truth |
+| `DeskJournal+Compaction.swift` | Publish and replay one checked previous Desk compaction generation |
+| `DeskJournal+Repair.swift` | Preserve and repair the Desk under its journal lock |
 | `DeskJournal.swift` | Locked multi-op `commitUnlocked`, ordered stamps, feed integrity and compaction |
 | `DeskLiveStateMemo.swift` | Replay memo keyed by the canonical feed stamp |
 | `DeskModels.swift` | Shared Desk enum vocabulary and JSON scalar interpretation |
@@ -875,8 +1344,13 @@ Directory: `Modules/NativeAgentCore/Sources/DeskCore/Desk/`
 | `DeskSequencing.swift` | `DeskSequencing.compute`: blockedness derives from edges without unblocking writes |
 | `DeskState.swift` | Append-only archive records and materialized Desk state formats; `matching`: the one reading of an item's name |
 | `DeskStep.swift` | Check step provenance, occurrence and stored identity |
+| `DeskStore+ArchiveQueries.swift` | Locked hierarchy queries and archive reads; carried settlement can update an existing archive receipt. |
+| `DeskStore+DependencyTransitions.swift` | Dependencies, hierarchy settlement and locked revalidation |
+| `DeskStore+Reduction.swift` | `DeskStore`: `compact`, `aliasSeq`, `orderByAlias` |
+| `DeskStore+WorkTransitions.swift` | Locked work creation, bounded reservations, idempotent receipts and `updateTitle` |
+| `DeskStore.swift` | `DeskStore`, `currentRevision`, `continuation`, `setContinuation` |
 | `MyQueue+Changes.swift` | Commit queue capture, release, updates and closure |
-| `MyQueue+Waiting.swift` | Interpret queue conditions, card evidence and readiness |
+| `MyQueue+Waiting.swift` | Interpret queue conditions, read card and release evidence, and note the release a moment carried |
 | `MyQueue.swift` | Read the queue and retain causal and Desk result identity |
 | `MyQueueCarried.swift` | MY QUEUE's per-moment run reservations and owed Desk settlements. |
 | `NotifyPolicy.swift` | Decode and encode checked notification policy |
@@ -884,11 +1358,6 @@ Directory: `Modules/NativeAgentCore/Sources/DeskCore/Desk/`
 | `PartRunStore.swift` | Sealed bounded checkpoints; rename claims bytes until explicit settlement |
 | `PromotionDossier.swift` | Desk notes and typed evidence dossiers for self-authored pursuits |
 | `Pursuit.swift` | Durable work attempts and pursuit accounting values |
-| `SwiftNativeDeskStore+ArchiveQueries.swift` | Locked hierarchy queries and archive reads; carried settlement can update an existing archive receipt. |
-| `SwiftNativeDeskStore+DependencyTransitions.swift` | Dependencies, hierarchy settlement and locked revalidation |
-| `SwiftNativeDeskStore+Reduction.swift` | `SwiftNativeDeskStore`: `compact`, `aliasSeq`, `orderByAlias` |
-| `SwiftNativeDeskStore+WorkTransitions.swift` | Locked work creation, bounded reservations and idempotent receipts |
-| `SwiftNativeDeskStore.swift` | `SwiftNativeDeskStore`, `currentRevision`, `continuation`, `setContinuation`, `updateTitle` |
 <!-- END GENERATED BLUEPRINT -->
 
 #### NotificationInbox
@@ -912,28 +1381,27 @@ Directory: `Modules/NativeAgentCore/Sources/DeskCore/PersonaEngine/`
 | `InstalledSkillInventory.swift` | Find and match installed skills against the catalog |
 | `NativeAgentPublicSafety.swift` | Resolve public-safe mode, completed onboarding and neutral-organism admission |
 | `PersonaCompiler+Normalization.swift` | `PersonaCompiler.decodeProfile`. |
+| `PersonaCompiler+ProfileRepair.swift` | Preserve and recheck profile bytes when the saved identity is unavailable |
 | `PersonaCompiler.swift` | Read and compile canonical persona documents and profile |
 | `PersonaContextDocumentSource.swift` | Persona document identity and source generation |
 | `PersonaContextSourceSnapshot.swift` | Checked persona source snapshot |
+| `PersonaEngine+GrowthVoiceWrites.swift` | Read, replace and append protected persona documents with backups |
+| `PersonaEngine+Writes.swift` | Write checked genesis, profiles and persona documents under their locks |
+| `PersonaEngine.swift` | `PersonaEngine`, `PersonaSelection`. |
 | `PersonaTemplates.swift` | One genesis template owner shared by onboarding and compilation's named missing-only document creation |
 | `PersonaWriteError.swift` | Checked persona write refusals |
 | `PersonalityPacket.swift` | Compiled persona packet and effective identity words |
 | `SkillRecord.swift` | `SkillRecord`: built-in guidance carried directly through discovery, reads, Mac and phone |
-| `SwiftNativePersonaEngine+GrowthVoiceWrites.swift` | Read, replace and append protected persona documents with backups |
-| `SwiftNativePersonaEngine+Writes.swift` | Write checked genesis, profiles and persona documents under their locks |
-| `SwiftNativePersonaEngine.swift` | `SwiftNativePersonaEngine`, `PersonaSelection`. |
 <!-- END GENERATED BLUEPRINT -->
 
-#### SystemOps
+#### Exports
 
-Directory: `Modules/NativeAgentCore/Sources/DeskCore/SystemOps/`
+Directory: `Modules/NativeAgentCore/Sources/DeskCore/Exports/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/DeskCore/SystemOps/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/DeskCore/Exports/ -->
 | File | Owns |
 |---|---|
 | `ProductionExport.swift` | `ProductionExport`: Checked newest-first export registry and archives |
-| `SoftwareUpdateState.swift` | checked update-notice persistence: absent, available, stale or byte-preserved unreadable evidence |
-| `SystemGitActions.swift` | `SystemGitActions` enum; `processDetail` |
 <!-- END GENERATED BLUEPRINT -->
 
 #### ToolRegistry
@@ -950,17 +1418,17 @@ Directory: `Modules/NativeAgentCore/Sources/DeskCore/ToolRegistry/`
 | `ToolRegistry.swift` | `ToolRecord`, `keepReview`, `reviewedKeepDigest`: checked records; version-bound review |
 <!-- END GENERATED BLUEPRINT -->
 
-#### TriggerScheduler
+#### OneClock
 
-Directory: `Modules/NativeAgentCore/Sources/DeskCore/TriggerScheduler/`
+Directory: `Modules/NativeAgentCore/Sources/DeskCore/OneClock/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/DeskCore/TriggerScheduler/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/DeskCore/OneClock/ -->
 | File | Owns |
 |---|---|
-| `ClockRestoreFence.swift` | Restore preserves timed consumption and keeps source bindings out of occurrence comparisons |
+| `ClockRestoreFence.swift` | Restore preserves timed consumption and its owed instants and keeps source bindings out of occurrence comparisons |
 | `MorningBriefSources.swift` | Checked brief sources; unread notes read ForPerson's in-memory inbox |
 | `OneClock+ZoneMove.swift` | Remember the zone the Mac's clock was last read in, and where and when it moved from, for half a day |
-| `OneClock.swift` | Held deadlines, timed occurrences with durable consumption, and serialized delivery for saved source watches |
+| `OneClock.swift` | Held deadlines, occurrences consumed and owed to their own declaration in one save and offered (a marked declaration's one at a time) until their owner accepts |
 | `ScheduledReads.swift` | Durable watch and scan declarations, source delivery, cancellation and saved baselines |
 | `SchedulerJobNormalizer+Recurrence.swift` | Shared recurrence, civil-minute and intention timing grammar |
 | `SchedulerJobNormalizer.swift` | Strict scalar, payload and watch admission shared by the rhythm grammar and scheduled reads |
@@ -978,7 +1446,7 @@ Directory: `Modules/NativeAgentCore/Sources/DeskCore/TrustCenter/`
 | `CanonicalToolRisk.swift` | Order and decode advisory tool risks |
 | `CapabilityCatalog.swift` | Read-only checked sources/roots. |
 | `CapabilityRecords+Dynamic.swift` | Owner-derived capability rows preserve missing evidence. |
-| `CapabilityTrust.swift` | `SwiftNativeCapabilityTrust`: checked capability trust/catalog values, scoring, evaluation and display projections |
+| `CapabilityTrust.swift` | `CapabilityTrust`: checked capability trust/catalog values, scoring, evaluation and display projections |
 | `ConnectorActionDescriptor.swift` | `ConnectorActionDescriptor`, `connectorActionDescriptors`; Static schemas. |
 | `ConversationSurfaceProfile.swift` | `ConversationSurfaceProfile`; One security-relevant surface identity. |
 | `DrivenAgentLaunchPermission.swift` | Checked driven-agent launch permission |
@@ -988,9 +1456,18 @@ Directory: `Modules/NativeAgentCore/Sources/DeskCore/TrustCenter/`
 | `MacInjectionArgRedaction.swift` | Detect and replace secret injection arguments |
 | `MacInjectionResultRedaction.swift` | Mask returned secret values recursively |
 | `MacInjectionToolNames.swift` | Classify tool names for injection and replay |
+| `ManifestSigner.swift` | `ManifestSigner`, `canonicalBytes`, `existingSigningKey`; Exact signing authority. |
 | `PairedPhoneAuthority.swift` | Read and check stored phone pairing authority |
 | `PeerTurnEffectPolicy.swift` | Untrusted peer effects ask; memory retains provenance. |
+| `PermissionLaw.swift` | `PermissionLaw`: posture, class, reach, and Pause and unattended admission by kind of work |
+| `SecurityCenter+FullMacPolicy.swift` | Origin-aware Full Mac admission and driven-agent launch permission |
+| `SecurityCenter+InputScanning.swift` | `SecurityCenter`: audit `redactValue`, using Privacy's canonical detection predicates |
+| `SecurityCenter+JSONUtilities.swift` | Resolved workspace containment shares execution spelling. |
+| `SecurityCenter+PathPolicy.swift` | `capabilityWritesOutsideAppData`, `pathIsInsideRoots`, `pathLikeStrings`; Byte-exact path reach. |
 | `SecurityCenter+ReceiptJSON.swift` | `SecurityToolEnvelope`: `toJSONValue` |
+| `SecurityCenter+RegistryReceipts.swift` | `SecurityCenter`: `receiptSummary` |
+| `SecurityCenter+ToolProfiles.swift` | Read checked security profiles for native and authored tools |
+| `SecurityCenter.swift` | Origin-aware checked decisions and retained audit evidence: every decision is kept, except that an allowed read with no effects, identical in everything but its id and time to one kept within the last hour, is not kept again. |
 | `SecurityCenterStatus.swift` | Security policy status and flags |
 | `SecurityOriginContext.swift` | Record origin and steering evidence |
 | `SecurityReason.swift` | Typed security refusal reasons |
@@ -998,25 +1475,37 @@ Directory: `Modules/NativeAgentCore/Sources/DeskCore/TrustCenter/`
 | `SecurityToolAdmission.swift` | Exact-call consent carried from the approval membrane to the app dispatcher |
 | `SecurityToolDecision.swift` | Allow, ask and block decision values |
 | `SecurityToolEnvelope.swift` | Record effect-time trust and security evidence |
-| `SwiftNativeManifestSigner.swift` | `SwiftNativeManifestSigner`, `canonicalBytes`, `existingSigningKey`; Exact signing authority. |
-| `SwiftNativeSecurityCenter+FullMacPolicy.swift` | Origin-aware Full Mac admission and driven-agent launch permission |
-| `SwiftNativeSecurityCenter+InputScanning.swift` | `SwiftNativeSecurityCenter`: audit `redactValue`, using Privacy's canonical detection predicates |
-| `SwiftNativeSecurityCenter+JSONUtilities.swift` | Resolved workspace containment shares execution spelling. |
-| `SwiftNativeSecurityCenter+PathPolicy.swift` | `capabilityWritesOutsideAppData`, `pathIsInsideRoots`, `pathLikeStrings`; Byte-exact path reach. |
-| `SwiftNativeSecurityCenter+RegistryReceipts.swift` | `SwiftNativeSecurityCenter`: `receiptSummary` |
-| `SwiftNativeSecurityCenter+ToolProfiles.swift` | Read checked security profiles for native and authored tools |
-| `SwiftNativeSecurityCenter.swift` | Origin-aware checked decisions and retained audit evidence. |
-| `SwiftNativeTrustCenter+Defaults.swift` | Canonical scalar defaults shared with typed and phone reads. |
-| `SwiftNativeTrustCenter.swift` | `getTrust`, `applyPolicyPatchChecked`; Locked exact-generation writes preserve damaged authority. |
 | `TrustAccessModeCapabilityCatalog+Read.swift` | Effective grants preserve saved restricted settings. |
 | `TrustAccessModeCapabilityCatalog.swift` | `TrustAccessModeCapabilityCatalog`, `normalizedMode`, `macControlPolicy`; Canonical presets. |
-| `TrustCenter+Autonomy.swift` | `PermissionLaw`: one posture, class, reach and level for authorization and scheduling; `verdict` by act kind |
-| `TrustCenter+ChromeControl.swift` | `SwiftNativeTrustCenter.authorizeChromeControlEffect`; Fresh authority per effect. |
+| `TrustCenter+Autonomy.swift` | `agentOwnsLevers(turn:)`: whether the agent holds its own levers for this turn |
+| `TrustCenter+ChromeControl.swift` | `TrustCenter.authorizeChromeControlEffect`; Fresh authority per effect. |
+| `TrustCenter+Defaults.swift` | Canonical scalar defaults shared with typed and phone reads. |
 | `TrustCenter+PolicyLoading.swift` | One checked generation; only proven fresh policy bootstraps. |
 | `TrustCenter+PolicyModels.swift` | `TrustCenterDefaultWorkspaceRoots`, `TrustCenterError` |
-| `TrustPolicy.swift` | Typed checked policy decoding and effect-time Mac control serialization |
+| `TrustCenter.swift` | `getTrust`, `applyPolicyPatchChecked`; Locked exact-generation writes preserve damaged authority. |
+| `TrustPolicy.swift` | Checked Trust policy decoding and edit revision guard |
 | `TrustPolicyActions.swift` | `TrustPolicyActions`, `saveMacIntegrationPreset`, `saveMacControlPolicy` |
 | `TrustPolicyToolWriter.swift` | `TrustPolicyToolWriter` enum; `applyTrustPolicyPatch` |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Git
+
+Directory: `Modules/NativeAgentCore/Sources/DeskCore/Git/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/DeskCore/Git/ -->
+| File | Owns |
+|---|---|
+| `SystemGitActions.swift` | `SystemGitActions` enum; `processDetail` |
+<!-- END GENERATED BLUEPRINT -->
+
+#### UpdateState
+
+Directory: `Modules/NativeAgentCore/Sources/DeskCore/UpdateState/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/DeskCore/UpdateState/ -->
+| File | Owns |
+|---|---|
+| `SoftwareUpdateState.swift` | checked update-notice persistence by offered build: absent, available, stale or byte-preserved unreadable evidence |
 <!-- END GENERATED BLUEPRINT -->
 
 ### MacNerves
@@ -1054,6 +1543,14 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/ApprovalInbox/`
 | `ApprovalDecision.swift` | Approval decision vocabulary |
 | `ApprovalExecutionOwners.swift` | Shared approval execution claims and retained outcome settlement for coordinator and resident drain |
 | `ApprovalFilter.swift` | Approval status and action filter |
+| `ApprovalInbox+ChatReceipt.swift` | Approval receipt rows and healing order; transcript bytes are written through ContactThread |
+| `ApprovalInbox+Continuations.swift` | ApprovalInbox continuation claims, recovery and settlement |
+| `ApprovalInbox+EffectSpend.swift` | `ApprovalInbox`; Durable spend fences replay, not outcome. |
+| `ApprovalInbox+InjectionSpend.swift` | `ApprovalInbox`: `consumeInjectionApproval`, `loadSpends` |
+| `ApprovalInbox+RestoreFences.swift` | `ApprovalInbox.mergeRestoreFences`; Monotonic restore merge. |
+| `ApprovalInbox+SkillScriptInstall.swift` | Review and bind executable skill script installation |
+| `ApprovalInbox+Storage.swift` | ApprovalInbox checked approval row storage and decision writes |
+| `ApprovalInbox.swift` | Checked approval authority; its decision experience is born as a matter with its doors, then only appended |
 | `ApprovalInboxApprovedReplayVerifier.swift` | `ApprovalInboxApprovedReplayVerifier`; Match grant, spend and effect. |
 | `ApprovalLifecycleBus.swift` | `ApprovalLifecycleBus`; Post-commit fan-out, no decision authority. |
 | `ApprovalRecord+SkillScriptInstall.swift` | Project whether an approval needs executable review |
@@ -1061,14 +1558,6 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/ApprovalInbox/`
 | `ApprovalResolutionProvenance.swift` | Verified approval decision origin and checked provenance coding |
 | `ApprovalWords.swift` | `ApprovalWords.call`: a tool call in the user's words, the act and what it does, for the card that asks them |
 | `Door+ApprovalReach.swift` | Resolve the user's conversation and verified transport doors for an approval |
-| `SwiftNativeApprovalInbox+ChatReceipt.swift` | Approval receipt rows and healing order; transcript bytes are written through ContactThread |
-| `SwiftNativeApprovalInbox+Continuations.swift` | SwiftNativeApprovalInbox continuation claims, recovery and settlement |
-| `SwiftNativeApprovalInbox+EffectSpend.swift` | `SwiftNativeApprovalInbox`; Durable spend fences replay, not outcome. |
-| `SwiftNativeApprovalInbox+InjectionSpend.swift` | `SwiftNativeApprovalInbox`: `consumeInjectionApproval`, `loadSpends` |
-| `SwiftNativeApprovalInbox+RestoreFences.swift` | `SwiftNativeApprovalInbox.mergeRestoreFences`; Monotonic restore merge. |
-| `SwiftNativeApprovalInbox+SkillScriptInstall.swift` | Review and bind executable skill script installation |
-| `SwiftNativeApprovalInbox+Storage.swift` | SwiftNativeApprovalInbox checked approval row storage and decision writes |
-| `SwiftNativeApprovalInbox.swift` | Checked approval authority; its decision experience is born as a matter with its doors, then only appended |
 <!-- END GENERATED BLUEPRINT -->
 
 #### Browser
@@ -1085,6 +1574,11 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/Browser/`
 | `BrowserActiveRunRegistry.swift` | Token-fenced registration and cancellation of active browser runs |
 | `BrowserCancellationProjectionError.swift` | Browser cancellation committed with a receipt projection error |
 | `BrowserCaptureCache.swift` | `BrowserCaptureCache`: bounded grouped artifact eviction; expired captures require new observation |
+| `BrowserClient+MotorReadModel.swift` | `BrowserClient.motorActionReadModel`: canonical payload-free projection |
+| `BrowserClient+OperationStore.swift` | Browser run transition admission, commit and stranded-run recovery |
+| `BrowserClient+ReceiptOutbox.swift` | Stage, deliver and acknowledge browser transition receipts |
+| `BrowserClient+RunStorage.swift` | Checked browser rows reject retired projection fields; terminal reads, byte preservation and pruning share the run lock |
+| `BrowserClient.swift` | Owner recovery and damaged-run status; capture paths; WebKit owns website data |
 | `BrowserCompletionProjectionError.swift` | Browser completion committed with a receipt projection error |
 | `BrowserIPCServer.swift` | Authenticated discovery precedes admission; failed publication stops listening; deadlines retain uncertainty |
 | `BrowserLink.swift` | Browser link URL and visible text evidence |
@@ -1099,18 +1593,13 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/Browser/`
 | `BrowserRun.swift` | Durable browser run result and rendering fields |
 | `BrowserRunCancellationLatch.swift` | Hold browser cancellation until the run attaches |
 | `NativeActionReceipt.swift` | Native action effect and failure receipt |
-| `SwiftNativeBrowserClient+MotorReadModel.swift` | `SwiftNativeBrowserClient.motorActionReadModel`: canonical payload-free projection |
-| `SwiftNativeBrowserClient+OperationStore.swift` | Browser run transition admission, commit and stranded-run recovery |
-| `SwiftNativeBrowserClient+ReceiptOutbox.swift` | Stage, deliver and acknowledge browser transition receipts |
-| `SwiftNativeBrowserClient+RunStorage.swift` | Checked browser rows reject retired projection fields; terminal reads, byte preservation and pruning share the run lock |
-| `SwiftNativeBrowserClient.swift` | Owner recovery and damaged-run status; capture paths; WebKit owns website data |
 <!-- END GENERATED BLUEPRINT -->
 
-#### ChatToolParsing
+#### ToolResults
 
-Directory: `Modules/NativeAgentCore/Sources/MacNerves/ChatToolParsing/`
+Directory: `Modules/NativeAgentCore/Sources/MacNerves/ToolResults/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MacNerves/ChatToolParsing/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MacNerves/ToolResults/ -->
 | File | Owns |
 |---|---|
 | `ChatToolOutcome.swift` | ChatToolOutcome refusal shaping, result projection and checked outcome classification |
@@ -1149,6 +1638,8 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/Dispatcher/`
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MacNerves/Dispatcher/ -->
 | File | Owns |
 |---|---|
+| `ClockReply.swift` | Clock response, time zone and UTC offset projection |
+| `ConnectorDispatcher.swift` | Read-only connector dispatch admission, argument identity, execution and audit |
 | `DispatchClockMonotonic.swift` | Monotonic elapsed time for native dispatch |
 | `DispatchContext.swift` | In-process connector dispatch authority, roots and read options |
 | `DispatchError.swift` | Structured connector dispatch error |
@@ -1156,32 +1647,32 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/Dispatcher/`
 | `DispatcherError.swift` | Connector dispatch admission and ledger failures |
 | `LocalToolImage.swift` | `LocalToolImage`: explicitly supplied image sinks and bounded thumbnails; pixels never enter durable receipts |
 | `NativeActionDispatch.swift` | `NativeActionDispatch` enum; `dispatchNativeAction` uses `LocalConnectorActions.nativeReadOnly` |
-| `SwiftNativeDispatcher.swift` | Read-only connector dispatch admission, argument identity, execution and audit |
+| `PersonaSystemActions.swift` | Descriptor-fenced persona, skill and workspace reads |
 <!-- END GENERATED BLUEPRINT -->
 
 #### Dispatcher/Actions
 
-Directory: `Modules/NativeAgentCore/Sources/MacNerves/Dispatcher/Actions/`
+Directory: `Modules/NativeAgentCore/Sources/MacNerves/Files/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MacNerves/Dispatcher/Actions/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MacNerves/Files/ -->
 | File | Owns |
 |---|---|
-| `ClockReply.swift` | Clock response, time zone and UTC offset projection |
-| `ConnectorActionContext.swift` | Resolved connector dispatch roots and sensitive data scope |
 | `FileReadOptions.swift` | Connector file-read mode, limits and admitted image output |
 | `FileReadSourceMaterial+ShellLaunch.swift` | Prepare source-material shell launches with the Git read fence |
 | `FileReadSourceMaterial.swift` | Classify readable native source material and binary descriptors |
 | `FileSystemActions+DirectoryInventory.swift` | File metadata and bounded directory inventory |
+| `FileSystemActions+Excerpt.swift` | Numbered lines and whole-source line search of one file; a position seeks its continuation and follows its lineage without rescanning |
+| `FileSystemActions+FolderSearch.swift` | One text search across a folder's matching files, held inside that folder and to grep's 50-record and 30,000-character ceilings, continuing at the first omitted record |
 | `FileSystemActions+GitReads.swift` | Read-only Git commands, sandbox policy and checked receipts |
 | `FileSystemActions+Grep.swift` | Descriptor-confined repository search and bounded match framing |
+| `FileSystemActions+Listeners.swift` | `FileSystemActions.localListeners`: which process owns each listening local TCP port, read with lsof and no network request |
 | `FileSystemActions+MachineFacts.swift` | `FileSystemActions.systemInfo`: OS memory/power and bounded processes; per-field gaps |
 | `FileSystemActions+Mutation.swift` | Guarded write, transfer and Trash operations |
 | `FileSystemActions+Reading.swift` | Descriptor-bound UTF-8 windows and exact bytes; only ENOENT proves absence; metadata-only watches |
 | `FileSystemActions.swift` | Resolve connector paths, scope allowed roots, fence sensitive stores and shape shared results |
-| `LocalConnectorActions.swift` | File/system handlers; `nativeReadOnly` selects seven native/slash tools |
-| `PersonaSystemActions.swift` | Descriptor-fenced persona, skill and workspace reads |
+| `MacFileAccess.swift` | `FileBytes`, `MacFileText`: Checked regular-file IO and lossless bounded text windows |
 | `ProcessCapture.swift` | `runProcess`: `ManagedProcess` lifetime/group settlement; strict UTF-8 or caller-owned bytes |
-| `SwiftNativeSecurityCenter+Attachments.swift` | Trust-fenced outgoing attachment admission and descriptor reads |
+| `SecurityCenter+Attachments.swift` | Trust-fenced outgoing attachment admission and descriptor reads |
 | `VerifiedImageRead.swift` | `VerifiedImageRead`: verified file/Chrome bytes; metadata never claims pixel delivery |
 <!-- END GENERATED BLUEPRINT -->
 
@@ -1216,9 +1707,181 @@ timeout as blocked by one.
 | File | Owns |
 |---|---|
 | `AppControlRunResult.swift` | Mac application effect and corroborating observations |
-| `AppleScriptExecution.swift` | Native OSA: per-event target/Write checks, bounded replies, held calls and their settle, volume recipe |
+| `MacAppActGate.swift` | Saved Write switches govern all acts; retain target/authority failures without cold-index waits; `actingLine`: the exact identity an act takes |
+| `MacAttentionActionPermission.swift` | Mac attention authority verdict for an action |
+| `MacAttentionSessionStore.swift` | Mac driver and attention session authority, observation and takeover |
+| `MacControl+AXObservation.swift` | Anchored AX search retains optional-attribute and action-name gaps |
+| `MacControl+ActAnswer.swift` | `MacControl`: `MacActAnswer`, `resolveActAnswer`, `settleActAnswer` (the one readout an exact act names as where its answer arrives: held by native identity before emission, read again at that same element after, and the act's verdict from it) |
+| `MacControl+ActionTimeout.swift` | Mac control action response budgets |
+| `MacControl+Admission.swift` | Canonical desktop policy and input admission; passive observation carries no motor authority |
+| `MacControl+AnchoredAXSnapshot.swift` | Anchored AX snapshots and renderer-ready observation |
+| `MacControl+AppNavigation.swift` | Mac application and resolved URL navigation receipts |
+| `MacControl+AppleScript.swift` | Authorized AppleScript execution and effect receipts |
+| `MacControl+AttentionObservation.swift` | Bounded attention readout and observation continuity |
+| `MacControl+ClosedLoopAction.swift` | Run a Mac action through same-window admission and effect verification |
+| `MacControl+ClosedLoopAdmission.swift` | `MacControl`: `parseActRequest`, `anchorActFrame`, `matchActWindow`, `readActIdentity`, `resolveActTarget`, `refreshActEntry` (the act's admission gates, in order: its fields, its recorded frame and process, the same window by persistent identity, a fresh identity read, the live target and its current rendered entry; each refuses before anything is touched) |
+| `MacControl+ClosedLoopEffect.swift` | `MacControl`: `actEffectBaseline`, `installActObserver`, `actuateAct`, `settleActEffect`, `cleanupActText`, `composeActReceipt`, `reportActWithoutFrame`, `reportActFreshFrame` (baseline, observer, one forward actuation, event-paced verdict, and a text restore through ordinary act dispatch and receipt settlement) |
+| `MacControl+DirectInput.swift` | `MacControl`: `handleKeystroke`, `handleClick` |
+| `MacControl+DocumentObservation.swift` | Document reading and screen text extraction within the existing observation; `MacScreenDocumentRead` carries one screen read from its first frame through the scroll to the report |
+| `MacControl+Factory.swift` | Assemble the native Mac control adapters and stores |
+| `MacControl+Files.swift` | Fenced Mac file reads, writes, listing, moves and trash |
+| `MacControl+FusedView.swift` | Anchor and capture a fused view and publish its exact-window evidence |
+| `MacControl+FusedViewRendering.swift` | Fuse image masks, retained text and encoded screen output |
+| `MacControl+HandEmission.swift` | Deliver hand events under driver and watched-window checks |
+| `MacControl+HandGestures.swift` | Plan, admit, emit and adjudicate a requested hand gesture |
+| `MacControl+MenusAndClipboard.swift` | `MacControl`, `handleMenu`, `handleMenuPress` (stages `menuPressCommand`, `menuPressValidated` over one `MenuPressState`), `handleClipboardRead` |
+| `MacControl+NativeAction.swift` | `MacControl.performAct`, `NativeActLedger`: Native actions share text/hand owners, exact resolved targets, per-event focus checks and effect verification; one act's ledger is read by its verb stages (pointer, dismiss, scroll) |
+| `MacControl+Notification.swift` | Notification posting through the app's injected banner exit with truthful unverified acceptance |
+| `MacControl+OperationReceipts.swift` | Stored Mac operation settlement, replay, timeout and cancellation receipts |
+| `MacControl+Perception.swift` | Checked shallow menus retain availability/coverage for native pages and windowless apps |
+| `MacControl+SemanticLook.swift` | Admit a semantic look and carry its anchored window through perception and rendering |
+| `MacControl+Settlement.swift` | Settlement retains output and unknown effects; refusal audit failures never invent acknowledgement |
+| `MacControl+Shell.swift` | Mac shell operation execution and bounded output receipt |
+| `MacControl+Spotlight.swift` | Bounded Spotlight file search and partial-result receipts |
+| `MacControl+TextAcknowledgment.swift` | Wait for focus and editable text delivery evidence |
+| `MacControl+TextEditing.swift` | `MacControl.typeText` and its stages `typeTextAppending`, `typeTextContinuing`, `typeTextWithAXOrBackgroundKeys`, `typeTextWithKeys`: One writer; event-judged focus and selection acknowledgement |
+| `MacControl+Volume.swift` | Mac output volume changes and readback |
+| `MacControl.swift` | Mac control dispatch, admission, operation ownership and settlement |
+| `MacControlActionRoutes+PlatformPolicy.swift` | checked Trust policy provider |
+| `MacControlActionRoutes.swift` | Canonical MacControlResult dispatch receipts and bridge action paths |
+| `MacControlContracts.swift` | `MacControlResult`, `MacControlClient`, `MacMotorCount`: Dispatch receipts and policy categories |
+| `MacControlInFlightExecution.swift` | One stored Mac execution's response signal, cancellation and actual exit |
+| `MacControlInFlightRegistry.swift` | Keyed ownership of in-flight stored Mac executions |
+| `MacControlOperationStore.swift` | `MacControlOperationStore`: Payload-free lifecycle, recovery admission and cancellation |
+| `MacControlReceiptOutcome.swift` | Project operation and verification status into a Mac receipt outcome |
+| `MacControlSensitivePathFence.swift` | `MacControlSensitivePathFence`: Protect data, OS/store mutation and parent paths without widening read fences |
+| `MacInjectionApprovalDigest.swift` | Digest the redacted Mac operation shown for approval |
+| `MacInjectionCapability.swift` | Expiring, body-bound single-use Mac injection authority |
+| `MacInjectionCapabilityLedger.swift` | Consume an expiring Mac injection capability at most once |
+| `MacInjectionSecretVault.swift` | Short-lived secret storage for approved Mac operations |
+| `MacNativeActionFailure.swift` | Typed native Accessibility action failure and refusal |
+| `MacOperationContext.swift` | Stack-local Mac operation context and scoped refinements |
+| `MacSnapshotUnavailable.swift` | Return an unavailable screen snapshot's receipt without publishing |
+| `MacWorkContinuation.swift` | One request's bounded native takeover continuation |
+| `TrustedRemoteEffectNodes.swift` | Provisioned SSH nodes retain bounded settlement evidence without claiming remote cancellation |
+| `Turn+Mac.swift` | Per-turn Mac continuation, authority and operation context projection |
+<!-- END GENERATED BLUEPRINT -->
+
+#### MacIntegration
+
+Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacIntegration/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MacNerves/MacIntegration/ -->
+| File | Owns |
+|---|---|
+| `ConnectorActionContext.swift` | Resolved connector dispatch roots and sensitive data scope |
+| `LocalConnectorActions.swift` | File/system handlers; `nativeReadOnly` selects seven native/slash tools |
+| `MacAssistantStatus.swift` | MacAssistantStatusClient readiness composition, access and watch readouts from the Mac watch catalog |
+| `MacContactsExecutor.swift` | `CNContactStore`: checked Contacts reads and labeled mutations |
+| `MacIntegrationPermissionStore.swift` | Checked, flocked consent; complete supported axes; explicit OFF fences Full Mac |
+| `MacIntegrationPermissions.swift` | Integration identity, consent values and mutation provenance; persisted integration IDs are stable |
+| `MacLocationReader.swift` | Held fixes; requests settle on CoreLocation callbacks or cancellation; Location Services answers a waiting call |
+| `MailReadLocator.swift` | `MailReadLocator` |
+| `SystemPermissionPreflight.swift` | Observed OS grants, request admission and one capability vocabulary for permission cards |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Research
+
+Directory: `Modules/NativeAgentCore/Sources/MacNerves/Research/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MacNerves/Research/ -->
+| File | Owns |
+|---|---|
+| `BoundedResearchDownload.swift` | `BoundedResearchDownload`: bound bytes before appending |
+| `ResearchClient+Autodetect.swift` | Checked setup discovery; candidate gaps stay local |
+| `ResearchClient+ReceiptRetention.swift` | Checked receipt retention preserves completed fetches |
+| `ResearchClient+SearchFetch.swift` | Checked web search, HTTP fetch and document extraction |
+| `ResearchClient.swift` | Research transports, configuration root and retained-read state |
+| `ResearchClientError.swift` | Research configuration, transport and response failures |
+| `ResearchFetchRecord+Paragraphs.swift` | Select and page paragraphs from a retained web read |
+| `ResearchFetchRecord.swift` | Retained web read, extraction and coverage receipt |
+| `ResearchHTMLExtraction.swift` | `ResearchHTMLExtraction`: cancellable HTML extraction |
+| `ResearchHTTPResponse.swift` | Bounded research HTTP response and final URL evidence |
+| `ResearchSearchResponse.swift` | Checked search envelope, result gaps and engine failures |
+| `ResearchSearchResult.swift` | Checked search result and JSON projection |
+| `ResearchTextDecoding.swift` | `ResearchTextDecoding`: strict response encoding |
+| `SearXNGAutodetectResult.swift` | SearXNG discovery outcome, gaps and presentation |
+| `SearXNGCandidate.swift` | Checked SearXNG setup candidate |
+| `SearXNGStartError.swift` | Local SearXNG setup failure |
+| `SystemDockerPSExecutor.swift` | Local Docker inventory, startup and SearXNG service setup |
+| `URLSessionResearchHTTPClient.swift` | Bounded research HTTP downloads and cancellation |
+| `WebSearchRoutes.swift` | `WebSearchRoutes`: checked SearXNG results and setup failures |
+<!-- END GENERATED BLUEPRINT -->
+
+#### MacPerception
+
+Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacPerception/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MacNerves/MacPerception/ -->
+| File | Owns |
+|---|---|
 | `BodyFieldMicrophone.swift` | CoreAudio observations of default microphone use and processes running audio output |
 | `CoreGraphicsMacScreenImageRenderer.swift` | `CoreGraphicsMacScreenImageRenderer` struct; `renderPNG` masks secret frames before encoding; `encodePNG` |
+| `MacAppAnatomy+AppIntents.swift` | Read checked App Intents metadata and localization |
+| `MacAppAnatomy+Scripting.swift` | Read and render a bounded app scripting dictionary |
+| `MacAppAnatomy.swift` | Select an installed app and inspect its checked bundle metadata without launching |
+| `MacAppIndex.swift` | Resident Spotlight snapshots retain row/directory gaps; initial reads await gather, failure or shutdown |
+| `MacAppMaps.swift` | `MacAppMapStore`: Verified control maps; scoped press evidence; checked reads/flushes |
+| `MacAppSourceEvents.swift` | Descendant AX notifications and coalesced reads retain coverage gaps; bounded content-stall signals |
+| `MacAppWindowText.swift` | `MacAppWindowText`: On-device window OCR; retain only redacted text/positions |
+| `MacAttentionEvents.swift` | Passive input/scene events retain provenance; coalescing never delays synchronous takeover |
+| `MacAttentionSnapshot.swift` | Bounded Mac attention session readout |
+| `MacBackgroundSight.swift` | `MacBackgroundSight.resolve`: Exact identities precede partial names; preserve ambiguity and source failures; `names`: what an exact app name is; `choice`: ambiguous candidates by name and bundle id |
+| `MacBodyNerve.swift` | Shared Mac workspace edges, foreground focus and intervention attribution |
+| `MacDocumentRead.swift` | `MacDocumentRead`: Bounded extraction, accumulation and observed scroll restoration |
+| `MacDocumentReadTakeover.swift` | `MacDocumentReadTakeover.mark`: Physical takeover blocks later read-scroll emissions |
+| `MacImageCapture+Provenance.swift` | Build image provenance and check captured target identity |
+| `MacImageCapture.swift` | Immutable captured image provenance and point targets |
+| `MacImageFrames.swift` | Hold image geometry by image and session identity; a batch's held images resolve first |
+| `MacLookCompileCaps.swift` | AX walk and perception compile bounds |
+| `MacLookFrame.swift` | Retained percept, screen context and identity evidence |
+| `MacLookFrameEntry.swift` | Retained AX control identity and redacted pre-action evidence |
+| `MacLookFrameStore.swift` | Publish, resolve and expire Mac look frames by source |
+| `MacLookPercept.swift` | Immutable semantic percept, handle and readout vocabulary |
+| `MacLookReadoutRecord.swift` | Retained screen readout identity and redacted text |
+| `MacLookScope.swift` | Mac look scope and parser |
+| `MacObservationMode.swift` | Interactive and passive Mac observation modes |
+| `MacPerceptionCompiler+Frames.swift` | Compile redacted snapshot text by AX path |
+| `MacPerceptionCompiler.swift` | `MacPerceptionCompiler`: One AX snapshot supplies graded, redacted perception and stable target handles; its compile runs in stages over one `PerceptCompilation` |
+| `MacPersonInput.swift` | `MacPersonInput`, `observeReturn`, `NativeAgentMacEventIdentity`, `ScriptedInputSources` |
+| `MacPointMark.swift` | `MacPointMark`: where the agent points, resolved by reads alone from a look's handle or image point; what is no longer certain refuses |
+| `MacPointerObservation.swift` | `MacPointerPosition`, `MacRegionAim`: Actual cursor and clear-region aim; unknown never invents origin |
+| `MacPointerSight.swift` | `MacPointerSight`: what is under the user's pointer for "What is this?"; NativeAgent's windows, excluded apps and secure input refuse; a secure field's value is never read |
+| `MacScreenCaptureDisplaySelection.swift` | Select a display against logical capture bounds |
+| `MacScreenCaptureSource.swift` | Mac screen capture scope, image and failure contracts |
+| `MacScreenCaptureWindowSelection.swift` | Exact captured window identity selection |
+| `MacScreenImageRenderer.swift` | Screen image renderer port and image-pixel marker placement |
+| `MacScreenPageCompiler+PageCompilation.swift` | One compile's indexes and output across its stages: captions, editors, control folding, composite rows, sections and the reading-order render |
+| `MacScreenPageCompiler.swift` | Structural AX reading order, scoped alias folding, whole sentences, secret redaction and exact related actions |
+| `MacScreenReadiness.swift` | Session readiness; event-judged automatic screen wake and caller-requested explicit settling |
+| `MacScreenRender.swift` | `MacScreenText`, `MacScreenRender`: Shared semantic/pixel formatting retains compiler redaction |
+| `MacScreenViewBuilder.swift` | View and mark construction from captured geometry and accessibility |
+| `MacScreenViewGeometry.swift` | Translate between logical screen and captured pixel coordinates |
+| `MacScreenViewMark.swift` | Captured AX mark identity, geometry and redacted output |
+| `MacScreenViewResultRedaction.swift` | Persisted result previews omit image payloads |
+| `MacScreenViewSnapshot.swift` | View ID, time, scope, app/window, logical bounds and marks. FusedView reply owns text and pixel geometry. |
+| `MacScreenViewStore.swift` | Publish and resolve the latest fused Mac screen view |
+| `MacScreenViewTextRedaction+Masks.swift` | Inspect native AX fields and establish checked secret-mask coverage |
+| `MacScreenViewTextRedaction+SecretShapes.swift` | Recognize opaque tokens, verification codes, cards and secret phrases |
+| `MacScreenViewTextRedaction.swift` | Shared AX field, legend and caption redaction decisions |
+| `MacScreenWatch+Capture.swift` | `MacScreenWatch`: Exact capture with complete secret masks; inspect the newest pending frame even when static |
+| `MacScreenWatch+FrameQueries.swift` | `MacScreenWatch.read`: Exact-frame pixel/text queries require current watch and secret verdicts |
+| `MacScreenWatch+Hands.swift` | `MacScreenWatch.hand`: Watch-owned input, per-event authority, exact-window and secret drag checks |
+| `MacScreenWatch.swift` | Window watch capture, checked frame delivery and held-turn settlement |
+| `MacVisualWindowRecord.swift` | Native window stacking, bounds and obstruction evidence |
+| `NativeScreenCapture.swift` | Screen vision owner; NativeScreenCapture encoding and capture error mapping |
+| `PersonPresence.swift` | One Mac/phone presence; phone departure arms physical return, missing evidence stays unknown |
+| `SystemMacScreenCaptureSource.swift` | Bounded ScreenCaptureKit capture and callback settlement |
+| `SystemMacVisualObstructionProbe.swift` | Window stacking, obstruction and hit evidence |
+<!-- END GENERATED BLUEPRINT -->
+
+#### MacControl/Drivers
+
+Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacControl/Drivers/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MacNerves/MacControl/Drivers/ -->
+| File | Owns |
+|---|---|
 | `JointObserver.swift` | Foreground Accessibility subscription, refresh and run-loop shutdown |
 | `MacAXActSource.swift` | AX targets retain stage, cause and remedy; window identity and URL evidence stay exact |
 | `MacAXAttributeRead.swift` | Checked AX reads isolate node gaps, retain sibling evidence and share ordering |
@@ -1231,6 +1894,27 @@ timeout as blocked by one.
 | `MacAXValues.swift` | AX identity, geometry, bounded read evidence and shared window inventory |
 | `MacAccessibilityActuator.swift` | Requested AX mutation only; unsupported outcomes stop without substitution |
 | `MacAccessibilityReader.swift` | MacAccessibilityReader strict bounded AX tree walk, traversal limits and cut evidence |
+| `MacChromiumAccessibility.swift` | Renderer identity and activation; descendant events wake async content judging; synchronous reads never sleep |
+| `MacDriverBinding.swift` | Mac driver binding, revocation and held input settlement |
+| `MacInputEvents.swift` | Per-event driver and target Write checks; reading and held-input release remain available |
+| `MacInputRouting.swift` | Epoch-bound face input identity; posts once through the windows that stepped aside |
+| `MacKeyboard.swift` | `MacKeyModifiers`, `MacKeyChord`, `MacKeySyntax`, `MacKeyEvent`, `MacSecureEventInput`: Layout and secure-input rules |
+| `MacPointer.swift` | `MacMouseEvent`, `MacScrollEvent`, `AgentPointerHold`: Input-owned pointer holds restore the user's cursor |
+| `MacWaitSignals.swift` | `MacWaitSignals`: Cancellable AX/app signal waits with owned observer lifetimes |
+| `SystemMacAXActSource+WindowActivation.swift` | `SystemMacAXActSource`: Window raise and activation observation off the AX lane |
+| `SystemMacAXActSource.swift` | Scoped AX mutation handles, checked target resolution and native effect gates |
+| `SystemMacAXElementSource+Attributes.swift` | Checked AX attributes, topology, masking and disclosure protection |
+| `SystemMacAXElementSource.swift` | AX element identities, application and window selection, and child traversal |
+<!-- END GENERATED BLUEPRINT -->
+
+#### MacControl/Effects
+
+Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacControl/Effects/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MacNerves/MacControl/Effects/ -->
+| File | Owns |
+|---|---|
+| `AppleScriptExecution.swift` | Native OSA: per-event target/Write checks, bounded replies, held calls and their settle, volume recipe |
 | `MacActClosedLoop+EffectDifferences.swift` | `MacActClosedLoop`, `diff`: Redacted diff and target-owned press evidence |
 | `MacActClosedLoop+EffectVerification.swift` | Compare intended effects and adjudicate checked action evidence |
 | `MacActClosedLoop+SecureInput.swift` | Secure field and active secure-input refusals |
@@ -1239,51 +1923,42 @@ timeout as blocked by one.
 | `MacActScrollDirection.swift` | Closed-loop Mac scroll direction vocabulary |
 | `MacActSerial.swift` | `MacActSerial`: FIFO acts/watch hands; release held input on transfer and pass raced slots |
 | `MacActVerb.swift` | Closed-loop Mac action verb vocabulary |
-| `MacAppActGate.swift` | Saved Write switches govern all acts; retain target/authority failures without cold-index waits |
-| `MacAppAnatomy+AppIntents.swift` | Read checked App Intents metadata and localization |
-| `MacAppAnatomy+Scripting.swift` | Read and render a bounded app scripting dictionary |
-| `MacAppAnatomy.swift` | Select an installed app and inspect its checked bundle metadata without launching |
-| `MacAppIndex.swift` | Resident Spotlight snapshots retain row/directory gaps; initial reads await gather, failure or shutdown |
-| `MacAppMaps.swift` | `MacAppMapStore`: Verified control maps; scoped press evidence; checked reads/flushes |
-| `MacAppSourceEvents.swift` | Descendant AX notifications and coalesced reads retain coverage gaps; bounded content-stall signals |
-| `MacAppWindowText.swift` | `MacAppWindowText`: On-device window OCR; retain only redacted text/positions |
 | `MacAppWord.swift` | Event-paced effect settlement, off-lane app admission and payload-free mac.settled receipts |
 | `MacApplications.swift` | Checked Mac application launch, activation, quit and installed app lookup |
-| `MacAttentionActionPermission.swift` | Mac attention authority verdict for an action |
-| `MacAttentionEvents.swift` | Passive input/scene events retain provenance; coalescing never delays synchronous takeover |
-| `MacAttentionSessionStore.swift` | Mac driver and attention session authority, observation and takeover |
-| `MacAttentionSnapshot.swift` | Bounded Mac attention session readout |
-| `MacBackgroundSight.swift` | `MacBackgroundSight.resolve`: Exact identities precede partial names; preserve ambiguity and source failures |
-| `MacBodyNerve.swift` | Shared Mac workspace edges, foreground focus and intervention attribution |
-| `MacChromiumAccessibility.swift` | Renderer identity and activation; descendant events wake async content judging; synchronous reads never sleep |
 | `MacClipboard.swift` | Permission-bound pasteboard reads and writes, bounded redacted text and metadata-only copy observations |
-| `MacControlActionRoutes+PlatformPolicy.swift` | checked Trust policy provider |
-| `MacControlActionRoutes.swift` | Canonical MacControlResult dispatch receipts and bridge action paths |
-| `MacControlContracts.swift` | `MacControlResult`, `MacControlClient`, `MacMotorCount`: Dispatch receipts and policy categories |
-| `MacControlInFlightExecution.swift` | One stored Mac execution's response signal, cancellation and actual exit |
-| `MacControlInFlightRegistry.swift` | Keyed ownership of in-flight stored Mac executions |
-| `MacControlOperationStore.swift` | `MacControlOperationStore`: Payload-free lifecycle, recovery admission and cancellation |
-| `MacControlReceiptOutcome.swift` | Project operation and verification status into a Mac receipt outcome |
-| `MacControlSensitivePathFence.swift` | `MacControlSensitivePathFence`: Protect data, OS/store mutation and parent paths without widening read fences |
 | `MacCrossAppDrag.swift` | Match drag destinations and project release and obstruction evidence |
-| `MacDocumentRead.swift` | `MacDocumentRead`: Bounded extraction, accumulation and observed scroll restoration |
-| `MacDocumentReadTakeover.swift` | `MacDocumentReadTakeover.mark`: Physical takeover blocks later read-scroll emissions |
-| `MacDriverBinding.swift` | Mac driver binding, revocation and held input settlement |
-| `MacFileAccess.swift` | `FileBytes`, `MacFileText`: Checked regular-file IO and lossless bounded text windows |
-| `MacFourVerbs+Act.swift` | `MacFourVerbs`, `act`, `actHoldingSerial`, `addAttention`: Deadline-bound named acts, repetition and effect receipts; the act held under the act serial is its own stage |
+| `MacHandRepertoire.swift` | `MacHandRepertoire`: Bounded gestures with interpolated drags, balanced holds and residual releases |
+| `MacMenuBar.swift` | Scoped AX gaps; a reading's `incomplete` marks capped or failed reads apart from its depth scope; exact-branch press discovery retains siblings; normalized paths and choices share identity |
+| `MacNotificationDelivery.swift` | `NotificationPostReceipt`, `NotificationPosting`: Acceptance evidence never proves observed delivery |
+| `MacSavePanelPlacement.swift` | Event-ordered Go-to-folder sheet, focused-field delivery and native directory URL proof |
+| `MacTextRestore.swift` | Retained text and target handle for closed-loop restoration |
+| `MacTransientMenus.swift` | Bounded near-focus menu reads retain scoped AX gaps and structure without widening window capture |
+| `OpenTarget.swift` | Open a resolved URL and retain its workspace receipt |
+| `ProcessExecution.swift` | `ProcessExecution`, `ProcessRunResult`, `ProcessRunCancellation`, `ProcessRunIOFailure`: Process lifecycle |
+<!-- END GENERATED BLUEPRINT -->
+
+#### MacFourVerbs
+
+Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacFourVerbs/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MacNerves/MacFourVerbs/ -->
+| File | Owns |
+|---|---|
+| `MacFourVerbs+Act.swift` | `MacFourVerbs`, `act`, `actHoldingSerial`, `addAttention`: Deadline-bound named acts, repetition and effect receipts; a batch holds every look and image its steps name before step one; a refusal after a changed world says when input already went out; the act held under the act serial is its own stage |
 | `MacFourVerbs+AppMap.swift` | `MacFourVerbs`: Verified chrome maps and control-scoped pointer evidence; fresh identity remains required |
-| `MacFourVerbs+Batches.swift` | `MacFourVerbs`: Live ordered selections, complete step digests and stop settlement |
+| `MacFourVerbs+Batches.swift` | `MacFourVerbs`: Live ordered selections, complete step digests and stop settlement; a finished batch reports execution and effect apart, a stopped one counts what went out across its steps |
 | `MacFourVerbs+CrossAppDrag.swift` | Settle a drag against two checked application anchors |
 | `MacFourVerbs+Foreground.swift` | `MacFourVerbs`, `FrontExpectation`, `actBroughtForward`, `settlementDispatch`, `missBeforeRaise` |
+| `MacFourVerbs+LookCoverage.swift` | `MacFourVerbs.LookCoverage`: one coverage verdict per look; its words, `partial` and `coverage` read the same gaps, where cut content, unreadable action names, attribute gaps that withhold a control's verbs, editor values, pixel text and a capped or failed menu read are missing and the remaining attribute gaps are metadata only |
 | `MacFourVerbs+MenuCommands.swift` | `MacFourVerbs`: Menu/popup actions retain ambiguity, effect verification and read failures |
-| `MacFourVerbs+Navigation.swift` | `MacFourVerbs`: Launch Services recipient landing; event-judged sight when arrival is unconfirmed |
+| `MacFourVerbs+Navigation.swift` | `MacFourVerbs`: Launch Services recipient landing, an app or `.app` path bound to the process it opened; event-judged sight when arrival is unconfirmed |
 | `MacFourVerbs+Observation.swift` | `MacFourVerbs`, `screen`, `observedReply`, `visible`, `appBehindMe` |
 | `MacFourVerbs+PerceptionSupport.swift` | `MacFourVerbs`: shared rendering/targeting `partition` and `supplementalDuplicateIndex` |
 | `MacFourVerbs+PhysicalActions.swift` | `MacFourVerbs`: Shared name/image gestures retain focus and capture identity |
 | `MacFourVerbs+ScreenFusion.swift` | Call-local AX/pixel fusion binds window identity, targets and read gaps; empty looks grant no act window; `sight` runs in stages over one call's `SightState` |
 | `MacFourVerbs+ScreenPresentation.swift` | `MacFourVerbs`: supplemental AX native-page merge, `zoom`, `parseVerb`, `isRightClick` |
 | `MacFourVerbs+ScreenWatch.swift` | Open a watch from the exact window admitted by sight |
-| `MacFourVerbs+SemanticAct.swift` | `MacFourVerbs.actOnce`, `ActOnce`, `admitActOnce`: Fresh-name transactions preserve key intent, focus typing and current-content scroll; the act's outline over its admission, sight (`MacSemanticAct+Resolve.swift`) and hit (`MacSemanticAct+Hit.swift`) stages, and the state they share |
+| `MacFourVerbs+SemanticAct.swift` | `actOnce`: admit, sight (`MacFourVerbs+SemanticResolution.swift`), hit (`MacFourVerbs+SemanticHit.swift`) |
 | `MacFourVerbs+SemanticExecution.swift` | Shared semantic/physical execution; uncertain delivered text remains unverified with a pixel-look remedy |
 | `MacFourVerbs+SemanticHit.swift` | `MacFourVerbs`: `actOnHit`, `hitRefusal`, `hitRoute`, `dispatchHit`, `hitFailed`, `hitLanded` (one resolved candidate: admission, pointer/wheel/supplemental/popup routes, the closed-loop dispatch with one same-window second look, and the receipt naming what was actually acted on) |
 | `MacFourVerbs+SemanticResolution.swift` | `MacFourVerbs`: `typeWithoutTarget`, `sightAndResolve`, `noMatchReply`, `ambiguousReply` (a named act's sight: targetless typing at focus, the fresh read held to its window, name resolution with motion samples, live-checked memory and bare fields; no match and ambiguity answer without acting) |
@@ -1292,107 +1967,17 @@ timeout as blocked by one.
 | `MacFourVerbs+WorkspaceControl.swift` | `MacFourVerbs`: One verb vocabulary and exact frame/handle admission with canonical effects |
 | `MacFourVerbs.swift` | MacFourVerbs host, observation binding and four-verb contracts |
 | `MacFourVerbsContracts.swift` | `MacFourVerbsSupplementalTarget`, `MacFourVerbsSupplement`, `MacFourVerbsSupplementalPerceptionSource`; four verbs dispatch through `MacControlClient`; permissionRemedy is the shared macOS grant remedy builder consumed by SystemPermissionPreflight and lower-level MacControl producers |
-| `MacHandRepertoire.swift` | `MacHandRepertoire`: Bounded gestures with interpolated drags, balanced holds and residual releases |
-| `MacImageCapture+Provenance.swift` | Build image provenance and check captured target identity |
-| `MacImageCapture.swift` | Immutable captured image provenance and point targets |
-| `MacImageFrames.swift` | Hold image geometry by image and session identity |
-| `MacInjectionApprovalDigest.swift` | Digest the redacted Mac operation shown for approval |
-| `MacInjectionCapability.swift` | Expiring, body-bound single-use Mac injection authority |
-| `MacInjectionCapabilityLedger.swift` | Consume an expiring Mac injection capability at most once |
-| `MacInjectionSecretVault.swift` | Short-lived secret storage for approved Mac operations |
-| `MacInputEvents.swift` | Per-event driver and target Write checks; reading and held-input release remain available |
-| `MacInputRouting.swift` | Epoch-bound face input identity; posts once through the windows that stepped aside |
-| `MacIntegrationPermissionStore.swift` | Checked, flocked consent; complete supported axes; explicit OFF fences Full Mac |
-| `MacIntegrationPermissions.swift` | Integration identity, consent values and mutation provenance; persisted integration IDs are stable |
-| `MacKeyboard.swift` | `MacKeyModifiers`, `MacKeyChord`, `MacKeySyntax`, `MacKeyEvent`, `MacSecureEventInput`: Layout and secure-input rules |
-| `MacLookCompileCaps.swift` | AX walk and perception compile bounds |
-| `MacLookFrame.swift` | Retained percept, screen context and identity evidence |
-| `MacLookFrameEntry.swift` | Retained AX control identity and redacted pre-action evidence |
-| `MacLookFrameStore.swift` | Publish, resolve and expire Mac look frames by source |
-| `MacLookPercept.swift` | Immutable semantic percept, handle and readout vocabulary |
-| `MacLookReadoutRecord.swift` | Retained screen readout identity and redacted text |
-| `MacLookScope.swift` | Mac look scope and parser |
-| `MacMenuBar.swift` | Scoped AX gaps; exact-branch press discovery retains siblings; normalized paths and choices share identity |
-| `MacNativeActionFailure.swift` | Typed native Accessibility action failure and refusal |
-| `MacNotificationDelivery.swift` | `NotificationPostReceipt`, `NotificationPosting`: Acceptance evidence never proves observed delivery |
-| `MacObservationMode.swift` | Interactive and passive Mac observation modes |
-| `MacOperationContext.swift` | Stack-local Mac operation context and scoped refinements |
-| `MacPerceptionCompiler+Frames.swift` | Compile redacted snapshot text by AX path |
-| `MacPerceptionCompiler.swift` | `MacPerceptionCompiler`: One AX snapshot supplies graded, redacted perception and stable target handles; its compile runs in stages over one `PerceptCompilation` |
-| `MacPersonInput.swift` | `MacPersonInput`, `observeReturn`, `NativeAgentMacEventIdentity`, `ScriptedInputSources` |
-| `MacPointer.swift` | `MacMouseEvent`, `MacScrollEvent`, `AgentPointerHold`: Input-owned pointer holds restore the user's cursor |
-| `MacPointerObservation.swift` | `MacPointerPosition`, `MacRegionAim`: Actual cursor and clear-region aim; unknown never invents origin |
-| `MacSavePanelPlacement.swift` | Event-ordered Go-to-folder sheet, focused-field delivery and native directory URL proof |
-| `MacScreenCaptureDisplaySelection.swift` | Select a display against logical capture bounds |
-| `MacScreenCaptureSource.swift` | Mac screen capture scope, image and failure contracts |
-| `MacScreenCaptureWindowSelection.swift` | Exact captured window identity selection |
-| `MacScreenImageRenderer.swift` | Screen image renderer port and image-pixel marker placement |
-| `MacScreenPageCompiler.swift` | Structural AX reading order, scoped alias folding, whole sentences, secret redaction and exact related actions; one `PageCompilation` holds a compile's indexes and output across its stages |
-| `MacScreenReadiness.swift` | Session readiness; event-judged automatic screen wake and caller-requested explicit settling |
-| `MacScreenRender.swift` | `MacScreenText`, `MacScreenRender`: Shared semantic/pixel formatting retains compiler redaction |
-| `MacScreenViewBuilder.swift` | View and mark construction from captured geometry and accessibility |
-| `MacScreenViewGeometry.swift` | Translate between logical screen and captured pixel coordinates |
-| `MacScreenViewMark.swift` | Captured AX mark identity, geometry and redacted output |
-| `MacScreenViewResultRedaction.swift` | Persisted result previews omit image payloads |
-| `MacScreenViewSnapshot.swift` | One fused view's captured marks, text and image geometry |
-| `MacScreenViewStore.swift` | Publish and resolve the latest fused Mac screen view |
-| `MacScreenViewTextRedaction+Masks.swift` | Inspect native AX fields and establish checked secret-mask coverage |
-| `MacScreenViewTextRedaction+SecretShapes.swift` | Recognize opaque tokens, verification codes, cards and secret phrases |
-| `MacScreenViewTextRedaction.swift` | Shared AX field, legend and caption redaction decisions |
-| `MacScreenWatch+Capture.swift` | `MacScreenWatch`: Exact capture with complete secret masks; inspect the newest pending frame even when static |
-| `MacScreenWatch+FrameQueries.swift` | `MacScreenWatch.read`: Exact-frame pixel/text queries require current watch and secret verdicts |
-| `MacScreenWatch+Hands.swift` | `MacScreenWatch.hand`: Watch-owned input, per-event authority, exact-window and secret drag checks |
-| `MacScreenWatch.swift` | Window watch capture, checked frame delivery and held-turn settlement |
-| `MacSnapshotUnavailable.swift` | Return an unavailable screen snapshot's receipt without publishing |
-| `MacTextRestore.swift` | Retained text and target handle for closed-loop restoration |
-| `MacTransientMenus.swift` | Bounded near-focus menu reads retain scoped AX gaps and structure without widening window capture |
+<!-- END GENERATED BLUEPRINT -->
+
+#### MacPerception/Vision
+
+Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacPerception/Vision/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MacNerves/MacPerception/Vision/ -->
+| File | Owns |
+|---|---|
 | `MacVisionTextGeometry.swift` | `VisionRect`, `VisionSize`, `VisionTextBox`; shared image-pixel OCR geometry |
 | `MacVisionTextRedaction.swift` | `VisionTextRedaction`, `VisionRedactedText`: Shared OCR caption/proximity and overlap redaction |
-| `MacVisualWindowRecord.swift` | Native window stacking, bounds and obstruction evidence |
-| `MacWaitSignals.swift` | `MacWaitSignals`: Cancellable AX/app signal waits with owned observer lifetimes |
-| `MacWorkContinuation.swift` | One request's bounded native takeover continuation |
-| `OpenTarget.swift` | Open a resolved URL and retain its workspace receipt |
-| `PersonPresence.swift` | One Mac/phone presence; phone departure arms physical return, missing evidence stays unknown |
-| `ProcessExecution.swift` | `ProcessExecution`, `ProcessRunResult`, `ProcessRunCancellation`, `ProcessRunIOFailure`: Process lifecycle |
-| `SwiftNativeMacControl+AXObservation.swift` | Anchored AX search retains optional-attribute and action-name gaps |
-| `SwiftNativeMacControl+ActionTimeout.swift` | Mac control action response budgets |
-| `SwiftNativeMacControl+Admission.swift` | Canonical desktop policy and input admission; passive observation carries no motor authority |
-| `SwiftNativeMacControl+AnchoredAXSnapshot.swift` | Anchored AX snapshots and renderer-ready observation |
-| `SwiftNativeMacControl+AppNavigation.swift` | Mac application and resolved URL navigation receipts |
-| `SwiftNativeMacControl+AppleScript.swift` | Authorized AppleScript execution and effect receipts |
-| `SwiftNativeMacControl+AttentionObservation.swift` | Bounded attention readout and observation continuity |
-| `SwiftNativeMacControl+ClosedLoopAction.swift` | Run a Mac action through same-window admission and effect verification |
-| `SwiftNativeMacControl+ClosedLoopAdmission.swift` | `SwiftNativeMacControl`: `parseActRequest`, `anchorActFrame`, `matchActWindow`, `readActIdentity`, `resolveActTarget`, `refreshActEntry` (the act's admission gates, in order: its fields, its recorded frame and process, the same window by persistent identity, a fresh identity read, the live target and its current rendered entry; each refuses before anything is touched) |
-| `SwiftNativeMacControl+ClosedLoopEffect.swift` | `SwiftNativeMacControl`: `actEffectBaseline`, `installActObserver`, `actuateAct`, `settleActEffect`, `cleanupActText`, `composeActReceipt`, `reportActWithoutFrame`, `reportActFreshFrame` (baseline, observer, one forward actuation, event-paced verdict, and a text restore through ordinary act dispatch and receipt settlement) |
-| `SwiftNativeMacControl+DirectInput.swift` | `SwiftNativeMacControl`: `handleKeystroke`, `handleClick` |
-| `SwiftNativeMacControl+DocumentObservation.swift` | Document reading and screen text extraction within the existing observation; `MacScreenDocumentRead` carries one screen read from its first frame through the scroll to the report |
-| `SwiftNativeMacControl+Factory.swift` | Assemble the native Mac control adapters and stores |
-| `SwiftNativeMacControl+Files.swift` | Fenced Mac file reads, writes, listing, moves and trash |
-| `SwiftNativeMacControl+FusedView.swift` | Anchor and capture a fused view and publish its exact-window evidence |
-| `SwiftNativeMacControl+FusedViewRendering.swift` | Fuse image masks, retained text and encoded screen output |
-| `SwiftNativeMacControl+HandEmission.swift` | Deliver hand events under driver and watched-window checks |
-| `SwiftNativeMacControl+HandGestures.swift` | Plan, admit, emit and adjudicate a requested hand gesture |
-| `SwiftNativeMacControl+MenusAndClipboard.swift` | `SwiftNativeMacControl`, `handleMenu`, `handleMenuPress` (stages `menuPressCommand`, `menuPressValidated` over one `MenuPressState`), `handleClipboardRead` |
-| `SwiftNativeMacControl+NativeAction.swift` | `SwiftNativeMacControl.performAct`, `NativeActLedger`: Native actions share text/hand owners, exact resolved targets, per-event focus checks and effect verification; one act's ledger is read by its verb stages (pointer, dismiss, scroll) |
-| `SwiftNativeMacControl+Notification.swift` | Notification posting through the app's injected banner exit with truthful unverified acceptance |
-| `SwiftNativeMacControl+OperationReceipts.swift` | Stored Mac operation settlement, replay, timeout and cancellation receipts |
-| `SwiftNativeMacControl+Perception.swift` | Checked shallow menus retain availability/coverage for native pages and windowless apps |
-| `SwiftNativeMacControl+SemanticLook.swift` | Admit a semantic look and carry its anchored window through perception and rendering |
-| `SwiftNativeMacControl+Settlement.swift` | Settlement retains output and unknown effects; refusal audit failures never invent acknowledgement |
-| `SwiftNativeMacControl+Shell.swift` | Mac shell operation execution and bounded output receipt |
-| `SwiftNativeMacControl+Spotlight.swift` | Bounded Spotlight file search and partial-result receipts |
-| `SwiftNativeMacControl+TextAcknowledgment.swift` | Wait for focus and editable text delivery evidence |
-| `SwiftNativeMacControl+TextEditing.swift` | `SwiftNativeMacControl.typeText` and its stages `typeTextAppending`, `typeTextContinuing`, `typeTextWithAXOrBackgroundKeys`, `typeTextWithKeys`: One writer; event-judged focus and selection acknowledgement |
-| `SwiftNativeMacControl+Volume.swift` | Mac output volume changes and readback |
-| `SwiftNativeMacControl.swift` | Mac control dispatch, admission, operation ownership and settlement |
-| `SystemMacAXActSource+WindowActivation.swift` | `SystemMacAXActSource`: Window raise and activation observation off the AX lane |
-| `SystemMacAXActSource.swift` | Scoped AX mutation handles, checked target resolution and native effect gates |
-| `SystemMacAXElementSource+Attributes.swift` | Checked AX attributes, topology, masking and disclosure protection |
-| `SystemMacAXElementSource.swift` | AX element identities, application and window selection, and child traversal |
-| `SystemMacScreenCaptureSource.swift` | Bounded ScreenCaptureKit capture and callback settlement |
-| `SystemMacVisualObstructionProbe.swift` | Window stacking, obstruction and hit evidence |
-| `TrustedRemoteEffectNodes.swift` | Provisioned SSH nodes retain bounded settlement evidence without claiming remote cancellation |
-| `Turn+Mac.swift` | Per-turn Mac continuation, authority and operation context projection |
 | `VisionColorRegionLayer.swift` | `VisionColorRegionResult`, `VisionPixelGrid`, `VisionColorRegionLayer` |
 | `VisionFourVerbAdapter.swift` | `VisionPercept.fourVerbSupplement` and its stages `fourVerbRowRendering`, `fourVerbRowTarget`, `fourVerbSurface`, `fourVerbValues` over one `VisionSupplementState`: Additive physical evidence retains provenance and abstention |
 | `VisionHandles.swift` | Quantized OCR text-region identity for vision handles |
@@ -1407,72 +1992,18 @@ timeout as blocked by one.
 | `VisionVisualObjects.swift` | `VisionLiveRegionIdentity`, `VisionLiveOccludedRegion`, `VisionPercept`: Physical evidence and spatial relations |
 <!-- END GENERATED BLUEPRINT -->
 
-#### MacIntegration
-
-Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacIntegration/`
-
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MacNerves/MacIntegration/ -->
-| File | Owns |
-|---|---|
-| `MacAppleScriptBridge+Runtime.swift` | `MacAppleScriptBridge.clampedInt`: shared integer argument bounds |
-| `MacAppleScriptBridge.swift` | integration executor namespace; OSA remains in AppleScriptExecution |
-| `MacAssistantStatus.swift` | MacAssistantStatusClient readiness composition, access and watch readouts from the Mac watch catalog |
-| `MacContactsExecutor.swift` | `CNContactStore`: checked Contacts reads and labeled mutations |
-| `MacLocationReader.swift` | Held fixes; requests settle on CoreLocation callbacks or cancellation; Location Services answers a waiting call |
-| `MailReadLocator.swift` | `MailReadLocator` |
-| `SystemPermissionPreflight.swift` | Observed OS grants, request admission and one capability vocabulary for permission cards |
-<!-- END GENERATED BLUEPRINT -->
-
-#### Research
-
-Directory: `Modules/NativeAgentCore/Sources/MacNerves/Research/`
-
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MacNerves/Research/ -->
-| File | Owns |
-|---|---|
-| `BoundedResearchDownload.swift` | `BoundedResearchDownload`: bound bytes before appending |
-| `ResearchClientError.swift` | Research configuration, transport and response failures |
-| `ResearchFetchRecord+Paragraphs.swift` | Select and page paragraphs from a retained web read |
-| `ResearchFetchRecord.swift` | Retained web read, extraction and coverage receipt |
-| `ResearchHTMLExtraction.swift` | `ResearchHTMLExtraction`: cancellable HTML extraction |
-| `ResearchHTTPResponse.swift` | Bounded research HTTP response and final URL evidence |
-| `ResearchSearchResponse.swift` | Checked search envelope, result gaps and engine failures |
-| `ResearchSearchResult.swift` | Checked search result and JSON projection |
-| `ResearchTextDecoding.swift` | `ResearchTextDecoding`: strict response encoding |
-| `SearXNGAutodetectResult.swift` | SearXNG discovery outcome, gaps and presentation |
-| `SearXNGCandidate.swift` | Checked SearXNG setup candidate |
-| `SearXNGStartError.swift` | Local SearXNG setup failure |
-| `SwiftNativeResearchClient+Autodetect.swift` | Checked setup discovery; candidate gaps stay local |
-| `SwiftNativeResearchClient+ReceiptRetention.swift` | Checked receipt retention preserves completed fetches |
-| `SwiftNativeResearchClient+SearchFetch.swift` | Checked web search, HTTP fetch and document extraction |
-| `SwiftNativeResearchClient.swift` | Research transports, configuration root and retained-read state |
-| `SystemDockerPSExecutor.swift` | Local Docker inventory, startup and SearXNG service setup |
-| `URLSessionResearchHTTPClient.swift` | Bounded research HTTP downloads and cancellation |
-| `WebSearchRoutes.swift` | `WebSearchRoutes`: checked SearXNG results and setup failures |
-<!-- END GENERATED BLUEPRINT -->
-
-#### ScreenVision
-
-Directory: `Modules/NativeAgentCore/Sources/MacNerves/ScreenVision/`
-
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MacNerves/ScreenVision/ -->
-| File | Owns |
-|---|---|
-| `NativeScreenCapture.swift` | Screen vision owner; NativeScreenCapture encoding and capture error mapping |
-<!-- END GENERATED BLUEPRINT -->
-
 ### ProviderRouting
 
-Directories: `Modules/NativeAgentCore/Sources/ProviderRouting/ProviderRouting/`
+Directories: `Modules/NativeAgentCore/Sources/ProviderRouting/ModelTransports/`
 and `Modules/NativeAgentCore/Sources/ProviderRouting/ToolWire/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/ProviderRouting/ProviderRouting/ Modules/NativeAgentCore/Sources/ProviderRouting/ToolWire/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/ProviderRouting/ModelTransports/ Modules/NativeAgentCore/Sources/ProviderRouting/ToolWire/ -->
 | File | Owns |
 |---|---|
 | `AmazonBedrockTransport.swift` | `AmazonBedrockTransport`: bearer-key Chat Completions and native streamed tools for Amazon Ergo |
 | `AnthropicMessagesWire+Decoding.swift` | Anthropic native and marker message stream consumption |
 | `AnthropicMessagesWire.swift` | Anthropic Messages request and native or marker payload |
-| `AnthropicOAuthTransport+RequestBody.swift` | `AnthropicOAuthTransport`, `ephemeralCacheControl`, `currentTurnUserIndex` |
+| `AnthropicOAuthTransport+RequestBody.swift` | `AnthropicOAuthTransport`, `ephemeralCacheControl`, `currentTurnUserIndex`; the previous-history marker on the last sealed exchange |
 | `AnthropicOAuthTransport.swift` | Anthropic CLI headers, marker streams and credential storage |
 | `AnthropicThinkingBlock.swift` | Signed and redacted Anthropic thinking blocks for replay |
 | `AnthropicThinkingRecord.swift` | Anthropic thinking blocks bound to their originating request digest |
@@ -1483,115 +2014,50 @@ and `Modules/NativeAgentCore/Sources/ProviderRouting/ToolWire/`
 | `ChatCompletionsMessageEncoding.swift` | Encode Chat Completions message roles, blocks and tool calls |
 | `ChatCompletionsStreamDecoder.swift` | `ChatCompletionsStreamDecoder`: checked stream terminals and fragments |
 | `ChatCompletionsWire.swift` | Chat Completions request and stream decoder binding |
-| `ChatGPTAccountModelRefresh.swift` | `ChatGPTAccountModelRefresh`: account discovery outside dispatch; says when it cannot ask |
 | `ChatGPTTransport+CredentialRenewal.swift` | ChatGPT credential discovery, CLI-owned sessions and account-bound renewal |
 | `ChatGPTTransport+CredentialStorage.swift` | ChatGPTTransport pinned auth source, sign-in consent, checked auth storage, child mirroring and account evidence |
 | `ChatGPTTransport+ResponsesBody.swift` | ChatGPTTransport Responses wire body, structured input roles and native tool encoding |
 | `ChatGPTTransport+ResponsesDecoding.swift` | `ChatGPTTransport`: `consumeResponsesStream`, `incompleteReasonText`, `incompleteNote` |
-| `ChatGPTTransport.swift` | ChatGPT OAuth request/stream/error execution with conversation or stable workshop-surface cache routing |
+| `ChatGPTTransport.swift` | ChatGPT OAuth request/stream/error execution with conversation or stable workshop-surface cache routing; `cachesOnlyWholeEarlierInputs`, the routes whose cache reuses only an earlier request's whole input |
 | `ChatReasoningReplay.swift` | Admitted reasoning profile and call-bound reasoning replay |
-| `CodexAccountModelCatalog.swift` | `CodexAccountModelCatalog`, `load`, `matchingModels`, `codex.model_catalog:<file path>` |
 | `CodexExecutable.swift` | `CodexExecutable`: shared executable selection |
-| `CodexOAuthAccessContext.swift` | Checked Codex OAuth access identity and stable re-sign-in-required exhaustion marker |
 | `ConversationPrefixTelemetrySink.swift` | Call-owned prefix measurement and tool weight publication |
 | `ConversationPrefixTelemetrySnapshot.swift` | Bounded conversation-prefix receipt with digests and redacted previews |
-| `FirstPartyModelCatalog.swift` | `FirstPartyModelCatalog`: shipped floor rows, route contracts, effective lookups and one output allowance |
-| `FirstPartyModelDiscovery+Contracts.swift` | Exact first-party model descriptors, date normalization and sibling rules |
-| `FirstPartyModelDiscovery+Fetching.swift` | First-party model endpoint requests, checked decoding and offered-list ordering |
-| `FirstPartyModelDiscovery.swift` | Credential-bound first-party model list publication, freshness and cache decoding |
 | `GoogleTransport.swift` | `GoogleTransport`: Gemini API-key Chat Completions with tool-call signatures carried across tool loops |
 | `HTTPProviderProfile.swift` | Provider HTTP profile and connection failure mapping |
 | `HTTPStreamTransport.swift` | Shared provider HTTP request, bounded diagnostics and stream settlement |
-| `Keyring+Grants.swift` | Destination-bound secret grants, invalidation, renewal and revocation |
 | `LLMCacheMarker.swift` | Provider prompt cache marker facts |
 | `LLMCall+PrefixTelemetry.swift` | Call slots for prefix telemetry and Anthropic cache reuse |
 | `LLMCall+SentCredential.swift` | Call-owned slot for credential evidence |
-| `LLMCallTelemetry.swift` | `LLMCallTraceRecorder`, `spent`: one receipt per request; partial output settles |
+| `LLMCallTelemetry.swift` | One receipt per upstream attempt, with provider usage for spend and run accounting |
 | `LLMClient+CodexAdapter.swift` | `CodexProcess`: one process lifecycle; strict UTF-8 pipes |
-| `LLMCredentialResolver.swift` | Checked provider API-key configuration and Keychain references |
 | `LLMError.swift` | Provider routing, credential and stream failures |
 | `LLMMessageStreamEvent+Collection.swift` | Whole-reply collection and stream settlement |
 | `LLMMessagesStreamKind.swift` | Call-scoped message delivery kind |
-| `LLMProviderStatusFeed.swift` | checked, credential-bound observation |
-| `LLMToolSchema+WireEncoding.swift` | Checked provider tool schema parameters |
 | `LLMTransport.swift` | Checked provider transport request and message-stream contract |
 | `LLMUsage.swift` | Provider usage parsing, counter semantics, streaming accumulation and saturating logical input totals |
-| `ModelCatalogCache.swift` | Credential-bound catalog reads, route-supplied credentials and explicitly refreshed, ordered publication |
-| `ModuleLogging.swift` | `nativeLog`: module-local `ModuleLog` category for ProviderRouting diagnostics |
-| `MoonshotModelCatalog.swift` | `MoonshotModelCatalog`: authenticated model discovery |
 | `MoonshotTransport.swift` | `MoonshotTransport`: structured Chat Completions, vision/SSE and Kimi reasoning state across tool loops |
-| `NativeOAuthCallbackPolicy.swift` | NativeOAuthFlow callback query parsing, provider errors and exact state validation |
-| `NativeOAuthFlow+Configs.swift` | ProviderOAuthConfig owns provider client identities and token endpoints; buildAuthURL, exchangeCode |
-| `NativeOAuthFlow+InlineSetupFeedback.swift` | Redacted OAuth inline setup outcome and failure feedback |
-| `NativeOAuthFlow+Loopback.swift` | `NativeOAuthFlow`: `startOpenAILoopbackFlow`, `callbackPageMessage` |
-| `NativeOAuthFlow+SecretGrants.swift` | Pasted-secret grants and interactive Keyring sign-in |
-| `NativeOAuthFlow+TokenStatus.swift` | Adapter-owned sign-in verdicts and off-UI credential deletion, CLI consent and confirmed repair |
-| `NativeOAuthFlow+XAI.swift` | `NativeOAuthFlow`: `startXAIOAuthFlow` |
-| `NativeOAuthFlow.swift` | Checked sign-in ownership and setup-token persistence off the UI actor; browser presentation uses its platform port |
-| `NativeOAuthLoopbackCallbackServer.swift` | callback-owned wait; cancellation closes blocking socket I/O on Dispatch |
-| `NativeOAuthPlatformPort.swift` | `NativeOAuthPlatformPort`, `runAuthSession`, `isCanceledLogin`, `makeLoopbackSession`, `openBrowser`, `runLoopbackAuthSession` |
-| `OAuthCredentialDecoding.swift` | Shared JWT payload and OAuth expiry decoding; `OAuthRefreshBinding`: account identity and refresh continuity |
-| `OAuthCredentialHealth.swift` | Secret-free maintenance projection of adapter-owned expiry, refresh binding and readiness verdicts |
-| `OAuthGrantOperations.swift` | Redirect-refusing grants, checked token replies and server-paced device authorization |
-| `OAuthLoopbackCallbackPolicy.swift` | `OAuthLoopbackCallbackPolicy` enum; `callbackMatchesState`, `validCallbackURL` |
-| `OAuthTokenManager.swift` | Credential-scoped renewal, account-bound exchange and compare-and-save |
 | `OpenAIExecutionControls.swift` | `OpenAIExecutionControls`: route-owned controls |
 | `OpenAITransport.swift` | `OpenAITransport`: checked API transport and message encoding |
-| `OpenRouterModelCatalog.swift` | `OpenRouterModelCatalog`: live-backed membership and controls |
 | `OpenRouterTransport.swift` | `OpenRouterTransport`: gateway-owned model transport |
-| `PKCE.swift` | PKCE verifier and SHA-256 challenge generation |
-| `Provider.swift` | Saved provider record and checked coding |
-| `ProviderAPIKeyStore.swift` | Provider reference/string validation; byte insertion, readback and deletion delegate to DeviceSecretKeychain |
-| `ProviderCatalogSnapshot+ProbeModel.swift` | Choose an available model from a checked probe catalog |
-| `ProviderCatalogSnapshot.swift` | Checked provider account catalog and offered models |
 | `ProviderErrorBodyDrain.swift` | Error diagnostics settled by body EOF, read error, byte cap or cancellation |
 | `ProviderFailure.swift` | Typed provider diagnostics, failure classification and work evidence |
-| `ProviderGroupWriteFailure.swift` | Provider group write failure and projection state |
-| `ProviderGroupWriteResult.swift` | Committed provider group write receipt |
-| `ProviderHTTP.swift` | Shared provider URLSession configuration |
-| `ProviderModelChoice.swift` | Provider model, effort and tier admission |
+| `ProviderHTTP.swift` | Shared provider sessions, request headers, transport errors and retry timing |
+| `ProviderLLMClient+Assembly.swift` | Resident provider assembly and explicit alternate-root refusal |
+| `ProviderLLMClient.swift` | Checked provider request admission, dispatch and lifecycle receipts |
 | `ProviderOutputDiagnostics.swift` | Redacted provider-output diagnostics and checked retention |
-| `ProviderReasoningSelection.swift` | Preserves an explicit effort or the row's declared default; capability admission belongs to routing |
-| `ProviderRecovery.swift` | Turn-owned provider reconnect allowance and server-directed waits |
-| `ProviderRecoveryPolicy.swift` | `ProviderRecoveryPolicy`: typed failure classification and descriptions |
-| `ProviderRegistry.swift` | Provider transport profiles and root-bound adapter construction |
 | `ProviderReplyWork.swift` | ProviderReplyWork and its LLMCall slot own transport cancellation and draining |
-| `ProviderRoutingError.swift` | Provider routing and configuration failures |
-| `ProviderRoutingSnapshot+Admission.swift` | Admit a turn against one provider routing snapshot |
-| `ProviderRoutingSnapshot+UnusablePicks.swift` | Read the refusal for a saved provider selection |
-| `ProviderRoutingSurfaceLookup.swift` | Routing surface and preference vocabulary and normalized surface lookup |
-| `ProviderStateValidation.swift` | `ProviderStateValidation` enum; `dataIfPresent`, `credential` |
-| `ProviderStreamGuard.swift` | Guarded provider stream lifetime and reconnect settlement |
-| `ProviderStreamGuardConfig.swift` | Provider recovery and stream limits from the environment |
+| `ProviderStreamGuard.swift` | Provider attempt lifetime, output accounting and reconnect settlement |
+| `ProviderStreamGuardConfig.swift` | Validates provider timeout settings from the environment for dream preview and delegation |
 | `ProviderStreamInput.swift` | Provider message request input and call context |
-| `ProviderSurfaceGroups+Lookup.swift` | Find routing groups and member surfaces |
-| `ProviderSurfaceRowSet+Matching.swift` | Match stored provider settings to current routing surfaces |
-| `ProviderToolCapability+Profile.swift` | Checked provider tool-wire selection |
-| `ProviderToolCapability.swift` | `ProviderToolCapability`: adapter-declared wire grammar |
-| `ProviderVitalsSensor.swift` | `ProviderVitalsSensor`: passive bounded lifecycle evidence |
 | `ProviderWire+JSON.swift` | Checked provider JSON and shared tool-result encoding |
 | `ProviderWire.swift` | Provider HTTP byte transfer, request receipts and response lifetime |
 | `ProviderWireCodec.swift` | Streaming wire codec, provider events and reply stream |
-| `RequestPrefixReceipt.swift` | `RequestPrefixReceipt`: hash exact bytes without retaining prompt text |
+| `RequestPrefixReceipt.swift` | `RequestPrefixReceipt`: hash exact bytes without retaining prompt text: each input item, a running ladder over every 16 KB of the body, the order of its members and its settings, and on Responses routes alone the authored stable segment apart from the whole transmitted instructions, so two calls show the byte where they part |
 | `ResponsesWire.swift` | Responses request and stream decoder binding |
 | `SentConversation.swift` | `SentConversation`: the request a whole-request cache holds, sent back as the start of the next one |
 | `SentCredential.swift` | Fingerprint evidence for the credential actually sent on a call |
-| `SwiftNativeLLMClient+Assembly.swift` | Resident provider assembly and explicit alternate-root refusal |
-| `SwiftNativeLLMClient.swift` | Checked provider request admission, dispatch and lifecycle receipts |
-| `SwiftNativeProviderRouting+Admission.swift` | Checked turn admission through the provider routing owner |
-| `SwiftNativeProviderRouting+Configuration.swift` | Byte-checked provider configuration decode under the writer's lock with fresh credential/readiness facts |
-| `SwiftNativeProviderRouting+ConnectionProbe.swift` | Native connection-probe capability, execution and evidence |
-| `SwiftNativeProviderRouting+OAuthAdmission.swift` | Observed OAuth credential admission and expiry interpretation |
-| `SwiftNativeProviderRouting+Readiness.swift` | SwiftNativeProviderRouting credential readiness, catalog availability and model selection verdicts |
-| `SwiftNativeProviderRouting+RouteDerivation.swift` | SwiftNativeProviderRouting effective route derivation, provider accounts and context limits |
-| `SwiftNativeProviderRouting+Selection.swift` | SwiftNativeProviderRouting picker inventory, selection writes and projection settlement |
-| `SwiftNativeProviderRouting+Values.swift` | checked scalar vocabulary; no inferred controls |
-| `SwiftNativeProviderRouting.swift` | SwiftNativeProviderRouting checked picker state, routing snapshots and reconstruction |
 | `ToolCallReplayLedger.swift` | Bounded provider replay ledger keyed by tool call ID |
-| `ToolContractWeight.swift` | Measure request tool schema bytes |
-| `Turn+Provider.swift` | `Turn` part ProviderRouting owns: the per-turn provider/model choice |
-| `TurnRouteAdmission.swift` | Admitted model, account, effort and tier for one turn |
-| `XAIOAuthCredentialStore.swift` | Locked xAI token storage, immutable Keychain references, refresh reads and sign-out cleanup |
 | `XAIOAuthTransport.swift` | xAI request profile, Keychain renewal and account checks |
 | `ParsedToolCall.swift` | Parsed text-wire call and invoke text |
 | `ToolCallParser.swift` | Provider text-wire framing, invocation parsing and protocol validation |
@@ -1634,6 +2100,98 @@ Directory: `Modules/NativeAgentCore/Sources/ProviderRouting/MultimodalTTS/`
 | `VoicePreference.swift` | Stored quiet, native voice and cloud voice preferences |
 <!-- END GENERATED BLUEPRINT -->
 
+#### ModelCatalogs
+
+Directory: `Modules/NativeAgentCore/Sources/ProviderRouting/ModelCatalogs/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/ProviderRouting/ModelCatalogs/ -->
+| File | Owns |
+|---|---|
+| `ChatGPTAccountModelRefresh.swift` | `ChatGPTAccountModelRefresh`: account discovery outside dispatch; says when it cannot ask |
+| `CodexAccountModelCatalog.swift` | `CodexAccountModelCatalog`, `load`, `matchingModels`, `codex.model_catalog:<file path>` |
+| `FirstPartyModelCatalog.swift` | `FirstPartyModelCatalog`: shipped floor rows, route contracts, effective lookups and one output allowance |
+| `FirstPartyModelDiscovery+Contracts.swift` | Exact first-party model descriptors, date normalization and sibling rules |
+| `FirstPartyModelDiscovery+Fetching.swift` | First-party model endpoint requests, checked decoding and offered-list ordering |
+| `FirstPartyModelDiscovery.swift` | Credential-bound first-party model list publication, freshness and cache decoding |
+| `ModelCatalogCache.swift` | Credential-bound catalog reads, route-supplied credentials and explicitly refreshed, ordered publication |
+| `MoonshotModelCatalog.swift` | `MoonshotModelCatalog`: authenticated model discovery |
+| `OpenRouterModelCatalog.swift` | `OpenRouterModelCatalog`: live-backed membership and controls |
+<!-- END GENERATED BLUEPRINT -->
+
+#### ProviderAccounts
+
+Directory: `Modules/NativeAgentCore/Sources/ProviderRouting/ProviderAccounts/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/ProviderRouting/ProviderAccounts/ -->
+| File | Owns |
+|---|---|
+| `CodexOAuthAccessContext.swift` | Checked Codex OAuth access identity and stable re-sign-in-required exhaustion marker |
+| `Keyring+Grants.swift` | Destination-bound secret grants, invalidation, renewal and revocation |
+| `LLMCredentialResolver.swift` | Checked provider API-key configuration and Keychain references |
+| `NativeOAuthCallbackPolicy.swift` | NativeOAuthFlow callback query parsing, provider errors and exact state validation |
+| `NativeOAuthFlow+Configs.swift` | ProviderOAuthConfig owns provider client identities and token endpoints; buildAuthURL, exchangeCode |
+| `NativeOAuthFlow+InlineSetupFeedback.swift` | Redacted OAuth inline setup outcome and failure feedback |
+| `NativeOAuthFlow+Loopback.swift` | ChatGPT loopback sign-in and token exchange |
+| `NativeOAuthFlow+SecretGrants.swift` | Pasted-secret grants and interactive Keyring sign-in |
+| `NativeOAuthFlow+TokenStatus.swift` | Adapter-owned sign-in verdicts and off-UI credential deletion, CLI consent and confirmed repair |
+| `NativeOAuthFlow+XAI.swift` | `NativeOAuthFlow`: `startXAIOAuthFlow` |
+| `NativeOAuthFlow.swift` | Checked sign-in ownership and setup-token persistence off the UI actor; browser presentation uses its platform port |
+| `NativeOAuthLoopbackCallbackServer.swift` | callback-owned wait; cancellation closes blocking socket I/O on Dispatch |
+| `NativeOAuthPlatformPort.swift` | `NativeOAuthPlatformPort`, `runAuthSession`, `isCanceledLogin`, `makeLoopbackSession`, `openBrowser`, `runLoopbackAuthSession` |
+| `OAuthCredentialDecoding.swift` | Shared JWT payload and OAuth expiry decoding; `OAuthRefreshBinding`: account identity and refresh continuity |
+| `OAuthCredentialHealth.swift` | Secret-free maintenance projection of adapter-owned expiry, refresh binding and readiness verdicts |
+| `OAuthGrantOperations.swift` | Redirect-refusing grants, checked token replies and server-paced device authorization |
+| `OAuthLoopbackCallbackPolicy.swift` | Loopback listener errors and callback target validation |
+| `OAuthTokenManager.swift` | Credential-scoped renewal, account-bound exchange and compare-and-save |
+| `PKCE.swift` | PKCE verifier and SHA-256 challenge generation |
+| `ProviderAPIKeyStore.swift` | Provider reference/string validation; byte insertion, readback and deletion delegate to DeviceSecretKeychain |
+| `XAIOAuthCredentialStore.swift` | Locked xAI token storage, immutable Keychain references, refresh reads and sign-out cleanup |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Routing
+
+Directory: `Modules/NativeAgentCore/Sources/ProviderRouting/Routing/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/ProviderRouting/Routing/ -->
+| File | Owns |
+|---|---|
+| `LLMProviderStatusFeed.swift` | checked, credential-bound observation |
+| `LLMToolSchema+WireEncoding.swift` | Checked provider tool schema parameters |
+| `ModuleLogging.swift` | `nativeLog`: module-local `ModuleLog` category for ProviderRouting diagnostics |
+| `Provider.swift` | Saved provider record and checked coding |
+| `ProviderCatalogSnapshot+ProbeModel.swift` | Choose an available model from a checked probe catalog |
+| `ProviderCatalogSnapshot.swift` | Checked provider account catalog and offered models |
+| `ProviderGroupWriteFailure.swift` | Provider group write failure and projection state |
+| `ProviderGroupWriteResult.swift` | Committed provider group write receipt |
+| `ProviderModelChoice.swift` | Model and effort checks. Tiers use `ProviderRouter.requireAdmittedRoute` |
+| `ProviderReasoningSelection.swift` | Preserves an explicit effort or the row's declared default; capability admission belongs to routing |
+| `ProviderRecovery.swift` | One stem's provider reconnect allowance, carried on its calls, and server-directed waits |
+| `ProviderRecoveryPolicy.swift` | `ProviderRecoveryPolicy`: typed failure classification and descriptions |
+| `ProviderRegistry.swift` | Built-in provider connectability, transport profiles and root-bound adapter construction |
+| `ProviderRouter+Admission.swift` | Checked turn admission through the provider routing owner |
+| `ProviderRouter+Configuration.swift` | Byte-checked provider configuration decode under the writer's lock with fresh credential/readiness facts |
+| `ProviderRouter+ConnectionProbe.swift` | Native connection-probe capability, execution and evidence |
+| `ProviderRouter+OAuthAdmission.swift` | Observed OAuth credential admission and expiry interpretation |
+| `ProviderRouter+Readiness.swift` | ProviderRouter credential readiness, catalog availability and model selection verdicts |
+| `ProviderRouter+RouteDerivation.swift` | ProviderRouter effective route derivation, provider accounts and context limits |
+| `ProviderRouter+Selection.swift` | ProviderRouter picker inventory, selection writes and projection settlement |
+| `ProviderRouter+Values.swift` | checked scalar vocabulary; no inferred controls |
+| `ProviderRouter.swift` | ProviderRouter checked picker state, routing snapshots and reconstruction |
+| `ProviderRoutingError.swift` | Provider routing and configuration failures |
+| `ProviderRoutingSnapshot+Admission.swift` | Admit a turn against one provider routing snapshot |
+| `ProviderRoutingSnapshot+UnusablePicks.swift` | Read the refusal for a saved provider selection |
+| `ProviderRoutingSurfaceLookup.swift` | Routing surface and preference vocabulary and normalized surface lookup |
+| `ProviderStateValidation.swift` | `ProviderStateValidation` enum; `dataIfPresent`, `credential` |
+| `ProviderSurfaceGroups+Lookup.swift` | Find routing groups and member surfaces |
+| `ProviderSurfaceRowSet+Matching.swift` | Match stored provider settings to current routing surfaces |
+| `ProviderToolCapability+Profile.swift` | Checked provider tool-wire selection |
+| `ProviderToolCapability.swift` | `ProviderToolCapability`: adapter-declared wire grammar |
+| `ProviderVitalsSensor.swift` | `ProviderVitalsSensor`: passive bounded lifecycle evidence |
+| `ToolContractWeight.swift` | Measure request tool schema bytes |
+| `Turn+Provider.swift` | `Turn` part ProviderRouting owns: the per-turn provider/model choice |
+| `TurnRouteAdmission.swift` | Admitted model, account, effort and tier for one turn |
+<!-- END GENERATED BLUEPRINT -->
+
 ### MindCore
 
 #### ChatTurnContracts
@@ -1649,7 +2207,7 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/ChatTurnContracts/`
 | `AutonomyGateError.swift` | Gate errors and refusal status mapping |
 | `ChatMessageOrigin.swift` | Ingress provenance, authorship and peer steering carried on message rows |
 | `ChatToolSessionContext.swift` | Tool session context and reply routing with destination and inline-card eligibility |
-| `ChatTurnExecution.swift` | `ChatTurnExecution` class; `keepCapabilityNote` |
+| `ChatTurnExecution.swift` | `ChatTurnExecution` class |
 | `ChatTurnRuntimeContext.swift` | The provider route and model held by the active turn |
 | `CodexCompletionTranscriptBinding.swift` | Durable delivery, request digest and model binding for a Codex completion |
 | `EphemeralToolTurnIncomplete.swift` | Incomplete ephemeral turn outcome with its retained reply |
@@ -1675,71 +2233,21 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/`
 | File | Owns |
 |---|---|
 | `CognitionAtTurn.swift` | Fixed-time cognition, body posture and turn presentation |
-| `CognitiveAffectState+Payload.swift` | Checked affect and named-feeling payload codec |
-| `CognitiveAffectState.swift` | Affect state and named feelings held across turns |
-| `CognitiveArtifactCodec.swift` | Checked encoding and decoding of cognitive artifacts |
-| `CognitiveAttentionSignals.swift` | Attention cues, candidate scores and token budgets |
-| `CognitiveCapsule.swift` | Prompt capsule, pinned request, felt frame and sleep or dream evidence |
-| `CognitiveCare.swift` | Care stance, relationships, depth and bounded story; durable merge links retain movement evidence |
-| `CognitiveCareJudgment.swift` | Decodes checked care judgments and grounds them in presented cares |
-| `CognitiveCareLine.swift` | Presented care and exact judgment identity |
-| `CognitiveCareMigration.swift` | Persisted care seed and import marker fields |
-| `CognitiveCareNotSaved.swift` | Care persistence failure and affected identities |
-| `CognitiveCareProvenance.swift` | Trusted care speaker evidence and normalized principal keys |
 | `CognitiveConfiguration.swift` | `CognitiveConfiguration`: cognition settings, Observatory availability and reflection spend ceilings |
-| `CognitiveDevelopmentalTimelineEvent+Payload.swift` | Checked developmental timeline payload codec |
-| `CognitiveEpisodeReference+Payload.swift` | Checked episodic reference payload codec |
-| `CognitiveEpisodeReplay.swift` | Episode, schema proposal, developmental timeline and dream/REM replay values |
 | `CognitiveEvent+Session.swift` | Cognitive event session identity from its metadata |
 | `CognitiveEvent.swift` | `CognitiveEvent`: typed observations, turn kinds and mechanical-row metadata |
-| `CognitiveLivedMoment.swift` | `CognitiveLivedMoment` journal; `LivedMomentDoor` records before folding |
+| `CognitiveLivedMoment.swift` | Lived moment input, interpretation part progress and journal ports |
 | `CognitiveMetadataSignals.swift` | `CognitiveMetadataSignals` enum; `stringSignals` |
 | `CognitiveModels.swift` | `CognitiveNode`, snapshots and `CognitiveFrozenRead`: bounded state and health |
 | `CognitiveNode+Session.swift` | Cognitive node session identity from its metadata |
-| `CognitivePreparedCapsule.swift` | Prepared capsule and its presentation commit |
-| `CognitiveReflection.swift` | Captured reflection provenance, judgment, request, receipts and observatory values |
-| `CognitiveReflectionReceipt+Payload.swift` | Checked reflection receipt payload codec |
 | `CognitiveRuntimeProviding.swift` | Runtime port for attention, prepared cognition and turn presentation |
-| `CognitiveSQLiteStore+LivedMoments.swift` | `CognitiveSQLiteStore`: checked `lived_moments` journal and settlement |
-| `CognitiveSQLiteStore+Reads.swift` | `CognitiveSQLiteStore`: `loadRestoreBundle`, `loadReceiptRecords` |
-| `CognitiveSQLiteStore.swift` | `CognitiveSQLiteStore`, `backupForDoctor`, `commitMaintenance`: checked storage |
-| `CognitiveSchemaProposal+Payload.swift` | Checked cognitive schema proposal payload codec |
-| `CognitiveSelfKnowledge.swift` | Evidence-linked nightly self reading; cached, epoch-checked atomic mind/self.json |
-| `CognitiveSubstrate+Affect.swift` | `CognitiveSubstrate`: `canonicalAffectProjection`, `decayAffectInMemory`, `applyAffectFromEvent` |
-| `CognitiveSubstrate+Attention.swift` | Checked care identity, atomic worth landing, drive claims and returns |
-| `CognitiveSubstrate+AttentionSignals.swift` | `CognitiveSubstrate.makeAttentionSignals`: bounded resident attention |
-| `CognitiveSubstrate+Capsule.swift` | `CognitiveSubstrate`: frozen cues, shared presence and presentation commits |
-| `CognitiveSubstrate+CapsuleCadence.swift` | `CognitiveSubstrate`: fingerprint cadence and the Since gap cue |
-| `CognitiveSubstrate+CapsuleFeltSignals.swift` | `CognitiveSubstrate`: felt contributors, exchange-care objects, and ambivalence |
-| `CognitiveSubstrate+CapsuleSoundEcho.swift` | `CognitiveSubstrate`: `soundEchoRegisterScore`, `soundEchoLandingFactor`, `soundEchoShouldSpeak` |
-| `CognitiveSubstrate+Cares.swift` | Presented cares, provenance-gated care judgments and durable merges |
-| `CognitiveSubstrate+CaresEstablishment.swift` | Establishes initial cares and imports retired standing-view and thought-seed rows |
-| `CognitiveSubstrate+CaresMind.swift` | `CognitiveSubstrate`: care pressure, meaning comparisons, the stories attention reads and the hour's wondering |
-| `CognitiveSubstrate+CaresNight.swift` | `CognitiveSubstrate`: checked nightly care/self settlement and pure previews |
-| `CognitiveSubstrate+CaresSettlement.swift` | Shared care answers, stance and complete-link merge transformations |
-| `CognitiveSubstrate+CaringAppraisal.swift` | `CaringAppraisalRequest`: caring judgment and distinctness contracts |
-| `CognitiveSubstrate+CaringEvent.swift` | `CognitiveSubstrate`: provenance-gated caring and encounter accounting |
-| `CognitiveSubstrate+Continuity.swift` | `CognitiveSubstrate`: dream and gap candidates for the single felt slot |
-| `CognitiveSubstrate+ConversationalAppraisal.swift` | `CognitiveSubstrate`: phrase appraisal, provenance and completions |
-| `CognitiveSubstrate+DreamResidue.swift` | `CognitiveSubstrate`, `CognitiveDreamResidue`: durable night claims |
-| `CognitiveSubstrate+FeltFingerprint.swift` | `CognitiveSubstrate` felt fingerprint: graded live feeling words and capsule line composition |
-| `CognitiveSubstrate+FeltOrigins.swift` | `CognitiveSubstrate.feltDayOrigins`: shared felt-day provenance |
-| `CognitiveSubstrate+GrowthWeek.swift` | `growthWeek`: frozen evidence for `growth-week.js` |
 | `CognitiveSubstrate+Ingest.swift` | `CognitiveSubstrate`: `ingest`, `ingestResident`, `reconsolidateCompletion` |
 | `CognitiveSubstrate+InnerState.swift` | `CognitiveSubstrate.innerStateReading`: bounded mind/body introspection |
 | `CognitiveSubstrate+Maintenance.swift` | `CognitiveSubstrate`: microcycle settlement, maintenance deadlines and emotional consolidation |
 | `CognitiveSubstrate+MindLedger.swift` | `CognitiveSubstrate`: bounded suppressions and disposition undo |
-| `CognitiveSubstrate+Mood.swift` | `CognitiveSubstrate` mood: read-time emotional-tag integration, disposition, congruence, felt-day summaries |
-| `CognitiveSubstrate+Persistence.swift` | `CognitiveSubstrate`: `persistAffectAndNodes`, checked stage repair |
-| `CognitiveSubstrate+Reflection.swift` | `CognitiveSubstrate`: `planReflectionChecked`, frozen causes and receipts |
-| `CognitiveSubstrate+RemindedOf.swift` | `CognitiveSubstrate`: cached association, cadence and revalidation |
-| `CognitiveSubstrate+Replay.swift` | `CognitiveSubstrate`: `integrateReplayChecked`, proposal-owned REM history |
 | `CognitiveSubstrate+Research.swift` | `CognitiveSubstrate`: workspace intervention and frozen Observatory reads |
-| `CognitiveSubstrate+Restore.swift` | `CognitiveSubstrate`: `backupPersistentStateForDoctor`, `restorePersistentState` |
-| `CognitiveSubstrate+SemanticAppraisal.swift` | `SemanticAppraisal`: meaning, care stakes and grounded belief reactions |
 | `CognitiveSubstrate+Session.swift` | Session identity normalization for cognitive records |
 | `CognitiveSubstrate+StudioEvents.swift` | Studio journal event and felt projections, ingestion and cognitive delivery bus |
-| `CognitiveSubstrate+TopicNaming.swift` | `CognitiveSubstrate`: privacy-filtered comparison terms for non-chat felt ambivalence |
 | `CognitiveSubstrate+Values.swift` | `CognitiveSubstrate` `isConversationalPresenceStatement` `isOperationalSubconsciousNoise` |
 | `CognitiveSubstrate+Workspace.swift` | `CognitiveSubstrate`: `workspaceSnapshot`, `frozenRead` from copied fields |
 | `CognitiveSubstrate.swift` | Resident cognitive state, continuity, observation, maintenance and lifecycle |
@@ -1783,7 +2291,7 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Organism
 | `OrganismDreamRepair.swift` | Typed field repair readings, plan validation and durable receipts |
 | `OrganismField.swift` | `OrganismField` struct; `summary` |
 | `OrganismFrozenRead.swift` | Frozen body read with its held observation time |
-| `OrganismKernel.swift` | `OrganismKernel` actor; `configure`, `foldTurn` (the body's whole share of one lived moment, with its watermark) |
+| `OrganismKernel.swift` | `OrganismKernel` actor; configure the body and fold caring and affect with their own receipts |
 | `OrganismMetadataBounds.swift` | Organism observation metadata bounds |
 | `OrganismPersistentState.swift` | `OrganismPersistentState`: checked identity, body continuity and restore decay |
 | `OrganismPredictionModels.swift` | Shared prediction rows, ledger, body confidence and cumulative outcome evidence |
@@ -1800,7 +2308,7 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Organism
 | `OrganismToken.swift` | `OrganismToken` enum; `canonicalToken` |
 | `PeerPresenceBelief.swift` | Peer presence evidence and category |
 | `ProviderPathBeliefProjector.swift` | Weighted inference over recent provider path evidence |
-| `ProviderPathEstimate.swift` | Provider path estimate, belief category and codec |
+| `ProviderPathEstimate.swift` | Provider path estimate and belief category |
 | `ProviderPathEvidence.swift` | Provider observation outcome and typed evidence |
 | `ResourcePressureReading.swift` | Resource pressure evidence and projection |
 | `SomaticSignal.swift` | Somatic signal kinds, inputs and bounded metadata |
@@ -1821,28 +2329,29 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/Context/`
 | `ContextAtomDraft.swift` | Draft context atom shape, embeddings and source provenance |
 | `ContextAtomID.swift` | Canonical context atom identifier and stable source and atom digests |
 | `ContextCandidateScore.swift` | Context eligibility decisions and candidate scoring values with their existing codecs |
-| `ContextCompiledSource.swift` | Compiled context source and its health |
-| `ContextCorrectionScope.swift` | `ContextCorrectionScope`: canonical scope gates, never authority |
+| `ContextClient.swift` | `ContextClient`: current feature-surface lookup with one typed query and bounded results |
+| `ContextCompiledSource.swift` | Compiled descriptor, content hash and atoms. See `ContextStoredSource` for source health |
+| `ContextCorrectionScope.swift` | `ContextCorrectionScope`: canonical scope gates and the standing agreements a scope admits, never authority |
 | `ContextExpander.swift` | `ContextExpander.expand`: offered-pointer expansion without mutation or authority |
-| `ContextFeedbackReducer.swift` | `ContextFeedbackReducer`: rebuildable utility and use reachability |
+| `ContextFeedbackReducer.swift` | `ContextFeedbackReducer`: rebuildable utility and use reachability; a use is a deliberate pursuit (expansion), never a selection |
 | `ContextFlowStoreError.swift` | Context store pruning receipt and checked storage failures |
 | `ContextFreshness.swift` | Time bounds and freshness of context atoms |
 | `ContextGenerationDraft.swift` | Context generation draft and committed generation record |
 | `ContextHealthEvents.swift` | Root-owned context health invalidations; readers subscribe before reading and release on cancellation |
-| `ContextInjectionPolicy.swift` | Context privacy, injection policy and content roles |
+| `ContextInjectionPolicy.swift` | Context privacy, injection policy, content roles and `ContextSourceRange` UTF-8 range validation |
 | `ContextLexicalTokenizer.swift` | Shared lexical normalization and tokenization |
 | `ContextMemoryLead.swift` | `ContextMemoryLead`: rendered age at the turn's pinned instant, roots and source |
 | `ContextPacket.swift` | Context packet, expandable pointers, safe representation leads and retained memory roots |
-| `ContextPersonaSourceNaming.swift` | Canonical context source identity for persona material |
+| `ContextPersonaSourceNaming.swift` | Canonical persona document and scoped memory record locators |
 | `ContextPreparation+Feedback.swift` | ordered feedback replay and delivery-backed local rest |
 | `ContextPreparation+SourceReconciliation.swift` | source compilation, checked faults and gated generation publication |
 | `ContextPreparation+TurnSelection.swift` | turn leases, authorization, precoverage and verified delivery |
 | `ContextPreparation.swift` | Context lifecycle, health invalidation, publication admission and shutdown drain |
-| `ContextPreparedTurn+CameToMind.swift` | Prepared turn ambient recall, disclosed items and degradation |
-| `ContextPreparedTurn.swift` | Prepared context lease, packet, feedback and expansion budget |
+| `ContextPreparedTurn+CameToMind.swift` | Prepared turn ambient recall: standing agreements the moment meets first, then ranked memory, walked in that order until the verified allowance fills, never what the turn already holds or has read; disclosed items and degradation |
+| `ContextPreparedTurn.swift` | Prepared context lease, packet, feedback, what the turn deliberately read, and expansion budget |
 | `ContextProjectionSources.swift` | `ContextCompiledProjectionProvider`: derived sources, exclusions and checked publication |
 | `ContextQueryEmbeddingTicket.swift` | Turn query embedding request, waiter and publication ticket |
-| `ContextSQLiteStore+Codecs.swift` | `ContextSQLiteStore` persisted atom payloads, row decoding, JSON dates and vector bytes |
+| `ContextSQLiteStore+Codecs.swift` | `ContextSQLiteStore` persisted atom payloads, row decoding (a feedback row naming a retired signal reads as absent), JSON dates and vector bytes |
 | `ContextSQLiteStore+Maintenance.swift` | `ContextSQLiteStore`: feedback, health, pruning and vacuum |
 | `ContextSQLiteStore+Schema.swift` | checked current Context schema and fresh creation |
 | `ContextSQLiteStore.swift` | `ContextSQLiteStore`: derived generations; canonical sources remain truth |
@@ -1852,7 +2361,7 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/Context/`
 | `ContextSelector+Eligibility.swift` | Shared context admission predicates for selection and expansion |
 | `ContextSelector+Relevance.swift` | Score features and semantic or lexical relevance for context selection |
 | `ContextSelector.swift` | Deterministic direct context packet selection and receipt assembly |
-| `ContextSourceDescriptor.swift` | Context source descriptors, entity and range contracts |
+| `ContextSourceDescriptor.swift` | Context source descriptors and entity contracts |
 | `ContextSourceEventCoalescer.swift` | Coalesces exact source changes under a held refresh |
 | `ContextSourceID.swift` | Canonical context source identifier |
 | `ContextSourceMonitor.swift` | Filesystem watch lifecycle and source refresh |
@@ -1867,7 +2376,6 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/Context/`
 | `NeedSignal.swift` | Context need, admitted origin/authorization, cache identity vocabulary |
 | `RequiredDocumentMirror.swift` | Required documents, ordering, coverage and mirror validation |
 | `StablePromptKernel.swift` | Stable prompt kernel identity, contents and fingerprint |
-| `SwiftNativeContextClient.swift` | `SwiftNativeContextClient`: current feature-surface lookup with one typed query and bounded results |
 <!-- END GENERATED BLUEPRINT -->
 
 #### MemoryV2
@@ -1877,38 +2385,189 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/MemoryV2/`
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MindCore/MemoryV2/ -->
 | File | Owns |
 |---|---|
-| `AdaptiveMemoryPromoter+Interpretation.swift` | shared interpretation with person words, completed acts, reply delivery and open moments; durable fact/fold settlement; `interpretMemoryManager` reads as its stages over one `MemoryInterpretationRun`: settlement evidence, share and context, speaker and policy, standing facts, judgment, recorded meaning, fold and promises, fact staging (`stageDecision`, `resolveUpdateTarget`, `proposeDecision`), lived mark |
-| `AdaptiveMemoryPromoter+Promises.swift` | `AdaptiveMemoryPromoter`: which turns are moments and of what share, turn-owned completed acts, promise matching and evidence-backed closure |
-| `AdaptiveMemoryPromoter+Recovery.swift` | `AdaptiveMemoryPromoter`: event-owned owed-turn recovery with recorded provenance |
-| `AdaptiveMemoryPromoter.swift` | Memory interpretation admission, held records and provenance-bound settlement |
-| `AdaptiveMemoryValues.swift` | Adaptive candidates, extraction evidence, observation and shared hygiene vocabulary |
-| `AfterTurnInterpretation.swift` | Saved interpretation, claims and evidence codec |
-| `AfterTurnMemoryFailure.swift` | Checked after-turn interpretation and storage failure |
+| `MemoryBringBack.swift` | `MemoryBringBack`: an old store's memories come back through the agent's own write, each rooted in its recorded provenance |
+| `MemoryDataProvenance.swift` | `MemoryWriteContext` builds roots from tellings and attested tellers; `MemoryDataProvenance` reads steering and presents each root |
+| `MemoryDueDateStamp.swift` | `MemoryDueDateStamp`: writer-named instants |
+| `MemoryKindStamp.swift` | `MemoryKindStamp`, `writerKinds`, `personKinds`: shared kind vocabulary and conservative defaults |
+| `MemoryLifecycle.swift` | Canonical lifecycle and recall exclusion rules |
+| `MemoryMoments.swift` | `MemoryMoments`: moment-row classification and recall origin |
+| `MemoryPatch+DoorUpdate.swift` | Decodes memory door update fields into a canonical patch |
+| `MemoryPatch.swift` | Canonical memory mutation fields and metadata merge |
+| `MemoryPolicyGate.swift` | `MemoryPolicyGate`: checked saved memory authority |
+| `MemoryRecord.swift` | Durable memory record and lossless unknown-field codec |
+| `MemoryRecordDisclosure.swift` | `MemoryRecordDisclosurePolicy`: record privacy independent of tool admission |
+| `MemorySenseProvenance.swift` | `MemorySenseProvenance`, `MemoryStorage.markVersionWrong`: warnings and sense-version metadata |
+| `MemoryStatusModels.swift` | MemoryV2 counts, embedding and after-turn recovery (the journal's owed turns) wire models |
+| `MemoryStatusProjection.swift` | `MemoryV2NativeStackSnapshot`: memory and embedding health, recent misses |
+| `MemoryStore+AdaptivePromoter.swift` | Recovers the canonical memory promoter for a data root |
+| `MemoryStore+EmbeddingRuntime.swift` | Memory-owned backend convergence and action-index updates |
+| `MemoryStore+Proposals.swift` | `MemoryStore`: `propose`, `acceptProposal`, `supersedingAcceptance` |
+| `MemoryStore+Recall.swift` | `MemoryStore`, `recordRecallHits`, `recall`, `readMemoryRecord`: paged recall and delivered-hit credit |
+| `MemoryStore+SharedInstance.swift` | Shared and explicit-root memory ownership, projections and canonical reads |
+| `MemoryStore+Wiring.swift` | `MemoryStore`: `duplicateProvenancePatch`, `store`, `isRejected` |
+| `MemoryStore.swift` | Canonical memory actor for store, recall, proposals, projections and embedding convergence |
+| `MemoryTextClip.swift` | `MemoryTextClip`: shared sentence/word-safe display clipping and bounded memory text presentation |
+| `MemoryV2+KindBackfill.swift` | Approved canonical category writes; the approval is the one matter the user sees and its owner draws its face |
+| `MemoryV2Contracts.swift` | `MemoryCommitArguments`, `MemoryProposalEvidence`, `MemoryPatchContract` |
+| `MemoryV2Defaults.swift` | Canonical default persona for durable memory |
+| `MemoryV2Error.swift` | Memory operation and candidate errors and typed refusal |
+| `UserMDGenerator.swift` | `UserMDGenerator`, `MemoryKindStamp.personKinds`, `UserMDAutogenMarkers.promptByteCap` |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Onboarding
+
+Directory: `Modules/NativeAgentCore/Sources/MindCore/Onboarding/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MindCore/Onboarding/ -->
+| File | Owns |
+|---|---|
+| `OnboardingClient+Completion.swift` | intent verifies persona bytes before the sentinel |
+| `OnboardingClient+Identity.swift` | Checked identity and shared manifest/byte writer; profile and USER publication use their domain owners |
+| `OnboardingClient+ProfileRepair.swift` | Missing-only profile repair under completion and profile locks; completed persona bytes stay intact |
+| `OnboardingClient+Reset.swift` | Durable reset intent, exact-byte backups and recovery; backups precede completion evidence removal |
+| `OnboardingClient.swift` | Onboarding client roots, start verdict and ability catalog |
+| `OnboardingValues.swift` | Onboarding payload, result and recovery verdict vocabulary |
+<!-- END GENERATED BLUEPRINT -->
+
+#### CognitiveSubstrate/Affect
+
+Directory: `Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Affect/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Affect/ -->
+| File | Owns |
+|---|---|
+| `CognitiveAffectState+Payload.swift` | Checked affect and named-feeling payload codec |
+| `CognitiveAffectState.swift` | Affect state and named feelings held across turns |
+| `CognitiveSubstrate+Affect.swift` | `CognitiveSubstrate`: `canonicalAffectProjection`, `decayAffectInMemory`, `applyAffectFromEvent` |
+| `CognitiveSubstrate+ConversationalAppraisal.swift` | `CognitiveSubstrate`: phrase appraisal, provenance and completions |
+| `CognitiveSubstrate+Mood.swift` | `CognitiveSubstrate` mood: read-time emotional-tag integration, disposition, congruence, felt-day summaries |
+| `CognitiveSubstrate+SemanticAppraisal.swift` | `SemanticAppraisal`: meaning, care stakes and grounded belief reactions |
+| `CognitiveSubstrate+TopicNaming.swift` | `CognitiveSubstrate`: privacy-filtered comparison terms for non-chat felt ambivalence |
+<!-- END GENERATED BLUEPRINT -->
+
+#### CognitiveSubstrate/Attention
+
+Directory: `Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Attention/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Attention/ -->
+| File | Owns |
+|---|---|
+| `CognitiveAttentionSignals.swift` | Attention cues, candidate scores and token budgets |
+| `CognitiveSubstrate+Attention.swift` | Checked care identity, atomic worth landing, drive claims and returns |
+| `CognitiveSubstrate+AttentionSignals.swift` | `CognitiveSubstrate.makeAttentionSignals`: bounded resident attention |
+| `CognitiveSubstrate+RemindedOf.swift` | `CognitiveSubstrate`: cached association, cadence and revalidation |
+<!-- END GENERATED BLUEPRINT -->
+
+#### CognitiveSubstrate/Capsule
+
+Directory: `Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Capsule/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Capsule/ -->
+| File | Owns |
+|---|---|
+| `CognitiveCapsule.swift` | Prompt capsule, pinned request, felt frame and sleep or dream evidence |
+| `CognitivePreparedCapsule.swift` | Prepared capsule and its presentation commit |
+| `CognitiveSubstrate+Capsule.swift` | `CognitiveSubstrate`: frozen cues, shared presence and presentation commits |
+| `CognitiveSubstrate+CapsuleCadence.swift` | `CognitiveSubstrate`: fingerprint cadence and the Since gap cue |
+| `CognitiveSubstrate+CapsuleFeltSignals.swift` | `CognitiveSubstrate`: felt contributors, exchange-care objects, and ambivalence |
+| `CognitiveSubstrate+CapsuleSoundEcho.swift` | `CognitiveSubstrate`: `soundEchoRegisterScore`, `soundEchoLandingFactor`, `soundEchoShouldSpeak` |
+| `CognitiveSubstrate+Continuity.swift` | `CognitiveSubstrate`: dream and gap candidates for the single felt slot |
+| `CognitiveSubstrate+FeltFingerprint.swift` | `CognitiveSubstrate` felt fingerprint: graded live feeling words and capsule line composition |
+| `CognitiveSubstrate+FeltOrigins.swift` | `CognitiveSubstrate.feltDayOrigins`: shared felt-day provenance |
+<!-- END GENERATED BLUEPRINT -->
+
+#### CognitiveSubstrate/Cares
+
+Directory: `Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Cares/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Cares/ -->
+| File | Owns |
+|---|---|
+| `CognitiveCare.swift` | Care stance, relationships, depth and bounded story; durable merge links retain movement evidence |
+| `CognitiveCareJudgment.swift` | Decodes checked care judgments and grounds them in presented cares |
+| `CognitiveCareLine.swift` | Presented care and exact judgment identity |
+| `CognitiveCareMigration.swift` | Persisted care seed and import marker fields |
+| `CognitiveCareNotSaved.swift` | Care persistence failure and affected identities |
+| `CognitiveCareProvenance.swift` | Trusted care speaker evidence and normalized principal keys |
+| `CognitiveSubstrate+Cares.swift` | Presented cares, provenance-gated care judgments and durable merges |
+| `CognitiveSubstrate+CaresEstablishment.swift` | Establishes initial cares and imports retired standing-view and thought-seed rows |
+| `CognitiveSubstrate+CaresMind.swift` | `CognitiveSubstrate`: care pressure, meaning comparisons, the stories attention reads and the hour's wondering |
+| `CognitiveSubstrate+CaresNight.swift` | `CognitiveSubstrate`: checked nightly care/self settlement and pure previews |
+| `CognitiveSubstrate+CaresSettlement.swift` | Shared care answers, stance and complete-link merge transformations |
+| `CognitiveSubstrate+CaringAppraisal.swift` | `CaringAppraisalRequest`: caring judgment and distinctness contracts |
+| `CognitiveSubstrate+CaringEvent.swift` | `CognitiveSubstrate`: provenance-gated caring and encounter accounting |
+<!-- END GENERATED BLUEPRINT -->
+
+#### CognitiveSubstrate/Persistence
+
+Directory: `Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Persistence/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Persistence/ -->
+| File | Owns |
+|---|---|
+| `CognitiveArtifactCodec.swift` | Checked encoding and decoding of cognitive artifacts |
+| `CognitiveSQLiteStore+LivedMoments.swift` | `CognitiveSQLiteStore`: checked `lived_moments` journal and settlement |
+| `CognitiveSQLiteStore+Reads.swift` | `CognitiveSQLiteStore`: `loadRestoreBundle`, `loadReceiptRecords` |
+| `CognitiveSQLiteStore.swift` | `CognitiveSQLiteStore`, `backupForDoctor`, `commitMaintenance`: checked storage |
+| `CognitiveSubstrate+Persistence.swift` | `CognitiveSubstrate`: `persistAffectAndNodes`, checked stage repair |
+| `CognitiveSubstrate+Restore.swift` | `CognitiveSubstrate`: `backupPersistentStateForDoctor`, `restorePersistentState` |
+<!-- END GENERATED BLUEPRINT -->
+
+#### CognitiveSubstrate/Reflection
+
+Directory: `Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Reflection/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Reflection/ -->
+| File | Owns |
+|---|---|
+| `CognitiveDevelopmentalTimelineEvent+Payload.swift` | Checked developmental timeline payload codec |
+| `CognitiveEpisodeReference+Payload.swift` | Checked episodic reference payload codec |
+| `CognitiveEpisodeReplay.swift` | Episode, schema proposal, developmental timeline and dream/REM replay values |
+| `CognitiveReflection.swift` | Captured reflection provenance, judgment, request, receipts and observatory values |
+| `CognitiveReflectionReceipt+Payload.swift` | Checked reflection receipt payload codec |
+| `CognitiveSchemaProposal+Payload.swift` | Checked cognitive schema proposal payload codec |
+| `CognitiveSelfKnowledge.swift` | Evidence-linked nightly self reading; cached, epoch-checked atomic mind/self.json |
+| `CognitiveSubstrate+DreamResidue.swift` | `CognitiveSubstrate`, `CognitiveDreamResidue`: durable night claims |
+| `CognitiveSubstrate+GrowthWeek.swift` | `growthWeek`: frozen evidence for `growth-week.js` |
+| `CognitiveSubstrate+Reflection.swift` | `CognitiveSubstrate`: `planReflectionChecked`, frozen causes and receipts |
+| `CognitiveSubstrate+Replay.swift` | `CognitiveSubstrate`: `integrateReplayChecked`, proposal-owned REM history |
+<!-- END GENERATED BLUEPRINT -->
+
+#### MemoryV2/Embeddings
+
+Directory: `Modules/NativeAgentCore/Sources/MindCore/MemoryV2/Embeddings/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MindCore/MemoryV2/Embeddings/ -->
+| File | Owns |
+|---|---|
 | `CoreMLEmbeddingProvider.swift` | Loads checked Core ML assets and serves corpus and query embeddings |
 | `EmbeddingError.swift` | Checked embedding setup, loading and inference errors |
 | `EmbeddingModelDownload.swift` | `EmbeddingModelDownload`: checked resumable installation and convergence |
 | `EmbeddingProvider.swift` | Corpus and query embedding port with per-item and epoch evidence |
 | `EmbeddingRuntimeSnapshot.swift` | Serving embedding backend, availability and generation snapshot |
-| `JSONValue+GraphInteger.swift` | Exact nonnegative integer projection for graph identities |
-| `KnowledgeGraphExtractedEntity.swift` | Entity identity extracted for graph indexing |
-| `KnowledgeGraphMaintenanceActions.swift` | `KnowledgeGraphMaintenanceActions`: exact-reviewed-set orphan removal |
-| `KnowledgeGraphMemoryDisclosure.swift` | `KnowledgeGraphMemoryDisclosure`: source-backed audience checks |
-| `KnowledgeGraphMemoryFact.swift` | Canonical fact text, provenance, time and indexing input |
-| `KnowledgeGraphPoolCache.swift` | MemoryStorage pool resolution, missing-file refusal and per-path single-flight |
-| `KnowledgeGraphProjectionModels.swift` | `AgentGraphEdge`, `GraphEntity` structs |
-| `KnowledgeGraphReadProjection.swift` | `canonicalAgentGraphProjection`, `canonicalKnowledgeGraphSnapshotData`: checked graph projections |
-| `KnowledgeGraphStore+SQLite.swift` | checked canonical SQLite reads and strict bounded graph serialization |
-| `KnowledgeGraphStore.swift` | Canonical graph candidate ranking, entity search and name matching |
-| `KnowledgeGraphTypedRead.swift` | Typed checked projections on `SwiftNativeKnowledgeGraphReader` |
 | `ManagedEmbeddingProvider.swift` | Serving backend selection, model attachment and embedding observation |
-| `MemoryBringBack.swift` | `MemoryBringBack`: an old store's memories come back through the agent's own write, each rooted in its recorded provenance |
-| `MemoryCandidateQuality.swift` | `MemoryCandidateQuality`: source-independent shape gates |
-| `MemoryDataProvenance.swift` | `MemoryWriteContext` builds roots from tellings and attested tellers; `MemoryDataProvenance` reads steering and presents each root |
-| `MemoryDueDateStamp.swift` | `MemoryDueDateStamp`: writer-named instants |
 | `MemoryEmbeddingEpoch.swift` | vector-space identity, item outcomes and owned convergence |
 | `MemoryEmbeddingEpochState.swift` | Embedding corpus rows, staged vectors and activation state |
-| `MemoryKindStamp.swift` | `MemoryKindStamp`, `writerKinds`, `personKinds`: shared kind vocabulary and conservative defaults |
-| `MemoryLifecycle.swift` | Canonical lifecycle and recall exclusion rules |
+| `MockEmbeddingProvider.swift` | Explicit deterministic mock embeddings and unit normalization |
+| `WordPieceTokenizer.swift` | `WordPieceTokenizer`: bge BERT vocabulary tokenization, greedy subwords and encoded token IDs |
+<!-- END GENERATED BLUEPRINT -->
+
+#### MemoryV2/Interpretation
+
+Directory: `Modules/NativeAgentCore/Sources/MindCore/MemoryV2/Interpretation/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MindCore/MemoryV2/Interpretation/ -->
+| File | Owns |
+|---|---|
+| `AdaptiveMemoryPromoter+Interpretation.swift` | Gather turn evidence, record checked judgments and stage MemoryV2 facts |
+| `AdaptiveMemoryPromoter+PartSettlement.swift` | Settle the accepted parts of a saved judgment through their effect owners |
+| `AdaptiveMemoryPromoter+Promises.swift` | `AdaptiveMemoryPromoter`: which turns are moments and of what share, turn-owned completed acts, promise matching and evidence-backed closure |
+| `AdaptiveMemoryPromoter+Recovery.swift` | `AdaptiveMemoryPromoter`: event-owned owed-turn recovery with recorded provenance |
+| `AdaptiveMemoryPromoter.swift` | Memory interpretation admission, held records and provenance-bound settlement |
+| `AdaptiveMemoryValues.swift` | Adaptive candidates, extraction evidence, observation and shared hygiene vocabulary |
+| `AfterTurnInterpretation.swift` | Saved after-turn judgments and the sections still owed |
+| `AfterTurnMemoryFailure.swift` | Checked after-turn interpretation and storage failure |
+| `MemoryCandidateQuality.swift` | `MemoryCandidateQuality`: source-independent shape gates |
 | `MemoryManagerAct.swift` | Act evidence presented for memory and promise judgment |
 | `MemoryManagerDecision.swift` | Memory judgment action, reviewed target, grounding and decision |
 | `MemoryManagerLane.swift` | Parses, grounds and validates after-turn memory judgments |
@@ -1916,19 +2575,74 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/MemoryV2/`
 | `MemoryManagerRequest.swift` | Grounding input and held memory for after-turn judgment |
 | `MemoryManagerSettlement.swift` | Promise completion and settlement evidence |
 | `MemoryManaging.swift` | Memory judgment port for the after-turn interpreter |
-| `MemoryMoments.swift` | `MemoryMoments`: moment-row classification and recall origin |
-| `MemoryPatch+DoorUpdate.swift` | Decodes memory door update fields into a canonical patch |
-| `MemoryPatch.swift` | Canonical memory mutation fields and metadata merge |
-| `MemoryPolicyGate.swift` | `MemoryPolicyGate`: checked saved memory authority |
+| `OnDeviceClassification.swift` | `OnDeviceClassification`: exact category prompt and reply parsing |
+<!-- END GENERATED BLUEPRINT -->
+
+#### MemoryV2/KnowledgeGraph
+
+Directory: `Modules/NativeAgentCore/Sources/MindCore/MemoryV2/KnowledgeGraph/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MindCore/MemoryV2/KnowledgeGraph/ -->
+| File | Owns |
+|---|---|
+| `JSONValue+GraphInteger.swift` | Exact nonnegative integer projection for graph identities |
+| `KnowledgeGraphExtractedEntity.swift` | Entity identity extracted for graph indexing |
+| `KnowledgeGraphIndexer+CanonicalRebuild.swift` | `KnowledgeGraphIndexer`, `rebuildMemoryDerivedGraphFromCanonicalStore`, `reconcileMemoryIndexFingerprints` |
+| `KnowledgeGraphIndexer+ContextRelations.swift` | Bounded typed entity relations with disclosure and provenance evidence |
+| `KnowledgeGraphIndexer+EntityExtraction.swift` | `KnowledgeGraphIndexer`: `extractCorpus`, `taggedNameIsCredible` |
+| `KnowledgeGraphIndexer+GC.swift` | Explicit/approved orphan collection retaining source provenance and the primary-user role hub |
+| `KnowledgeGraphIndexer+GrowthDistillation.swift` | Independent REM/GROWTH provenance through the canonical graph store |
+| `KnowledgeGraphIndexer+PrimaryUserIndexing.swift` | `KnowledgeGraphIndexer`, `profileNames`, `primaryUserName`, `consolidatePrimaryUserEntities`, `removeUnreferencedPrimaryUserRole` |
+| `KnowledgeGraphIndexer+RelatedEntities.swift` | Bounded one-hop entity reads for already-disclosed memory IDs |
+| `KnowledgeGraphIndexer+StudioRelationAudit.swift` | Checked Studio relation audit and reconciliation evidence |
+| `KnowledgeGraphIndexer+StudioRelations.swift` | Studio journal relation publication with its own provenance |
+| `KnowledgeGraphIndexer.swift` | Indexes canonical memory facts and reconciles their graph projection |
+| `KnowledgeGraphMaintenanceActions.swift` | `KnowledgeGraphMaintenanceActions`: exact-reviewed-set orphan removal |
+| `KnowledgeGraphMemoryDisclosure.swift` | `KnowledgeGraphMemoryDisclosure`: source-backed audience checks |
+| `KnowledgeGraphMemoryFact.swift` | Canonical fact text, provenance, time and indexing input |
+| `KnowledgeGraphPoolCache.swift` | MemoryStorage pool resolution, missing-file refusal and per-path single-flight |
+| `KnowledgeGraphProjectionModels.swift` | `AgentGraphEdge`, `GraphEntity` structs |
+| `KnowledgeGraphReadProjection.swift` | `canonicalAgentGraphProjection`, `canonicalKnowledgeGraphSnapshotData`: checked graph projections |
+| `KnowledgeGraphReader.swift` | `KnowledgeGraphReader`: bounded checked canonical reads |
+| `KnowledgeGraphStore+SQLite.swift` | checked canonical SQLite reads and strict bounded graph serialization |
+| `KnowledgeGraphStore.swift` | Canonical graph candidate ranking, entity search and name matching |
+| `KnowledgeGraphTypedRead.swift` | Typed checked projections on `KnowledgeGraphReader` |
+<!-- END GENERATED BLUEPRINT -->
+
+#### MemoryV2/Recall
+
+Directory: `Modules/NativeAgentCore/Sources/MindCore/MemoryV2/Recall/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MindCore/MemoryV2/Recall/ -->
+| File | Owns |
+|---|---|
 | `MemoryRecallHit.swift` | Recall result with score, preview and retained fields |
 | `MemoryRecallQueryExpansion.swift` | `MemoryRecallQueryExpansion`: persona/user name-aware first-person recall rewrites |
 | `MemoryRecallScoring.swift` | `MemoryRecallScoring`: candidate bounds, decay and explicit kinds |
+| `MemoryRecaller.swift` | Disclosure-aware recall projection and delivered-hit credit |
+<!-- END GENERATED BLUEPRINT -->
+
+#### MemoryV2/Spotlight
+
+Directory: `Modules/NativeAgentCore/Sources/MindCore/MemoryV2/Spotlight/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MindCore/MemoryV2/Spotlight/ -->
+| File | Owns |
+|---|---|
+| `MemoryIndexer.swift` | Serializes Spotlight projection and rebuilds on generation or indexing-policy mismatch |
+| `MockSpotlightIndexClient.swift` | Isolated Spotlight backend |
+| `SpotlightIndexClient.swift` | Spotlight index port and item contract |
+| `SystemSpotlightIndexClient.swift` | System Spotlight writes, removals and expiry projection |
+<!-- END GENERATED BLUEPRINT -->
+
+#### MemoryV2/Storage
+
+Directory: `Modules/NativeAgentCore/Sources/MindCore/MemoryV2/Storage/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MindCore/MemoryV2/Storage/ -->
+| File | Owns |
+|---|---|
 | `MemoryRecord+Stored.swift` | Converts canonical database rows to memory records |
-| `MemoryRecord.swift` | Durable memory record and lossless unknown-field codec |
-| `MemoryRecordDisclosure.swift` | `MemoryRecordDisclosurePolicy`: record privacy independent of tool admission |
-| `MemorySenseProvenance.swift` | `MemorySenseProvenance`, `MemoryStorage.markVersionWrong`: warnings and sense-version metadata |
-| `MemoryStatusModels.swift` | MemoryV2 counts, embedding and after-turn recovery (the journal's owed turns) wire models |
-| `MemoryStatusProjection.swift` | `MemoryV2NativeStackSnapshot`: memory and embedding health, recent misses |
 | `MemoryStorage+Admission.swift` | Transactional memory admission and duplicate folding |
 | `MemoryStorage+Attachment.swift` | Checks canonical memory and its indexes on attachment |
 | `MemoryStorage+Codecs.swift` | `MemoryStorage`: `validateTemporalEvidence`, `contentHash` |
@@ -1940,156 +2654,71 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/MemoryV2/`
 | `MemoryStorage+Migrations.swift` | `MemoryStorage.migrator`; registered GRDB schema migrations |
 | `MemoryStorage+OwedVectors.swift` | Queries missing vectors and settles late landings and refusals |
 | `MemoryStorage+Projections.swift` | `MemoryStorage`, `userPromptCore`: committed page regions, bounded Today moments, ordered derived hooks and user prompt core |
-| `MemoryStorage+Proposals.swift` | `MemoryStorage`: `repairSupersededTombstones`, `stagePendingProposal` |
+| `MemoryStorage+Proposals.swift` | `MemoryStorage`: `repairSupersededProposals`, `stagePendingProposal` |
 | `MemoryStorage+Recall.swift` | `MemoryStorage`, `invalidateRecallCache`, `rankedRecall`, `recall` |
 | `MemoryStorage+Retention.swift` | Active-memory bound, eviction order and persisted archival |
 | `MemoryStorage+Tombstones.swift` | `MemoryStorage`: exact/semantic suppression and owed vectors |
 | `MemoryStorage.swift` | Memory database pool, canonical row mutation and projection state |
 | `MemoryStorageError.swift` | Errors from canonical memory storage and projection |
-| `MemoryTextClip.swift` | `MemoryTextClip`: shared sentence/word-safe display clipping and bounded memory text presentation |
-| `MemoryV2+KindBackfill.swift` | Approved canonical category writes; the approval is the one matter the user sees and its owner draws its face |
-| `MemoryV2Contracts.swift` | `MemoryCommitArguments`, `MemoryProposalEvidence`, `MemoryPatchContract` |
-| `MemoryV2Defaults.swift` | Canonical default persona for durable memory |
-| `MemoryV2Error.swift` | Memory operation and candidate errors and typed refusal |
-| `MockEmbeddingProvider.swift` | Explicit deterministic mock embeddings and unit normalization |
-| `MockSpotlightIndexClient.swift` | Isolated Spotlight backend |
-| `OnDeviceClassification.swift` | `OnDeviceClassification`: exact category prompt and reply parsing |
 | `ProposalRecord+Stored.swift` | Converts stored proposal rows into proposal records |
-| `SpotlightIndexClient.swift` | Spotlight index port and item contract |
 | `StoredMemory.swift` | Canonical stored memory row with temporal and vector evidence |
 | `StoredProposal.swift` | Stored memory proposal and resolution evidence |
-| `SwiftNativeKnowledgeGraphIndexer+CanonicalRebuild.swift` | `SwiftNativeKnowledgeGraphIndexer`, `rebuildMemoryDerivedGraphFromCanonicalStore`, `reconcileMemoryIndexFingerprints` |
-| `SwiftNativeKnowledgeGraphIndexer+ContextRelations.swift` | Bounded typed entity relations with disclosure and provenance evidence |
-| `SwiftNativeKnowledgeGraphIndexer+EntityExtraction.swift` | `SwiftNativeKnowledgeGraphIndexer`: `extractCorpus`, `taggedNameIsCredible` |
-| `SwiftNativeKnowledgeGraphIndexer+GC.swift` | Explicit/approved orphan collection retaining source provenance and the primary-user role hub |
-| `SwiftNativeKnowledgeGraphIndexer+GrowthDistillation.swift` | Independent REM/GROWTH provenance through the canonical graph store |
-| `SwiftNativeKnowledgeGraphIndexer+PrimaryUserIndexing.swift` | `SwiftNativeKnowledgeGraphIndexer`, `profileNames`, `primaryUserName`, `consolidatePrimaryUserEntities`, `removeUnreferencedPrimaryUserRole` |
-| `SwiftNativeKnowledgeGraphIndexer+RelatedEntities.swift` | Bounded one-hop entity reads for already-disclosed memory IDs |
-| `SwiftNativeKnowledgeGraphIndexer+StudioRelationAudit.swift` | Checked Studio relation audit and reconciliation evidence |
-| `SwiftNativeKnowledgeGraphIndexer+StudioRelations.swift` | Studio journal relation publication with its own provenance |
-| `SwiftNativeKnowledgeGraphIndexer.swift` | Indexes canonical memory facts and reconciles their graph projection |
-| `SwiftNativeKnowledgeGraphReader.swift` | `SwiftNativeKnowledgeGraphReader`: bounded checked canonical reads |
-| `SwiftNativeMemoryIndexer.swift` | Serializes Spotlight projection and rebuilds on generation or indexing-policy mismatch |
-| `SwiftNativeMemoryV2+AdaptivePromoter.swift` | Recovers the canonical memory promoter for a data root |
-| `SwiftNativeMemoryV2+EmbeddingRuntime.swift` | Memory-owned backend convergence and action-index updates |
-| `SwiftNativeMemoryV2+Proposals.swift` | `SwiftNativeMemoryV2`: `propose`, `acceptProposal`, `supersedingAcceptance` |
-| `SwiftNativeMemoryV2+Recall.swift` | `SwiftNativeMemoryV2`, `recordRecallHits`, `recall`, `readMemoryRecord`: paged recall and delivered-hit credit |
-| `SwiftNativeMemoryV2+SharedInstance.swift` | Shared and explicit-root memory ownership, projections and canonical reads |
-| `SwiftNativeMemoryV2+Wiring.swift` | `SwiftNativeMemoryV2`: `duplicateProvenancePatch`, `store`, `isRejected` |
-| `SwiftNativeMemoryV2.swift` | Canonical memory actor for store, recall, proposals, projections and embedding convergence |
-| `SwiftNativeMemoryV2Recaller.swift` | Disclosure-aware recall projection and delivered-hit credit |
-| `SystemSpotlightIndexClient.swift` | System Spotlight writes, removals and expiry projection |
-| `UserMDGenerator.swift` | `UserMDGenerator`, `MemoryKindStamp.personKinds`, `UserMDAutogenMarkers.promptByteCap` |
-| `WordPieceTokenizer.swift` | `WordPieceTokenizer`: bge BERT vocabulary tokenization, greedy subwords and encoded token IDs |
-<!-- END GENERATED BLUEPRINT -->
-
-#### Onboarding
-
-Directory: `Modules/NativeAgentCore/Sources/MindCore/Onboarding/`
-
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MindCore/Onboarding/ -->
-| File | Owns |
-|---|---|
-| `OnboardingValues.swift` | Onboarding payload, result and recovery verdict vocabulary |
-| `SwiftNativeOnboardingClient+Completion.swift` | intent verifies persona bytes before the sentinel |
-| `SwiftNativeOnboardingClient+Identity.swift` | Checked identity and shared manifest/byte writer; profile and USER publication use their domain owners |
-| `SwiftNativeOnboardingClient+ProfileRepair.swift` | Missing-only profile repair under completion and profile locks; completed persona bytes stay intact |
-| `SwiftNativeOnboardingClient+Reset.swift` | Durable reset intent, exact-byte backups and recovery; backups precede completion evidence removal |
-| `SwiftNativeOnboardingClient.swift` | Onboarding client roots, start verdict and ability catalog |
 <!-- END GENERATED BLUEPRINT -->
 
 ### BodyRuntime
 
-#### AgentConversations
+#### Contacts
 
-Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AgentConversations/`
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Contacts/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AgentConversations/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Contacts/ -->
 | File | Owns |
 |---|---|
-| `AgentA2ACard.swift` | `AgentPeerDiscovery`, `authenticatedInterface`, `a2aCheck`, `listTasks`, `resolve` |
 | `AgentACPApproval.swift` | `AgentACPApproval` enum; `connect`, `request`, `job` |
-| `AgentBridgeRuntime.swift` | `AgentBridgeRuntime` |
-| `AgentConnectionProbe.swift` | Bounded connection challenge and observed return evidence. |
-| `AgentContactHealth.swift` | `not_reached`, `repair`, `agent.verify`; Reply health requires exchange evidence. |
-| `AgentContactIdentity+PeerStore.swift` | Peer identity and handles projected from the checked contact store. |
+| `AgentContactIdentity.swift` | Read checked peer identities and exact display names |
 | `AgentConversationApproval.swift` | Approved contact replay through the initiating exchange and ordinary gates. |
+| `AgentConversationContinuation+BotResults.swift` | Completed helper runs, their conversation deliveries and own-page settlement. |
+| `AgentConversationContinuation.swift` | Queued send resumption, delayed contact replies and retained reply delivery. |
 | `AgentConversationDelivery.swift` | Delivery states require retained evidence. |
 | `AgentConversationExchange+Lifecycle.swift` | `AgentConversationExchange`: `started`, `absorb`, `validate` |
+| `AgentConversationExchange.swift` | Retain a contact exchange and its delivery evidence |
 | `AgentConversationHistoryView.swift` | `AgentConversationHistoryView` enum; `adding` |
 | `AgentConversationLive.swift` | `AgentConversationLive`, `projection` |
+| `AgentConversationNotice.swift` | Carry a contact notice into its continuation |
+| `AgentConversationQueued.swift` | Queued send, delivery holds and saved turn restrictions. |
+| `AgentConversationRecord+PeerHealth.swift` | Peer-health projection from recorded exchange and receipt evidence. |
+| `AgentConversationRecord.swift` | Retain conversation and send evidence |
 | `AgentConversationRouting.swift` | `AgentConversationRouting` enum; `route`, `wrap` |
 | `AgentConversationRunning.swift` | Process-local contact sends, reply watches and settlement handoff. |
 | `AgentConversationSession+ApprovalReplay.swift` | Exact approved exchange lookup and replay with retained turn steering. |
-| `AgentConversationSession+Followups.swift` | Queued sends retain their initiating turn and birth steering stamp. |
+| `AgentConversationSession+Followups.swift` | Queued sends keep the initiating live turn; restart checks each saved continuation. |
 | `AgentConversationSession+Presentation.swift` | Canonical receipt interpretation and retained-history reads through AgentConversationView |
 | `AgentConversationSession+Send.swift` | Admit and dispatch contact sends on the initiating turn and transport. |
-| `AgentConversationSession+Settlement.swift` | Retained contact send outcomes, inline wait and authored reply settlement. |
+| `AgentConversationSession+Settlement.swift` | Retained contact send outcomes, the default wait a contact's record sets, inline wait and authored reply settlement. |
 | `AgentConversationSession+Waiting.swift` | Checked waits and restart reads settle sends from retained handles or their restart cause. |
 | `AgentConversationSession.swift` | Contact action dispatch and admitting the requested conversation operation. |
+| `AgentConversationStop.swift` | Retain the state and time of a stopped contact send |
 | `AgentConversationStore+Persistence.swift` | Conversation persistence passes each new send's steering to its experience birth |
 | `AgentConversationStore+Release.swift` | Stamped message births and positive owner evidence settle retained sends |
 | `AgentConversationStore+Replies.swift` | Locked retained reply writes, inline wait delivery and settlement. |
 | `AgentConversationStore.swift` | Retained conversation identity, send evidence and stamped send/queue admission |
 | `AgentConversationView+MessageFacts.swift` | Read exact contact exchange and queue evidence without advancing either. |
 | `AgentConversationView.swift` | Retained send evidence, live progress, queues and conversation presentation. |
-| `AgentConversationWatches.swift` | Begin and end process-local desktop reply watches. |
-| `AgentDiscoverySession.swift` | `AgentDiscoveryCandidate`, `AgentDiscoverySession`, `app.installed` |
-| `AgentHostConfigWriter+Environment.swift` | Host environment-file creation, ownership checks and removal. |
-| `AgentHostConfigWriter+Goose.swift` | `AgentHostConfigWriter`: `writeGooseEntry`, `removeGooseEntry` |
-| `AgentHostConfigWriter+Messaging.swift` | Messaging-permission grants and removal through checked host config splices. |
-| `AgentHostConfigWriter.swift` | Checked host file edits, staged replacement and owned backup transactions. |
-| `AgentHostConnection.swift` | `AgentHostConnection`, `builderWorkspaceRoot`, `isNamedConnect`, `verifySetup` |
-| `AgentHostDirectory.swift` | `AgentHostDirectory`, `bridgeDiscoveryDirectory`, `peerDescriptorDirectory`, `installation.evidence`, `executables`, `discoveryWords`, `searchPaths`, `messagingPermissionsPath`, `messagingPermissionSyntax` |
-| `AgentJob.swift` | Saved job commission, permissions, place and work outcome. |
-| `AgentJobFlights.swift` | Live job tasks and runner cancellation ownership. |
-| `AgentJobProvenance.swift` | Job artifact provenance and its registration contract. |
-| `AgentJobService.swift` | Job store and transport runner selection. |
-| `AgentJobStore.swift` | Locked and checked job persistence, report storage and retention. |
-| `AgentJobWorktree.swift` | A repo job's own worktree: the cut, its diff captured as the agent's deliverable, the agent's apply and discard |
-| `AgentJobs+Request.swift` | Checked job place, request envelope and completion requirements. |
-| `AgentJobs+Settlement.swift` | Consume runner events, verify deliverables and settle the recorded job. |
-| `AgentJobs.swift` | Commission, read and stop durable contact jobs. |
-| `AgentLinkTransport.swift` | Conversation transport callbacks retain task handles before forwarding live progress. |
+| `AgentConversationWatches.swift` | Begin and end process-local tracking for background sends. |
 | `AgentMessageFiles.swift` | Admit outgoing files before sending. |
-| `AgentPeerContact.swift` | Saved contact identity, routes, Trust switches and connection evidence. |
-| `AgentPeerContactState.swift` | Contact connection state and its user-facing meaning. |
-| `AgentPeerCredentials.swift` | Checked peer credential lookup, readiness and dedicated credential binding. |
-| `AgentPeerDiscovery.swift` | `AgentPeerDiscovery`, `probe`, `Launch`, `agentProgramLaunch` |
-| `AgentPeerPolicy.swift` | `AgentPeerPolicy`, `peerFailure`, `peerAuthorizeInterface` |
-| `AgentPeerStore+ConnectionEvidence.swift` | Connection challenge, round-trip proof, availability and evidence repair writes. |
-| `AgentPeerStore+Relinks.swift` | Ordered contact identity relinking and retired conversation links. |
-| `AgentPeerStore.swift` | Checked contact persistence, saved route edits and Table or Trust switches. |
-| `AgentPeerStoreError.swift` | Checked contact-store failures and repair instructions. |
-| `AgentRecipeStore+Schema.swift` | Writes require the exact Codable recipe shape. |
-| `AgentRecipeStore.swift` | `AgentRecipeStore`, `Resources/agent-hosts.json`, `Resources/grok-routine.json`, `AgentHostDirectory.rows`, `AgentHostRow.A2A`, `recipe(for:)`, `load`, `recipe`, `launch`, `read`, `write`, `learn`; dry-run mode belongs to the explicit conversation operation |
-| `AgentRoundTripProof.swift` | Round-trip route identity, versions and credential evidence. |
+| `AgentPeerHTTP+Conversation.swift` | Conversation transport callbacks retain task handles before forwarding live progress. |
 | `AgentTableRead.swift` | A contact's observed Desk and Table reads or mutations. |
-| `BuilderWorktreeAllocator.swift` | `BuilderWorktreeAllocator`, `resolve`, `discard`: one worktree per job |
-| `ChatGPTDotIPCTransport.swift` | `ChatGPTDotIPCTransport`, `listen`, `reconnect`, `stop`, `readiness` |
+| `ContactAddressBook.swift` | ContactListFacade owns checked address-book doors and their LatestRead publication |
+| `ContactConversationReads.swift` | Canonical contact history, helper results and isolated live flights |
+| `ContactReplyReads.swift` | Retain checked acknowledgments of contact replies |
 | `ContactReturns.swift` | Returned contact happening publication and retained evidence locators. |
-| `GrokBotRoute.swift` | Grok send route and retained waiter handoff with cancellation and uncertain-send settlement. |
-| `GrokRequestStore.swift` | Durable Grok request admission, reply retention, recovery and pruning. |
+| `ContactThread+Projection.swift` | Project exact contact transcripts and dispatch typed contact entries |
+| `ContactThreadReadouts.swift` | Root-scoped contact and independent helper watches; checked in-memory publication feeds the Helpers face |
 | `HeldSend.swift` | `HeldSend`, `HeldSends`: one append-only record per held send (agents/held/<send>.jsonl); only its answer or the agent's withdrawal ends it |
 | `HelperContact.swift` |  |
-| `JSONEntrySplice.swift` |  |
-| `JobDoorA2A.swift` | `A2AJobDoor`: a job as an A2A task, followed until it ends; its returned artifacts are written into the job's folder |
-| `JobDoorACP.swift` | `ACPJobDoor`: a job as one ACP session in the job's folder, `session/request_permission` answered against the envelope |
-| `JobDoorArtifacts.swift` | Changed-file discovery and inventory for a job deliverable. |
-| `JobDoorBroker.swift` | Job permission request classification and envelope or approval resolution. |
-| `JobDoorClaude.swift` | `ClaudeCodeJobDoor`: stream-json jobs and brokered stdio permission replies |
-| `JobDoorCodex.swift` | `CodexJobDoor`, `JobRPC`: a job through `codex app-server` over stdio, one thread in the job's folder |
-| `JobDoorLive.swift` | Live registry and release of active job runs. |
-| `JobDoorOut.swift` | Job event publication, terminal output and permission failures. |
-| `JobDoorRun.swift` | In-flight job work, cancellation and outstanding permission asks. |
-| `JobDoors.swift` | Shared job process launch, stop, terminal settlement and recipe checks. |
-| `JobPermissionRequest.swift` | Job permission request identity, title and subject. |
-| `JobRunner.swift` | Job runner contract with start inputs, events, deliverables, outcomes and refusal. |
-| `MacOperationContext+AgentDriver.swift` | Driver binding and explicit Mac context for agent operations. |
 | `MessageFacts.swift` | Project acceptance, reach and read evidence for an exact message. |
-| `PeerTrust.swift` | `PeerTrust` |
-| `RefusingJobRunner.swift` | Default job runner that refuses before an external process starts. |
-| `TOMLEntrySplice.swift` | `TOMLEntrySplice` enum; byte-preserving TOML table splicing and ownership fields |
+| `NativeAgentEngine+ContactCommands.swift` | User-initiated sends, original-scope Stop and held-message withdrawal |
+| `NativeAgentEngine+ContactEntries.swift` | Bind contact writes to the engine and data root |
 | `Turn+Agents.swift` | `Turn` parts agent conversations own: the user's own send and a user-approved host act |
 | `UserInitiatedSend.swift` | Exact user-requested contact send matching and one-shot consumption. |
 <!-- END GENERATED BLUEPRINT -->
@@ -2101,45 +2730,11 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AgentWorkspace/`
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AgentWorkspace/ -->
 | File | Owns |
 |---|---|
-| `AgentContactIdentity.swift` | Read checked peer identities and exact display names |
-| `AgentConversationExchange.swift` | Retain a contact exchange and its delivery evidence |
-| `AgentConversationNotice.swift` | Carry a contact notice into its continuation |
-| `AgentConversationQueued.swift` | Retain a queued contact send and its delivery holds |
-| `AgentConversationRecord.swift` | Retain conversation and send evidence |
-| `AgentConversationStop.swift` | Retain the state and time of a stopped contact send |
-| `AgentDiscoveryOffer.swift` | Retain and update checked peer discovery offers |
-| `AgentLocalHealth.swift` | Keep exact local contact-health evidence and checked updates |
 | `AgentMemo.swift` | `AgentMemo`: checked retained reads, invalidations and turn pins |
 | `AgentNamed.swift` | Bind room-scoped actions and look up current workspace names |
 | `AgentOpened.swift` | Application-launch attribution; observers close at work end or shutdown; apps still running are a body happening |
 | `AgentReadBadges.swift` | Retain per-root read badges and publish invalidation |
 | `AgentRoomCache.swift` | Session-scoped room bindings with bounded lasting item names and current-draw verbs |
-| `AgentScreen+BuildRooms.swift` | Render source and file rooms and bind their actions |
-| `AgentScreen+CommsRooms.swift` | Render communication rooms and bind reads and actions |
-| `AgentScreen+ContactRooms.swift` | Render contact and helper rooms and conversation tails |
-| `AgentScreen+ConversationDoorLines.swift` | Read indexed transcript doors and group exact exchanges |
-| `AgentScreen+DeskRooms.swift` | Render Desk items and notes and bind their actions |
-| `AgentScreen+Home.swift` | Render Home and acknowledge the readings it shows |
-| `AgentScreen+Jobs.swift` | Read and render owner job progress |
-| `AgentScreen+LifeRooms.swift` | Render Life rooms and bind their named actions |
-| `AgentScreen+MacRoom.swift` | Read and render the Mac body room |
-| `AgentScreen+Names.swift` | Persist durable workspace slugs and stable numbering |
-| `AgentScreen+People.swift` | Read contact and helper state and render their delivery failures |
-| `AgentScreen+Queue.swift` | Gather queue evidence and bind named workspace actions |
-| `AgentScreen+RecentLife.swift` | Read recent thoughts, acts and owed events from the experience record |
-| `AgentScreen+Rooms.swift` | Route named rooms and resolve their bound actions |
-| `AgentScreen+Senses.swift` | Read sensory coverage and recent evidence |
-| `AgentScreen+Text.swift` | Shape shared room text and failure evidence |
-| `AgentScreen+TextRooms.swift` | Render generic room text and bind stable named actions |
-| `AgentScreen+Today.swift` | Read and render today's conversations: doors, lines each way and a read for each |
-| `AgentScreen+WebRooms.swift` | Render browser rooms and bind tab actions |
-| `AgentScreen+WorldChanges.swift` | Mark, compare and acknowledge seen world evidence |
-| `AgentScreen+WorldGlance.swift` | Render the current world glance without acknowledging it |
-| `AgentScreen+WorldRead.swift` | Read checked retained world projections and freshness |
-| `AgentScreen.swift` | Resolve workspace targets to pages and bound actions |
-| `AgentScreenPreview.swift` | Bind the workspace preview invocation and compose its glance and room text |
-| `AgentScreenRooms+Agents.swift` | `AgentScreen`, `agentsTarget`, `delegationsRoom`: exact owner liveness; crews are the agent's lines |
-| `AgentScreenRooms+Core.swift` | `AgentScreen`: `familyRoom`, `coreAction`, `coreProjection` |
 | `AgentWorkSession.swift` | Select and project the agent's work conversations |
 | `AgentWorkspace+MailBinding.swift` | Resolve bound Mail arguments from workspace references |
 | `AgentWorkspace+ReadReferences.swift` | Resolve workspace evidence references |
@@ -2165,30 +2760,21 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AgentWorkspace/`
 | `AgentWorkspaceSavedReply.swift` | `AgentWorkspaceSavedReply` struct; `title`, `evidence` |
 | `AgentWorkspaceScreenPreview.swift` | Read-only home and current room previews |
 | `AgentWorkspaceWork.swift` | `AgentWorkspaceWork`: Desk reads, existing app edits and owner continuations |
+| `AgentWorld+Consequence.swift` | What a thought changed: per invocation of its turn, every distinct handle a folded act with an occurred effect changed, else the outermost standing receipt |
 | `AgentWorld.swift` | Hold retained world evidence, freshness and source failures |
 | `BodyQueue.swift` | `BodyQueue`, `BodyFinding`, `file`, `resolve`: stable finding identities |
 | `CarriedHabits.swift` | `CarriedHabits`: bounded trials; daily offers never bind |
 | `ChatWorkspaceBinding.swift` | Bind workspace reads to the originating turn |
 | `ChromePageMirror.swift` | Retain mirrored Chrome tabs and resolve exact page rows |
-| `ContactReplyReads.swift` | Retain checked acknowledgments of contact replies |
-| `ContactThread+Projection.swift` | Project exact contact transcripts and dispatch typed contact entries |
-| `DelegationFileCache.swift` | Cache checked delegation reads by source identity |
-| `DelegationReadout.swift` | retain source availability and distinct delivery/execution times |
-| `DelegationStatusProjector.swift` | Project retained delegation status from its sources |
 | `FamiliarLines.swift` | `FamiliarLines`, `mind/familiar.bin`: first encounters alone prime recall |
-| `HomeFace+Rows.swift` | Home's sections as keyed facts with the stem's verdict codes; approvals and the night's trials as the user's levers |
-| `HomeFace.swift` | Home packet for `native-home`: named owner facts, thoughts, owed, attention and gaps |
 | `HumanConversationIndex.swift` | bounded human index; unavailable source/revision never invents provenance |
 | `HumanConversationRead.swift` | Project checked user conversation evidence |
-| `IntentionClock.swift` | `IntentionClock`: a MY QUEUE rhythm's occurrences from its own anchors, grace and end |
 | `MacRoomBody.swift` | Turn-free body readings for Home and the Mac room, and the window observed by a Mac verb |
 | `MacScreenPreviewBus.swift` | Shared masked screen previews, capture geometry and bounded read text; source replacement clears stale content. |
-| `MyQueueReady.swift` | Project checked queue due times, readiness and moment lines |
-| `NativeAgentEngine+ContactEntries.swift` | Bind contact writes to the engine and data root |
+| `MyQueueReady.swift` | Project checked queue due times, readiness, speech delivery identity, compact queue rows and moment lines |
 | `SurfaceLayoutLive.swift` | Observe and publish live layout snapshots through LatestRead |
 | `SurfaceLayoutStore.swift` | Read, check and write versioned surface layout snapshots |
 | `ToolSignature.swift` | `call`, `doorArgs`: checked argument shapes |
-| `TrialLevers.swift` | `TrialLevers`: the night's trials as the user's levers, one producer for every page that draws them (Home, Today) |
 | `Turn+Workspace.swift` | `Turn` part the workspace owns: the turn's screen-preview sink |
 | `UntrustedText.swift` | Neutralize action-like markup in room text |
 | `WorkContextQuery.swift` | `WorkContextQuery` struct; `matchedTerms`, `score` |
@@ -2199,11 +2785,11 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AgentWorkspace/`
 | `WorkspaceReadout.swift` | `workspace-readout.js`: bound owner facts, named actions and app discovery |
 <!-- END GENERATED BLUEPRINT -->
 
-#### Agents
+#### AgentLink
 
-Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Agents/`
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Surfaces/AgentLink/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Agents/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Surfaces/AgentLink/ -->
 | File | Owns |
 |---|---|
 | `AgentBridgeCompletionRouter.swift` | `AgentBridgeCompletionRouter`, `validatedRoute`, `deliverAnswer` |
@@ -2226,101 +2812,51 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Agents/`
 | `AgentContactTasks+Replies.swift` | Retained caller results, canonical task reply recovery and exact fetch accounting. |
 | `AgentContactTasks.swift` | Contact task ownership, replay admission, workers, subscriptions and terminal settlement. |
 | `AgentContacts.swift` | Engine-owned contact tasks and execution across peer doors and continuations. |
-| `AgentConversationContinuation+BotResults.swift` | Completed helper runs, their conversation deliveries and own-page settlement. |
-| `AgentConversationContinuation.swift` | Queued send resumption, delayed contact replies and retained reply delivery. |
-| `AgentConversationRecord+PeerHealth.swift` | Peer-health projection from recorded exchange and receipt evidence. |
 | `AgentPeerReplayClaimStore.swift` | `AgentPeerReplayClaimStore` |
-| `ChatGPTDotConversation.swift` | `ChatGPTDotConversation`, `refresh`, `conversation`, `TurnAdmission` |
 | `ClaudeBridgeMessageRuntime.swift` | Claude bridge reply waits and settlement through accepted turn exit. |
 | `ClaudeBridgeRuntime+Debug.swift` | Authenticated organism debug routes using the listener's existing request claim and response latch |
 | `ClaudeBridgeRuntime+Operations.swift` | Bridge endpoint admission and actual-exit settlement preserve turn steering on repair births |
 | `ClaudeBridgeRuntime.swift` | Retain accepted work until exit; connections own passive reads. |
 | `ClaudeBridgeStateProjection.swift` | Bridge state; recent notes read ForPerson's in-memory inbox and retain read failures |
-| `DesktopAgentConversationRoute.swift` | Desktop courier turn admission, constrained dispatch and retained send settlement. |
-| `DesktopChatRoute+ThreadMemory.swift` | Opening-message identity retained per desktop contact and thread. |
-| `DesktopChatRoute+Window.swift` | Active AX window, thread, composer, input and reply observation. |
-| `DesktopChatRoute.swift` | Desktop send and read admission with exact-return certainty and settlement. |
-| `DesktopComposer.swift` | The compiled desktop routes' shared step failure and exact composer read. |
-| `DesktopConversationTools.swift` | Verified desktop courier tool dispatch and send evidence. |
-| `DesktopLane.swift` | Desktop ticket ownership, user priority and safe keyboard handover. |
-| `DesktopRouteObservation.swift` | Sendable observation owns locked wake state; AX and workspace events wake cancellable desktop waits. |
-| `GrokBotConnection.swift` | `Resources/abilities/grok-bot-setup.js`, `Parts.call`; Uncertain setup never authorizes resend. |
-| `GrokInboundReply.swift` | `TurnAdmission.admittedRun`, `settle`; Claim and retain handovers through actual exit. |
+| `EngineAgentBridgeCompletionSender.swift` | Deliver bridge completion to local chat, connectors and the phone |
 | `HumanConversationReplyService.swift` | `HumanConversationReplies.reply` |
 | `NativeAgentA2AWire+Parts.swift` | A2A content validation; file byte ceiling comes from Shared's `ChatAttachmentTypeResolver` |
 | `NativeAgentA2AWire+Push.swift` | `AgentContactCallback`, `AgentContactPushConfig` |
 | `NativeAgentA2AWire+REST.swift` | `AgentContactA2AEndpoint.handleREST` |
 | `NativeAgentA2AWire.swift` | A2A HTTP bindings use contact task workers; turns execute through shared chat |
 | `NativeAgentMCPWire.swift` | MCP negotiation, parsing, caller-supplied request identity and reply projection |
-| `OwnLineDoor.swift` | `OwnLineDoor`: agent.job self runs a turn of the agent's in its own work conversation, admitted like any turn |
 | `ReplyCompletionLedger+Delivery.swift` | Retained reply delivery reconciliation, artifact acceptance and terminal receipts. |
 | `ReplyCompletionLedger+Locations.swift` | Completion receipt locations for Claude, contact and human replies. |
 | `ReplyCompletionLedger.swift` | Digest claims, cached replies, uncertain outcomes, recovery and terminal receipt retention. |
 | `TurnRequest+AgentContacts.swift` | Run an admitted contact turn through chat with the held turn identity. |
 <!-- END GENERATED BLUEPRINT -->
 
-#### AppToolRuntime
+#### Pages
 
-Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/`
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Pages/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Pages/ -->
 | File | Owns |
 |---|---|
-| `AdmittingDoor.swift` | Invocation key for the admitting DoorPipeline |
-| `AppAction+Preview.swift` | Action-owned preview eligibility |
-| `AppAction.swift` | Action declarations, folded gates, argument policy and effect receipts |
-| `AppActionEnvironment.swift` | App effects and program-host binding for an admitted call |
-| `AppActionExecution.swift` | Bound effects, execution context and notes |
-| `AppActions+AbilityGroup.swift` | Ability action declarations |
-| `AppActions+AgentGroup.swift` | Agent action declarations |
-| `AppActions+AgentPageVerbs.swift` | Owner page commands for Desk, memory, Graph, identity and helpers |
-| `AppActions+BotGroup.swift` | Bot action declarations |
-| `AppActions+BrowserGroup.swift` | Browser action declarations |
-| `AppActions+ChatGroup.swift` | Chat action declarations |
-| `AppActions+ChatHistoryGroup.swift` | ChatHistory action declarations |
-| `AppActions+ComesToMind.swift` | The ask's nearest reads among the agent's own parts, ranked as find ranks, for the turn's context |
-| `AppActions+Contracts.swift` | Argument shapes, dependency flags and canonical live contracts |
-| `AppActions+Declarations.swift` | Seed actions, owner schemas, fixed input and hot-action vocabulary |
-| `AppActions+DeskGroup.swift` | Desk action declarations |
-| `AppActions+Discovery.swift` | Guides, schema constraints, examples and scalar-list discovery |
-| `AppActions+FilesGroup.swift` | Files action declarations |
-| `AppActions+HomeGroup.swift` | Home action declarations |
-| `AppActions+KeptParts.swift` | Bounded kept-part glance and retained run evidence |
-| `AppActions+MacGroup.swift` | Mac action declarations |
-| `AppActions+MemoryGroup.swift` | Memory action declarations |
-| `AppActions+MindGroup.swift` | Register app actions for the mind group |
-| `AppActions+PersonalAppsGroup.swift` | PersonalApps action declarations |
-| `AppActions+PersonalityGroup.swift` | Personality action declarations |
-| `AppActions+ProvidersConnectorsCapabilitiesVerbs.swift` | The verbs the rows of Providers, Connectors (Telegram, iPhone, agents) and Capabilities call that no other verb runs; each is a `connections` host verb running the code its row ran |
-| `AppActions+QueueGroup.swift` | Queue action declarations |
-| `AppActions+Ranking.swift` | Exact ids/pages precede checked semantic matches; item gaps stay local |
-| `AppActions+SenseVerbs.swift` | Sense actions and their offered declarations |
-| `AppActions+SettingsGroup.swift` | Settings action declarations |
-| `AppActions+StudioGroup.swift` | Studio action declarations |
-| `AppActions+TraceGroup.swift` | Trace action declarations |
-| `AppActions+TrustSettingsVerbs.swift` | The verbs Trust's and Settings' rows call beyond `setting.set` and the existing backup, history and grant verbs: the Mac's own buttons, each the user's lever where it needs the user at the Mac |
-| `AppActions.swift` | One native/authored/guidance/sense inventory and policy bindings |
-| `AppDoorRoute.swift` | Held routing state for an admitted app call |
-| `AppScriptRunner.swift` | Gated JavaScript host and live argument contracts |
 | `AppToolExecutor+ActionAdmission.swift` | Action resolution, binding, ownership and preview |
 | `AppToolExecutor+ActionArguments.swift` | Shared argument binding and normalization |
 | `AppToolExecutor+ActionReceipts.swift` | Execute admitted calls and settle receipts with owner observations |
 | `AppToolExecutor+AppDoor.swift` | Resolve mounted visible input and route admitted calls, deeds, actions and undo replay |
 | `AppToolExecutor+BatchApproval.swift` | Group eligible calls on one card |
-| `AppToolExecutor+BatchValues.swift` | Returned-value binding, checks and closing words |
+| `AppToolExecutor+BatchValues.swift` | Returned-value binding, checks and closing words: one judge for a batch's and a script's `then_say` |
 | `AppToolExecutor+Browser.swift` | Browser calls and transient preview |
 | `AppToolExecutor+BrowserReads.swift` | Fresh and sense-backed page reads |
 | `AppToolExecutor+BrowserSetup.swift` | Chrome status and platform runner |
-| `AppToolExecutor+CardVerbs.swift` | `AppToolExecutor.personDecided`, the one admission of the user's own act in the inbox and card handlers |
+| `AppToolExecutor+CardVerbs.swift` | Match bound app arguments to handler input and delegate to `PermissionLaw.personDecided` |
 | `AppToolExecutor+ChromeControl.swift` | Checked Chrome control and motor receipts |
 | `AppToolExecutor+ChromeFields.swift` | `AppToolExecutor`, `resolveChromeTarget`, `chromeFields`, `runChromeFieldsCall`; observed-field batches |
 | `AppToolExecutor+ComposerActions.swift` | Read and act on a held composer |
 | `AppToolExecutor+DoorBatch.swift` | Apply step-by-step admission, ordered effects, Stop and settlement |
 | `AppToolExecutor+DoorPages.swift` | Resolve the current sidebar page, page and item lookup, access and versions |
 | `AppToolExecutor+DoorReading.swift` | Direct home engine entry, page/item/find reads and call-fit census |
-| `AppToolExecutor+DoorScript.swift` | Enter the gated script runner |
+| `AppToolExecutor+DoorScript.swift` | Enter the gated script runner; prove a script's `then_say` from the host's own receipt of every call it made |
 | `AppToolExecutor+DoorUndo.swift` | Undo admission and replay |
-| `AppToolExecutor+FoldedActions.swift` | Folded execution and preflight |
+| `AppToolExecutor+FoldedActions.swift` | Folded execution and preflight; a named ability action's answer is its run's `returned` with the run's receipt (`partRunReceipt`) laid over it |
 | `AppToolExecutor+HealthReads.swift` | Doctor and Telegram results |
 | `AppToolExecutor+HomeArrive.swift` | One world happening from the admitted caller |
 | `AppToolExecutor+InteractionCards.swift` | Card admission, actions and grant settlement |
@@ -2330,16 +2866,23 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/`
 | `AppToolExecutor+MyQueue.swift` | `runMyQueue`; Exact-id intentions, schedules, habits and closure receipts |
 | `AppToolExecutor+Notifications.swift` | Notification and chat post effects and receipts |
 | `AppToolExecutor+PagePresentation.swift` | Present held pages and their read evidence |
+| `AppToolExecutor+PaneLook.swift` | pane.look: the agent's own pane (or kept page, or a pane pane.show only tried) drawn by the window process apart from every window and handed to the turn as an image the way a look's pixels are, with its words, the surface and width it was drawn at and, for a live pane, the window's one presentation of it (the same a show and a room answer with), else whether the user has it on screen; a closed pane a show brings back is not drawn, and the answer says how to bring it back; no window, no drawing |
+| `AppToolExecutor+PaneRead.swift` | pane.read: what each view in the agent's pane holds now: a source that failed to load or play, said as the window holds it, and for each live page what it shows now as the window process holds it (the address it is on after the user's clicks, its title and the text in its viewport, from one snapshot of the page the pane was admitted with), or why it could not be read (refused, not seen, an earlier source still in the window, failed); every field and the words built from the same values through the redactor browser.read_text uses, an address's user and password dropped; marked as web content; with no window, nothing to read |
+| `AppToolExecutor+PaneRoom.swift` | The room pane.room reads and pane.show and pane.hide answer with: the pane's own window frame as applied, each display's visible frame, the HUD's panes, every pane window of the agent's and the frontmost app's windows (name and frame), as fields and one plain paragraph, and the rule for place, x, y, width and height; hud.set: the HUD chat and layout lock through the window, and the standing choices saved in the preferences with no window needed: the panes' until (`pane_until`, turn or closed) and the HUD's glass (`glass`, a `GlassLook` or default), hud.set saying the glass as saved and pane.room as the window resolved it (whether Reduce Transparency draws it solid included), with its measured contrasts; a show's answer saying whether its height settled to the revision it showed, or why not; a show's answer saying the window's one presentation of the pane (`presentation`) and a room's saying each pane this conversation holds (`presentations`), in the window's words, from the presentation it has mounted, never a guess from the mode; a glass argument read once (`glass`); pane.room also says which panes kept until closed did not come back, and this conversation's closed panes a show brings back |
 | `AppToolExecutor+PartRun.swift` | Part admission, previews, stopped-run checkpoints from the private journal, Desk reservations and settlement |
 | `AppToolExecutor+Photos.swift` | `AppToolExecutor`, `runPhotosRead`; Read-only PhotoKit metadata and permission remedies |
 | `AppToolExecutor+QuietMind.swift` | Owner previews precede bootstrap and effect callbacks |
 | `AppToolExecutor+QuietSelfAdmin.swift` | `AppToolExecutor`, `performMacSelfAppRoute`, `behind`, `quietPosture`, `freshQuietPosture`; posture |
-| `AppToolExecutor+RecordRead.swift` | Checked experience and trace reads |
+| `AppToolExecutor+RecordRead.swift` | Checked experience and trace reads in bounded pages that continue without naming an anonymous row |
 | `AppToolExecutor+RepairRelease.swift` | Explicit release of owed repairs and turn reconciliation |
+| `AppToolExecutor+RepairReport.swift` | Accept a helper or scheduled run's blocker through RepairOwed |
 | `AppToolExecutor+ScriptHost.swift` | Bind an app turn to the script host |
 | `AppToolExecutor+SenseMake.swift` | `AppToolExecutor`; Author captured material under owner-off authority |
 | `AppToolExecutor+Senses.swift` | Gated corner reads and in-turn acts |
-| `AppToolExecutor+ToolSchemas.swift` | `AppToolExecutor`, `appToolSchemas`, `modelSchemas`; the agent's hand, drawn again only when it can change |
+| `AppToolExecutor+ToolSchemas.swift` | `AppToolExecutor`, `appToolSchemas`, `modelSchemas`; the agent's hand, kept across launches in `chat/hand.json` and drawn again when One Door's kept-hand rule does not keep it |
+| `AppToolExecutor+TurnPlan.swift` | Bind plan edits to the caller's live turn and refresh its face |
+| `AppToolExecutor+TurnRecord.swift` | `turn.record`: the record the turn faces' projection keeps of a turn (by default the calling turn, else the one named), read whole with the time it was read (its declared plan kept out of the conversation's saved receipt, wherever in an `app` call's answer, a batch's receipts included, a turn record stands), or refused when the app holds no record of that turn (or, in a turn an untrusted peer steers, when it is another conversation's) |
+| `AppToolExecutor+UnfinishedFace.swift` | A fixed face a pane.show refused as bad_face, held on its turn by the pane's id with the title, reads, keys, until and glass that call gave (`UnfinishedFaces`, a turn part `TurnDispatchClosure.withTurn` makes for its own turn id and clears when that turn settles); the refusal names the repair call (dry when the refused call was dry), and the same pane.show with repair {at, value} or a list of them (at a path as a fault names it, value null removing a key or item that is there) mends that held face at the door, before the script credential check, and shows it through the ordinary show, nothing published until it draws; a repair that cannot reach its path changes nothing held, a mended face refused again is held in its place, a repair with no held face says so, and a show of a face or code under that id that succeeds lets the held face go |
 | `AppToolExecutor+UpkeepTarget.swift` | Read and check the target for app upkeep |
 | `AppToolExecutor.swift` | Composition, presentation binding and platform entry |
 | `AppToolPresentationBinding.swift` | A turn’s attached host and presentation |
@@ -2347,73 +2890,22 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/`
 | `ChatToolInvocation+AppExecution.swift` | Held execution and interaction wait |
 | `ChatToolPlatformPort.swift` | Platform chat adapters |
 | `ChromePageText.swift` | `ChromePageText`, `VisiblePageText`, `project`, `rows`, `next`, `contentVersion`; shared text, rows and versions |
-| `DoorBoundCall.swift` | Held evidence from app action binding through settlement |
 | `DoorNotesSnapshot.swift` | Script-owned inbox snapshot and nested batch versions, handed through `AppActionExecution` |
 | `DoorPageAccess.swift` | Declare page read access |
 | `ExistingCornerReadOperation.swift` | Held corner-read context |
 | `ExistingCornersReaders.swift` | Resolve source addresses and check read evidence |
 | `ExistingCornersSourceProvider+NativeReads.swift` | Gated corner reads and observations |
-| `MemoryRootArguments.swift` | Declared arguments shared by memory-root actions |
-| `MobileTrustAction+PresetAction.swift` | trust preset action receipts |
-| `MobileTrustAction+PresetPolicy.swift` | Plan the policy changes for a mobile Trust preset |
-| `MoodTintPreference.swift` | Persisted mood tint preference |
-| `NativeActionRoutes.swift` | `NativeActionRoutes`, `runNativeAction`, `swiftNativeActionRecords`; canonical native receipts |
-| `NativeAgentNotificationDefaults+ToolInput.swift` | `NativeAgentNotificationDefaults`: `parseInput` |
 | `NativeChromeNews.swift` | Chrome watch lifecycle and sense news |
-| `NativeSkillRegistryActions.swift` | user-facing enable through `Parts`; `enableSkill` |
-| `PartFaces+AuthoredPageDescriptions.swift` | Declared authored pages for discovery |
-| `PartThoughtTools.swift` | Part thought shares the originating ToolHost and gate chain; retains uncertain effects |
-| `PhoneSensesGuide.swift` | Pairing guide reads canonical phone evidence and per-organ setup |
-| `QuietArgumentRefusal.swift` | Typed argument refusal from an app-owned operation |
-| `QuietBackupRestoreFailure.swift` | Typed backup restore failure and effect evidence |
-| `QuietChatSessionCommandPort.swift` | Mounted chat-session command interface |
-| `QuietChatSessionCommands.swift` | Resolve and execute mounted chat-session commands |
-| `QuietChatSessionScope.swift` | Conversation scope for a mounted chat command |
-| `QuietChatTranscriptPort.swift` | Mounted chat transcript reads |
-| `QuietCognitionLane+Settings.swift` | Cognition-lane fields for Settings |
-| `QuietCognitionLane.swift` | Settings identity of a cognition lane |
-| `QuietComposerCommandPort.swift` | Mounted chat composer command interface |
-| `QuietComposerCommands.swift` | Inspect and act on a mounted chat composer |
-| `QuietComposerEffort.swift` | Effort selection interface for a mounted composer |
-| `QuietComposerModel.swift` | Model selection interface for a mounted composer |
-| `QuietComposerOutcome.swift` | Composer command result |
-| `QuietInboxHost+Commands.swift` | Inbox command targeting, authority and receipts |
-| `QuietInboxHost.swift` | Mounted Inbox interface for checked reads and actions |
-| `QuietLowerOnlySettingsHost.swift` | Settings operations, lower-only rows and checked Slack policy |
-| `QuietProviderAccount+Settings.swift` | Provider account fields for Settings |
-| `QuietProviderAccount.swift` | Provider account facts used in Settings |
-| `QuietProviderModel.swift` | Provider model facts used in Settings |
-| `QuietSetting.swift` | Checked setting declaration, read and write |
-| `QuietSettingError.swift` | Typed Settings command failures |
-| `QuietSettingWrite.swift` | Settings write effect and detail |
-| `QuietSettings+Authority.swift` | Decision checks, direction rules and value decoding |
-| `QuietSettings+AuthorityRows.swift` | Trust, posture and Mac control settings |
-| `QuietSettings+BotSchedules.swift` | Bot cadence rows; mutation rereads canonical definitions |
-| `QuietSettings+Models.swift` | Group model/account/effort transactions retain inheritance |
-| `QuietSettings+Navigation.swift` | Settings navigation labels from the canonical registry with off-main discovery |
-| `QuietSettings+Personality.swift` | Profile-owned name and checked-Trust dream controls |
-| `QuietSettings+PlatformRows.swift` | Platform, cognition and research settings |
-| `QuietSettings+RowBuilders.swift` | Checked setting constructors and write operations |
-| `QuietSettings.swift` | Ordered catalog assembly and lookup |
-| `QuietSettingsHost.swift` | Mounted Settings interface for checked reads and writes |
-| `QuietSettingsHostProvider.swift` | Resolve the mounted Settings host |
-| `QuietToolHost.swift` | UI-backed app actions |
-| `QuietToolPresentationPort.swift` | Page presentation interface |
-| `QuietTrustPresetOutcome.swift` | Receipt for applying a Trust preset |
-| `QuietWriteDetail.swift` | Owned readback detail after a Settings write |
-| `ShotgunPreference.swift` | Persisted Shotgun preference |
-| `SimpleViewMode+Preferences.swift` | Stored key and app settings for simple view mode |
-| `SwiftToolDispatcher+AppEnvironment.swift` | Dispatcher binding to app-owned effects |
-| `TrustPolicyPresetPlan.swift` | Changes and evidence from a checked Trust preset plan |
 <!-- END GENERATED BLUEPRINT -->
 
-#### ApprovalTransactions
+#### Approvals
 
-Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/ApprovalTransactions/`
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Approvals/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/ApprovalTransactions/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Approvals/ -->
 | File | Owns |
 |---|---|
+| `ApprovalActionText.swift` | `ApprovalActionText`: approval action/reason presentation; original arguments remain execution authority |
 | `ApprovalChatCards+Interactions.swift` | Conversation mirrors and Telegram receipts read the matter's doors; every answer settles the origin |
 | `ApprovalChatCards.swift` | One mirror writes the ask's card in the user's conversation when owed, then accepts the door with the row |
 | `ApprovalExecution+ApprovedTurn.swift` | Approved effect turn constructed from its host context and resolution envelope. |
@@ -2424,57 +2916,48 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/ApprovalTransactions/`
 | `ApprovalExecution+Settlement.swift` | Provenance checks precede spend; receipts precede continuation. |
 | `ApprovalExecution+Subjects.swift` | Domain outcomes feed shared settlement. |
 | `ApprovalExecution.swift` | Shared tap or user-message authority; approval execution retains outcomes until receipt settlement |
+| `ApprovalInboxInjectionApprovalVerifier.swift` | Verify exact injection approval against the inbox |
+| `ApprovalLoadFailurePresentation.swift` | Explain a failed approval read with the retained row count |
+| `ApprovalNotificationDelivery.swift` | Approval observation delivers conversation cards; ForPerson owns the inbox reading and owed doors |
+| `ApprovalRequest+Recovery.swift` | Project retained approval decisions and recovery routes |
 | `ApprovalTransactionEffects.swift` | Host effect port for approval execution and approved replay. |
+| `ApprovalsFacade.swift` | Publish checked approval reads and compare and settle decisions |
+| `AutonomyGate.swift` | Resolve Trust and file approval requests |
 | `DeskClickApprovalFiler.swift` | Package-scoped local-click approval filing under `ApprovalTransactions` |
 | `ICloudChatFileAccessPolicy+ApprovalJSON.swift` | Core JSON projection of the phone chat file-access ceiling. |
-| `InboxActionVocabulary+ApprovalDecisions.swift` | Approval decisions within the signed Inbox action vocabulary. |
 | `InboxCardActions.swift` | Inbox actions change the matter's reading; putting away an open ask first declines through its resolver |
-| `InlineCardModel.swift` | Inline card state, choices and control values. |
-| `InlineCards.swift` | Inline card projection from canonical state, controls and outcomes. |
-| `InlineInteractionCoordinator+ChatLifecycle.swift` | `InlineInteractionCoordinator`; Verify control effects. |
-| `InlineInteractionCoordinator+Continuation.swift` | Claim before replay; settle after Stop. |
-| `InlineInteractionCoordinator+MissingProvider.swift` | `InlineInteractionCoordinator.raiseMissingChatProvider`; Text-only resume. |
-| `InlineInteractionCoordinator+Persistence.swift` | Checked same-row persistence and originating envelopes |
-| `InlineInteractionCoordinator+Replay.swift` | Resume approved turns and replay the admitted tool call |
-| `InlineInteractionCoordinator+Verification.swift` | Canonical owners alone confirm completion. |
-| `InlineInteractionCoordinator.swift` | Transcript CAS owns answers; asks are matters born with origin doors and verified answers settle decide |
-| `InlineInteractionDelivery.swift` | Transcript-owned asks file one matter with origin doors; inbox pointers read ForPerson |
-| `InlineInteractionPlatformPort.swift` | `InlineInteractionPlatformPort`; Platform effects, resolver authority. |
 | `MacChatTurnApproval.swift` | canonical turn approval projection, card visibility and inline authority state |
 | `MemoryApprovalTransactions.swift` | `MemoryApprovalTransactions` enum; `applyResolvedKindBackfill`, `stageKindBackfillIfNeeded` |
 | `NativeAgentChatApprovalFiler.swift` | File chat approval requests and retain exact peer attribution. |
 | `REMLessonOrigin.swift` | `REMLessonOrigin`; Idempotent origins preserve source disclosure. |
-| `TelegramApprovalFiler.swift` | Telegram prompt transactions, buttons, answers and delivery receipts. |
-| `TelegramInboxDoor.swift` | Inbox port for Telegram approval prompt receipt and delivery. |
 | `Turn+Approvals.swift` | `ApprovalResolutionProvenance.resolvingTurn`: tap envelopes; message records recreate no user authority |
 <!-- END GENERATED BLUEPRINT -->
 
-#### AttentionRouting
+#### PersonDelivery
 
-Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AttentionRouting/`
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/PersonDelivery/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AttentionRouting/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/PersonDelivery/ -->
 | File | Owns |
 |---|---|
 | `AttentionDelivery.swift` | Define attention delivery intent |
+| `AttentionDeliveryPorts+EngineDelivery.swift` | Connect phone and engine attention delivery |
 | `AttentionDeliveryPorts.swift` | Host ports classify delivery; phone receipts never imply acceptance |
 | `AttentionOrigin.swift` | Carry the source attribution for an attention delivery |
 | `AttentionOutcome.swift` | Carry the observed transport result of attention delivery |
 | `AttentionRouter+HeldDelivery.swift` | Release ForPerson's owed deliveries; retain failed observation results |
 | `AttentionRouter+Policy.swift` | The user's door rules: paired phone, originating thread, Mac while the user is there; quiet hours |
-| `AttentionRouter+RequestedResults.swift` | Result and bot-condition matters; transcript acknowledgement follows every door's acceptance |
+| `AttentionRouter+RequestedResults.swift` | Result and bot-condition matters; a retry keeps the first body and destination; transcript acknowledgement follows every door's acceptance |
 | `AttentionRouter.swift` | Reserve retained attention deliveries, route them and settle their outcomes |
 | `AttentionSurface.swift` | Define eligible attention delivery surfaces |
-| `MindStream+Night.swift` | Night and rest admission, cognition settlement and handoff. |
-| `MindStream+Returns.swift` | Conversational returns, retained completion delivery and owed evidence. |
-| `MindStream+Thought.swift` | Thought admission, reading, execution and settled experience. |
-| `MindStream.swift` | Attention-stream admission, held work, lifecycle and close settlement. |
+| `NativeAgentEngine+NotificationActions.swift` | `NativeAgentEngine.handleNotificationAction`; Authenticated native response admission |
 | `NativeAgentNotificationActions.swift` | Handle notification responses and copy callback values |
 | `NativeAgentNotificationPostResult.swift` | `NativeAgentNotificationPostResult`: confirmed native delivery fields |
-| `NativeAgentNotificationRoute.swift` | Define notification route and Desk handle keys |
+| `NativeAgentNotificationRoute.swift` | Define notification route, Desk handle and card keys |
 | `NativeAgentNotifications+MemoryReview.swift` | Post memory review notifications through the native notification owner |
 | `NativeAgentNotifications.swift` | Post Mac notifications and settle callbacks, authorization and shutdown |
 | `NativeAgentScheduledProactiveScan.swift` | Checked source opportunities; ProactiveScanArguments owns admission and execution |
+| `NotificationDefaults.swift` | `NotificationDefaults`; Shared title resolution. |
 <!-- END GENERATED BLUEPRINT -->
 
 #### BackgroundWork
@@ -2487,29 +2970,14 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/BackgroundWork/`
 | `AssistanceCardContent.swift` | Assistance content supplied to background work |
 | `BackgroundWorkLease.swift` | `BackgroundWorkLease` actor; persisted window claims and release of the holder’s newest unused claim |
 | `BackgroundWorkNotificationPort.swift` | Attention notification dependency for background work |
-| `BackupTrigger.swift` | Backup trigger wire values |
 | `BodyNotice.swift` | Publish and resolve one ordered body-notice episode |
 | `BodyReport.swift` | Fatal-signal/process-exit logging into the lives record `BodyReport` reads |
-| `ChatSurfaceBackgroundWork.swift` | `ChatSurfaceBackgroundWork`, `makeTelegramChatHandler`, `fileSystemPermissionNotice`; chat delivery |
 | `DataRootDiskHygiene.swift` | Measure disk use and classify storage residue |
-| `DataRootDiskHygieneCheck.swift` | Reserve the daily disk reading and deliver its notice |
-| `DelegationBackgroundWork.swift` | Settle delegation outcomes and file or resolve notices |
-| `DelegationBackgroundWorkPort.swift` | Delegation delivery and reconciliation effects |
-| `DelegationDeferralState.swift` | Retain retry and notice-check deadlines |
-| `DelegationOutcome.swift` | Owner-proven terminal outcomes; durable cursor progress requires card settlement |
-| `DelegationOutcomeCard.swift` | One stable delegated-job inbox card and grounded resident wake text |
-| `DelegationOutcomeCursor.swift` | Exact durable handled identities and receipt versions; advances only after corresponding card settlement |
-| `DelegationOutcomeEventRunner.swift` | Reconcile delegation outcomes from events and deadlines |
-| `DelegationOutcomeLoop.swift` | One delegation reconciliation/settlement runner; dry runs advance without a card or delegation settlement |
+| `DataRootDiskHygieneCheck.swift` | Record daily disk accounting completion, or its partial reading, after handling its notice |
 | `DeskNotifyRunner.swift` | Desk matters and nags; ForPerson changes arm the quiet-window end deadline, which releases owed doors |
 | `DiskHygieneReport.swift` | Measured disk use, offenders and per-owner read failures |
-| `DoctorAutoRunLoop.swift` | Run the due Doctor measurement and persist its snapshot |
-| `DoctorLoopHealth.swift` | `DoctorLoopHealth`, `LoopHealthVerdict`; Health and schedule rules |
-| `DoctorLoopRecovery.swift` | `DoctorLoopRecovery` enum; `checks`, `repair` over core loop-manager state |
-| `DreamBackgroundWork+Surprises.swift` | Read and render settled dream surprise evidence |
-| `DreamBackgroundWork.swift` | Dream and REM settlement; care and growth approvals tell their one ForPerson face |
-| `DreamSurprises.swift` | Project counted surprise evidence for the dream |
-| `HorizonViolation.swift` | Name and retain missed horizon prediction evidence |
+| `EngineBackgroundWorkHost.swift` | Platform effects supplied to resident background work |
+| `EngineBackgroundWorkPort+MaintenanceParts.swift` | Effect-free authored maintenance words, deadlines and trigger choices |
 | `LoopRestartOutcome.swift` | Reported outcome of a maintenance loop restart |
 | `MaintenanceBackgroundWork+Doctor.swift` | Register Doctor and publish or resolve its notice episodes |
 | `MaintenanceBackgroundWork+LoopRestart.swift` | Reload maintenance loops and resolve restart failures |
@@ -2517,482 +2985,132 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/BackgroundWork/`
 | `MaintenanceBackgroundWork.swift` | Compose maintenance and settle guarded reclamation |
 | `MaintenanceBackgroundWorkPort.swift` | Maintenance, storage and backup effects |
 | `ModuleLogging.swift` | `nativeLog`: module-local `ModuleLog` category for BackgroundWork diagnostics |
-| `OffDiskBackupRunner.swift` | Read backup deadlines and copy to protected off-disk storage |
-| `SurpriseReading.swift` | Read bounded settled traces, outcomes and owner evidence |
-| `UnattendedWork.swift` | `UnattendedWork.allowed`: the one admission for work the agent does while nobody is watching |
+| `UnattendedWork.swift` | Read checked Trust for unattended work; report admission from `PermissionLaw` |
 <!-- END GENERATED BLUEPRINT -->
 
 #### ChatSessionWork
 
-Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/ChatSessionWork/`
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Conversations/History/`
 
 Start with `SessionHistoryMessages` for replay admission and
 `SessionHistoryTail` for the retained window. The
 [conversation context contract](conversation-context-history.md) owns the
 input budget and history fitting.
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/ChatSessionWork/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Conversations/History/ -->
 | File | Owns |
 |---|---|
-| `ChatSecretRedactor.swift` | `ChatSecretRedactor` typealias |
-| `ChatSessionDirective.swift` | `ChatSessionDirective.recordURL`. |
-| `ChatSessionIndexReconciler.swift` | `ChatSessionIndexReconciler` actor; `reconcile` selects repairs and commits through ChatSessionIndexFile |
-| `ChatTranscriptDidChange.swift` | Typed transcript invalidation notification |
-| `ChatTranscriptEvidenceRendering.swift` | Persisted receipt evidence for history; a script's calls read as metadata, never raw results |
-| `ChatTranscriptToolMessageKind.swift` | `ChatTranscriptToolMessageKind` enum; `pendingApprovalID`, `pendingApprovalReason` |
-| `ChatTurnCompleted.swift` | Typed terminal-turn notification |
-| `ContextBudgetPolicy.swift` | Resolve model-window budgets for replay, recall and context packets |
-| `ContextWindowPolicy.swift` | Context-window readout from the powering model's verified default. |
-| `HistoryChatMessage.swift` | Retained row identity and immutable rendering memo |
-| `OutcomeDimensionStateAudit.swift` | Audit outcome evidence and dimension distributions |
-| `OutcomeDimensionStatePopulationReader.swift` | Read bounded transcript and reaction-evidence populations |
-| `OutcomeFeedbackStore.swift` | `OutcomeFeedbackStore`, `recordConversationContinuation`, `reactionEvidenceKeys`. |
-| `OutcomeTraceIdentity.swift` | `OutcomeTraceIdentity` enum; `normalized` |
-| `PriorChatSession.swift` | Participant-bound previous conversation lookup for transcript recall. |
-| `ResponseOutcomeObservationV2.swift` | Versioned outcome evidence and tool and motor references |
-| `SentTurnContext.swift` | Persist the exact sent context on the matching transcript row |
-| `SessionContextMeasurement.swift` | Measure context input and compare saved receipts |
-| `SessionContextRequest.swift` | Request sizing and replay inputs; current public evidence stays separate from live private context |
-| `SessionHistoryMessages.swift` | `admission`, `project`. |
-| `SessionHistoryPromptRenderer.swift` | `renderDetailed`, `recallQuery`; `Renderable.replay(words:)`, the one form every replayed row takes. |
-| `SessionHistoryReader.swift` | Checked full, tail, sampled and replay transcript reads with coverage and damage receipts |
-| `SessionHistoryTail.swift` | Stateless whole-turn checkpoints from the admitted replay and its row sizes. |
-| `SessionMessageProvenance.swift` | Preserve session-message identity, location and provenance |
-| `TranscriptSearch.swift` | `TranscriptSearchDocument`, `TranscriptSearch` |
-<!-- END GENERATED BLUEPRINT -->
-
-#### ChatToolRuntime
-
-Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/ChatToolRuntime/`
-
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/ChatToolRuntime/ -->
-| File | Owns |
-|---|---|
-| `ActionCatalog.swift` | Checked executor names, descriptors and schemas |
-| `ActionContext.swift` | Admitted action context and dispatch ports |
-| `ActionDescriptor.swift` | Bind checked argument shapes, descriptions and executors |
-| `ActionRuntime.swift` | Dispatcher dependencies and root-bound memory |
-| `AgentCancelArgs.swift` | Declared arguments for `AgentCancelArgs` |
-| `AgentCommsActions.swift` | Register contact and agent communication actions |
-| `AgentConnectArgs.swift` | Declared arguments for `AgentConnectArgs` |
-| `AgentContactsArgs.swift` | Declared arguments for `AgentContactsArgs` |
-| `AgentIntrospectArgs.swift` | Declared arguments for `AgentIntrospectArgs` |
-| `AgentMessageArgs.swift` | Declared arguments for `AgentMessageArgs` |
-| `AgentReadArgs.swift` | Declared arguments for `AgentReadArgs` |
-| `AnswerRoom.swift` | Turn answer budget and its turn part |
-| `AppDoorReentry.swift` | Gated app re-entry port |
-| `AppRelaunch.swift` | Wait for exit before relaunch; bound stalled settlement and quit. |
-| `ApprovedChatToolReplay+Matching.swift` | Match approved replay to the admitted call |
-| `ArtifactContext.swift` | Score and project historical artifact evidence |
-| `ArtifactFindArgs.swift` | Declared arguments for `ArtifactFindArgs` |
-| `BashArgs.swift` | Declared arguments for `BashArgs` |
-| `BodyDecidedRow.swift` | Present a decision and its count |
-| `BodyDecisionRollups.swift` | File rolling decisions and give settled rollups a new identity |
-| `BotActions.swift` | Register standing helper and shelf actions |
-| `BotAskArgs.swift` | Declared arguments for `BotAskArgs` |
-| `BotBudgetFields.swift` | Declared arguments for `BotBudgetFields` |
-| `BotCadenceFields.swift` | Declared arguments for `BotCadenceFields` |
-| `BotChatContract.swift` | Follow Chat unless pinned; reject conflicting settings. |
-| `BotCreateArgs.swift` | Declared arguments for `BotCreateArgs` |
-| `BotCronFields.swift` | Declared arguments for `BotCronFields` |
-| `BotDeleteArgs.swift` | Declared arguments for `BotDeleteArgs` |
-| `BotEventFields.swift` | Declared arguments for `BotEventFields` |
-| `BotIntervalFields.swift` | Declared arguments for `BotIntervalFields` |
-| `BotListArgs.swift` | Declared arguments for `BotListArgs` |
-| `BotPauseArgs.swift` | Declared arguments for `BotPauseArgs` |
-| `BotRunConversation.swift` | Helper conversation admission preserves the initiating turn's birth steering |
-| `BotRunOnceArgs.swift` | Declared arguments for `BotRunOnceArgs` |
-| `BotSettingsFields.swift` | Declared arguments for `BotSettingsFields` |
-| `BotUpdateArgs.swift` | Declared arguments for `BotUpdateArgs` |
-| `BoundDoorAction.swift` | Bound action evidence held on an invocation |
-| `BrowserActions.swift` | Register maps, web search and page reading actions |
-| `CanonicalToolNameDispatcher.swift` | Canonical tool names and their folded app action IDs |
-| `ChatActions+Turn.swift` | Register turn reads, interaction and image actions |
-| `ChatActions.swift` | Register workspace and chat history actions |
 | `ChatHistoryIndex+Day.swift` | Tally daily speech and routes by conversation from the existing history index |
 | `ChatHistoryIndex.swift` | Content hashes deduplicate reads; SQLite owns cold rows and receipts. |
 | `ChatHistorySearchRow.swift` | Persisted transcript row indexed for history search |
 | `ChatHistorySessionMetadata.swift` | Shared session metadata value |
-| `ChatMacIntegrationToolBridge.swift` | Bind Mac integrations to the originating turn |
-| `ChatToolDispatchTracer.swift` | `ChatToolDispatchTracer`, `isPreview`: Preserve redacted failure evidence. |
-| `ChatToolInvocation+ToolParts.swift` | Typed invocation values for dispatcher, program and observation calls |
-| `ChatToolJSONRedaction.swift` | `ChatToolJSONRedaction`, `redactedResultJSON`: Redact before preview bounds. |
-| `ChatToolOutcome.swift` | `ChatToolOutcome`: Share exact classification; preserve effect and repair evidence. |
-| `ChatToolSessionInjection.swift` | `ChatToolSessionInjection`: Caller input cannot verify identity. |
-| `CodexFinalReply.swift` | Read the final-message file as reply evidence |
-| `CodexImageGenerationHelp.swift` | `CodexImageGenerationHelp` enum |
-| `CodexImageGenerationInvocation.swift` | Codex image runner arguments and output paths |
-| `CodexImageGenerationProcessResult.swift` | Codex process outcome and reply evidence |
-| `CodexImageGenerationRequest+Controls.swift` | Normalize supported Codex image controls |
-| `CodexImageGenerationRequest.swift` | Codex image-generation request and inputs |
-| `CodexImageGenerationResult.swift` | Generated image files and Codex reply evidence |
-| `CodexImageRaster.swift` | Raster validation and type detection |
-| `CodexImageReference.swift` | Validated image reference for a Codex request |
+| `ConversationSearch.swift` | Canonical conversation ranking, saved-result readers and cause-preserving message index |
+| `HistoryChatMessage.swift` | Retained row identity and immutable rendering memo |
+| `PriorChatSession.swift` | Participant-bound previous conversation lookup for transcript recall. |
+| `SessionHistoryMessages.swift` | `admission`, `project`, `sealedCount`: the held messages no later row can join. |
+| `SessionHistoryPromptRenderer.swift` | `renderDetailed`, `recallQuery`; `Renderable.replay(words:)`, the one form every replayed row takes; `replayedUserText`, a user row as history replays it, which a whole-input-cache route also sends live |
+| `SessionHistoryReader.swift` | Checked full, tail, sampled and replay transcript reads with coverage and damage receipts |
+| `SessionHistoryTail.swift` | Whole-turn checkpoints from the admitted replay and its row sizes: the held boundary, half-budget steps past it, then the residual released at once. |
+| `SessionMessageProvenance.swift` | Preserve session-message identity, location and provenance |
+| `TranscriptSearch.swift` | `TranscriptSearchDocument`, `TranscriptSearch` |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Mind
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Mind/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Mind/ -->
+| File | Owns |
+|---|---|
+| `ArtifactContext.swift` | Score and project historical artifact evidence |
+| `ArtifactFindArgs.swift` | Declared arguments for `ArtifactFindArgs` |
 | `CommitMemoryArgs.swift` | Declared arguments for `CommitMemoryArgs` |
 | `ContextExpandArgs.swift` | Address an exact context item |
 | `ContextExpandRoute.swift` | Route exact context expansion under its held call |
 | `ContextLookupArgs.swift` | Declared arguments for `ContextLookupArgs` |
-| `ConversationReader.swift` | Choose the human or agent conversation reader |
-| `DelegationStatusArgs.swift` | Declared arguments for `DelegationStatusArgs` |
-| `DeskActions+Desk.swift` | Register Desk work and board actions |
-| `DeskActions.swift` | Register delegation status actions |
-| `DeskAddItemArgs.swift` | Declared arguments for `DeskAddItemArgs` |
-| `DeskAddRefArgs.swift` | Declared arguments for `DeskAddRefArgs` |
-| `DeskBlockedOnArgs.swift` | Declared arguments for `DeskBlockedOnArgs` |
-| `DeskCloseArgs.swift` | Declared arguments for `DeskCloseArgs` |
-| `DeskDeferArgs.swift` | Declared arguments for `DeskDeferArgs` |
-| `DeskNagControlArgs.swift` | Declared arguments for `DeskNagControlArgs` |
-| `DeskNoteArgs.swift` | Declared arguments for `DeskNoteArgs` |
-| `DeskProgressFields.swift` | Declared arguments for `DeskProgressFields` |
-| `DeskReadArgs.swift` | Declared arguments for `DeskReadArgs` |
-| `DeskReadOffset.swift` | Declared arguments for `DeskReadOffset` |
-| `DeskSetCadenceArgs.swift` | Declared arguments for `DeskSetCadenceArgs` |
-| `DeskSetNotifyArgs.swift` | Declared arguments for `DeskSetNotifyArgs` |
-| `DeskSetStatusArgs.swift` | Declared arguments for `DeskSetStatusArgs` |
-| `DeskUpdateItemArgs.swift` | Declared arguments for `DeskUpdateItemArgs` |
-| `DeskWaitArgs.swift` | Declared arguments for `DeskWaitArgs` |
-| `DeskWorkLogArgs.swift` | Declared arguments for `DeskWorkLogArgs` |
-| `DoorActionArguments.swift` | Registered action argument shapes and their identity |
-| `DoorAdmissionError.swift` | Argument admission failure evidence |
-| `DoorArgs.swift` | Typed input decoded against its declared fields |
-| `DoorArgsContract.swift` | Typed decoding and schema for an action’s arguments |
-| `DoorDecodeError.swift` | Argument decoding failure evidence |
-| `DoorDecoder.swift` | Decode and admit typed action arguments |
-| `DoorFieldDescriptor.swift` | Declared argument field and its schema |
-| `DoorNumberLiteral.swift` | Exact numeric literal accepted at the door |
-| `DoorObjectDecoder.swift` | Read declared fields and nested values from a door object |
-| `DoorObjectSchema.swift` | Declared fields and constraints of a typed object |
-| `DoorSchemaBuilder.swift` | Generate a checked schema from declared fields |
-| `DoorStringOrBool.swift` | String-or-boolean argument wire form |
-| `DoorStringOrInteger.swift` | String-or-integer argument wire form |
-| `DoorStringOrList.swift` | String-or-list argument wire form |
-| `DoorStringOrObject.swift` | String-or-object argument wire form |
 | `DreamDiaryReadArgs.swift` | Declared arguments for `DreamDiaryReadArgs` |
-| `DrivenAgentLaunch.swift` | Argument shape for launching a driven agent |
-| `EmptyPersonalIntegrationArgs.swift` | Empty connector argument shape |
-| `FileActions+FileContracts.swift` | Declared file read, metadata and mutation forms |
 | `ForgetMemoryArgs.swift` | Declared arguments for `ForgetMemoryArgs` |
-| `FourVerbPixelAttachment.swift` | Crop before deduplication; bounded JPEGs retain capture provenance |
 | `GetPersonaDocArgs.swift` | Declared arguments for `GetPersonaDocArgs` |
-| `GitArgs.swift` | Declared arguments for `GitArgs` |
-| `HumanConversationReader.swift` | Checked human transcript reads and opened views |
-| `HumanConversationSnapshot.swift` | Transcript extent and delivery provenance |
-| `ImageGenerateArgs.swift` | Declared arguments for `ImageGenerateArgs` |
-| `ImageGenerationAdmission.swift` | Image-generation policy admission and prompt bounds |
-| `ImageGenerationOutputFormat.swift` | Resolve image output formats |
-| `ImageGenerationToolError.swift` | Typed image generation failures |
-| `InlineInteractionModelOverride.swift` | `InlineInteractionModelOverride` enum; `binding` |
-| `InlineInteractionNeed.swift` | `InlineInteractionNeed` enum; `blocksTurn`, `envelope` |
-| `InlineInteractionRegistry.swift` | Checked inline interaction descriptors for connector, provider, permission and capability owners |
 | `InnerStateArgs.swift` | Declared arguments for `InnerStateArgs` |
 | `InnerStateProviding.swift` | Injected read port for inner-state evidence |
-| `MacActions+Act.swift` | One admitted Mac act and compound steps |
-| `MacActions+Builder.swift` | File, Git, shell, SwiftPM, install, restart and remote nodes |
-| `MacActions+Controls.swift` | Clipboard, menus and Mac navigation |
-| `MacActions+Perception.swift` | Screen capture, Mac reads, wait and activity |
-| `MacActions+System.swift` | Location, volume and system information |
-| `MacActions.swift` | Assemble Mac descriptors in their declared order |
-| `MacCallScene.swift` | Invocation key for a held Mac scene |
-| `MacNoArgs.swift` | Empty arguments for location and remote node listing |
-| `MacWireArgs.swift` | Shared dispatch adapters for checked Mac arguments |
-| `MailAttachmentRead.swift` | `MailAttachmentRead`: one local Mail attachment's bytes for mail.save_attachment |
-| `MapsRouteArgs.swift` | Declared arguments for `MapsRouteArgs` |
-| `MapsSearchArgs.swift` | Declared arguments for `MapsSearchArgs` |
 | `MemoryActions+Memory.swift` | Register recall, commit, graph and proposal actions |
 | `MemoryActions.swift` | Register inner-state actions |
 | `MemoryCuration.swift` | Checked memory curation and its outcomes |
 | `MemoryProposalReviewArgs.swift` | Declared arguments for `MemoryProposalReviewArgs` |
 | `MemoryProposalsPendingArgs.swift` | Declared arguments for `MemoryProposalsPendingArgs` |
-| `NonEmptyFields.swift` | A nonempty list of declared fields |
-| `OpenAIImageGenerationRequest.swift` | OpenAI image-generation request options |
-| `OpenAIImageGenerationResult.swift` | OpenAI image bytes and revised prompt |
-| `PeerConversationArgs.swift` | Common message and read arguments |
-| `PeerDataTaintDispatcher.swift` | Classify and preserve peer provenance |
 | `PersonaAppendSectionArgs.swift` | Declared arguments for `PersonaAppendSectionArgs` |
 | `PersonaReadArgs.swift` | Declared arguments for `PersonaReadArgs` |
 | `PersonaWriteArgs.swift` | Declared arguments for `PersonaWriteArgs` |
-| `PersonalAppActions+Calendar.swift` | Calendar schemas and dispatch bindings |
-| `PersonalAppActions+Contacts.swift` | Contacts schemas and dispatch bindings |
-| `PersonalAppActions+Mail.swift` | Mail attachment schema and dispatch binding |
-| `PersonalAppActions+Notifications.swift` | Mac and phone notification schemas and bindings |
-| `PersonalAppActions+Reminders.swift` | Reminders schemas and dispatch bindings |
-| `PersonalAppActions+Spotlight.swift` | Spotlight schema and dispatch binding |
-| `PersonalAppActions.swift` | Assemble personal app descriptors in their declared order |
-| `PersonalIntegrationArgs.swift` | Common connector argument contract |
-| `ProviderToolResultPage.swift` | Redact, retain and project provider results |
-| `ProviderToolResultRecoveryStore+Paging.swift` | Checked paging, search, selection and continuation |
-| `ProviderToolResultRecoveryStore.swift` | Retained provider results, cache ownership and experience detail horizon |
-| `QuietAdminActions.swift` | Register persona and introspection actions |
-| `ReadChatMessageArgs.swift` | Declared arguments for `ReadChatMessageArgs` |
-| `ReadPageArgs.swift` | Declared arguments for `ReadPageArgs` |
 | `RecallMemoryArgs.swift` | Declared arguments for `RecallMemoryArgs` |
 | `RecentTraceSummaryArgs.swift` | Declared arguments for `RecentTraceSummaryArgs` |
-| `RemoteNodeExecuteArgs.swift` | Declared remote-node execution arguments |
-| `RequestInteractionArgs.swift` | Declared arguments for `RequestInteractionArgs` |
-| `ScheduleActions.swift` | Register scheduler actions and their private input shapes |
 | `ScratchpadReadArgs.swift` | Declared arguments for `ScratchpadReadArgs` |
-| `SearchChatHistoryArgs.swift` | Declared arguments for `SearchChatHistoryArgs` |
 | `SearchKGArgs.swift` | Declared arguments for `SearchKGArgs` |
-| `SecurityOriginContext+Turn.swift` | `SecurityOriginContext.currentTurn`: ingress-bound origin proof |
-| `ShelfEntryArgs.swift` | Declared arguments for `ShelfEntryArgs` |
-| `ShelfReadArgs.swift` | Declared arguments for `ShelfReadArgs` |
-| `ShellArgs.swift` | Declared arguments for `ShellArgs` |
-| `ShellCommandArgs.swift` | Declared arguments for `ShellCommandArgs` |
-| `StandingBotArgs.swift` | Common argument contract for standing helper actions |
-| `StandingBotCall.swift` | Typed helper operation |
-| `StudioActions+Studio.swift` | Register canon, journal, recall and shelf actions |
-| `StudioActions.swift` | Register the Studio dream diary action |
-| `StudioCanonArgs.swift` | Declared arguments for `StudioCanonArgs` |
-| `StudioCanonProposal.swift` | `StudioCanonProposal`: Stage independently; only a trusted live seat decides canon. |
-| `StudioCanonResolveArgs.swift` | Declared arguments for `StudioCanonResolveArgs` |
-| `StudioCanonSeatGate.swift` | `StudioCanonSeatGate`: Bind canon authority to the live trusted turn. |
-| `StudioCanonTending.swift` | Settle Studio canon cards independently |
-| `StudioCanonTendingReport.swift` | Studio canon decisions and retained evidence |
-| `StudioConsultArgs.swift` | Declared arguments for `StudioConsultArgs` |
-| `StudioConsultReadArgs.swift` | Declared arguments for `StudioConsultReadArgs` |
-| `StudioJournalAmendArgs.swift` | Declared arguments for `StudioJournalAmendArgs` |
-| `StudioJournalArgs.swift` | Declared arguments for `StudioJournalArgs` |
-| `StudioOriginFields.swift` | Declared arguments for `StudioOriginFields` |
-| `StudioRecallArgs.swift` | Declared arguments for `StudioRecallArgs` |
-| `StudioReceptionFields.swift` | Declared arguments for `StudioReceptionFields` |
-| `StudioRelationFields.swift` | Declared arguments for `StudioRelationFields` |
-| `StudioShelfReadArgs.swift` | Declared arguments for `StudioShelfReadArgs` |
-| `StudioShelfSetArgs.swift` | Declared arguments for `StudioShelfSetArgs` |
-| `StudioShelfSlotFields.swift` | Declared arguments for `StudioShelfSlotFields` |
-| `StudioStanceFields.swift` | Declared arguments for `StudioStanceFields` |
-| `StudioWorkFields.swift` | Declared arguments for `StudioWorkFields` |
-| `SwiftBuildArgs.swift` | Declared arguments for `SwiftBuildArgs` |
-| `SwiftCodexImageGenerationClient.swift` | Isolate Codex image execution and retain produced images through Stop |
-| `SwiftOpenAIImageGenerationClient.swift` | Admit declared OpenAI image routes and report per-item failures |
-| `SwiftPackageArgs.swift` | Common SwiftPM command argument contract |
-| `SwiftTestArgs.swift` | Declared arguments for `SwiftTestArgs` |
-| `SwiftToolDispatcher+ActionDispatch.swift` | Normalized execution, results and part-write receipts |
-| `SwiftToolDispatcher+ActionValidation.swift` | Write-free action validation |
-| `SwiftToolDispatcher+ActivityQuery.swift` | `SwiftToolDispatcher`: Bound reads by capture and origin gates. |
-| `SwiftToolDispatcher+AgentBridge.swift` | Execute driven-agent launches through admitted routes |
-| `SwiftToolDispatcher+AgentContacts.swift` | Contact discovery, projection and configuration |
-| `SwiftToolDispatcher+AgentReach.swift` | `performReach`: `programReach`, a part program's shell access check and launch plan |
-| `SwiftToolDispatcher+Approval.swift` | Resolve checked tool admission and approval |
-| `SwiftToolDispatcher+ArgumentCoercion.swift` | `SwiftToolDispatcher`: Boolean flag coercion |
-| `SwiftToolDispatcher+ArtifactContext.swift` | Assemble an artifact search reply |
-| `SwiftToolDispatcher+BotAsk.swift` | Held helper conversation and progress |
-| `SwiftToolDispatcher+BotContracts.swift` | Preview, candidate admission and cadence |
-| `SwiftToolDispatcher+BotShelf.swift` | Read and export retained helper work |
-| `SwiftToolDispatcher+BuilderAudit.swift` | Redacted builder audits and bounded retention |
-| `SwiftToolDispatcher+BuilderInstaller.swift` | Installer launch, helper lifetime and settlement |
-| `SwiftToolDispatcher+BuilderPatchExecution.swift` | Patch admission and native execution through the dispatcher |
-| `SwiftToolDispatcher+BuilderPatchGrammar.swift` | Patch grammar, path authority and range-less application |
-| `SwiftToolDispatcher+BuilderProcess.swift` | Checked workspace and required SwiftPM shim admission before process launch; environment (the user's login PATH, as their terminal finds programs) and confinement |
-| `SwiftToolDispatcher+BuilderTools.swift` | Shell, Git and SwiftPM entry points. Builder launch and installer settlement live in `SwiftToolDispatcher+BuilderProcess.swift` and `SwiftToolDispatcher+BuilderInstaller.swift`. |
-| `SwiftToolDispatcher+ChatGPTDot.swift` | `SwiftToolDispatcher`: `chatGPTDotReadiness`, `chatGPTDotMessage` |
-| `SwiftToolDispatcher+ChatHistoryMessage.swift` | Keep selected-transcript gaps explicit. |
-| `SwiftToolDispatcher+ChatHistoryMetadata.swift` | Session metadata and receipt coverage |
-| `SwiftToolDispatcher+ChatHistoryProjection.swift` | Project persisted messages and explicit receipts |
-| `SwiftToolDispatcher+ChatHistoryReadout.swift` | Page transcript hits with trust and coverage |
-| `SwiftToolDispatcher+ChatHistorySearch.swift` | Select, scan and rank transcripts |
-| `SwiftToolDispatcher+ContactACP.swift` | Checked ACP sends retain sessions before prompting; session reads replay without a prompt. |
-| `SwiftToolDispatcher+ContactCancellation.swift` | Contact transport cancellation and unknown outcomes |
-| `SwiftToolDispatcher+ContactCommand.swift` | Launch, reply collection and delivery evidence for host commands |
-| `SwiftToolDispatcher+ContactConnection.swift` | Read one checked peer snapshot; preserve committed setup evidence. |
-| `SwiftToolDispatcher+ContactLocalChat.swift` | A host's local chat server: its loaded model answers the conversation's history, streamed live. |
-| `SwiftToolDispatcher+ContactPresentation.swift` | Retained contact and conversation history projection |
-| `SwiftToolDispatcher+ContextExpand.swift` | Execute a checked context expansion route |
-| `SwiftToolDispatcher+ContextTrace.swift` | `SwiftToolDispatcher`: `impl_context_lookup`, `impl_scratchpad_read`, bounded anchored `impl_recent_trace_summary` pages; receipts span conversations by default, rank non-read actions first and scan complete retained since windows; `trace.usage` and `trace.model_calls` share this route and `TurnTraceRecentReader` for recorded sums, purpose counts and retention coverage; event reads stay in the calling conversation unless scope:all, every conversation and the background life; explicit session filters and bound turn refs |
-| `SwiftToolDispatcher+DelegationStatus.swift` | `SwiftToolDispatcher` `impl_delegation_status` |
-| `SwiftToolDispatcher+DeskMutations.swift` | `SwiftToolDispatcher`; raw mutation admission; checked waits and close |
-| `SwiftToolDispatcher+DeskNotifications.swift` | `SwiftToolDispatcher`; stable scopes, mute windows, nag settlement |
-| `SwiftToolDispatcher+DeskRead.swift` | Canonical Desk paging |
-| `SwiftToolDispatcher+DesktopPixels.swift` | `SwiftToolDispatcher`, `desktopPixelsRequested`, `desktopPixels`; masked capture; settled saves |
-| `SwiftToolDispatcher+DreamDiary.swift` | `SwiftToolDispatcher`: `impl_dream_diary_read`, `dreamDiaryEntryJSON`, `dreamDiaryStorageFields` |
-| `SwiftToolDispatcher+FileAdmission.swift` | `SwiftToolDispatcher`; file admission; call-scoped connectors |
-| `SwiftToolDispatcher+FileMutations.swift` | Checked writes, copies, moves and Trash |
-| `SwiftToolDispatcher+FileReads.swift` | Admitted file and metadata results and preview |
-| `SwiftToolDispatcher+HostRoutes.swift` | Grok, host-contact and desktop routes |
-| `SwiftToolDispatcher+ImageGeneration.swift` | Work-owned image generation and per-file settlement |
-| `SwiftToolDispatcher+InlineInteraction.swift` | `SwiftToolDispatcher`: `impl_request_interaction`, `requestedInteraction` with its permission and secret card stages |
-| `SwiftToolDispatcher+InnerState.swift` | Read and project inner-state evidence, including retained axis:word history |
-| `SwiftToolDispatcher+KnowledgeGraph.swift` | `SwiftToolDispatcher`, `impl_search_kg`, `kgSeenDate`; partial search preserves causes |
-| `SwiftToolDispatcher+MacControlNeed.swift` | `SwiftToolDispatcher`: `macControlCategoryNeedEnvelope`, `builderFullMacRequired`, `fileOpsNeedEnvelope` |
-| `SwiftToolDispatcher+MacIntegration.swift` | `SwiftToolDispatcher`; declared integration admission; checked routes and maps |
-| `SwiftToolDispatcher+MacVerbs.swift` | Execute the four admitted Mac verbs |
-| `SwiftToolDispatcher+MemoryCommit.swift` | Commit, correction, agreement and trace evidence |
-| `SwiftToolDispatcher+MemoryCuration.swift` | Execute admitted memory curation |
-| `SwiftToolDispatcher+MemoryProposalReview.swift` | `SwiftToolDispatcher`: `impl_memory_proposals_pending`, `impl_memory_proposal_review` |
-| `SwiftToolDispatcher+MemoryRecall.swift` | Eligibility, recall projection and paging |
-| `SwiftToolDispatcher+PeerExchange.swift` | A2A and NativeAgent exchange, delivery evidence and settlement |
-| `SwiftToolDispatcher+PeerRouting.swift` | Message and read admission and transport selection |
-| `SwiftToolDispatcher+Persona.swift` | `SwiftToolDispatcher`; persona writes; build and route owners |
-| `SwiftToolDispatcher+RemoteNodes.swift` | Discover nodes and execute admitted remote-node requests |
-| `SwiftToolDispatcher+ResultPage.swift` | Exact result-read action and receipt recovery |
-| `SwiftToolDispatcher+SenseAdmin.swift` | `SwiftToolDispatcher`: sense corner resolution and authorized raw material adapters |
-| `SwiftToolDispatcher+StandingBots.swift` | Operation dispatch and helper definitions |
-| `SwiftToolDispatcher+Studio.swift` | `SwiftToolDispatcher`; durable journal; derived failures |
-| `SwiftToolDispatcher+StudioCanon.swift` | `SwiftToolDispatcher`, `impl_studio_canon`, `impl_studio_canon_resolve`; live-turn resolution |
-| `SwiftToolDispatcher+SubprocessWork.swift` | `SubprocessWork`, `settle`; one process owner; output/audit settlement |
-| `SwiftToolDispatcher+TableChange.swift` | Checked board edits and placement |
-| `SwiftToolDispatcher+TableRead.swift` | Table and piece reads with live facts |
-| `SwiftToolDispatcher+ToolCatalog.swift` | Built-in inventory, visibility and order |
-| `SwiftToolDispatcher+ToolManifest.swift` | Manifest projection from the catalog and Trust |
-| `SwiftToolDispatcher+WorkContext.swift` | `SwiftToolDispatcher`: `impl_work_context`, `workContextDeskItem`, `boundedWorkContextValue` |
-| `SwiftToolDispatcher+WorkspaceDesk.swift` | `SwiftToolDispatcher`, `workspaceDesk`; lossless canonical paging |
-| `SwiftToolDispatcher.swift` | Dispatcher construction, checked registry and schemas. Bundled seeds set the class, irreversibility and app switch floors for revisions. |
-| `SwiftToolDispatcherFourVerbLiveScene.swift` | Hold bounded visual motion and occlusion |
-| `SwiftToolDispatcherFourVerbPerceptionSource.swift` | `SwiftToolDispatcherFourVerbPerceptionSource`; masked capture; visual recognition; live preview |
-| `TimeNowArgs.swift` | Declared arguments for `TimeNowArgs` |
-| `ToolArguments.swift` | Admit and normalize tool arguments against their declared schemas |
-| `ToolCausalBoundary.swift` | `ToolCausalBoundary` enum; `hasCanonicalMotorOwner`, `motorReference` |
-| `ToolDispatchClient+Approval.swift` | Forward approval decisions through the dispatch client |
-| `ToolDispatchClient+Invocation.swift` | Dispatch with an explicit invocation |
-| `ToolResultPageArgs.swift` | Declared arguments for `ToolResultPageArgs` |
-| `ToolResultSections.swift` | Structured result sections, head and tail previews, and search. Oversized locations point to raw recovery. |
-| `Turn+ChatTools.swift` | `Turn` holds approved model override, image-generation admission and Make evidence |
-| `TurnBodyAccess.swift` | Session and peer gates shared by turn reach and explicit body expansion |
-| `VisionLiveSceneSnapshot.swift` | Dispatcher-local visual continuity snapshot |
-| `WebSearchArgs.swift` | Declared arguments for `WebSearchArgs` |
+| `ToolDispatcher+ArtifactContext.swift` | Assemble an artifact search reply |
+| `ToolDispatcher+ContextExpand.swift` | Execute a checked context expansion route |
+| `ToolDispatcher+ContextTrace.swift` | Context and trace; refuse events without a verified session, exact session ID or scope:all. |
+| `ToolDispatcher+DreamDiary.swift` | `ToolDispatcher`: `impl_dream_diary_read`, `dreamDiaryEntryJSON`, `dreamDiaryStorageFields` |
+| `ToolDispatcher+InnerState.swift` | Read and project inner-state evidence, including retained axis:word history |
+| `ToolDispatcher+KnowledgeGraph.swift` | `ToolDispatcher`, `impl_search_kg`, `kgSeenDate`; partial search preserves causes |
+| `ToolDispatcher+MemoryCommit.swift` | Commit, correction, agreement and trace evidence |
+| `ToolDispatcher+MemoryCuration.swift` | Execute admitted memory curation |
+| `ToolDispatcher+MemoryProposalReview.swift` | `ToolDispatcher`: `impl_memory_proposals_pending`, `impl_memory_proposal_review` |
+| `ToolDispatcher+MemoryRecall.swift` | Eligibility, recall projection and paging |
+| `ToolDispatcher+Persona.swift` | `ToolDispatcher`; persona writes; build and route owners |
+| `ToolDispatcher+WorkContext.swift` | `ToolDispatcher`: `impl_work_context`, `workContextDeskItem`, `boundedWorkContextValue` |
 | `WorkContextArgs.swift` | Declared arguments for `WorkContextArgs` |
 <!-- END GENERATED BLUEPRINT -->
 
-#### ChatTurnRuntime
+#### Execution
 
-Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/`
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Execution/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Execution/ -->
 | File | Owns |
 |---|---|
-| `AfterReply.swift` | Release and settle private work after a saved reply or abandonment |
 | `AgentMade.swift` | `AgentMade`: what the agent's own creates made and no removal has taken away, so removing one is undoing its own act |
-| `ApprovalActionText.swift` | `ApprovalActionText`: approval action/reason presentation; original arguments remain execution authority |
-| `ApprovalInboxInjectionApprovalVerifier.swift` | Verify exact injection approval against the inbox |
-| `AttentionNotebook.swift` | Read the attention notebook and merge changes under lock |
-| `AutonomyGate.swift` | Resolve Trust and file approval requests |
 | `BodyFelt.swift` | `BodyFelt`: the one body line a turn carries for deviations the agent's turns have not been told and told faults a real pass cleared, and its said-memory |
-| `ChatAttachmentTypeResolver.swift` | `ChatAttachmentTypeResolver`; Bounded off-main attachment admission |
-| `ChatGeneratedImageArtifacts.swift` | `ChatGeneratedImageArtifacts`; Receipt-backed reply images |
-| `ChatLiveTap.swift` | DeviceSync's live relay for its root's turn deltas and saved answers |
-| `ChatOrchestration+CurrentTurnFacts.swift` | Parallel facts; the last clean thought and body lead every turn's inner stream, then a revision the user made of the agent's words (`UserEye`) on the user's own turn |
-| `ChatOrchestration+ToolLoop.swift` | Prepare offered-call dispatch, queue stopped runs and settle replies and waits |
-| `ChatOrchestrationClient+Factories.swift` | `makeChatOrchestrationClient`; `makeGatedToolDispatchClient`; Shared canonical gated construction |
-| `ChatOrchestrationClient+StreamFacade.swift` | `SwiftNativeChatOrchestrationClient`,`chatStreamExecution`,`ChatStreamExecution` |
-| `ChatOrchestrationClient+ToolReceipts.swift` | `ToolReceipt`, `ToolProgress`; `SwiftNativeChatOrchestrationClient.persistToolReceipt` |
-| `ChatOrchestrationClient+Types.swift` | Chat response, orchestration errors, sink aliases and enqueue receipt |
-| `ChatSessionWork.swift` | `ChatSessionWork`; `SwiftNativeChatOrchestrationClient`; Bind the composed request tail fitting to its turn |
-| `ChatStreamAccumulator.swift` | Coalesce stream deltas and publish final output |
-| `ChatStreamErrorText.swift` | `ChatStreamErrorText` enum; `normalize` |
-| `ChatTranscriptLineCountCache.swift` | `ChatTranscriptLineCountCache`; Revision-validated counts under transcript lock |
-| `ChatTurnFailure.swift` | `ChatTurnFailure`; Retry from exact dispatch/effect evidence |
-| `ChatTurnSteering.swift` | Open turns and waiting arrivals; joined-message evidence prevents guessed approval attribution |
-| `ChatUpdateNote.swift` | Version note selection and launch transaction with supplied bundle resource/version inputs |
-| `ChatWrittenFileArtifacts.swift` | `ChatWrittenFileArtifacts`: whole-file receipt selection and canonical recovery references |
-| `CodexCompletionTranscriptEvidence.swift` | Read exact completion, attachment and saved-input evidence |
-| `ContextFedRecord.swift` | Publish fed-context evidence in order by data root and session |
-| `ContextStageTrace.swift` | Bounded context timings, counts and recall outcomes |
-| `ConversationPrefixSeeding.swift` | Thought, body, capsule, private choice, then the world; private words stay out of sent evidence |
 | `DelegatedCampaignGuidance.swift` | `DelegatedCampaignGuidance`; Delegated campaign guidance; Trust retains authority |
-| `DocumentExcerpt.swift` | `DocumentExcerpt.selected`; Bounded query-scored passages; absence stays explicit |
-| `DoorPipeline+Approval.swift` | Call settlement, approval filing and replay resolution |
-| `DoorPipeline+CanonicalDispatch.swift` | Route normalized calls through the originating door |
-| `DoorPipeline+Execution.swift` | Execution of the admitted effect and its outcome |
-| `DoorPipeline+Judgment.swift` | Trust judgments, replay identity and the owner of a decision |
-| `DoorPipeline+PeerTaint.swift` | Apply peer provenance at dispatch |
-| `DoorPipeline.swift` | File ceiling, Trust, exact replay and approval settlement for each call |
-| `FirstConversationPersonaProgression.swift` | `FirstConversationPersonaProgression`; One-shot session/title progression |
-| `FirstRunWelcomeTransaction.swift` | Claimed public welcome; checked receipt settlement |
-| `GlobalHotkeyVoiceTurn.swift` | `GlobalHotkeyVoiceTurn`; Once-only push-to-talk through Mac send |
 | `HeardSpeaker.swift` | Hold the heard speaker on the turn |
-| `InlineInteractionSignatureWitness.swift` | MAC-bound immutable continuation witness; persisted claims grant no signing authority |
-| `LazyContextBox.swift` | A turn shares one prompt preparation between its part's reaches and its first model request |
-| `MacChatPersistedTurnLifecycle.swift` | Encode durable lifecycle state and restore proved terminal evidence |
-| `MacChatRetrySnapshot.swift` | `MacChatRetrySnapshot` struct; `capture`, `stillMatchesLocal` |
-| `MacChatSessionTransactions.swift` | `LatestRead`; `write`; Transactional selection and rename |
-| `MacChatTurnActivity.swift` | Classify native chat movement and unstarted results at its activity boundary |
-| `MacChatTurnLifecycleReducer.swift` | Reduce checked lifecycle facts into native presentation state |
-| `MacChatTurnLifecycleRestartRepair.swift` | Reconcile persisted lifecycle state with exact transcript proof |
-| `MacChatTurnLifecycleState.swift` | Hold payload-free lifecycle state and accepted evidence |
-| `MacChatTurnLifecycleStore.swift` | `MacChatTurnLifecycleStore`; Exact-turn durable lifecycle |
-| `MacChatTurnPresentationPort+Admission.swift` | Accept native chat turns and publish start evidence |
-| `MacChatTurnPresentationPort+LifecycleIntake.swift` | Accept and apply native presentation evidence |
-| `MacChatTurnPresentationPort+Retry.swift` | Retry a native chat turn with its retained evidence |
-| `MacChatTurnPresentationPort.swift` | `MacChatTurnPresentationPort` protocol; `chatHasConversationRows`, `captureMacWorkContinuation` |
-| `MacChatTurnRuntime+Commands.swift` | Bind native chat turn commands to the runtime |
-| `MacChatTurnRuntime.swift` | Canonical Mac admission, lifecycle and preview state |
-| `MacChatTurnStreamSettlement.swift` | Joined Mac/helper stream settlement |
-| `MacChatTurnTranscriptProofReader.swift` | Read bounded exact terminal proof from a transcript |
-| `MindMemoryJudgment+DigestEvidence.swift` | Redact, shape and budget the bounded judgment evidence packet |
-| `MindMemoryJudgment+Interpretation.swift` | Interpret one moment and validate its returned judgment |
-| `MindMemoryJudgment+Promises.swift` | Group promises against checked open Desk items |
-| `MindMemoryJudgment+Recall.swift` | Score paged recall relevance and cache the checked judgments |
-| `MindMemoryJudgment.swift` | Resolve judgment routes, invoke the provider and map failures |
 | `ModelRound.swift` | Adapt provider movement to the model round kernel's stream |
-| `ModelRoundKernel.swift` | Shared request fitting, stream consumption and incremental prose release for resident and helper turns |
+| `ModelRoundKernel.swift` | Shared request fitting, stream consumption and incremental prose release for resident and helper turns; a request carrying `app` marks the kept hand used |
 | `NoEffectsTurnHost.swift` | Effect-free host profile shared by turn program calls |
-| `OtherDoorTurns.swift` | Watch and settle other-session activity |
 | `ParallelToolDispatch.swift` | `ParallelToolDispatch`; `isParallelSafe` |
-| `PersistedToolReceipt.swift` | `PersistedToolReceipt.project`; `SwiftNativeTurnEngine.landedEffect` |
+| `PersistedToolReceipt.swift` | `PersistedToolReceipt.project`; `TurnEngine.landedEffect` |
 | `PersonParkedCalls.swift` | `PersonParkedCalls`: the cards a call the user decided waits on, so the call resumes as the user's when the user answers |
-| `ProactiveAssistantSpeech.swift` | `speakProactively`; Locked deduplicated speech and destination reconciliation |
-| `ProducedChatTurn.swift` | Result and delivery evidence held for settlement |
 | `ProviderToolNameMap.swift` | `ProviderToolNameMap`: stable provider-safe tool aliases with reverse mapping to canonical dispatch names |
-| `ResponseOutcomeObservationV2+Turn.swift` | `ResponseOutcomeObservationV2`: `make` |
-| `SessionContextRequestBuilder.swift` | Fit the already-read replay at transcript-anchored half-budget checkpoints. |
-| `SessionTurnDelivery.swift` | Session-owned live delivery and exact-run repair debt |
-| `StandingBotContinuity.swift` | Helper-owned ingress and exact session ownership |
-| `StandingBotSession.swift` | Helper admission, instructions, replay, tool receipts and reply settlement |
-| `StructuredChatExecution.swift` | Pair a chat response with its typed execution outcome |
-| `SwiftNativeChatOrchestrationClient+AttachmentPersistence.swift` | Persist attachment bytes and apply exact speech corrections |
-| `SwiftNativeChatOrchestrationClient+Attachments.swift` | Trust-gated images and bounded document excerpts; audio stays attached |
-| `SwiftNativeChatOrchestrationClient+CognitiveProjection.swift` | Prepare, deliver and commit the turn's cognitive projection |
-| `SwiftNativeChatOrchestrationClient+Continuation.swift` | Recover saved replies and reconstruct checked continuation input |
-| `SwiftNativeChatOrchestrationClient+EphemeralToolTurn.swift` | Part and ephemeral turns stamp heard and answer births through success and failure |
-| `SwiftNativeChatOrchestrationClient+HumanConversationReply.swift` | `SwiftNativeChatOrchestrationClient`; `appendHumanConversationReply` |
-| `SwiftNativeChatOrchestrationClient+InteractionTranscript.swift` | `SwiftNativeChatOrchestrationClient`; Locked card deduplication and redacted receipts |
-| `SwiftNativeChatOrchestrationClient+LivedObservations.swift` | `SwiftNativeChatOrchestrationClient`; Explicit provenance and bounded cognitive events |
-| `SwiftNativeChatOrchestrationClient+OfferedTools.swift` | Filter offered tool schemas in canonical order |
-| `SwiftNativeChatOrchestrationClient+RuntimeHelpers.swift` | Hash recalled-memory identities for response context comparison |
-| `SwiftNativeChatOrchestrationClient+SessionIndex.swift` | Publish session titles, counts and transcript generations |
-| `SwiftNativeChatOrchestrationClient+SpeakerEvidence.swift` | Read verified speakers, joined asks and exact quoted requests |
-| `SwiftNativeChatOrchestrationClient+StandingBotModel.swift` | Helper rounds consume the shared model stream and keep the helper's condition, budget and waiting state |
-| `SwiftNativeChatOrchestrationClient+StructuredChat.swift` | Execute and settle the structured chat transaction |
-| `SwiftNativeChatOrchestrationClient+ToolDispatching.swift` | `SwiftNativeChatOrchestrationClient`: `makeTracedGatedDispatcher` |
-| `SwiftNativeChatOrchestrationClient+TranscriptAppend.swift` | Compose transcript rows, stamp provenance, commit under lock and publish |
-| `SwiftNativeChatOrchestrationClient+TranscriptFailures.swift` | Record visible transcript failures and find completed runs |
-| `SwiftNativeChatOrchestrationClient+TranscriptIngress.swift` | Save contact sends and user arrivals, then reconcile ambiguous writes |
-| `SwiftNativeChatOrchestrationClient+TurnExecution.swift` | Execute turns through admitted routes with resolved budget and provenance |
-| `SwiftNativeChatOrchestrationClient+TurnSettlement.swift` | One joined settlement stamps answer births, including silence, and preserves terminal evidence |
-| `SwiftNativeChatOrchestrationClient.swift` | Construct the chat client, bind admitted provider and model, and enter chat |
-| `SwiftNativeTurnEngine+AfterReply.swift` | Retain private work until the reply releases or abandons it |
-| `SwiftNativeTurnEngine+AfterTurn.swift` | `SwiftNativeTurnEngine`; Owed recording before retained interpretation |
-| `SwiftNativeTurnEngine+CameToMind.swift` | `SwiftNativeTurnEngine.cameToMind(after:turn:held:sessionId:surface:)`: non-preview lines first met (`FamiliarLines`) form a moment; the recorder's dispatch predicate excludes previews before familiarity and recall; memories and standing corrections share two slots a round and four a turn when live Trust permits recall at delivery, traced as `mind.came_to_mind` |
-| `SwiftNativeTurnEngine+ContextAttention.swift` | Read attention evidence and admit recall for the context build |
-| `SwiftNativeTurnEngine+ContextPacket.swift` | Assemble context flow, persona, tool catalog and reach |
-| `SwiftNativeTurnEngine+ContextPreparation.swift` | Order context gathering and close its final summary |
-| `SwiftNativeTurnEngine+ContextRecall.swift` | Read query embeddings, user memory core and recalled memories |
-| `SwiftNativeTurnEngine+ContextSnapshot.swift` | Trace opening-request measurements and render bounded context snapshots |
-| `SwiftNativeTurnEngine+Continuation.swift` | Admit, resume and settle a retained turn continuation |
-| `SwiftNativeTurnEngine+DeterminedReads.swift` | Follow exact determined reads and record repeated receipts |
-| `SwiftNativeTurnEngine+DispatchBookkeeping.swift` | Joined dispatch bookkeeping on success, failure and Stop |
-| `SwiftNativeTurnEngine+DispatchRound.swift` | Prepare, claim, group and collect an offered-call round |
-| `SwiftNativeTurnEngine+DispatchSettlement.swift` | Retain execution, write checkpoints and settle even on Stop |
-| `SwiftNativeTurnEngine+EpisodicContext.swift` | Turn-bound continuity for the user; recent acts from records and receipts, private choices from scratch |
-| `SwiftNativeTurnEngine+Intentions.swift` | `SwiftNativeTurnEngine`; Bounded live intentions from their owner |
-| `SwiftNativeTurnEngine+SessionHistory.swift` | Assemble checked transcript history, bounded replay and its trace evidence |
-| `SwiftNativeTurnEngine+StemEffects.swift` | `SwiftNativeTurnEngine`: `drive` (the stem's loop: runs the agent's turn part's effects, hands it each event with each result's declared effect (and, for a round's one deed whose call asked for `then_say`, its standing words as `say`), logs at every host-call boundary; the agent's own `app` calls run once as their own dispatch round through the same door and gates, and a turn may act or end before any model call; the turn returns at `reply.end` and `after`, and nothing of the agent's runs after it); after each tool round the familiarity nerve meets the turn's landed hand-work action ids (or one call repeated 3+ rounds) through `FamiliarLines` (`practice: `), and on a later meeting puts `practice` on the round's last result once a turn, traced as `practice.keep`; a `provider_failure` event carries the failure's work state and whether repair is owed |
-| `SwiftNativeTurnEngine+StemModelRound.swift` | Open, stream, recover and settle a model round with bounded observation |
-| `SwiftNativeTurnEngine+StemOpening.swift` | `SwiftNativeTurnEngine`: `openPart`, `openStem`, `replayRestart`, `commitDelivery` (the stem's opening: delivers the message's facts (text, door, who, verified id, trust, steering, posture), or resumes a checkpointed log and replays its saved receipts) |
-| `SwiftNativeTurnEngine+StreamingToolLoop.swift` | `SwiftNativeTurnEngine`: `executeContinuationTurnBody` (the stem's loop: opens the agent's turn part and its `TurnStem` (`SwiftNativeTurnEngine+StemOpening.swift`), drives the stem (`SwiftNativeTurnEngine+StemEffects.swift`, `SwiftNativeTurnEngine+StemModelRound.swift`) and settles the part's run); the familiarity nerve's `practiceRoute` and `practiceSignal`; `joinedProse`; `took` is the after-turn line, and each part called records its rounds |
-| `SwiftNativeTurnEngine+TurnReach.swift` | `SwiftNativeTurnEngine`; Frozen packet rendering, withheld-context notice and exact delivery credit |
-| `SwiftNativeTurnEngine.swift` | SwiftNativeTurnEngine actor dependencies and retained task lifetimes |
 | `TextMarkerCodec.swift` | `TextMarkerCodec` struct; `calls`, `throughLastMarker` |
 | `ToolCallCodec.swift` | `ToolCallCodec`; Offered wire grammar; dispatch stays with the loop |
 | `ToolLoopSupport.swift` | `ToolLoopTraceObservation`: retained loop evidence |
 | `Turn+DispatchCancellation.swift` | Hold the dispatch cancellation flag on its turn |
 | `Turn+Runtime.swift` | `Turn` holds runtime state; `ChatTurnWork` holds operation dependencies and LLMCall refinement |
-| `TurnAdmission+AdmittedRun.swift` | Stop registration and session admission of an already accepted turn. |
-| `TurnAdmission.swift` | Order per-session turns and release or hand off their waiting arrivals |
-| `TurnArrival.swift` | Carry a door's words, attachments and row disposition |
 | `TurnCallWriting+Streaming.swift` | Project a streaming tool call into its displayed name and input |
-| `TurnCheckpointWriter.swift` | Serialize continuation checkpoint writes and advance retained receipts |
 | `TurnContext.swift` | Prepared turn input, reach and agent-now cursor |
-| `TurnDispatchClosure.swift` | `TurnDispatchClosure.withTurn`: dispatch coverage closes after the turn's deferred work or abandonment, through Stop-safe settlement |
+| `TurnDispatchClosure.swift` | `TurnDispatchClosure.withTurn`: dispatch coverage and the turn's held unfinished faces (made here for its own id) close after the turn's deferred work or abandonment, through Stop-safe settlement |
+| `TurnEngine+AfterReply.swift` | Retain private work until the reply releases or abandons it |
+| `TurnEngine+AfterTurn.swift` | `TurnEngine`; Owed recording before retained interpretation |
+| `TurnEngine+CameToMind.swift` | `TurnEngine.cameToMind(after:turn:held:sessionId:surface:)`: non-preview lines first met (`FamiliarLines`) form a moment; the recorder's dispatch predicate excludes previews before familiarity and recall; memory reads delivered whole are held on the prepared turn first, and a nonempty exact-id read of a source the turn may read is a pursuit when live recall is allowed, evidenced by its own dispatch receipt; successful folded and wrapped owner results form the moment alike; standing agreements the moment meets come before ranked memory in two slots a round and four a turn, never what the turn holds or read, when live Trust permits recall at delivery, traced as `mind.came_to_mind` |
+| `TurnEngine+ContextAttention.swift` | Read attention evidence and admit recall for the context build |
+| `TurnEngine+ContextPacket.swift` | Assemble context flow (the waking step's own resident atom suppressed), persona, tool catalog and reach |
+| `TurnEngine+ContextPreparation.swift` | Order context gathering and close its final summary |
+| `TurnEngine+ContextRecall.swift` | Read query embeddings, user memory core and recalled memories |
+| `TurnEngine+ContextSnapshot.swift` | Trace opening-request measurements and render bounded context snapshots |
+| `TurnEngine+Continuation.swift` | Admit, resume and settle a retained turn continuation |
+| `TurnEngine+CurrentTurnFacts.swift` | Parallel facts; the last clean thought and body lead every turn's inner stream, then a revision the user made of the agent's words (`UserEye`) on the user's own turn |
+| `TurnEngine+DeterminedReads.swift` | Follow exact determined reads and record repeated receipts |
+| `TurnEngine+DispatchBookkeeping.swift` | Joined dispatch bookkeeping on success, failure and Stop |
+| `TurnEngine+DispatchRound.swift` | Prepare, claim, group and collect an offered-call round |
+| `TurnEngine+DispatchSettlement.swift` | Retain execution, write checkpoints and settle even on Stop |
+| `TurnEngine+EpisodicContext.swift` | Turn-bound continuity for the user; recent acts from records and receipts, an act already delivered here unchanged giving its place; private choices from scratch |
+| `TurnEngine+EpisodicStanding.swift` | The changes that stand inside a failed or unknown act, each named once by its outermost standing receipt; the one walk that finds outermost standing receipts |
+| `TurnEngine+Intentions.swift` | `TurnEngine`; The carried step that woke the bound thought, whole within its byte budget, and bounded live intentions from their owner |
+| `TurnEngine+SessionHistory.swift` | Assemble checked transcript history, bounded replay and its trace evidence |
+| `TurnEngine+StemEffects.swift` | `TurnEngine`: `drive` (the stem's loop: runs the agent's turn part's effects, hands it each event with each result's declared effect (and, for a round's one deed whose call asked for `then_say`, its standing words as `say`), logs at every host-call boundary; the agent's own `app` calls run once as their own dispatch round through the same door and gates, and a turn may act or end before any model call; the turn returns at `reply.end` and `after`, and nothing of the agent's runs after it); after each tool round the familiarity nerve meets the turn's landed hand-work action ids (or one call repeated 3+ rounds) through `FamiliarLines` (`practice: `), and on a later meeting puts `practice` on the round's last result once a turn, traced as `practice.keep`; a `provider_failure` event carries the failure's work state and whether repair is owed |
+| `TurnEngine+StemModelRound.swift` | Open, stream, recover and settle a model round with bounded observation |
+| `TurnEngine+StemOpening.swift` | `TurnEngine`: `openPart`, `openStem`, `replayRestart`, `commitDelivery` (the stem's opening: delivers the message's facts (text, door, who, verified id, trust, steering, posture), or resumes a checkpointed log and replays its saved receipts) |
+| `TurnEngine+StreamingToolLoop.swift` | `TurnEngine`: `executeContinuationTurnBody` (the stem's loop: opens the agent's turn part and its `TurnStem` (`TurnEngine+StemOpening.swift`), drives the stem (`TurnEngine+StemEffects.swift`, `TurnEngine+StemModelRound.swift`) and settles the part's run); the familiarity nerve's `practiceRoute` and `practiceSignal`; `joinedProse`; `took` is the after-turn line, and each part called records its rounds |
+| `TurnEngine+ToolLoop.swift` | Prepare offered-call dispatch, queue stopped runs and settle replies and waits |
+| `TurnEngine+TurnReach.swift` | `TurnEngine`; Frozen packet rendering, withheld-context notice and exact delivery credit |
+| `TurnEngine.swift` | TurnEngine actor dependencies and retained task lifetimes |
 | `TurnEngineError+ProviderFailure.swift` | Expose typed provider-failure evidence from turn errors |
 | `TurnEngineError.swift` | Typed turn failures and their recovery evidence |
 | `TurnEngineResult.swift` | Completed output, dispatch evidence and counters |
@@ -3001,16 +3119,12 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/`
 | `TurnObservation.swift` | `TurnObservation` enum; `text`, `apply`, shared trace emission in `record` |
 | `TurnProgram.swift` | Hold the installed turn program, step, replay and repair it within its bounds |
 | `TurnQuietHoursWindow.swift` | Read local quiet hours with checked input |
-| `TurnRequest.swift` | Build the held turn with explicit ingress facts |
 | `TurnRoundEvents.swift` | Order provider movement and readable arrivals in one stream |
-| `TurnSettle.swift` | `TurnSettle` enum; `recordDispatch`, `requestedResultIntent`, `takeStreamSuffix`, `transcriptRow` |
 | `TurnStem.swift` | `TurnStem`: one turn's living state, which the stem's stages read and write from the opening to the settlement: its inputs and part, and its mutable state grouped by owner (`Wire`, what goes to the model, with `seeded`/`reseed`; `Owed`, deliveries owed once the model reads them; `Voice`, the agent's words as they stream and are kept, with `retainProse`; `Tally`, the turn's measure); the user's turn is measured as it goes (model rounds, its own calls' tokens, minutes, the longest stretch of one round's calls repeated for `took`) |
 | `TurnStreamEvent.swift` | Carry transient stream events and terminal turn results |
 | `TurnToolResultPointers.swift` | Replace only overflowing tool-result bodies with pointers to their exact retained bytes. |
 | `TurnWeigh.swift` | Invoke checked CPU weighing and read its shipped seed |
 | `UserEye.swift` | `UserEye`: the agent's attunement to the user's eye: a revision the user made of the agent's words, held for its next turn in that conversation as one line in its inner stream, stamped on provider acceptance |
-| `UserTurnStamp.swift` | Verified-user turn stamps with checked locked writes |
-| `VoiceInputCapture.swift` | Consent-driven capture with terminal quality and audio attachments |
 <!-- END GENERATED BLUEPRINT -->
 
 #### Cognition
@@ -3020,12 +3134,9 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Cognition/`
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Cognition/ -->
 | File | Owns |
 |---|---|
-| `Attended.swift` | Carry the evidence admitted into a thought |
-| `AttentionState.swift` | Retain attention batches, crossings and returns |
-| `AttentionStream.swift` | Deliver cognitive thoughts, returns and rest through the attention stream |
-| `AutonomousPursuitProposer.swift` | `AutonomousPursuitProposer`. |
 | `CapsulePreviewInfo.swift` | Identify the cognitive capsule preview's source |
 | `CaringReceiptLog.swift` | Read and amend checked caring receipts |
+| `CognitionViewFacade.swift` | Read and control cognition, diary and context health |
 | `CognitiveAffectState+Validation.swift` | Validate checked affect values for observatory reads |
 | `CognitiveBackgroundLoops.swift` | Run cognitive maintenance and replay work |
 | `CognitiveBridgeCapsuleSummary.swift` | Summarize the bridge's cognitive capsule |
@@ -3036,6 +3147,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Cognition/`
 | `EventDeadlinePhysiology.swift` | Observe ordered file, store and deadline signals for the body and root |
 | `FieldRepairPart.swift` | Hold a field repair's call and settle its result |
 | `GrowthWeekFace.swift` | Read weekly Growth evidence for its page |
+| `LivingAttentionPolicy.swift` | `LivingAttentionPolicy.organismNeedsAttention`; Desk owns attention for work that needs the user. |
 | `NativeCognitionRuntime+AssociationRejection.swift` | Reject exact memory associations after authority checks |
 | `NativeCognitionRuntime+Attention.swift` | Admit committed attention, serialize weighing, ignite thoughts and settle sleep |
 | `NativeCognitionRuntime+BodyContinuity.swift` | Restore and persist checked organism continuity |
@@ -3048,9 +3160,9 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Cognition/`
 | `NativeCognitionRuntime+Expectations.swift` | Refresh the organism's expectation horizon |
 | `NativeCognitionRuntime+Lifecycle.swift` | Bootstrap the mind, close admission and settle final saves |
 | `NativeCognitionRuntime+LivedMoments.swift` | Journal owed moments, readmit them and repair checked reads |
-| `NativeCognitionRuntime+MomentFolding.swift` | Serialize mind and body folds and replay unfinished shares |
+| `NativeCognitionRuntime+MomentFolding.swift` | Sequence and settle cognition parts, and resume interrupted folds |
 | `NativeCognitionRuntime+Notify.swift` | `NativeCognitionRuntime.innerStateReading`. |
-| `NativeCognitionRuntime+Organism.swift` | Admit organism signals and affect updates |
+| `NativeCognitionRuntime+Organism.swift` | Organism signals, affect updates and debug override receipts |
 | `NativeCognitionRuntime+Preferences.swift` | `NativeCognitionRuntime` preferences, checked configuration refresh and onboarding transitions |
 | `NativeCognitionRuntime+ProviderEvidence.swift` | Read checked provider-path evidence for the body |
 | `NativeCognitionRuntime+ProviderLifecycle.swift` | Observe provider call lifecycle events |
@@ -3079,7 +3191,6 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Cognition/`
 | `OrganismContinuityApplyOutcome.swift` | Report the applied continuity state and its outcome |
 | `OrganismDebugBodyOverride.swift` | Define debug body scenarios, override state and failure |
 | `OrganismSnapshot+Validation.swift` | Validate organism sample freshness and readout bounds |
-| `ResidentAttention.swift` | Hold the resident attention projection and its checked updates |
 | `SignedPeerEvidence.swift` | Carry signed peer contact evidence and clamp receipt time |
 | `SignedPeerEvidenceStore.swift` | Read and write checked root-scoped signed peer evidence |
 | `StudioWanderLane.swift` | The hour's installation, material and Desk projection of its ordinary thought |
@@ -3092,12 +3203,23 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Connectors/`
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Connectors/ -->
 | File | Owns |
 |---|---|
+| `AppConnectorActionPlatform.swift` | Perform platform effects for connector actions |
+| `AppConnectorStatusPlatform.swift` | Read Mac-specific connector status and grants |
 | `ConnectorActionPlatform.swift` | `ConnectorActionPlatform` protocol; `spotlight`, `postMessage`, `macAssistantStatusClient` |
-| `ConnectorActions.swift` | `ConnectorActions`: shared admission; CodexHandoff identity; redacted native reads; journal gaps |
+| `ConnectorActionRecord+Statuses.swift` | Check and project connector dispatch status |
+| `ConnectorActionRegistry.swift` | Stored connector action registration and dispatch receipts |
+| `ConnectorActions.swift` | Shared connector admission, integer input bounds, Codex handoff reads and receipts |
 | `ConnectorHealthDecay.swift` | Connector proof freshness and receipt-backed health decay. |
 | `ConnectorOAuthRegistry+EntryRead.swift` | Connector registry entry reads under the persistence lock |
 | `ConnectorOAuthRegistry.swift` | Registry owner: `mutateConnectorRegistryEntry` |
 | `ConnectorProofLedger.swift` | Checked writes and reads of connector proof receipts. |
+| `ConnectorReadiness+Face.swift` | Read accounts, secrets and workspace rows and route account effects |
+| `ConnectorReadiness+LocalIntegrations.swift` | Read local connector proof and readiness |
+| `ConnectorReadiness+Mobile.swift` | Credential-free mobile snapshots and checked mutations |
+| `ConnectorReadiness+RegistryRefresh.swift` | Refresh connector workspaces and actions through `LatestRead` |
+| `ConnectorReadiness.swift` | Connector snapshots, readiness observation and coalesced EventKit invalidation for Calendar and Reminders watches |
+| `ConnectorRecord+Face.swift` | Present connector descriptions, access labels and checked status text |
+| `ConnectorRecord.swift` | `ConnectorRecord`, `ConnectorActionRecord` and descriptor readiness projection |
 | `ConnectorRegistryActions.swift` | Workspace registry reads and writes; disconnect intent precedes credential removal |
 | `LocalPIMConnectorActions+Authorization.swift` | EventKit read/write grants, permission prompts and wizard status |
 | `LocalPIMConnectorActions+Calendar.swift` | EventKit calendar and free-busy reads, title-only projection and exact date bounds. |
@@ -3105,6 +3227,8 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Connectors/`
 | `LocalPIMConnectorActions+Reminders.swift` | Reminder CRUD; exact IDs; unknown saves and unavailable callbacks stay explicit |
 | `LocalPIMConnectorActions.swift` | Shared EventKit grants, checked query flags and Calendar/Reminders refusals |
 | `LocalPIMStore.swift` | `LocalPIMStore`: main-actor mutations, queue-confined reads and nonisolated callbacks |
+| `MacIntegrationDeliveryActions.swift` | Rooted integration execution with native evidence and shared notification delivery |
+| `NativeAgentEngine+ConnectorDispatch.swift` | `NativeAgentEngine.withPartDoor`; Checked connector reads and rooted gated execution |
 | `NativeOAuthFlow+Connectors.swift` | `NativeOAuthFlow`: `saveInlineConnector`, a connector card's token save (Slack, Telegram) |
 | `NativeOAuthFlow+Slack.swift` | `saveSlackToken` verifies via `SlackWebAPI`; SlackCredentials owns revision-checked publication |
 <!-- END GENERATED BLUEPRINT -->
@@ -3116,11 +3240,18 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/ContextFlow/`
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/ContextFlow/ -->
 | File | Owns |
 |---|---|
+| `ContextBudgetPolicy.swift` | Resolve model-window budgets for replay, recall and context packets |
 | `ContextCompiledProjectionProvider+Verification.swift` | Verify prepared atoms against canonical sources and surfaces |
+| `ContextFedRecord.swift` | Publish fed-context evidence in order by data root and session |
 | `ContextFlowInvalidationRelay.swift` | Relay invalidations to the attached ContextFlow runtime |
+| `ContextStageTrace.swift` | Bounded context timings, counts and recall outcomes |
+| `ContextWindowPolicy.swift` | Context-window readout from the powering model's verified default and the input room it gives. |
+| `ConversationPrefixSeeding.swift` | Thought, body, capsule, private choice, then the world; private words stay out of sent evidence; on a whole-input-cache route that live text ends the instructions and the user words go out in their replay form |
 | `DerivedPersonaPinInvalidationSink.swift` | Invalidate derived pins when persona sources change |
 | `DispatchContextMemoryPressureObserver.swift` | `DispatchContextMemoryPressureObserver`: cancellable shared memory-pressure subscription; ContextFlow retains policy |
+| `DocumentExcerpt.swift` | `DocumentExcerpt.selected`; Bounded query-scored passages; absence stays explicit |
 | `KnowledgeGraphContext.swift` | `KnowledgeGraphContext`: bounded selectable graph atoms; canonical verification |
+| `LazyContextBox.swift` | A turn shares one prompt preparation between its part's reaches and its first model request |
 | `MemoryContext.swift` | `MemoryContext`: canonical records, immutable untrusted-source entities and hashes |
 | `NativeContextFlowConfiguration.swift` | `NativeContextFlowConfiguration`: checked modes; absent defaults; invalid unavailable |
 | `NativeContextFlowRuntime+QueryEmbedding.swift` | `NativeContextFlowRuntime`: actor-owned joined embeddings and epoch-checked cache |
@@ -3130,6 +3261,10 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/ContextFlow/`
 | `PersonaContextFlowProvider.swift` | `PersonaContextFlowProvider`: persona mirrors and file watches with provenance |
 | `REMPinRebuildCoalescer.swift` | Coalesce REM pin rebuild requests |
 | `ResidentWorkContext.swift` | `ResidentWorkContext`, `ResidentWorkDecisionNeed`: provenance without work authority |
+| `SentTurnContext.swift` | Persist the exact sent context on the matching transcript row, with the time stamp and origin label its replay keeps and the recent-life lines delivery committed |
+| `SessionContextMeasurement.swift` | Measure context input and compare saved receipts |
+| `SessionContextRequest.swift` | Request sizing and replay inputs; current public evidence stays separate from live private context |
+| `SessionContextRequestBuilder.swift` | `SessionRequestFit.held`: the half-budget boundary the conversation's last request on this route held; fit the already-read replay from it, advancing only past the budget. |
 | `StudioContext.swift` | `StudioContext`: bounded journal/canon pointers; judgments stay on demand |
 | `UnreadSenseNews.swift` | `UnreadSenseNews`: bounded `news` from `SenseNewsBoard`; verify unread, acknowledge on output |
 <!-- END GENERATED BLUEPRINT -->
@@ -3154,12 +3289,14 @@ publication. Snapshot encoding, payload/wire hashing, revision wrapping and file
 inspection run off main; main holds lifecycle/publication state and takes finished
 values. Snapshot payload clocks describe the state's last change, never a repeated read.
 The writer canonicalizes sorted-key JSON and compares its payload digest with the
-last committed digest before adding its revision envelope. Equal digests skip file
-reads; the armed file observer owns wire-integrity reconciliation and invalidates
-damaged files' digests before repair. There is no per-filename clock filter.
-Unchanged state preserves the file and sends no digest; unchanged
-digest metadata is not rewritten. Integrity repair and explicit republication
-retain their owned demand. Cognition events compare the phone-visible organism
+digest last confirmed by publication before adding its revision envelope. Equal
+confirmed digests skip file reads. Older digests supply only local integrity evidence.
+The armed file observer owns wire-integrity reconciliation
+and invalidates damaged files' digests before repair. There is no per-filename clock
+filter. An ineligible publication preserves open skips and leaves changed pages
+eligible for retry. Unchanged confirmed state preserves the file and digest metadata
+without sending again. Pairing reclaim and integrity repair use the same writer.
+Cognition events compare the phone-visible organism
 status with `generatedAt` cleared and call plain `writeSnapshots()` only when
 that status changes. Experience changes skip snapshot publication when their
 mobile projection is equal. Typed mobile producers compare against the committed
@@ -3199,6 +3336,9 @@ CloudKit inbound chat reserves the authenticated envelope in local
 chat schema and every mutation under the same file lock; completion preserves
 reply-session, resend and publication bindings. Recovery rereads the exact
 retained publication named by its transaction or an existing delivery receipt.
+For a terminal error without a saved reply, `iCloudBridge` must send or durably
+retain a signed, publishable error envelope for the request, session, and phone
+route before ingress finishes the request.
 During metadata drains, device-sync storage remembers checked non-candidates
 by full file revision in memory. Pending outcome publications and unreadable
 or damaged transactions are read on each drain.
@@ -3209,19 +3349,21 @@ Rejected CloudKit envelopes create no unread local journal or payload copy.
 The signed request remains reserved through the admission wait and can reenter
 within its request window. The admitted operation claims execution at dispatch.
 Once claimed, recovery uses the run owner's terminal evidence.
-The forwarder checks named Stop after session preparation, before registering
-the task that can offer the message to an open turn. The execution claim
-checks Stop again under the admission row's lock.
+The forwarder checks `ChatCancelFlag` after session preparation, before starting
+the task that can offer the message to an open turn. The execution claim checks
+the same Stop owner under the admission row's lock. The phone's saved Stop
+fields import into that owner.
 Accepted CloudKit actions retain their tasks through actual settlement. Accepted
 actions keep their captured ledger directory for completion. An action retired
 before dispatch restores only its exact written reservation to `received` at
 the captured path, leaving changed rows intact.
-Accepted phone turns remain registered until their forwarder settles; remote
-Stop is the separate explicit cancellation path. Completion markers survive until
-their bookkeeping succeeds. The local chat transaction retains the delivery evidence.
+Accepted phone turns hold their ingress Stop registration until the forwarder
+settles. Signed Stop records named intent through `ChatCancelFlag`, including
+for a run that has yet to arrive. Completion markers survive until their
+bookkeeping succeeds. The local chat transaction retains the delivery evidence.
 The snapshot integrity owner observes exact snapshot files and `snapshot_skips`
 before launch reconciliation. The launch pass retries skipped groups. Later passes coalesce behind
-the writer and retry skipped groups when their failure map changes.
+the writer and retry skipped groups when their saved page details change.
 Live Activity start reservations retain their
 expiry and are retired after a day only when no eligible start or token remains.
 Permanent APNs activity-token rejections remove the token without releasing the
@@ -3290,10 +3432,11 @@ Desk question-read and publication failures retain pending items and their cause
 replacement publication precedes retirement, while atomic multi-question replacement
 still requires a transaction in the matters owner.
 
-`MobileSnapshotBuilder` encodes snapshots. History pages check the transcript generation before and after the read.
+`TranscriptsFacade` checks file revision and index acknowledgment around the read. History rechecks after rendering.
+Both snapshot passes recheck the assembled transcript group before `MobileSnapshotBuilder` encodes it.
 The builder reuses compressed group statuses for equal committed bytes and disk
 stamps. The face and chat budget checks share the same exact-byte encoder memo
-as publication. Settled overview values, Desk projections and checked routing
+as publication. Settled overview values and checked routing
 preferences reuse their last encoded bytes when their inputs are equal.
 `VolumeIO` reads the local snapshot cache. The writer awaits the physical commit and checks its lifecycle.
 `CloudKitDeviceTransport` on the Mac sweeps chat and notification delivery
@@ -3306,28 +3449,20 @@ attachment previews before dropping sessions to meet the raw budget.
 to fit a 256 KiB history response. See [Mobile companion](mobile_companion.md)
 for the snapshot row and group limits.
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/DeviceSync/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/PhoneSync/ -->
 | File | Owns |
 |---|---|
+| `APNSSender+Delivery.swift` | Transport-owned APNs fan-out, per-target receipts and confirmed token retirement. |
+| `APNSSender+Readiness.swift` | Checked pairing, registration and optional APNs configuration. |
+| `APNSSender.swift` | One APNs sender actor owns bounded transport, credential state, JWT reuse/expiry, rejection holds and signing |
 | `ChatDeliveryReceiptStatus.swift` | Saved outbound receipt vocabulary, including pre-dispatch refusal, and delivery confirmation. |
-| `CloudKitAccountProbe.swift` | Opt-in CloudKit account status protected by the entitlement preflight. |
-| `DeskNeedsUser.swift` | Desk ask evaluation and observed evidence of questions and answers. |
+| `DeskNeedsUser.swift` | One Desk question per occurrence of an item's wait on the user, read whole from the experience store; wording changes refresh it, the user's answer holds for the rest of that wait, and the wait ending or the item leaving the Desk closes it |
 | `DeviceSync.swift` | Canonical-root phone runtime composition and Desk attention delivery. |
 | `DeviceSyncStorage+OwedOutcomes.swift` | Retained phone outcome scan and revision-checked read cache. |
 | `DeviceSyncStorage.swift` | Serial phone storage work and retained outcome-read state. |
-| `ICloudChatReplacementIntent.swift` | Decoded signed phone assistant-message replacement intent. |
-| `ICloudConflatedSender.swift` | Phone progress mailbox and awaited sender closure. |
-| `ICloudIncomingTurnForwarder+Delivery.swift` | Signed phone reply progress, terminal publication and retained delivery. |
-| `ICloudIncomingTurnForwarder.swift` | Signed phone turn admission, handoff control, session and attachment preparation. |
-| `ICloudIncomingTurnPort.swift` | Incoming phone turn engine port: resident chat, helper execution, presentation and control handoff |
-| `ICloudIncomingVerifier+Disposition.swift` | Signed phone-message disposition and timestamp classification. |
-| `ICloudIncomingVerifier.swift` | Checked pairing-secret and signed inbound control verification. |
-| `ICloudPhoneCall.swift` | Signed bridge message and admitted phone route identity. |
-| `ICloudPhoneRoute.swift` | Admitted signed phone route and exact reply destination. |
-| `ICloudSeenIDDefaultsStore.swift` | Checked defaults-backed bounds for signed message replay IDs. |
-| `ICloudTextDeltaCoalescer.swift` | Immediate full snapshots; clock sequences outrank prior runs. |
-| `LivingAttentionPolicy.swift` | `LivingAttentionPolicy.organismNeedsAttention`; Desk owns attention for work that needs the user. |
-| `MacPhoneRequestChannel.swift` | Authenticated phone-request results; sends retain exclusion until completion. |
+| `EngineDeviceSyncPlatform.swift` | Platform-supplied Mac effects for phone requests |
+| `EngineICloudIncomingTurnPort.swift` | Admit and settle incoming CloudKit turns |
+| `MacPhoneRequestChannel.swift` | Authenticated phone-request results; a late answer to an issued request returns once with its photo kept. |
 | `MacSyncActionRouter+ChatHistory.swift` | `MacSyncActionRouter`, `chatHistoryPage`; Generation-bound history. |
 | `MacSyncActionRouter+Face.swift` | Bounded phone Face reads and action responses. |
 | `MacSyncActionRouter+Helpers.swift` | `MacSyncActionRouter`: `helpersAction` |
@@ -3344,7 +3479,7 @@ for the snapshot row and group limits.
 | `MacSyncEngine+SnapshotFaces.swift` | Face change capture and reuse inside the owning snapshot pass. |
 | `MacSyncEngine+SnapshotFiles.swift` | Revisioned wire bytes, checked file commits, publication and staleness accounting. |
 | `MacSyncEngine+SnapshotFreshness.swift` | Manifest-derived stale-page accounting and group build outcomes; cancelled reads remain unavailable |
-| `MacSyncEngine+SnapshotProjections.swift` | Phone source reads and projections of work, memory, Inspector and runtime state. |
+| `MacSyncEngine+SnapshotProjections.swift` | Phone source reads and projections of work, Inspector and runtime state. |
 | `MacSyncEngine+Snapshots.swift` | Revision-fenced phone snapshot pass orchestration and shared pass accounting. |
 | `MacSyncEngine+Storage.swift` | `MacSyncEngine`, `DeviceSyncStorage`; Checked replay/digest and ledger storage. |
 | `MacSyncEngine+Telegram.swift` | `MacSyncEngine`: `telegramSnapshotData` |
@@ -3353,37 +3488,28 @@ for the snapshot row and group limits.
 | `MacSyncInboxAction.swift` | Shared `InboxAction` alias and checked remote message/transaction filename identities |
 | `MacSyncMobileNotificationRelay.swift` | Sole registration writer; immutable publication intents keyed by the canonical event |
 | `MacSyncSnapshotIntegrity.swift` | Checked integrity reconciliation of files in the phone snapshot manifest. |
-| `MemoryRecord+PhoneSnapshot.swift` | Phone reading copy initialized from the canonical memory record. |
-| `MobileDesk.swift` | Desk rows, current Table drawings and checked phone projection. |
-| `MobileDeskReadingCopy.swift` | Reading copies of Desk sections for signed phone publication. |
+| `MemoryProposalRecord+Mobile.swift` | Encode memory proposals for the phone |
 | `MobileInbox.swift` | Inbox rows projected into the phone snapshot format. |
-| `MobileNotificationDeliveryReceipt.swift` | CloudKit alert/result receipts; optional APNs wakes never prove display. |
+| `MobileNotificationDeliveryReceipt.swift` | CloudKit alert receipts; optional APNs wakes never prove display. |
 | `MobileSnapshotBuilder.swift` | Bounded mobile projection encoding and signed Desk Table drawings. |
-| `NativeAgentNotificationDefaults.swift` | `NativeAgentNotificationDefaults`; Shared title resolution. |
+| `MobileToolCatalog+DesktopSnapshot.swift` | Project the credential-free phone tool inventory |
+| `NAProviderCatalogProvider+DesktopSnapshot.swift` | Project providers and account readiness for the phone |
+| `NativeAgentEngine+DeviceSyncHelpers.swift` | `botsShelfRead`, the phone's helpers snapshot and its agent thread: read, or the user's words sent through the door |
+| `NativeAgentEngine+DeviceSyncSnapshots.swift` | Publish phone snapshots and route phone face actions |
 | `PairedPhoneStore.swift` | Canonical pairing-array mutations; local approval authority excluded from export and sync. |
 | `PairingSecret.swift` | `PairingSecret`; Device-only secret, explicit rotation and readback. |
+| `PhoneSensesGuide.swift` | Pairing guide reads canonical phone evidence and per-organ setup |
 | `SnapshotFileDigest.swift` | Snapshot payload and phone wire digests. |
-| `SnapshotFileWriteResult.swift` | Snapshot file outcome with written or unchanged digest. |
-| `SwiftNativeAPNSSender+Delivery.swift` | Transport-owned APNs fan-out, per-target receipts and confirmed token retirement. |
-| `SwiftNativeAPNSSender+Readiness.swift` | Checked pairing, registration and optional APNs configuration. |
-| `SwiftNativeAPNSSender.swift` | One APNs sender actor owns bounded transport, credential state, JWT reuse/expiry, rejection holds and signing |
+| `SnapshotFileWriteResult.swift` | Snapshot file outcome with publication bytes and candidate digest when changed. |
+| `SyncFacade.swift` | `SyncFacade`, `LatestRead`; Checked pairing and owed key publication |
 | `WorkActivityPushRegistration.swift` | Push registration, retained start reservations and pairing fingerprints. |
-| `iCloudBridge+ChatAdmission.swift` | One durable ledger for admission, Stop, linked and unlinked signed reply recovery and settlement. |
-| `iCloudBridge+Connection.swift` | Checked CloudKit/account setup; push and lifecycle events own drains. |
-| `iCloudBridge+DeliveryReceipts.swift` | Signed phone receipts accept their matter's phone obligation at arrival; transport evidence journal |
-| `iCloudBridge+Pairing.swift` | Exact-item reconciliation gates signing; account claims and phone connection facts. |
-| `iCloudBridge+Publication.swift` | Pairing-bound canonical status/catalog groups, presence and progress. |
-| `iCloudBridge+Receiving.swift` | Authenticated phone receipt, retained drains and signed inbound delivery. |
-| `iCloudBridge+ReplyDelivery.swift` | Observed acceptance, retained signed recovery and stable control and reply identities. |
-| `iCloudBridge+SessionDelivery.swift` | Bound device route; conflated progress joins before terminal recovery. |
-| `iCloudBridge.swift` | Canonical chat ledger; push/lifecycle receives never select a timed alternate reader. |
 <!-- END GENERATED BLUEPRINT -->
 
-#### DoctorChecks
+#### Doctor
 
-Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/DoctorChecks/`
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Doctor/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/DoctorChecks/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Doctor/ -->
 | File | Owns |
 |---|---|
 | `AbilityFilesCheck.swift` | Check ability and bundled seed integrity |
@@ -3391,12 +3517,26 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/DoctorChecks/`
 | `ChatMessagesIntegrityCheck.swift` | Check bounded message samples and cache matching file readings |
 | `ChatSessionsCheck.swift` | Check the canonical conversation index |
 | `CoreMLEmbedderCheck.swift` | Measure installed embedding and repair a refused epoch |
+| `DiagnosticsPacket.swift` | Diagnostics' packet for `native-diagnostics`: measured verdicts and row keys, each action calling its Doctor verb |
+| `DoctorAutoRunLoop.swift` | Run the due Doctor measurement and persist its snapshot; a run refused admission is busy |
 | `DoctorChecks.swift` | Ordered Doctor inventory; StorageCheck-first setup; concurrent readings and scoped repair |
 | `DoctorEmbeddingDownloadCheck.swift` | `DoctorEmbeddingDownloadCheck` enum; embedding download health `read`, `repair` |
+| `DoctorFacade+CapabilityActions.swift` | Verified exports live in Doctor, publishing start and settlement to Capabilities |
+| `DoctorFacade+FirstTurnRefresh.swift` | `DoctorFacade`; One launch refresh after durable terminal evidence, pending until a Doctor scan covering that turn completes |
+| `DoctorFacade+StatusChecks.swift` | `DoctorFacade`; Native Desk and Activity evidence with authored narration |
+| `DoctorFacade.swift` | Shared report availability, route health, liveness and checked publication |
+| `DoctorLoopHealth.swift` | `DoctorLoopHealth`, `LoopHealthVerdict`; Health and schedule rules |
+| `DoctorLoopRecovery.swift` | `DoctorLoopRecovery` enum; `checks`, `repair` over core loop-manager state |
 | `DoctorPlainCopy.swift` | Render Doctor status as plain text |
+| `DoctorProviderPathReading.swift` | Capture route faults before catalog recovery |
 | `DoctorReadings.swift` | Checked findings and recovery; explicit human_action; CheckResult report/experience projection |
-| `DoctorReadout+Config.swift` | Read and validate automatic Doctor configuration |
+| `DoctorReadout+Config.swift` | Read, validate and set automatic Doctor configuration |
 | `DoctorReadout.swift` | Persist Doctor snapshots and project readings and repairs |
+| `DoctorRuntime+Cognition.swift` | `DoctorRuntime`; Mounted cognition health and canonical phone authority |
+| `DoctorRuntime+HealthReads.swift` | Merge live Doctor checks into reports and bound completed-report reuse for support snapshots |
+| `DoctorRuntime+Measurements.swift` | Mounted provider, memory, tool, transport and organ health |
+| `DoctorRuntime+Repairs.swift` | Owner repairs with receipts; search stays on its configured endpoint |
+| `DoctorRuntime.swift` | Frozen repair admission, cancellation, rechecks and obligations |
 | `DoctorSafeRepairPolicy.swift` | `DoctorSafeRepairPolicy` enum; `checkIDs`, `appliedRepairCount` |
 | `DoctorScanCache.swift` | Reuse fresh scan results with their measurement time |
 | `DoctorWindowFloor.swift` | Resolve the measurement floor of the running build |
@@ -3408,9 +3548,9 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/DoctorChecks/`
 | `OAuthTokenExpiryCheck.swift` | Owner-measured credential expiry; inspection never exchanges; repair refreshes expired credentials |
 | `OpLogHealthCheck.swift` | Check Desk feed readability and compaction |
 | `PersonaEngineCheck.swift` | Check persona compilation, profile and genesis |
-| `PromptPrefixHealthCheck.swift` | `PromptPrefixHealthCheck`: measured prefix/cache health from turn and provider evidence |
+| `PromptPrefixHealthCheck.swift` | `PromptPrefixHealthCheck`: measured prefix/cache health from turn and provider evidence; Anthropic turns are judged against their marked prefix, every other provider's new turns against the previous turn's first input |
 | `RunLedgerIntegrityCheck.swift` | Check run ledger integrity and retain damage evidence |
-| `RuntimeJSONStoresCheck.swift` | Check stored JSON shapes with owner-specific absence handling |
+| `RuntimeJSONStoresCheck.swift` | Read saved JSON stores through checked owners where available |
 | `SessionIdentityCheck.swift` | `SessionIdentityCheck.run`: session mint-site counts and source/row disagreement diagnostics |
 | `StorageCheck.swift` | Check required storage scaffold and writability |
 | `SubconsciousVitalsCheck.swift` | `SubconsciousVitalsCheck`: measured capsule, felt vocabulary and chemistry |
@@ -3426,33 +3566,43 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/DreamREMCycle/`
 | File | Owns |
 |---|---|
 | `DreamArchiver.swift` | Archive aged diary entries while holding the dream reservation |
+| `DreamBackgroundWork+Surprises.swift` | Read and render settled dream surprise evidence |
+| `DreamBackgroundWork.swift` | Dream and REM settlement; care and growth approvals tell their one ForPerson face |
 | `DreamCycleContracts.swift` | Dream reports, source ports, effect requests and receipts |
 | `DreamCycleRunner+Messages.swift` | `DreamCycleRunner`, `gatherRecentMessagesAcrossSessions`: oldest-first whole exchanges. |
 | `DreamCycleRunner+PendingWork.swift` | Reconcile diary publication and deliver retained effects |
 | `DreamCycleRunner.swift` | Reserve dream work, gather evidence, publish diary rows and settle effects |
+| `DreamDiary.swift` | Retain bounded diary results and repair evidence |
+| `DreamEntry+Text.swift` | Project dream entry text into plain readout |
 | `DreamEntry.swift` | Encode durable diary entries and retain unknown fields |
 | `DreamNight.swift` | `DreamNight`, `DreamDiaryWeeks`. |
 | `DreamPart.swift` | Night-owned dream and REM policy calls; redacted evidence and checked returns before run accounting |
 | `DreamPayload.swift` | `DreamPayload`, `DreamClaim`, `DreamLesson`. |
-| `DreamPendingWork.swift` | Encode durable pending work and advance its journal checkpoints |
+| `DreamPendingWork.swift` | Journal checkpoints for diary publication and dream effect settlement |
 | `DreamPersonaContext.swift` | Read checked persona inputs and render shared dream and REM context |
 | `DreamProvenance.swift` | `DreamEntryProvenance`, `DreamClaimSection`, `DreamSourceRef`. |
 | `DreamREMCycle+Consolidation.swift` | Validate REM support and generate checked proposals |
+| `DreamREMCycle.swift` | Dispatch cycle work and retain dream and REM accounting |
 | `DreamREMCycleError.swift` | Name checked diary and cycle failures |
 | `DreamREMGatePolicy.swift` | Decide dream and REM admission from the supplied facts |
 | `DreamREMSchedule.swift` | Project dream and REM due times in the local calendar |
 | `DreamRunReservation.swift` | `DreamRunReservation` struct; `acquire`, `release` |
-| `FileBackedDreamDiary+PendingWork.swift` | Publish and recover checked diary bytes |
-| `FileBackedDreamDiary.swift` | Publish and read checked file-backed diary entries |
+| `DreamSurprises.swift` | Project counted surprise evidence for the dream: each entry one `- ` line, a heading unbulleted |
+| `EngineSleep+Night.swift` | `EngineSleep`: night cursor, decided-trial settlement and durable surprise-window accounting |
+| `EngineSleep.swift` | `EngineSleep`: evidence-based trial and candidate readings, measured costs and explicit source gaps |
+| `FileBackedDreamDiary+PendingWork.swift` | Read settled dream completion from saved work journals |
+| `FileBackedDreamDiary.swift` | Publish and read checked diary entries and advance their shared cutoff record |
+| `HorizonViolation.swift` | Name and retain missed horizon prediction evidence |
+| `NativeAgentEngine+Dreams.swift` | Manual and scheduled dreams share one matter and delivery receipt; previews commit nothing |
 | `REMConsolidator+GrowthEviction.swift` | `REMConsolidator`: `runGrowthEviction` |
 | `REMConsolidator.swift` | `REMConsolidator`, `runWeeklyREM`: weekly claim, verified proposals and settlement |
 | `REMGrowthEvictionHistory.swift` | Retain and reconcile exact displaced Growth passages |
 | `REMGrowthWriter.swift` | Write approved Growth passages under the owner lock |
-| `REMPinsReader.swift` | `REMPinsReader`: checked mtime-cached pin reads; only absence is empty, unavailable bytes throw to the caller; `latest` |
+| `REMPinsReader.swift` | Certify saved pins against current GROWTH and proposal revisions before recall |
 | `REMProposalStore.swift` | Store, deduplicate and compact REM proposals, cards and decisions |
 | `REMReport.swift` | Internal REM results and encoded run-report payloads |
 | `REMTombstoneStore.swift` | Fingerprint denials and read and write checked REM tombstones |
-| `SwiftNativeDreamREMCycle.swift` | Dispatch cycle work and retain dream and REM accounting |
+| `SurpriseReading.swift` | Read bounded settled traces, outcomes and owner evidence |
 <!-- END GENERATED BLUEPRINT -->
 
 #### EngineRuntime
@@ -3460,7 +3610,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/DreamREMCycle/`
 Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/EngineRuntime/`
 
 `NativeAgentEngine` owns composition, startup, bundled seed installation
-and shutdown. Its `EngineFaceActs` routes typed Face commands to the
+and shutdown. Its `FaceActRouter` routes typed Face commands to the
 engine's owners.
 
 `DeskFacade` builds and publishes one retained board revision using a shared
@@ -3468,248 +3618,73 @@ snapshot time for sequencing and row projection. It installs the next row
 deadline from that revision. The deadline and system clock, time zone and
 calendar-day changes trigger a refresh.
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/EngineRuntime/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Face/Packets/ -->
 | File | Owns |
 |---|---|
-| `AgentContactRow.swift` | Shared contact health and per-door grants |
-| `AgentVoice.swift` | Agent name grammar and lock-protected live voice shared across presentation surfaces |
-| `AppConnectorActionPlatform.swift` | Perform platform effects for connector actions |
-| `AppConnectorStatusPlatform.swift` | Read Mac-specific connector status and grants |
-| `ApprovalLoadFailurePresentation.swift` | Explain a failed approval read with the retained row count |
-| `ApprovalNotificationDelivery.swift` | Approval observation delivers conversation cards; ForPerson owns the inbox reading and owed doors |
-| `ApprovalRequest+Recovery.swift` | Project retained approval decisions and recovery routes |
-| `ApprovalsFacade.swift` | Publish checked approval reads and compare and settle decisions |
-| `AttentionDeliveryPorts+EngineDelivery.swift` | Connect phone and engine attention delivery |
-| `BodyChatCommands.swift` | Body-owned Mac admission, selection, commands and turn presentation without a mounted window |
-| `BodyField+Rooms.swift` | Room-facing console and application snapshot and the body's four-hour window history |
-| `BodyField.swift` | Gated body joints, turn-free room readings, structural wakes and daily front-app and place happenings |
-| `BodyNerve.swift` | `BodyNerve`: each beat re-reads the body; a newly felt deviation becomes a somatic signal and a fault owes repair, kept with why it is owed (a failure settles only by a pass) |
 | `BotsFace.swift` | Helpers rows and brief document bodies from the helper owner; Run once and Paused call their owners |
-| `BrowserRuntimeStatus.swift` | Browser recovery availability |
 | `CapabilitiesFace+ActionSections.swift` | Present connector and native actions and checked readiness |
 | `CapabilitiesFace+Inventory.swift` | Read senses, grown abilities, chat tools and guidance |
 | `CapabilitiesFace+Verbs.swift` | Prepare checked capability row effects |
 | `CapabilitiesFace.swift` | Compose owner-backed capability readings for the face |
 | `CapabilitiesFaceHost.swift` | Mac effects supplied for capability rows |
-| `ChatExport.swift` | Render conversation and message Markdown exports |
-| `ChatMessage.swift` | Checked transcript codec and shared chat protocol conformances |
-| `ChatMessageMetadata+Tags.swift` | Stored tags for setup, transcript and turn failure |
-| `ChatShellConversationRow.swift` | Project conversation titles, previews, sorting and room classification |
-| `ChatShellEnvelope.swift` | Project message provenance and bridge routing metadata |
-| `ChatShellOpeningLine.swift` | Read and cache revision-keyed opening speech and last turns |
-| `ChatStreamingTailBox.swift` | Live streaming tail and its settled content |
-| `ChatToolCatalogSnapshot+Status.swift` | Read checked tool availability from a catalog snapshot |
-| `ChatTranscriptCache.swift` | `ChatTranscriptCache`; One decoded disk revision shared by transcript readers |
-| `ClockFeedState.swift` | Current clock rows or clock-read failure |
-| `CodexAccountModelCatalog.swift` | `CodexAccountModelCatalog.modelCatalogItems`: the Codex models a person can select |
-| `CognitionViewFacade.swift` | Read and control cognition, diary and context health |
-| `ConnectorActionRecord+Statuses.swift` | Check and project connector dispatch status |
-| `ConnectorActionRegistry.swift` | Stored connector action registration and dispatch receipts |
 | `ConnectorFace+Agents.swift` | Connectors' agent rows: contact doors, their threads and the user's send; Connect, Test and Disconnect ask in a new Mac chat; a read never discovers; each row is a door call, and the agent verbs no other verb runs run here |
 | `ConnectorFace+Phone.swift` | Connectors' iPhone rows: iCloud pairing facts, paired devices, notification route, phone senses; Pair, Remove and Rotate are the user's; each row is a door call, and the pairing verbs no other verb runs run here |
 | `ConnectorFace+Telegram.swift` | Connectors' Telegram rows: transport health, the user's levers (on, token card, who may reach, mention, model), receipts, blocked and errors; each row is a door call, and the Telegram verbs no other verb runs run here |
 | `ConnectorFaceState.swift` | Resolve connector readiness for presentation |
-| `ConnectorReadiness+Face.swift` | Read accounts, secrets and workspace rows and route account effects |
-| `ConnectorReadiness+LocalIntegrations.swift` | Read local connector proof and readiness |
-| `ConnectorReadiness+Mobile.swift` | Credential-free mobile snapshots and checked mutations |
-| `ConnectorReadiness.swift` | Connector snapshots, readiness observation and coalesced EventKit invalidation for Calendar and Reminders watches |
-| `ConnectorRecord+Face.swift` | Present connector records as readiness, row words and attention |
-| `ConnectorRecord.swift` | `ConnectorRecord`, `ConnectorActionRecord` and descriptor readiness projection |
-| `ContactAddressBook.swift` | ContactListFacade owns checked address-book doors and their LatestRead publication |
-| `ContactConversationReads.swift` | Canonical contact history, helper results and isolated live flights |
-| `ContactThreadReadouts.swift` | Root-scoped contact and independent helper watches; checked in-memory publication feeds the Helpers face |
-| `ContextReceiptProjection.swift` | `ComposerContextReceiptRow`, `ComposerContextReceipt`, `ComposerContextReceiptState`, `ContextReceipts` |
-| `ConversationSearch.swift` | Canonical conversation ranking, saved-result readers and cause-preserving message index |
-| `CountsFeedProjection.swift` | `CountsFeedProjection`: off-main counts and availability assembly, comparison and feed publication |
-| `CountsStatusProjection.swift` | `CountsStatusProjection`: ordered off-main health, capture, download and toast values, plus phone page invalidation |
-| `DeskActionOutcome.swift` | Success and wording for a Desk action |
-| `DeskActionResultReader.swift` | Interpret tool receipts for Desk actions |
-| `DeskActivityPresentation.swift` | Desk availability, movement and expiry; a job carrying an item is its movement |
-| `DeskBoardRead.swift` | Checked Desk snapshot and independent source failures |
-| `DeskFacade.swift` | Publish checked Desk board revisions, live updates and waiting counts |
-| `DeskFaceActions.swift` | Desk's Mac-only places (editors, palette, clipboard, the item shown) as links its rows open, and the owner code behind desk.refresh, desk.remind and desk.veto |
+| `ConversationPanes+Ask.swift` | A pane's asks: held (dimmed, a tap refused) while a turn runs in its conversation and every pane of it published again when that changes, the pane a tap's page names, the current control values a tap carries, and the words that say what on the pane asks |
+| `ConversationPanes+Keep.swift` | The user's Keep, refused by the one eligibility the lever and the pane's words use too (a failing face, or a resolved face that shows any source, binds included; only a live pane admits one): the pane becomes a part of the same id through the ability save and keep doors with the tap's authority (a fixed face its packet with its current values and only the reads its compositions' binds name, so those binds stay live while seen and a face that binds none keeps no reads; code the same face(input) and reads, its controls and reads declaration in the notebook, live while seen), and the kept page opens where the pane was |
+| `ConversationPanes+Live.swift` | A pane drawn again: its reads read once through the calling turn, its face recomputed on CPU when a control changes its input or the live feeder tells it (a read's answer, a read going stale, the pane back in sight) (`{controls, reads, now}`, prepared and masked once, its masked reads the only source its compositions bind from; a read's age is stamped only when it draws), a face that fails shown as that failure, an accepted user's move published even when it draws the same, and what the pane is doing in words, where it shows left to the window's one presentation, and why Keep is unavailable when it is |
+| `ConversationPanes+Maker.swift` | The agent's own hand on its pane: pane.set moves its controls exactly as the user's moves do (kept, the face drawn again, nothing rebuilt, its reads untouched), each value checked against its control's kind and bounds first, and pane.look's face, levers and words for a drawing apart from every window (its face first drawn again from the answers it holds, nothing read again, so the drawing and the words agree on what is stale), a closed pane that a show brings back refused `pane_closed` with how to bring it back, nothing reopened |
+| `ConversationPanes+Packet.swift` | A pane's packet as JSON: setters for its controls and forms that have none, the values the user moves written in, the face titled, and its values read as words |
+| `ConversationPanes+Restore.swift` | Panes kept until closed come back: each one's own ask (the title only when the agent gave one, face or code, reads and keys as given, its glass, and the place and size the agent last gave its window; never the published face, whose file grants stay off disk) written beside the app's data whenever it is shown or placed (a place or size merged with the remembered one axis by axis), kept marked closed when it closes (the newest 12 closed, listed per conversation, never one whose id is now a kept page) and forgotten when its conversation is archived, Keep makes it a page or it settles with its turn, each open one shown again through the same show when the HUD comes up (read under the app's own read authority, with no turn step, published only while its ask is still kept), its window opened quietly behind the others where the user last left it (else where the agent asked), a stopped restore keeping every ask, and one that will not show dropped with one line pane.room reads |
+| `ConversationPanes+Sources.swift` | A pane's sources admitted where its face is published, never in the view: a file through the same fence attachments keep, reaching the Face as a read-only bookmark held per path; an http(s) address only where the door's own preview of browser.open_url, through the turn that showed the pane, says it would open with no card and no refusal, asked once per address per show (a pane restored with the HUD has no turn's door, so its addresses stay refused until it is shown again); a Make piece at its newest or named version (a picture past 64 MB refused), admitted again when the Make shelf's metadata moves; each refused source kept with its plain reason for the drawing and the agent's reading, and the live pages and movies held to their budget in this pane and across panes; a file refused in a pane view's own words |
+| `ConversationPanes+Until.swift` | A pane's `until`, checked once at admission: closed or turn, given on the call, else the pane's own on a re-show, else the user's standing choice (`hud.set {pane_until}`, closed by default); turn settles the pane when the newest turn that showed it ends: its `turn.record` reads read once more and drawn, its interval reads stop, its signal-driven reads stay heard, and that presentation is published as leaving (not when the turn had already ended at the show), which the HUD lets go unless the user has hold of it; every `turn.record` read of a pane, resolved as the door resolves it, is bound to the showing turn (a re-show in a later turn rebinds it) and hears its record's moves, and a read naming another turn is refused |
+| `ConversationPanes.swift` | `ConversationPanes`: the live faces a conversation holds as panes before they are kept (a show only tried with dry drawn, its sources admitted and answered, held nowhere and holding no live slot), each by its id under its own page key (a fixed face, whose compositions' binds draw again from its reads' answers, or code whose face(input) is drawn again from the controls the user moves and its reads' answers), read once through the calling turn, Send (drawn only on a face holding a control or an ask), Close (bound to the presentation it was drawn on, and refused, the pane left open, when the pane held then is a newer show), a closed pane kept until closed brought back by a show with its id and no face (until closed unless the call says otherwise, its reads read afresh, a drawn title drawn afresh, its addresses admitted afresh by this turn's previews, its last place handed back), Keep drawn unavailable, saying why in place, while its face fails or its resolved face (binds included) shows a source, by the same one calculation the words and the act use, its own glass look over the HUD's (kept on a re-show that gives none, published with the pane; a show with only id and glass changes the held pane's glass and publishes it, nothing else: no reads rebound, no turn renewed, no quiet pane woken), the sessions answering now (which hold their asks), one pane or every pane closed (a pane not open closes with nothing changed, said already closed), the pane a call names, the closed ones a list names (by id and the title the agent gave), and each published face's sources admitted in one step and settled as the latest read of its own presentation (an older admission never publishes over a newer show), admitted again when another pane's close frees a live slot |
 | `DeskFaceItem.swift` | The selected Desk item or execution's canonical details, dependencies, pursuit, notes and references as Desk packet facts |
-| `DeskPagePresentation.swift` | Desk page snapshots, measured activity, parking and next state deadline; stuck-reason and chat-draft words |
-| `DeskQuickAction+Presentation.swift` | Pending wording for Desk actions |
-| `DeskTaskStart.swift` | Started Desk item and its carrying job |
-| `DeskToolDispatchRouter.swift` | Dispatch a user Desk click through gated admission and report its outcome |
-| `DiagnosticsPacket.swift` | Diagnostics' packet for `native-diagnostics`: measured verdicts and row keys, each action calling its Doctor verb |
-| `DoctorFacade+CapabilityActions.swift` | Verified exports live in Doctor, publishing start and settlement to Capabilities |
-| `DoctorFacade+FirstTurnRefresh.swift` | `DoctorFacade`; One launch refresh after durable terminal evidence |
-| `DoctorFacade+StatusChecks.swift` | `DoctorFacade`; Native Desk and Activity evidence with authored narration |
-| `DoctorProviderPathReading.swift` | Capture route faults before catalog recovery |
-| `DreamDiary.swift` | Retain bounded diary results and repair evidence |
-| `DreamEntry+Text.swift` | Project dream entry text into plain readout |
-| `EngineAgentBridgeCompletionSender.swift` | Deliver bridge completion to local chat, connectors and the phone |
-| `EngineBackgroundWorkHost.swift` | Platform effects supplied to resident background work |
-| `EngineBackgroundWorkPort+MaintenanceParts.swift` | Effect-free authored maintenance words, deadlines and trigger choices |
-| `EngineCapabilityLifecycle.swift` | `CapabilityLifecycleCommands`, `ability_manage`, `Parts`, `CapabilityCommandOutcome` |
-| `EngineCarriedHabits.swift` | Join terminal and dispatch evidence off-turn to record carried-work trials from the agent's thoughts |
-| `EngineCognitionModels.swift` | `LivingStatusSnapshot` and `DreamReport` completion and status interpretation |
-| `EngineComposition.swift` | Root-bound body ports forward typed matters to the attention router |
-| `EngineConnectors.swift` | `NativeAgentEngine.withPartDoor`; Checked connector reads and rooted gated execution |
-| `EngineDaySense.swift` | Clock-driven day perception with authorized calendar titles, posted once per local day as a world happening |
-| `EngineDeskFailure.swift` | `DeskFacade.loadFailure` |
-| `EngineDeviceSyncPlatform.swift` | Platform-supplied Mac effects for phone requests |
-| `EngineDoctor.swift` | Shared report availability, route health, liveness and checked publication |
-| `EngineDoctorRuntime+Cognition.swift` | `EngineDoctorRuntime`; Mounted cognition health and canonical phone authority |
-| `EngineDoctorRuntime+HealthReads.swift` | Merge live Doctor checks into reports and bound completed-report reuse for support snapshots |
-| `EngineDoctorRuntime+Measurements.swift` | Mounted provider, memory, tool, transport and organ health |
-| `EngineDoctorRuntime+Repairs.swift` | Owner repairs with receipts; search stays on its configured endpoint |
-| `EngineDoctorRuntime.swift` | Frozen repair admission, cancellation, rechecks and obligations |
-| `EngineFaceActs+Capture.swift` | Finite native capture reads and checked Diagnostics run presentations |
-| `EngineFaceActs+Cognition.swift` | Copied Observatory commands use the resident mind's checked outcomes and configuration |
-| `EngineFaceActs+CredentialReads.swift` | Credential reconciliation reads owners without repeating saves or provider requests |
-| `EngineFaceActs+Owners.swift` | Body onboarding and research acts return their owner's checked outcomes |
-| `EngineFaceActs+SettingsConnectors.swift` | Connector settings use credential and allowlist owners, then reconcile their live transport |
-| `EngineFaceActs+SettingsPrivacy.swift` | Typed credential redaction for body failures and probe replies before either face transport |
-| `EngineFaceActs+SettingsProviders.swift` | Provider acts use checked routing transactions, credential owners and committed account readbacks |
-| `EngineFaceActs+SettingsTrust.swift` | Trust revision reads and preset acts with locked edit admission and committed policy readback |
-| `EngineFaceActs.swift` | Body act dispatch, renderer-call attachment and connection-owned observation lifetimes |
-| `EngineFaceCognitionProjection.swift` | Frozen Observatory detail becomes finished controls, sections, body signals and provenance rows |
-| `EngineFaceContextProjection.swift` | Connection-held context summary rows; saved disclosure belongs to the document demand |
-| `EngineFaceMacControlProjection.swift` | Driver and Trust events publish the canonical Mac-control presentation |
-| `EngineFaceMindProjection.swift` | Independently held memory, cognition and event-driven context health presentations |
-| `EngineFaceProjection.swift` | Body owner observations assemble finished Shared presentations off main, without consulting face slots |
-| `EngineFaceThreadProjection.swift` | Finished contact rooms, helper history and record-bound Stop/resend commands |
-| `EngineFaceWorkProjection.swift` | Finished Desk search/details, Make grants and version-bound Sense presentations from body owners |
-| `EngineHome.swift` | Home's packet read for `native-home` with the cognition runtime's attention reading; its rows' keys carry their calls |
-| `EngineICloudIncomingTurnPort.swift` | Admit and settle incoming CloudKit turns |
-| `EngineInbox.swift` | Root-specific ForPerson inbox reading and face-change subscription lifetime |
-| `EngineMacIntegration.swift` | `MacIntegrationFacade`, `LatestRead`; Shared checked grants and watch readiness |
-| `EnginePageVerbs.swift` | Packet key calls and page-owned verbs through the user's app door |
-| `EnginePartWake+Execution.swift` | Admit and run parts and habits, retain receipts and classify outcomes |
-| `EnginePartWake.swift` | Watch and index sources, deliver wakes and retain held work |
-| `EngineProviderHelpers.swift` | Checked account contracts, inheritance and committed routing publication |
-| `EngineProviders.swift` | One checked root-specific settings/catalog owner across surfaces |
-| `EngineSleep+Night.swift` | `EngineSleep`: night cursor, decided-trial settlement and durable surprise-window accounting |
-| `EngineSleep.swift` | `EngineSleep`: evidence-based trial and candidate readings, measured costs and explicit source gaps |
-| `EngineTelegram+Commands.swift` | Checked token/configuration mutations and diagnostic receipts |
-| `EngineTelegram.swift` | `TelegramFacade.loadStatus`, `load`, `refresh`; Checked transport and diagnostic reads |
-| `EngineTrust.swift` | Checked policy, audit and capability publication through canonical mutation owners |
-| `GraphUpkeepOwner.swift` | One owner holds reviewed orphan identities and consumes their Apply token exactly once |
-| `HostVerbEffect.swift` | Host action effect prepared by its owner |
-| `LivingStatusFileWatch.swift` | Observe durable inputs to the living-status reading |
-| `LivingStatusOwner.swift` | Coalesce and publish living-status readings |
-| `LivingStatusRefreshCoalescer.swift` | `LivingStatusRefreshCoalescer` struct; `requestRefresh`, `completePass` |
-| `MacAssistantParts.swift` | Admit local assistant parts and project native recovery wording |
-| `MacChatMessageProvenance.swift` | Fixed provenance labels |
-| `MacChatTurnExecution.swift` | `NativeAgentEngine`, `TurnsFacade.runtime`, `MacChatTurnPresentationPort`; Ordered stream settlement |
-| `MacChatUnreadSessions.swift` | `MacChatUnreadSessions`; Phone activity remains unread until its chat opens |
-| `MacIntegrationDeliveryActions.swift` | Rooted integration execution with native evidence and shared notification delivery |
-| `MemoryFacade.swift` | Canonical memory projections; committed column-region observations and checked graph reads through LatestRead |
-| `MemoryProposalRecord+Mobile.swift` | Encode memory proposals for the phone |
-| `MemorySearchReading.swift` | One memory search's checked reply, independent of later snapshot publication |
-| `MindLifetime.swift` | `MindLifetime`: the body's one mind, absent until setup; one serial owner of start, reset and close |
-| `MobileToolCatalog+DesktopSnapshot.swift` | Project the credential-free phone tool inventory |
-| `NAProviderCatalogProvider+DesktopSnapshot.swift` | Project providers and account readiness for the phone |
-| `NamedRow.swift` | Look up exact or named rows and report stale selections |
-| `NativeAgentAppChatSurfaceProfile.swift` | Production chat surface defaults and approval filing |
-| `NativeAgentEngine+ChatSurfaces.swift` | Slack and Telegram ingress; speech permission episodes use the body attention port |
+| `HomeFace+Rows.swift` | Home's sections as keyed facts with the stem's verdict codes; approvals and the night's trials as the user's levers |
+| `HomeFace.swift` | Home packet for `native-home`: named owner facts, thoughts, owed, attention and gaps |
+| `LiveFaces+Read.swift` | A live face's declared reads (`{action, args?, on?, every?}`, at most 8, every at least 5 seconds) and each read's answer as the face reads it (`{value, at, age, stale}`, `value` what an ability's run returned without its run receipt, and any other action's answer without the door's receipt, the one thing compared to say a read changed, `{error, at, age, stale}`, or a failed re-read's `error` beside the last good `value` and `at`, stale; a stale answer also says `confirmed`, the last time a read gave it; `past` holds its good answers as they changed, `[{at, age, value}]`, every answer merged into it by one bounded merge, at most 120 within the last hour and 256 KB, kept while the face is held, filtered by age when it draws and given only the room the face input has left after the current answers and controls) |
+| `LiveFaces.swift` | `LiveFaces`: the one feeder of live faces (a conversation's pane, a kept page whose notebook declares reads, withdrawn when its notebook declares none): while the page is on screen its reads are read again under the app's own read authority by their causes (a signal, the turn record's `turn.step` and `turn.plan` among them and heard only by a `turn.record` read of the turn that moved, a file, a declared interval held on the one clock; a signalled read, or a turn record's read re-checked on sight, runs once at a time with at most one more owed, its slot taken before its work starts; the bus is heard before any read is checked) and each new answer goes to the face's owner, as does a read that stops answering on its interval and goes stale; unseen, nothing reads, and a page back in sight after its answers aged is drawn again so their ages are true |
 | `NativeAgentEngine+CognitionFace.swift` | Cognition and memory upkeep packets, held collection reads and canonical user commands |
 | `NativeAgentEngine+CollectionPackets.swift` | Dream and graph packets, revision-bound collection demands and canonical selected items |
 | `NativeAgentEngine+ConnectorFace.swift` | Assemble the Connectors page and route its verbs |
-| `NativeAgentEngine+ContactCommands.swift` | User-initiated sends, original-scope Stop and held-message withdrawal |
-| `NativeAgentEngine+Desk.swift` | Admit new user Desk tasks and start their carrying jobs |
 | `NativeAgentEngine+DeskFace.swift` | The Desk packet `native-desk` draws: its facts, its rows' keys, Reminders levers, Veto key levers, Needs you's answers |
-| `NativeAgentEngine+DeviceSyncHelpers.swift` | `botsShelfRead`, the phone's helpers snapshot and its agent thread: read, or the user's words sent through the door |
-| `NativeAgentEngine+DeviceSyncSnapshots.swift` | Publish phone snapshots and route phone face actions |
-| `NativeAgentEngine+DiagnosticsLivingStatus.swift` | Attach diagnostics and face observations to living status |
 | `NativeAgentEngine+DocumentRead.swift` | Canonical document and structured page reads with held revision-checked phone continuations |
-| `NativeAgentEngine+Dreams.swift` | Manual and scheduled dreams share one matter and delivery receipt; previews commit nothing |
-| `NativeAgentEngine+InboxFace.swift` | Inbox's one face reads ForPerson's matters, put-away ones as folded history, the agent's own decisions of one kind under one row; each answer is its one door call, the user's tap and the agent's call alike |
-| `NativeAgentEngine+IntentChat.swift` | `NativeAgentEngine.replyToIntent`; Capture location before queue admission |
-| `NativeAgentEngine+Launch.swift` | Ordered process admission, resident startup and launch reconciliation |
-| `NativeAgentEngine+LaunchSeeds.swift` | Install, follow and retire bundled ability seeds |
+| `NativeAgentEngine+Home.swift` | Home's packet read for `native-home` with the cognition runtime's attention reading; its rows' keys carry their calls |
+| `NativeAgentEngine+InboxFace.swift` | Inbox's one face reads ForPerson's matters, open decisions as waiting, an answered one that went wrong under Went wrong, put-away ones as folded history, the agent's own decisions of one kind under one row; each answer is its one door call, the user's tap and the agent's call alike |
 | `NativeAgentEngine+MemoriesFace.swift` | Owner-backed memory facts, row calls, review levers, search and refresh |
-| `NativeAgentEngine+MountedTranscriptRefresh.swift` | Mounted conversations read the store when it publishes; no turn refreshes a view |
-| `NativeAgentEngine+NotificationActions.swift` | `NativeAgentEngine.handleNotificationAction`; Authenticated native response admission |
-| `NativeAgentEngine+Pages.swift` | The pages registered on `engine.pages`: the agent's pages (the part that draws each and its owner's packet read, levers included), the stem's lever pages (their native read), the agent's own pages, and the one way a tap runs a row's call |
+| `NativeAgentEngine+Pages.swift` | The pages registered on `engine.pages`: the agent's pages (the part that draws each and its owner's packet read, levers included), the stem's lever pages (their native read), the agent's own pages, and the one way a tap runs a row's call (an ask's to `asked`, the panes told which conversations are answering) |
 | `NativeAgentEngine+PersonalityMinds.swift` | Personality's levers: Memory and mind (`personality.mind`, a group transaction) and Reset identity (`personality.reset`, the onboarding reset), and the owner code behind both |
-| `NativeAgentEngine+Quit.swift` | Close admission and drain turn, producer and resident settlement |
-| `NativeAgentEngine+ResidentRefresh.swift` | `NativeAgentEngine`; Defer mind/context reload until admitted turns settle |
-| `NativeAgentEngine+ScheduledWork.swift` | Attention's night (as many dreams as the day needs, one matter for them all) and the clock's part schedules, watches, scans and helpers |
-| `NativeAgentEngine+SessionDelivery.swift` | Bound-route reply delivery through canonical transcript and transport journals |
 | `NativeAgentEngine+SettingsStatus.swift` | Settings runtime evidence and remedies read cognition, Trust, Mac permissions and memory owners |
-| `NativeAgentEngine+Tools.swift` | Construct and serve scoped engine app doors |
 | `NativeAgentEngine+TrustFace.swift` | Trust's What I may do card, checked policy, Mac grants, peers, receipts, privacy and backup controls |
-| `NativeAgentEngine+TrustReadings.swift` | Trust's security, live macOS grants (the reach and per-app Automation), watches and activity readings with source failures; each action its door call |
-| `NativeAgentEngine.swift` | Root composition; Chrome refusals tell ForPerson and Activity follows its changes |
-| `NativeAgentEnginePorts.swift` | Mac app ports supplied at engine construction |
-| `NativeAgentWidgetSnapshot.swift` | Shared widget wire and stale-activity interpretation; compiled directly into the widget extension |
-| `OtherRunningChats.swift` | Read concurrent work in other conversation rooms |
-| `PanelFreshnessOwner.swift` | `PanelFreshnessOwner`: canonical panel receipts, ordered refresh admission and off-main face publication |
-| `PartDoor.swift` | Hold scoped execution through the admitted app door |
-| `PersonaFacade.swift` | Checked profile and document publication with independent save/read outcomes |
+| `NativeAgentEngine+TrustReadings.swift` | Trust's security, what needed the user before the recent log (unconfirmed approval outcomes and task approvals by action, scope and time; asks and blocks read from the kept history only when opened), live macOS grants (the reach and per-app Automation), watches and activity readings with source failures; each action its door call |
 | `PersonalityFace.swift` | Personality's packet for `native-personality` and its page levers (minds, reset) |
-| `PresentationFaces.swift` | Root-scoped authored copy from frozen inputs; each copy key posts its finished snapshot to the face feed |
-| `PresentationValues.swift` | Shared health and capability presentation values and display-string truncation |
-| `ProviderChoices.swift` | Provider catalogs and shared descriptor, auth and reasoning conversion |
-| `ProviderFaceProjection.swift` | Ordered off-main provider settings and conversation control projection |
-| `ProvidersFacade+Adoption.swift` | Transactional Chat adoption preserving intentional overrides and pending edits |
-| `ProvidersFacade+Probe.swift` | `ProvidersFacade`, `clearProvider`; Native probes and matched credential verification |
 | `ProvidersFace.swift` | Checked provider pages and native group, sign-in and CLI-consent acts |
-| `PursuitVeto.swift` | Settle user vetoes through the Desk store |
-| `RuntimeReadError.swift` | `RuntimeReadError`: unreadable feed detail shared by checked runtime readers |
-| `RuntimeReadProjection.swift` | Checked activity and observed context usage; unknown measurements stay unavailable |
-| `RuntimeReadouts+Configuration.swift` | `RuntimeReadouts.Configuration`; Checked search and routing configuration reads |
-| `RuntimeReadouts+Feeds.swift` | Run history, browser status and bounded evidence tails |
-| `RuntimeSummaryModels.swift` | `KernelGuardrail`, `AutonomyKernelSummary`; Policy-only summaries |
-| `SensesFacade.swift` | `SensesFacade`: the work pane's sense view, current against the senses as last read, refreshed by their owners |
-| `SessionFaceProjection.swift` | Publish ordered session-list, navigation and search faces |
 | `SettingsFace.swift` | Registry, notification policy and search service rows; every control and action calls its owner |
-| `SettingsFeedProjection.swift` | Ordered settings-group admission, off-main projection and equal-value suppression |
 | `SettingsInnerLifeStatus.swift` | Settings inner-life runtime status and its provider, model or reapply remedy |
-| `SyncFacade.swift` | `SyncFacade`, `LatestRead`; Checked pairing and owed key publication |
-| `TelegramEvidence.swift` | Transport health, checked diagnostics and native receipts |
-| `TelegramTestResponse.swift` | Telegram reply delivery and result models |
-| `TodayConversations.swift` | Read revision-aware Today transcript and contact evidence |
-| `TodayDreamDigest.swift` | Read the latest dream title and mood |
-| `TodayReadout.swift` | Observe, coalesce and publish Today source changes |
-| `TodaySource.swift` | Read distinct Today sources and retain their gaps and destinations |
-| `TodayWords.swift` | Today text, count and time formatting |
-| `ToolCatalogStatus.swift` | Tool availability and status words |
-| `ToolReceipts.swift` | Frozen tool facts, shared status and exact successful persona-write receipts |
-| `ToolsFacade+CapabilityActions.swift` | Mac actions and browser previews use canonical routes and publish their cached state |
-| `ToolsFacade.swift` | Read and publish tool catalogs, authored tools and action receipts |
-| `TranscriptAttachmentPreview+Path.swift` | Read preview metadata from saved attachment paths |
-| `TranscriptAttachmentPreviews.swift` | Prepare and cache attachment thumbnails |
-| `TranscriptReadout+Attachments.swift` | Attach prepared previews to transcript groups and cards |
-| `TranscriptReadout.swift` | Transcript/card structures, page-bounded inline mounts and structural message grouping |
-| `TranscriptRowFace+Mac.swift` | Mac and phone transcript row faces; unreadable tool input names its cause. |
-| `TranscriptsFacade+Reading.swift` | TranscriptsFacade canonical file/index reads, retention and one-revision card/attachment preparation |
-| `TranscriptsFacade+SessionMutations.swift` | Canonical session creation, archive and generation-checked clearing |
-| `TranscriptsFacade.swift` | Root-scoped transcript extents, press, live rows and session publication scheduling |
+| `TrialLevers.swift` | `TrialLevers`: the night's trials as the user's levers, one producer for every page that draws them (Home, Today) |
 | `TrustFaceGuardrails.swift` | Policy-derived guardrail rows and the lock rows read from `PermissionLaw` and levers for Trust’s shared face |
-| `TurnCardReadout.swift` | `TurnCardReadout`; Off-main lifecycle and canonical approval projection |
-| `TurnContinuationRuntime.swift` | Resume interrupted turns, return Desk waits and settle replies |
-| `TurnFaceProjection.swift` | `TurnFaceProjection`: off-main finished turn faces, ordered from canonical owners and deduplicated before posting |
-| `TurnsFacade+ScreenPreview.swift` | `TurnsFacade.receiveScreenPreview`: off-main encoded masked preview, scoped to its exact active turn |
-| `TurnsFacade.swift` | Operational turn/Stop facade, off-main face publication and independent read-only panes |
-| `UserFacingError+EngineRoute.swift` | Plain failure remedies and full-width POSIX error interpretation |
-| `WakeResetThrottle.swift` | Throttle URLSession resets and reconcile the engine on wake |
-| `WorkOverviewRead+Today.swift` | Select Today approvals, Desk counts and conversations |
-| `WorkOverviewRead.swift` | `WorkOverviewRead`, `project`, `row`, `text`; items needing the user's attention and the agent's jobs at work |
-| `WorkStatusPublication.swift` | Coalesced board publication for attention and widget; unknown identity withholds its name |
 <!-- END GENERATED BLUEPRINT -->
 
-#### SchedulerExecution
+#### ScheduledWork
 
-Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/SchedulerExecution/`
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/ScheduledWork/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/SchedulerExecution/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/ScheduledWork/ -->
 | File | Owns |
 |---|---|
 | `ClockWork+Cycles.swift` | The dream and REM cards' wording and today's diary entries |
 | `ClockWork+ScheduledReads.swift` | Read watch deltas and scheduled scan news |
 | `ClockWork.swift` | Settle dream and REM cycles and deliver their matters |
+| `IntentionClock.swift` | `IntentionClock`: a MY QUEUE rhythm's occurrences from its own anchors, grace and end |
+| `NativeAgentEngine+ScheduledWork.swift` | Attention's night (as many dreams as the day needs, one matter for them all) and the clock's part schedules, watches, scans and helpers |
 <!-- END GENERATED BLUEPRINT -->
 
-#### SlackBot
+#### Slack
 
-Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/SlackBot/`
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Surfaces/Slack/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/SlackBot/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Surfaces/Slack/ -->
 | File | Owns |
 |---|---|
 | `SlackCredentials.swift` | Immutable Keychain grants selected by connectors/slack/auth.json; locked metadata save and revocation |
@@ -3738,64 +3713,68 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/SlackBot/`
 | `SlackWebAPI.swift` | Canonical text sends; strict response envelopes and delivery evidence |
 <!-- END GENERATED BLUEPRINT -->
 
-#### StandingBots
+#### Helpers
 
-Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/StandingBots/`
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Helpers/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/StandingBots/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Helpers/ -->
 | File | Owns |
 |---|---|
 | `BotArtifact.swift` | Helper run artifact references and metadata. |
 | `BotAuditRow.swift` | Helper definition change evidence. |
 | `BotDefinition+Cadence.swift` | Standing helper cadence and scheduled job timing. |
+| `BotDefinition+Notebook.swift` | A helper's notebook: whole dated notes, each with the run and conversation that taught it, the newest kept within 4,000 rendered characters |
 | `BotDefinition.swift` | Saved helper definition, job, cadence and budget. |
-| `BotDefinitionStore.swift` | Atomic definition/audit persistence, exact session ownership and typed edits |
+| `BotDefinitionStore.swift` | Atomic definition/audit persistence, exact session ownership, typed edits and the helper's notebook beside its audit; a note learned at work is refused once the helper was deleted or its assignment rewritten |
 | `BotEventIntake.swift` | `BotEventIntake` enum; `router`, `slackMessage` |
-| `BotEventRouter.swift` | Accepted Slack events routed into eligible standing helper runs. |
+| `BotEventRouter.swift` | Accepted Slack events routed into eligible standing helper runs; an event held by a waiting run is recorded queued under that run |
 | `BotEventStore.swift` | Durable last-events.json evidence and event retention. |
 | `BotEventTrigger.swift` | Slack helper triggers, incoming event identity and matching. |
 | `BotHeadline.swift` | `BotHeadline` enum; `make`, `clipped` preserve whole-word reply headlines |
 | `BotMissedRun.swift` | Evidence of a missed scheduled helper run. |
 | `BotRunLimits.swift` | Canonical run and model budget limits. |
-| `BotRunQueue.swift` | `BotRunQueue`; `enqueue`, `presence`, `refusal`: commit claim/refusal before removal; daily reservations |
+| `BotRunQueue.swift` | `BotRunQueue`; `enqueue`, `presence`, `refusal`: commit claim/refusal before removal; a waiting event run holds up to 20 events from its sender by event id, once each, after reconciling an abandoned claim, and counts the rest; daily reservations |
 | `BotRunStatus.swift` | Standing helper execution and approval states. |
-| `BotRunner.swift` | `BotRunner` actor; `run`, `ask`: shared admission, accounting and typed notification verdicts |
-| `BotRunnerScheduler.swift` | `BotRunnerScheduler`: helper cadence declarations, queued runs and durable scheduling failures |
+| `BotRunner.swift` | `BotRunner` actor; `run`, `ask`: shared admission, accounting and typed notification verdicts; a scheduled run is stamped, begins privately with its helper's last good scheduled observation and its coverage, and records the change its final answer leads with |
+| `BotRunnerScheduler.swift` | `BotRunnerScheduler`: helper cadences, occurrences accepted by claim or missed run, queued runs |
 | `BotsShelfRead.swift` | `BotRunnerScheduler.BotSchedule` drives shared shelf, Desk and phone classification |
-| `ShelfEntry.swift` | Durable Shelf run evidence, provenance links, spend and results. |
+| `ShelfEntry.swift` | Durable Shelf run evidence, provenance links, spend and results; a scheduled run's entry is stamped as one. |
 | `ShelfStore+ApprovalReconciliation.swift` | `ShelfStore`: all readers project canonical approval decisions after shelf evidence |
 | `ShelfStore+ReadValues.swift` | Shelf read pages, cursors and index rows. |
-| `ShelfStore.swift` | `ShelfStore`; `append`, `settleApproval`: indexed history, canonical approvals and exact notification acknowledgement |
+| `ShelfStore.swift` | `ShelfStore`; `append`, `settleApproval`, `lastGood`: indexed history, canonical approvals, a helper's newest complete, unsteered, scheduled observation under its current assignment, reached through its index entry first and skipping undecodable entries, and exact notification acknowledgement |
+| `StandingBotContinuity.swift` | Helper-owned ingress and exact session ownership |
 | `StandingBotSchedule.swift` | `StandingBotSchedule` enum; `parse`, `words` |
+| `StandingBotSession.swift` | Helper admission, instructions, replay, tool receipts and reply settlement; a scheduled run's last good observation rides as private working memory, never saved |
 | `StandingBotsDisk.swift` | `StandingBotsDisk` struct; `validatePath`, `locked` |
 | `StandingBotsError.swift` | Standing helper storage and scheduling errors. |
-| `Turn+Bots.swift` | `Turn` part standing bots own: the authenticated event a helper run answers |
+| `Turn+Bots.swift` | `Turn` part standing bots own: the authenticated event a helper run answers and which helper is working: a standing run, a helper's conversation or a line running as it |
 <!-- END GENERATED BLUEPRINT -->
 
 #### TelegramBot
 
-Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/TelegramBot/`
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Surfaces/Telegram/`
 
 For an explicit Telegram resend, `TelegramAssistantDeliveryDriver` clears
 and persists any saved rejection or unknown outcome before checking the
 delivery hold.
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/TelegramBot/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Surfaces/Telegram/ -->
 | File | Owns |
 |---|---|
-| `SwiftNativeTelegramBot+CommandPolicy.swift` | Parts author menu/help words; native code owns reserved controls, provenance and writes |
-| `SwiftNativeTelegramBot+Commands.swift` | Telegram slash commands dispatched into their destination conversation. |
-| `SwiftNativeTelegramBot+ModelSelection.swift` | Telegram model menu construction and callback controls. |
-| `SwiftNativeTelegramBot+PartPolicy.swift` | Parts draw checked choices; native code owns callback admission and routing writes |
-| `SwiftNativeTelegramBot+Restart.swift` | Telegram restart command admission and reply settlement. |
-| `SwiftNativeTelegramBot.swift` | Telegram bot client, checked configuration and send lanes. |
 | `TelegramAPIFailure.swift` | Telegram API failure evidence and known refusal classification. |
 | `TelegramAPIResponse.swift` | Telegram Bot API envelopes, method results and structured response parameters. |
+| `TelegramApprovalFiler.swift` | Telegram prompt transactions, buttons, answers and delivery receipts. |
 | `TelegramApprovalHandling.swift` | `TelegramApprovalHandling`: a card's button or a slash decision names one action of its matter's Inbox row |
 | `TelegramAssistantDeliveryDriver.swift` | `TelegramAssistantDeliveryDriver`, `onDelta`, `finalize`: join before final send |
 | `TelegramBot+APIHelpers.swift` | `_tgBuildBotURL`: canonical path-segment and query encoding for Telegram Bot API URLs |
+| `TelegramBot+CommandPolicy.swift` | Parts author menu/help words; native code owns reserved controls, provenance and writes |
+| `TelegramBot+Commands.swift` | Telegram slash commands dispatched into their destination conversation. |
 | `TelegramBot+Config.swift` | `voice_max_bytes`, `ownerUserId`, `readConfigurationStatus`: locked grants and revisions |
+| `TelegramBot+ModelSelection.swift` | Telegram model menu construction and callback controls. |
+| `TelegramBot+PartPolicy.swift` | Parts draw checked choices; native code owns callback admission and routing writes |
+| `TelegramBot+Restart.swift` | Telegram restart command admission and reply settlement. |
 | `TelegramBot+Settings.swift` | Mobile operation prerequisites delegate saved field validation to `TelegramConfig.validateSavedConfiguration` |
+| `TelegramBot.swift` | Telegram bot client, checked configuration and send lanes. |
 | `TelegramBotError.swift` | Telegram request and transport failure wording. |
 | `TelegramCallbackPayload.swift` | Shared Telegram callback envelope identity and command admission. |
 | `TelegramChatHandling.swift` | Sender identity stays separate from chat identity; handlers return reply faces |
@@ -3803,30 +3782,16 @@ delivery hold.
 | `TelegramCommandRegistry.swift` | Telegram command identity, registry and slash parsing. |
 | `TelegramCommandSender.swift` | Checked Telegram command sends to a selected chat or topic. |
 | `TelegramDestination.swift` | Telegram chat and forum-topic destination identity. |
+| `TelegramEvidence.swift` | Transport health, checked diagnostics and native receipts |
+| `TelegramFacade+Commands.swift` | Checked token/configuration mutations and diagnostic receipts |
+| `TelegramFacade.swift` | `TelegramFacade.loadStatus`, `load`, `refresh`; Checked transport and diagnostic reads |
+| `TelegramInboxDoor.swift` | Inbox port for Telegram approval prompt receipt and delivery. |
 | `TelegramInputRichMessage.swift` | Typed rich Telegram input, blocks, table cells and attachments. |
-| `TelegramLongPollSession.swift` | Per-session offset and health checkpoint state for Telegram long polling. |
 | `TelegramMediaAttachment.swift` | `TelegramMediaDownloader`: bound declared and actual bytes |
 | `TelegramMemoryWriterBridge.swift` | Telegram memory-write bridge through the canonical memory owner |
 | `TelegramModelMenu.swift` | Telegram model choices, current route and callback selection mapping. |
 | `TelegramModelSelectionHandling.swift` | `TelegramModelSelectionCallback`: checked callback identities |
 | `TelegramNotificationDelivery.swift` | `TelegramPollLoop.notificationOutcome`: accept only complete chunked sends; failures after accepted parts remain unknown and cannot authorize whole-message replay |
-| `TelegramOffsetCursor.swift` | `TelegramOffsetCursor`: monotonic; only missing state bootstraps |
-| `TelegramPollBackoff.swift` | `TelegramExponentialBackoff`, `TelegramErrorLog`: bounded locked rotation |
-| `TelegramPollLoop+Approvals.swift` | `TelegramPollLoop`: an allowlisted sender's card answers go to the card's matter's Inbox row |
-| `TelegramPollLoop+Chat.swift` | Telegram chat turn execution, evidence and terminal outcome. |
-| `TelegramPollLoop+ChatProgress.swift` | `TelegramPollLoop`, `makeTurnProgressCard`, `makeAssistantDelivery`, `makeProgressSink` |
-| `TelegramPollLoop+Commands.swift` | Verified Telegram slash admission and checked command dispatch. |
-| `TelegramPollLoop+Media.swift` | `TelegramPollLoop`: `chatAttachment`, `caption`, `unsupportedAttachmentKind` |
-| `TelegramPollLoop+ModelCommands.swift` | Verified model menu commands, callback admission and model selection. |
-| `TelegramPollLoop+Retry.swift` | Explicit Telegram retry of retained delivery and exact saved answers. |
-| `TelegramPollLoop+SessionDelivery.swift` | Resolve bound destinations and join previews before journal recovery |
-| `TelegramPollLoop+StateReceipts.swift` | `TelegramPollLoop`: sole checked state.json reader and mutation owner (`readState`, `mutateState`) for polling and status consumers; only missing state is empty, and unreadable/non-object state fails with a dedicated telegram/state.json error and is never overwritten; bot ingress validates its current identity without global-storage migration; `inferDataRoot`, `writeStatePatch`, `botTokenFingerprint`, `discoverSenders`; bounded setup pages persist in the canonical inbox before the bot cursor advances |
-| `TelegramPollLoop+Status.swift` | Telegram command status and bounded turn previews. |
-| `TelegramPollLoop+Transport.swift` | Checked Bot API calls; one send per admission; server-prescribed pacing and per-chat serialization |
-| `TelegramPollLoop+TurnControls.swift` | `TelegramPollLoop`: `handleTurnControlCallback`, `refreshLiveTurnCard`, `requestLiveTurnStop` |
-| `TelegramPollLoop+Updates.swift` | `TelegramPollLoop`: one claimed update's stages from durable claim to settlement: `processUpdate` (claim, offset, processing, completion), `routeUpdate` (card buttons, then the message), `readIncomingMessage` (sender, mention and attachment admission), `routeCommand`, `startChatTurn` (pinned session, Stop, tracked turn) |
-| `TelegramPollLoop+Voice.swift` | `TelegramPollLoop`: `recordVoiceTranscription`, `voiceTranscriptionNotice`, `voiceAttachment` |
-| `TelegramPollLoop.swift` | Durable admission; complete media preparation; admitted generation never replays from missing output; `tickOutcome` reconciles and processes durable claims before polling and processing new updates |
 | `TelegramProgressFace.swift` | Per-card epoch and LatestRead cache over redacted facts; parts author progress words |
 | `TelegramProviderRoutingBridge.swift` | Checked provider routing and account catalog for Telegram model selection. |
 | `TelegramReplyContext.swift` | Quoted Telegram message identity and preview text. |
@@ -3835,6 +3800,7 @@ delivery hold.
 | `TelegramRichMessageRenderer.swift` | Render Telegram rich messages for destination delivery. |
 | `TelegramSessionStore.swift` | `TelegramSessionStore`: locked mint/adoption; shared anchor selects the user's DM |
 | `TelegramStatus.swift` | Telegram connection and voice health, with extensible status coding. |
+| `TelegramTestResponse.swift` | Telegram reply delivery and result models |
 | `TelegramTestResult.swift` | Telegram setup send result and destination decoding. |
 | `TelegramTurnCardLedger.swift` | Durable Telegram turn-card state and unchanged-write detection. |
 | `TelegramTurnCardRestartRepairer.swift` | Telegram turn-card restart recovery and repair-flight ownership. |
@@ -3842,29 +3808,30 @@ delivery hold.
 | `TelegramTurnPresentation.swift` | `TelegramTurnPresentationPhase`: canonical lifecycle semantics |
 | `TelegramTurnProgressCardDriver.swift` | `TelegramTurnProgressCardDriver`: persist terminal identity before release |
 | `TelegramTurns.swift` | `TelegramTurns`: retain ownership through receipt and ingress settlement |
-| `TelegramUpdate+Wire.swift` | Telegram message, update and poll decoding with exact numeric identity. |
-| `TelegramUpdateClaim.swift` | Durable Telegram claim state, reply evidence and exact wire decoding. |
-| `TelegramUpdateInbox+Pruning.swift` | Bounded pruning of terminal claims with revision and index checks. |
-| `TelegramUpdateInbox.swift` | Checked Telegram update admission, mutation and indexed claim storage. |
 | `TelegramVoiceTranscription.swift` | On-device Speech for admitted media files and Telegram voice notes, with system audio conversion for Telegram |
 <!-- END GENERATED BLUEPRINT -->
 
-#### ToolExecution
+#### Parts
 
-Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/ToolExecution/`
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Parts/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/ToolExecution/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Parts/ -->
 | File | Owns |
 |---|---|
-| `OwnedProgramExecution+MacOperation.swift` | Mac operation context from the held execution |
+| `AppScriptRunner.swift` | Gated JavaScript host and live argument contracts |
+| `CapabilityLifecycleCommands.swift` | `CapabilityLifecycleCommands`, `ability_manage`, `Parts`, `CapabilityCommandOutcome` |
+| `PartDoor.swift` | Hold scoped execution through the admitted app door |
 | `PartError.swift` | Part failures and staging evidence |
 | `PartFileReads+ByteReaders.swift` | MIME and name reads under the text budget |
 | `PartFileReads+SQLite.swift` | Bounded query over a live WAL read or a private snapshot |
 | `PartFileReads.swift` | Enforce declared file reach and report file-read failures |
 | `PartMIMERead.swift` | `PartMIMERead`: pure saved-message reader behind `files.mime` and the native attachment save |
+| `PartThoughtTools.swift` | Part thought shares the originating ToolHost and gate chain; retains uncertain effects; a kept hand no dispatcher has confirmed is drawn afresh |
+| `PartWakeCoordinator+Execution.swift` | Admit and run parts and habits, retain receipts and classify outcomes |
+| `PartWakeCoordinator.swift` | Watch and index sources, deliver wakes and retain held work |
 | `Parts+BundledSeed.swift` | Parts bundled seed admission from the shipped current part contract; whether a kept version is that part |
 | `Parts+CallValidation.swift` | static call-fit against current declarations |
-| `Parts+Execution.swift` | pinned calls and pure faces; exact run admission |
+| `Parts+Execution.swift` | pinned calls and pure faces (a face's compositions bound from the same masked input its code read); exact run admission |
 | `Parts+HTTPWire.swift` | HTTP request and bounded response wire conversion for the existing resource broker |
 | `Parts+Keeping.swift` | sealed keep decisions and owner-off authority |
 | `Parts+Parameters.swift` | Declared input and save schemas |
@@ -3874,7 +3841,859 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/ToolExecution/`
 | `Parts+Save.swift` | Inherited reviews, staging and trials |
 | `Parts+StoreSupport.swift` | Executable part store access and JSON support |
 | `Parts+TurnProgram.swift` | The agent's own turn program, revised by ability.save under trial and the save law, the version it replaces kept as turn.prev.js |
+| `Parts+UnkeptFace.swift` | A face no part holds yet (a conversation's pane): its source drawn, from input its caller prepared and masked once, as a candidate on the rehearsal's projection host, every primitive, action and notebook call refused |
 | `Parts+Validation.swift` | Rehearsal and proof outcomes |
+<!-- END GENERATED BLUEPRINT -->
+
+#### BackupRestore
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/BackupRestore/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/BackupRestore/ -->
+| File | Owns |
+|---|---|
+| `BackupRecord.swift` | Persisted Trust backup catalog metadata. |
+| `BackupRestoreResult.swift` | Trust backup installation, restart and inspection results. |
+| `BackupTrigger.swift` | Backup trigger wire values |
+| `JSONDecoder+TrustBackup.swift` | Trust backup timestamp decoding. |
+| `OffDiskBackupRunner.swift` | Read backup deadlines, copy to protected off-disk storage and give Doctor the verified copies' evidence |
+| `ProductionExport+Archive.swift` | Owner-selected copy scopes, coherent SQLite and credential exclusions. |
+| `TrustBackupPersistence+Catalog.swift` | Verified restore points, pins and staged dependencies govern retention; a catalog row whose backup is gone is never read; a snapshot proven invalid is kept and named, one that cannot be read stops reclamation. |
+| `TrustBackupPersistence+OffDisk.swift` | Credential-filtered coherent copies, experiences and cognition from snapshots taken at one instant; a settled commit writes the completion record, and freshness and retention count verified copies by capture time and keep unreadable ones. |
+| `TrustBackupPersistence+Restore.swift` | Validate before intent; keep the safety backup while live data still matches it; check, inspect and read everything while staged; checkpoint each scope just before its first mutation; unknown history stays unknown; go forward, never back. |
+| `TrustBackupPersistence+RestoreNotice.swift` | What a restore says: the launch alert's standing and action, withdrawal of an untouched staged restore bound to its transaction, and one settled notice to the agent and one Inbox row per transaction in owner words over known scope names |
+| `TrustBackupPersistence+SnapshotValidation.swift` | Complete sealed evidence, canonical persona and contained links; an entry is present, confirmed absent or unreadable, never assumed absent; live data is compared with a snapshot by digest or by membership and modification time. |
+| `TrustBackupPersistence.swift` | Locked scope capture and read-only SQLite; canonical live persona. |
+| `URL+NativeRelativePath.swift` | Component-wise relative URL paths for backup capture and validation. |
+<!-- END GENERATED BLUEPRINT -->
+
+#### AgentJobs
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AgentJobs/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AgentJobs/ -->
+| File | Owns |
+|---|---|
+| `AgentJob.swift` | Saved job commission, permissions, place and work outcome. |
+| `AgentJobFlights.swift` | Live job tasks, runner cancellation ownership, the waits held on a job's flight landing, and an ended line reopened only when nothing flies it. |
+| `AgentJobProvenance.swift` | Job artifact provenance and its registration contract. |
+| `AgentJobService.swift` | Job store and transport runner selection. |
+| `AgentJobStore+Repair.swift` | Recover independently readable job records under the jobs lock |
+| `AgentJobStore.swift` | Locked and checked job persistence, report storage, an ended line's reopening and retention. |
+| `AgentJobWorktree.swift` | A repo job's own worktree: the cut, its diff captured as the agent's deliverable, the agent's apply and discard |
+| `AgentJobs+Await.swift` | Hold a read on the agent's own lines until one's flight lands with its line ended; return each ended line's answer and evidence while the whole result fits its receipt, the rest behind their read_with; a turn's kept read marks the lines it returned whole received. |
+| `AgentJobs+Continue.swift` | agent.job self with continue: an ended line of the agent's own, started from this conversation, takes its next turn in its own conversation under the same id, keeping what it was born with and narrowed by the continuing turn's file access and peer sources, in one locked write that saves its next words first. |
+| `AgentJobs+Request.swift` | Checked job place, request envelope and completion requirements. |
+| `AgentJobs+Settlement.swift` | Consume runner events, verify deliverables and settle the recorded job; a restart leaves it open; a line's return carries its conclusion, and a return already recorded is offered again as it was recorded. |
+| `AgentJobs+Shape.swift` | A line shaped at birth: who it is (its instructions or a saved helper), the mind it thinks with, the conversation it is born knowing and the shape of its answer, read back from its report. |
+| `AgentJobs+Spend.swift` | An own line's turn from its admission record and what it has spent between its start and its end (or now while open), from the same recorded model calls `trace.usage` totals; withheld from a turn untrusted steering reaches; unknown stays absent |
+| `AgentJobs.swift` | Commission, read and stop durable contact jobs. |
+| `BuilderWorktreeAllocator.swift` | `BuilderWorktreeAllocator`, `resolve`, `discard`: one worktree per job |
+| `DelegationBackgroundWork.swift` | Settle delegation outcomes and file or resolve notices |
+| `DelegationBackgroundWorkPort.swift` | Delegation delivery and reconciliation effects |
+| `DelegationDeferralState.swift` | Retain retry and notice-check deadlines |
+| `DelegationFileCache.swift` | Cache checked delegation reads by source identity |
+| `DelegationOutcome.swift` | Owner-proven terminal outcomes; durable cursor progress requires card settlement |
+| `DelegationOutcomeCard.swift` | One stable delegated-job inbox card and grounded resident wake text |
+| `DelegationOutcomeCursor.swift` | Exact durable handled identities and receipt versions; advances only after corresponding card settlement |
+| `DelegationOutcomeEventRunner.swift` | Reconcile delegation outcomes from events and deadlines |
+| `DelegationOutcomeLoop.swift` | One delegation reconciliation/settlement runner; dry runs advance without a card or delegation settlement |
+| `DelegationReadout.swift` | retain source availability and distinct delivery/execution times |
+| `DelegationStatusProjector.swift` | Project retained delegation status from its sources |
+| `JobDoorA2A.swift` | `A2AJobDoor`: a job as an A2A task, followed until it ends; its returned artifacts are written into the job's folder |
+| `JobDoorACP.swift` | `ACPJobDoor`: one ACP session in the job's folder, with permission requests delegated to `JobDoorBroker` |
+| `JobDoorArtifacts.swift` | Changed-file discovery and inventory for a job deliverable. |
+| `JobDoorBroker.swift` | Job permission requests resolved through checked envelopes, agent Trust and user approval |
+| `JobDoorClaude.swift` | `ClaudeCodeJobDoor`: stream-json jobs and brokered stdio permission replies |
+| `JobDoorCodex.swift` | `CodexJobDoor`, `JobRPC`: a job through `codex app-server` over stdio, one thread in the job's folder |
+| `JobDoorLive.swift` | Live registry and release of active job runs. |
+| `JobDoorOut.swift` | Job event publication, terminal output and permission failures. |
+| `JobDoorRun.swift` | In-flight job work, cancellation and outstanding permission asks. |
+| `JobDoors.swift` | Shared job process launch, stop, terminal settlement and recipe checks. |
+| `JobPermissionRequest.swift` | Job permission request identity, title and subject. |
+| `JobRunner.swift` | Job runner contract with start inputs, events, deliverables, outcomes, a restart that leaves the job open, and refusal. |
+| `OwnLineDoor.swift` | `OwnLineDoor`: agent.job self runs a turn of the agent's in its own work conversation, admitted like any turn; an ended line continues there with the words it was last given, which a restart mid-turn carries; a restart leaves the line open |
+| `RefusingJobRunner.swift` | Default job runner that refuses before an external process starts. |
+<!-- END GENERATED BLUEPRINT -->
+
+#### AgentWorkspace/AgentScreen
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AgentWorkspace/AgentScreen/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AgentWorkspace/AgentScreen/ -->
+| File | Owns |
+|---|---|
+| `AgentScreen+BuildRooms.swift` | Render source and file rooms and bind their actions |
+| `AgentScreen+CommsRooms.swift` | Render communication rooms and bind reads and actions |
+| `AgentScreen+ContactRooms.swift` | Render contact and helper rooms and conversation tails |
+| `AgentScreen+ConversationDoorLines.swift` | Read indexed transcript doors and group exact exchanges |
+| `AgentScreen+DeskRooms.swift` | Render Desk items and notes and bind their actions |
+| `AgentScreen+Home.swift` | Render Home and acknowledge the readings it shows |
+| `AgentScreen+Jobs.swift` | Read and render owner job progress |
+| `AgentScreen+LifeRooms.swift` | Render Life rooms and bind their named actions |
+| `AgentScreen+MacRoom.swift` | Read and render the Mac body room |
+| `AgentScreen+Names.swift` | Persist durable workspace slugs and stable numbering |
+| `AgentScreen+NamesRepair.swift` | Recover readable workspace names under the name book's lock |
+| `AgentScreen+People.swift` | Read contact and helper state and render their delivery failures |
+| `AgentScreen+Queue.swift` | Gather queue evidence and bind named workspace actions |
+| `AgentScreen+RecentLife.swift` | Read recent thoughts, acts and owed events from the experience record |
+| `AgentScreen+Rooms.swift` | Route named rooms and resolve their bound actions |
+| `AgentScreen+Senses.swift` | Read sensory coverage and recent evidence |
+| `AgentScreen+Text.swift` | Shape shared room text and failure evidence |
+| `AgentScreen+TextRooms.swift` | Render generic room text and bind stable named actions |
+| `AgentScreen+Today.swift` | Read and render today's conversations: doors, lines each way and a read for each |
+| `AgentScreen+WebRooms.swift` | Render browser rooms and bind tab actions |
+| `AgentScreen+WorldChanges.swift` | Mark, compare and acknowledge seen world evidence |
+| `AgentScreen+WorldGlance.swift` | Render the current world glance without acknowledging it |
+| `AgentScreen+WorldRead.swift` | Read checked retained world projections and freshness |
+| `AgentScreen.swift` | Resolve workspace targets to pages and bound actions |
+| `AgentScreenPreview.swift` | Bind the workspace preview invocation and compose its glance and room text |
+| `AgentScreenRooms+Agents.swift` | `AgentScreen`, `agentsTarget`, `delegationsRoom`: exact owner liveness; crews are the agent's lines |
+| `AgentScreenRooms+Core.swift` | `AgentScreen`: `familyRoom`, `coreAction`, `coreProjection` |
+<!-- END GENERATED BLUEPRINT -->
+
+#### AppDoor/Admission
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Admission/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Admission/ -->
+| File | Owns |
+|---|---|
+| `AdmittingDoor.swift` | Invocation key for the admitting DoorPipeline |
+| `AppActionEnvironment.swift` | App effects and program-host binding for an admitted call |
+| `AppActionExecution.swift` | Bound effects, execution context and notes |
+| `AppDoorReentry.swift` | Gated app re-entry port |
+| `AppDoorRoute.swift` | Held routing state for an admitted app call |
+| `ApprovedChatToolReplay+Matching.swift` | Match approved replay to the admitted call |
+| `BoundDoorAction.swift` | Bound action evidence held on an invocation |
+| `CanonicalToolNameDispatcher.swift` | Canonical tool names and their folded app action IDs |
+| `DoorAdmissionError.swift` | Argument admission failure evidence |
+| `DoorBoundCall.swift` | Held evidence from app action binding through settlement |
+| `DoorPipeline+Approval.swift` | Call settlement, approval filing and replay resolution |
+| `DoorPipeline+CanonicalDispatch.swift` | Route normalized calls through the originating door |
+| `DoorPipeline+Execution.swift` | Execution of the admitted effect and its outcome |
+| `DoorPipeline+Judgment.swift` | Trust judgments, replay identity and the owner of a decision |
+| `DoorPipeline+PeerTaint.swift` | Apply peer provenance at dispatch |
+| `DoorPipeline.swift` | File ceiling, Trust, exact replay and approval settlement for each call |
+| `PeerDataTaintDispatcher.swift` | Classify and preserve peer provenance |
+| `SecurityOriginContext+Turn.swift` | `SecurityOriginContext.currentTurn`: ingress-bound origin proof |
+| `ToolCausalBoundary.swift` | `ToolCausalBoundary` enum; `hasCanonicalMotorOwner`, `motorReference` |
+| `ToolDispatcher+AppEnvironment.swift` | Dispatcher binding to app-owned effects |
+<!-- END GENERATED BLUEPRINT -->
+
+#### AppDoor/Arguments
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Arguments/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Arguments/ -->
+| File | Owns |
+|---|---|
+| `DoorActionArguments.swift` | Registered action argument shapes, declared example forms and their identity |
+| `DoorArgs.swift` | Typed input decoded against its declared fields |
+| `DoorArgsContract.swift` | Typed decoding and schema for an action’s arguments |
+| `DoorDecodeError.swift` | Argument decoding failure evidence |
+| `DoorDecoder.swift` | Decode and admit typed action arguments |
+| `DoorFieldDescriptor.swift` | Declared argument field and its schema |
+| `DoorNumberLiteral.swift` | Exact numeric literal accepted at the door |
+| `DoorObjectDecoder.swift` | Read declared fields and nested values from a door object |
+| `DoorObjectSchema.swift` | Declared fields and constraints of a typed object |
+| `DoorSchemaBuilder.swift` | Generate a checked schema from declared fields |
+| `DoorStringOrBool.swift` | String-or-boolean argument wire form |
+| `DoorStringOrInteger.swift` | String-or-integer argument wire form |
+| `DoorStringOrList.swift` | String-or-list argument wire form |
+| `DoorStringOrObject.swift` | String-or-object argument wire form |
+| `MemoryRootArguments.swift` | Declared arguments shared by memory-root actions |
+| `NonEmptyFields.swift` | A nonempty list of declared fields |
+| `ReadOrder.swift` | The one ordering vocabulary of collection reads: in a field whose every choice is an ordering, each natural spelling of newest or oldest first reads as the field's own word for that direction |
+| `ToolArguments.swift` | Admit and normalize tool arguments against their declared schemas |
+<!-- END GENERATED BLUEPRINT -->
+
+#### AppDoor/Catalog
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Catalog/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Catalog/ -->
+| File | Owns |
+|---|---|
+| `ActionCatalog.swift` | Checked executor names, descriptors and schemas |
+| `ActionDescriptor.swift` | Bind checked argument shapes, descriptions and executors |
+| `AppAction+Preview.swift` | Action-owned preview eligibility |
+| `AppAction.swift` | Action declarations, folded gates, argument policy and effect receipts |
+| `AppActions+AbilityGroup.swift` | Ability action declarations |
+| `AppActions+AgentGroup.swift` | Agent action declarations |
+| `AppActions+AgentPageVerbs.swift` | Owner page commands for Desk, memory, Graph, identity and helpers |
+| `AppActions+BotGroup.swift` | Bot action declarations |
+| `AppActions+BrowserGroup.swift` | Browser action declarations |
+| `AppActions+CanvasCraft.swift` | The canvas craft guide pane.show's guide carries: motion and drift, paint, curves, groups, the stretch line, text that fits its box or runs as a paragraph, an image item, the kit (its pieces, its list, progress, tile and hero blocks, numbers, freshness, loading), chart stacks, sectors and cells, and what makes a drawing and a chart look finished |
+| `AppActions+ChatGroup.swift` | Chat action declarations |
+| `AppActions+ChatHistoryGroup.swift` | ChatHistory action declarations |
+| `AppActions+ComesToMind.swift` | The ask's nearest reads among the agent's own parts, ranked as find ranks, for the turn's context |
+| `AppActions+CompositionCraft.swift` | The compositions guide pane.show's guide carries first: stat, gauge, status table and timeline blocks the agent fills with data, the kit calls that return them, binding their fields by name into the view's reads (a read's past among them, for a stat's trace or a chart's line), how a stale or unresolved bind shows, one whole example, where charts and the kit's ready blocks take over, and the view block that shows any source of pixels (its src, frame, admission, live page session, sound and limits) |
+| `AppActions+Contracts.swift` | Argument shapes, dependency flags and canonical live contracts |
+| `AppActions+Declarations.swift` | Seed actions, owner schemas, fixed input and hot-action vocabulary |
+| `AppActions+DeskGroup.swift` | Desk action declarations |
+| `AppActions+Discovery.swift` | Guides, schema constraints, examples and scalar-list discovery |
+| `AppActions+FilesGroup.swift` | Files action declarations |
+| `AppActions+HomeGroup.swift` | Home action declarations |
+| `AppActions+KeptParts.swift` | Bounded kept-part glance and retained run evidence |
+| `AppActions+MacGroup.swift` | Mac action declarations |
+| `AppActions+MemoryGroup.swift` | Memory action declarations |
+| `AppActions+MindGroup.swift` | Register app actions for the mind group |
+| `AppActions+PersonalAppsGroup.swift` | PersonalApps action declarations |
+| `AppActions+PersonalityGroup.swift` | Personality action declarations |
+| `AppActions+ProvidersConnectorsCapabilitiesVerbs.swift` | The verbs the rows of Providers, Connectors (Telegram, iPhone, agents) and Capabilities call that no other verb runs; each is a `connections` host verb running the code its row ran |
+| `AppActions+QueueGroup.swift` | Queue action declarations |
+| `AppActions+Ranking.swift` | Exact ids/pages precede checked semantic matches; item gaps stay local |
+| `AppActions+SenseVerbs.swift` | Sense actions and their offered declarations |
+| `AppActions+SettingsGroup.swift` | Settings action declarations |
+| `AppActions+StudioGroup.swift` | Studio action declarations |
+| `AppActions+TraceGroup.swift` | Trace action declarations |
+| `AppActions+TrustSettingsVerbs.swift` | The verbs Trust's and Settings' rows call beyond `setting.set` and the existing backup, history and grant verbs: the Mac's own buttons, each the user's lever where it needs the user at the Mac |
+| `AppActions.swift` | One native/authored/guidance/sense inventory and policy bindings |
+| `NativeActionRoutes.swift` | `NativeActionRoutes`, `runNativeAction`, `swiftNativeActionRecords`; canonical native receipts |
+| `NativeSkillRegistryActions.swift` | user-facing enable through `Parts`; `enableSkill` |
+| `PartFaces+AuthoredPageDescriptions.swift` | Declared authored pages for discovery |
+<!-- END GENERATED BLUEPRINT -->
+
+#### AppDoor/Dispatch
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/ -->
+| File | Owns |
+|---|---|
+| `ActionContext.swift` | Admitted action context and dispatch ports |
+| `ActionRuntime.swift` | Dispatcher dependencies and root-bound memory |
+| `AnswerRoom.swift` | Turn answer budget and its turn part |
+| `BodyDecidedRow.swift` | Present a decision and its count |
+| `BodyDecisionRollups.swift` | File rolling decisions on one row per key, folding every active record of the key into it, and give settled rollups a new identity |
+| `ChatToolDispatchTracer+MacActVerdict.swift` | `macActVerdict`: a Mac act's compact receipt verdict, read from its final result |
+| `ChatToolDispatchTracer.swift` | `ChatToolDispatchTracer`, `isPreview`: Preserve redacted failure evidence. |
+| `ChatToolInvocation+ToolParts.swift` | Typed invocation values for dispatcher, program and observation calls |
+| `ChatToolJSONRedaction.swift` | `ChatToolJSONRedaction`, `redactedResultJSON`: Redact before preview bounds. |
+| `ChatToolOutcome+DispatchSettlement.swift` | `ChatToolOutcome`: Share exact classification; preserve effect and repair evidence. |
+| `ChatToolSessionInjection.swift` | `ChatToolSessionInjection`: Caller input cannot verify identity. |
+| `ProviderToolResultPage.swift` | Redact, retain and project provider results |
+| `ProviderToolResultRecoveryStore+Paging.swift` | Checked paging, search, selection and continuation |
+| `ProviderToolResultRecoveryStore.swift` | Retained provider results, cache ownership and experience detail horizon |
+| `RequestInteractionArgs.swift` | Declared arguments for `RequestInteractionArgs` |
+| `TimeNowArgs.swift` | Declared arguments for `TimeNowArgs` |
+| `ToolDispatchClient+Approval.swift` | Forward approval decisions through the dispatch client |
+| `ToolDispatchClient+Invocation.swift` | Dispatch with an explicit invocation |
+| `ToolDispatcher+ActionDispatch.swift` | Normalized execution, results and part-write receipts |
+| `ToolDispatcher+ActionValidation.swift` | Write-free action validation |
+| `ToolDispatcher+Approval.swift` | Resolve checked tool admission and approval |
+| `ToolDispatcher+ArgumentCoercion.swift` | `ToolDispatcher`: Boolean flag coercion |
+| `ToolDispatcher+HostRoutes.swift` | Grok, host-contact and desktop routes |
+| `ToolDispatcher+InlineInteraction.swift` | `ToolDispatcher`: `impl_request_interaction`, `requestedInteraction` with its permission and secret card stages |
+| `ToolDispatcher+ResultPage.swift` | Exact result-read action and receipt recovery |
+| `ToolDispatcher+SenseAdmin.swift` | `ToolDispatcher`: sense corner resolution and authorized raw material adapters |
+| `ToolDispatcher+ToolCatalog.swift` | Built-in inventory, visibility and order |
+| `ToolDispatcher+ToolManifest.swift` | Manifest projection from the catalog and Trust |
+| `ToolDispatcher.swift` | Dispatcher construction, checked registry and schemas. Bundled seeds set the class, irreversibility and app switch floors for revisions. |
+| `ToolResultPageArgs.swift` | Declared arguments for `ToolResultPageArgs` |
+| `ToolResultSections.swift` | Structured result sections, head and tail previews, and search. Oversized locations point to raw recovery. |
+| `Turn+ChatTools.swift` | `Turn` holds approved model override, image-generation admission and Make evidence |
+| `TurnBodyAccess.swift` | Session and peer gates shared by turn reach and explicit body expansion |
+<!-- END GENERATED BLUEPRINT -->
+
+#### AppDoor/Dispatch/Browser
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Browser/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Browser/ -->
+| File | Owns |
+|---|---|
+| `BrowserActions.swift` | Register maps, web search and page reading actions |
+| `MapsRouteArgs.swift` | Declared arguments for `MapsRouteArgs` |
+| `MapsSearchArgs.swift` | Declared arguments for `MapsSearchArgs` |
+| `ReadPageArgs.swift` | Declared arguments for `ReadPageArgs` |
+| `WebSearchArgs.swift` | Declared arguments for `WebSearchArgs` |
+<!-- END GENERATED BLUEPRINT -->
+
+#### AppDoor/Dispatch/ChatHistory
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/ChatHistory/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/ChatHistory/ -->
+| File | Owns |
+|---|---|
+| `ChatActions+Turn.swift` | Register turn reads, interaction and image actions |
+| `ChatActions.swift` | Register workspace and chat history actions |
+| `ConversationReader.swift` | Choose the human or agent conversation reader |
+| `HumanConversationReader.swift` | Checked human transcript reads and opened views |
+| `HumanConversationSnapshot.swift` | Transcript extent and delivery provenance |
+| `ReadChatMessageArgs.swift` | Declared arguments for `ReadChatMessageArgs` |
+| `SearchChatHistoryArgs.swift` | Declared arguments for `SearchChatHistoryArgs` |
+| `ToolDispatcher+ChatHistoryMessage.swift` | Keep selected-transcript gaps explicit. |
+| `ToolDispatcher+ChatHistoryMetadata.swift` | Session metadata and receipt coverage |
+| `ToolDispatcher+ChatHistoryProjection.swift` | Project persisted messages and explicit receipts |
+| `ToolDispatcher+ChatHistoryReadout.swift` | Page transcript hits with trust and coverage |
+| `ToolDispatcher+ChatHistorySearch.swift` | Select, scan and rank transcripts |
+<!-- END GENERATED BLUEPRINT -->
+
+#### AppDoor/Dispatch/Contacts
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Contacts/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Contacts/ -->
+| File | Owns |
+|---|---|
+| `AgentCancelArgs.swift` | Declared arguments for `AgentCancelArgs` |
+| `AgentCommsActions.swift` | Register contact and agent communication actions |
+| `AgentConnectArgs.swift` | Declared arguments for `AgentConnectArgs` |
+| `AgentContactsArgs.swift` | Declared arguments for `AgentContactsArgs` |
+| `AgentIntrospectArgs.swift` | Declared arguments for `AgentIntrospectArgs` |
+| `AgentMessageArgs.swift` | Declared arguments for `AgentMessageArgs` |
+| `AgentReadArgs.swift` | Declared arguments for `AgentReadArgs` |
+| `DelegationStatusArgs.swift` | Declared arguments for `DelegationStatusArgs` |
+| `DrivenAgentLaunch.swift` | Driven-agent launch admission: authorized program or refusal receipt |
+| `PeerConversationArgs.swift` | Common message and read arguments |
+| `RemoteNodeExecuteArgs.swift` | Declared remote-node execution arguments |
+| `ToolDispatcher+AgentBridge.swift` | Execute driven-agent launches through admitted routes |
+| `ToolDispatcher+AgentContacts.swift` | Contact discovery, projection and configuration |
+| `ToolDispatcher+AgentReach.swift` | `performReach`: `programReach`, a part program's shell access check and launch plan |
+| `ToolDispatcher+ChatGPTDot.swift` | `ToolDispatcher`: `chatGPTDotReadiness`, `chatGPTDotMessage` |
+| `ToolDispatcher+ContactACP.swift` | Checked ACP sends retain sessions before prompting; session reads replay without a prompt. |
+| `ToolDispatcher+ContactCancellation.swift` | Contact transport cancellation and unknown outcomes |
+| `ToolDispatcher+ContactCommand.swift` | Launch, reply collection and delivery evidence for host commands |
+| `ToolDispatcher+ContactConnection.swift` | Read one checked peer snapshot; preserve committed setup evidence. |
+| `ToolDispatcher+ContactLocalChat.swift` | A host's local chat server: its loaded model answers the conversation's history, streamed live. |
+| `ToolDispatcher+ContactPresentation.swift` | Retained contact and conversation history projection |
+| `ToolDispatcher+DelegationStatus.swift` | `ToolDispatcher` `impl_delegation_status` |
+| `ToolDispatcher+PeerExchange.swift` | A2A and NativeAgent exchange, delivery evidence and settlement |
+| `ToolDispatcher+PeerRouting.swift` | Message and read admission and transport selection |
+| `ToolDispatcher+RemoteNodes.swift` | Discover nodes and execute admitted remote-node requests |
+<!-- END GENERATED BLUEPRINT -->
+
+#### AppDoor/Dispatch/Desk
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Desk/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Desk/ -->
+| File | Owns |
+|---|---|
+| `DeskActions+Desk.swift` | Register Desk work and board actions |
+| `DeskActions.swift` | Register delegation status actions |
+| `DeskAddItemArgs.swift` | Declared arguments for `DeskAddItemArgs` |
+| `DeskAddRefArgs.swift` | Declared arguments for `DeskAddRefArgs` |
+| `DeskBlockedOnArgs.swift` | Declared arguments for `DeskBlockedOnArgs` |
+| `DeskCloseArgs.swift` | Declared arguments for `DeskCloseArgs` |
+| `DeskDeferArgs.swift` | Declared arguments for `DeskDeferArgs` |
+| `DeskNagControlArgs.swift` | Declared arguments for `DeskNagControlArgs` |
+| `DeskNoteArgs.swift` | Declared arguments for `DeskNoteArgs` |
+| `DeskProgressFields.swift` | Declared arguments for `DeskProgressFields` |
+| `DeskReadArgs.swift` | Declared arguments for `DeskReadArgs` |
+| `DeskReadOffset.swift` | Declared arguments for `DeskReadOffset` |
+| `DeskRepairAction.swift` | Desk storage repair receipts, recovery calls and debt settlement |
+| `DeskSetCadenceArgs.swift` | Declared arguments for `DeskSetCadenceArgs` |
+| `DeskSetNotifyArgs.swift` | Declared arguments for `DeskSetNotifyArgs` |
+| `DeskSetStatusArgs.swift` | Declared arguments for `DeskSetStatusArgs` |
+| `DeskUpdateItemArgs.swift` | Declared arguments for `DeskUpdateItemArgs` |
+| `DeskWaitArgs.swift` | Declared arguments for `DeskWaitArgs` |
+| `DeskWorkLogArgs.swift` | Declared arguments for `DeskWorkLogArgs` |
+| `ScheduleActions.swift` | Register scheduler actions and their private input shapes |
+| `ToolDispatcher+DeskMutations.swift` | `ToolDispatcher`; raw mutation admission; checked waits and close |
+| `ToolDispatcher+DeskNotifications.swift` | `ToolDispatcher`; stable scopes, mute windows, nag settlement |
+| `ToolDispatcher+DeskRead.swift` | Canonical Desk paging |
+| `ToolDispatcher+TableChange.swift` | Checked board edits and placement |
+| `ToolDispatcher+TableRead.swift` | Table and piece reads with live facts |
+| `ToolDispatcher+WorkspaceDesk.swift` | `ToolDispatcher`, `workspaceDesk`; lossless canonical paging |
+<!-- END GENERATED BLUEPRINT -->
+
+#### AppDoor/Dispatch/Files
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Files/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Files/ -->
+| File | Owns |
+|---|---|
+| `BashArgs.swift` | Declared arguments for `BashArgs` |
+| `FileActions+FileContracts.swift` | Declared file read, metadata and mutation forms |
+| `GitArgs.swift` | Declared arguments for `GitArgs` |
+| `ShellArgs.swift` | Declared arguments for `ShellArgs` |
+| `ShellCommandArgs.swift` | Declared arguments for `ShellCommandArgs` |
+| `SwiftBuildArgs.swift` | Declared arguments for `SwiftBuildArgs` |
+| `SwiftPackageArgs.swift` | Common SwiftPM command argument contract |
+| `SwiftTestArgs.swift` | Declared arguments for `SwiftTestArgs` |
+| `ToolDispatcher+BuilderAudit.swift` | Redacted builder audits and bounded retention |
+| `ToolDispatcher+BuilderInstaller.swift` | Installer launch, helper lifetime and settlement |
+| `ToolDispatcher+BuilderPatchExecution.swift` | Patch admission and native execution through the dispatcher |
+| `ToolDispatcher+BuilderPatchGrammar.swift` | Patch grammar, path authority and range-less application |
+| `ToolDispatcher+BuilderProcess.swift` | Checked workspace and required SwiftPM shim admission before process launch; environment (the user's login PATH, as their terminal finds programs) and confinement |
+| `ToolDispatcher+BuilderTools.swift` | Shell, Git and SwiftPM entry points. Builder launch and installer settlement live in `ToolDispatcher+BuilderProcess.swift` and `ToolDispatcher+BuilderInstaller.swift`. |
+| `ToolDispatcher+FileAdmission.swift` | `ToolDispatcher`; file admission; call-scoped connectors |
+| `ToolDispatcher+FileMutations.swift` | Checked writes, copies, moves and Trash |
+| `ToolDispatcher+FileReads.swift` | Admitted file and metadata results and preview |
+| `ToolDispatcher+SubprocessWork.swift` | `SubprocessWork`, `settle`; one process owner; output/audit settlement |
+<!-- END GENERATED BLUEPRINT -->
+
+#### AppDoor/Dispatch/Helpers
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Helpers/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Helpers/ -->
+| File | Owns |
+|---|---|
+| `BotActions.swift` | Register standing helper and shelf actions |
+| `BotAskArgs.swift` | Declared arguments for `BotAskArgs` |
+| `BotBudgetFields.swift` | Declared arguments for `BotBudgetFields` |
+| `BotCadenceFields.swift` | Declared arguments for `BotCadenceFields` |
+| `BotChatContract.swift` | Follow Chat unless pinned; reject conflicting settings. |
+| `BotCreateArgs.swift` | Declared arguments for `BotCreateArgs` |
+| `BotCronFields.swift` | Declared arguments for `BotCronFields` |
+| `BotDeleteArgs.swift` | Declared arguments for `BotDeleteArgs` |
+| `BotEventFields.swift` | Declared arguments for `BotEventFields` |
+| `BotIntervalFields.swift` | Declared arguments for `BotIntervalFields` |
+| `BotLearnArgs.swift` | Declared arguments for `BotLearnArgs` |
+| `BotListArgs.swift` | Declared arguments for `BotListArgs` |
+| `BotPauseArgs.swift` | Declared arguments for `BotPauseArgs` |
+| `BotRunConversation.swift` | Helper conversation admission preserves the initiating turn's birth steering |
+| `BotRunOnceArgs.swift` | Declared arguments for `BotRunOnceArgs` |
+| `BotSettingsFields.swift` | Declared arguments for `BotSettingsFields` |
+| `BotUpdateArgs.swift` | Declared arguments for `BotUpdateArgs` |
+| `ShelfEntryArgs.swift` | Declared arguments for `ShelfEntryArgs` |
+| `ShelfReadArgs.swift` | Declared arguments for `ShelfReadArgs` |
+| `StandingBotArgs.swift` | Common argument contract for standing helper actions |
+| `StandingBotCall.swift` | Typed helper operation |
+| `ToolDispatcher+BotAsk.swift` | Held helper conversation and progress |
+| `ToolDispatcher+BotContracts.swift` | Preview, candidate admission and cadence |
+| `ToolDispatcher+BotNotebook.swift` | A helper at work keeps its own notes; the agent writes or clears a helper's; a steered turn writes none |
+| `ToolDispatcher+BotShelf.swift` | Read and export retained helper work |
+| `ToolDispatcher+StandingBots.swift` | Operation dispatch and helper definitions |
+<!-- END GENERATED BLUEPRINT -->
+
+#### AppDoor/Dispatch/Images
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Images/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Images/ -->
+| File | Owns |
+|---|---|
+| `CodexFinalReply.swift` | Read the final-message file as reply evidence |
+| `CodexImageGenerationHelp.swift` | `CodexImageGenerationHelp` enum |
+| `CodexImageGenerationInvocation.swift` | Codex image runner arguments and output paths |
+| `CodexImageGenerationProcessResult.swift` | Codex process outcome and reply evidence |
+| `CodexImageGenerationRequest+Controls.swift` | Normalize supported Codex image controls |
+| `CodexImageGenerationRequest.swift` | Codex image-generation request and inputs |
+| `CodexImageGenerationResult.swift` | Generated image files and Codex reply evidence |
+| `CodexImageRaster.swift` | Raster validation and type detection |
+| `CodexImageReference.swift` | Validated image reference for a Codex request |
+| `ImageGenerateArgs.swift` | Declared arguments for `ImageGenerateArgs` |
+| `ImageGenerationAdmission.swift` | Image-generation policy admission and prompt bounds |
+| `ImageGenerationOutputFormat.swift` | Resolve image output formats |
+| `ImageGenerationToolError.swift` | Typed image generation failures |
+| `OpenAIImageGenerationRequest.swift` | OpenAI image-generation request options |
+| `OpenAIImageGenerationResult.swift` | OpenAI image bytes and revised prompt |
+| `SwiftCodexImageGenerationClient.swift` | Isolate Codex image execution and retain produced images through Stop |
+| `SwiftOpenAIImageGenerationClient.swift` | Admit declared OpenAI image routes and report per-item failures |
+| `ToolDispatcher+ImageGeneration.swift` | Work-owned image generation and per-file settlement |
+<!-- END GENERATED BLUEPRINT -->
+
+#### AppDoor/Dispatch/Mac
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Mac/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Mac/ -->
+| File | Owns |
+|---|---|
+| `ChatMacIntegrationToolBridge.swift` | Bind Mac integrations to the originating turn |
+| `FourVerbPixelAttachment.swift` | Crop before deduplication; bounded JPEGs retain capture provenance; a requested picture ends in one `Verdict`: attached, unchanged or unavailable with its reason |
+| `MacActions+Act.swift` | One admitted Mac act and compound steps |
+| `MacActions+Builder.swift` | File, Git, shell, SwiftPM, install, restart and remote nodes |
+| `MacActions+Controls.swift` | Clipboard, menus and Mac navigation |
+| `MacActions+Perception.swift` | Screen capture, Mac reads, pointing, wait and activity |
+| `MacActions+System.swift` | Location, volume and system information |
+| `MacActions.swift` | Assemble Mac descriptors in their declared order |
+| `MacCallScene.swift` | Invocation key for a held Mac scene |
+| `MacNoArgs.swift` | Empty arguments for location and remote node listing |
+| `MacWireArgs.swift` | Shared dispatch adapters for checked Mac arguments |
+| `SwiftToolDispatcherFourVerbLiveScene.swift` | Hold bounded visual motion and occlusion |
+| `SwiftToolDispatcherFourVerbPerceptionSource.swift` | `SwiftToolDispatcherFourVerbPerceptionSource`; masked capture; visual recognition; live preview |
+| `ToolDispatcher+ActivityQuery.swift` | `ToolDispatcher`: Bound reads by capture and origin gates. |
+| `ToolDispatcher+DesktopPixels.swift` | `ToolDispatcher`, `desktopPixelsRequested`, `desktopPixels`; masked capture; settled saves |
+| `ToolDispatcher+MacControlNeed.swift` | `ToolDispatcher`: `macControlCategoryNeedEnvelope`, `builderFullMacRequired`, `fileOpsNeedEnvelope` |
+| `ToolDispatcher+MacIntegration.swift` | `ToolDispatcher`; declared integration admission; checked routes and maps |
+| `ToolDispatcher+MacPoint.swift` | `mac.point`: in a turn the user began, ring one control or spot a look found, or one of the app's own controls by name, with a one-line label; nothing is clicked |
+| `ToolDispatcher+MacVerbs.swift` | Execute the four admitted Mac verbs |
+| `VisionLiveSceneSnapshot.swift` | Dispatcher-local visual continuity snapshot |
+<!-- END GENERATED BLUEPRINT -->
+
+#### AppDoor/Dispatch/PersonalApps
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/PersonalApps/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/PersonalApps/ -->
+| File | Owns |
+|---|---|
+| `EmptyPersonalIntegrationArgs.swift` | Empty connector argument shape |
+| `MailAttachmentRead.swift` | `MailAttachmentRead`: one local Mail attachment's bytes for mail.save_attachment |
+| `PersonalAppActions+Calendar.swift` | Calendar schemas and dispatch bindings |
+| `PersonalAppActions+Contacts.swift` | Contacts schemas and dispatch bindings |
+| `PersonalAppActions+Mail.swift` | Mail attachment schema and dispatch binding |
+| `PersonalAppActions+Notifications.swift` | Mac and phone notification schemas and bindings |
+| `PersonalAppActions+Reminders.swift` | Reminders schemas and dispatch bindings |
+| `PersonalAppActions+Spotlight.swift` | Spotlight schema and dispatch binding |
+| `PersonalAppActions.swift` | Assemble personal app descriptors in their declared order |
+| `PersonalIntegrationArgs.swift` | Common connector argument contract |
+<!-- END GENERATED BLUEPRINT -->
+
+#### AppDoor/Dispatch/Studio
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Studio/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Studio/ -->
+| File | Owns |
+|---|---|
+| `StudioActions+Studio.swift` | Register canon, journal, recall and shelf actions |
+| `StudioActions.swift` | Register the Studio dream diary action |
+| `StudioCanonArgs.swift` | Declared arguments for `StudioCanonArgs` |
+| `StudioCanonProposal.swift` | `StudioCanonProposal`: Stage independently; only a trusted live seat decides canon. |
+| `StudioCanonResolveArgs.swift` | Declared arguments for `StudioCanonResolveArgs` |
+| `StudioCanonSeatGate.swift` | `StudioCanonSeatGate`: Bind canon authority to the live trusted turn. |
+| `StudioCanonTending.swift` | Settle Studio canon cards independently |
+| `StudioCanonTendingReport.swift` | Studio canon decisions and retained evidence |
+| `StudioConsultArgs.swift` | Declared arguments for `StudioConsultArgs` |
+| `StudioConsultReadArgs.swift` | Declared arguments for `StudioConsultReadArgs` |
+| `StudioJournalAmendArgs.swift` | Declared arguments for `StudioJournalAmendArgs` |
+| `StudioJournalArgs.swift` | Declared arguments for `StudioJournalArgs` |
+| `StudioOriginFields.swift` | Declared arguments for `StudioOriginFields` |
+| `StudioRecallArgs.swift` | Declared arguments for `StudioRecallArgs` |
+| `StudioReceptionFields.swift` | Declared arguments for `StudioReceptionFields` |
+| `StudioRelationFields.swift` | Declared arguments for `StudioRelationFields` |
+| `StudioShelfReadArgs.swift` | Declared arguments for `StudioShelfReadArgs` |
+| `StudioShelfSetArgs.swift` | Declared arguments for `StudioShelfSetArgs` |
+| `StudioShelfSlotFields.swift` | Declared arguments for `StudioShelfSlotFields` |
+| `StudioStanceFields.swift` | Declared arguments for `StudioStanceFields` |
+| `StudioWorkFields.swift` | Declared arguments for `StudioWorkFields` |
+| `ToolDispatcher+Studio.swift` | `ToolDispatcher`; durable journal; derived failures |
+| `ToolDispatcher+StudioCanon.swift` | `ToolDispatcher`, `impl_studio_canon`, `impl_studio_canon_resolve`; live-turn resolution |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Cognition/Attention
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Cognition/Attention/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Cognition/Attention/ -->
+| File | Owns |
+|---|---|
+| `Attended.swift` | Carry the evidence admitted into a thought |
+| `AttentionNotebook.swift` | Read the attention notebook and merge changes under lock |
+| `AttentionState.swift` | Retain attention batches, crossings and returns |
+| `AttentionStream.swift` | Deliver cognitive thoughts, returns and rest through the attention stream |
+| `MindStream+Night.swift` | Night and rest admission, cognition settlement and handoff. |
+| `MindStream+Returns.swift` | Conversational returns, retained completion delivery, owed evidence and a line's superseded ending let go before either route delivers it. |
+| `MindStream+Settlement.swift` | Thought claims and checked completion from live, steered and recovered turns. |
+| `MindStream+Thought.swift` | Thought admission, opening material and causal offer spending. |
+| `MindStream.swift` | Attention-stream admission, held work, lifecycle and close settlement. |
+| `ResidentAttention.swift` | Hold the resident attention projection and its checked updates |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Contacts/Hosts
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Contacts/Hosts/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Contacts/Hosts/ -->
+| File | Owns |
+|---|---|
+| `AgentBridgeRuntime.swift` | `AgentBridgeRuntime` |
+| `AgentHostConfigWriter+Environment.swift` | Host environment-file creation, ownership checks and removal. |
+| `AgentHostConfigWriter+Goose.swift` | `AgentHostConfigWriter`: `writeGooseEntry`, `removeGooseEntry` |
+| `AgentHostConfigWriter+Messaging.swift` | Messaging-permission grants and removal through checked host config splices. |
+| `AgentHostConfigWriter.swift` | Checked host file edits, staged replacement and owned backup transactions. |
+| `AgentHostConnection.swift` | `AgentHostConnection`, `builderWorkspaceRoot`, `isNamedConnect`, `verifySetup` |
+| `AgentHostDirectory.swift` | `AgentHostDirectory`, `bridgeDiscoveryDirectory`, `peerDescriptorDirectory`, `installation.evidence`, `executables`, `discoveryWords`, `searchPaths`, `messagingPermissionsPath`, `messagingPermissionSyntax` |
+| `AgentRecipeStore+Schema.swift` | Writes require the exact Codable recipe shape. |
+| `AgentRecipeStore.swift` | `AgentRecipeStore`, `Resources/agent-hosts.json`, `Resources/grok-routine.json`, `AgentHostDirectory.rows`, `AgentHostRow.A2A`, `recipe(for:)`, `load`, `recipe`, `launch`, `read`, `write`, `learn`; dry-run mode belongs to the explicit conversation operation |
+| `JSONEntrySplice.swift` |  |
+| `MacOperationContext+AgentDriver.swift` | Driver binding and explicit Mac context for agent operations. |
+| `TOMLEntrySplice.swift` | `TOMLEntrySplice` enum; byte-preserving TOML table splicing and ownership fields |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Contacts/Peers
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Contacts/Peers/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Contacts/Peers/ -->
+| File | Owns |
+|---|---|
+| `AgentA2ACard.swift` | `AgentPeerDiscovery`, `authenticatedInterface`, `a2aCheck`, `listTasks`, `resolve` |
+| `AgentConnectionProbe.swift` | Bounded connection challenge and observed return evidence. |
+| `AgentContactHealth.swift` | `not_reached`, `repair`, `agent.verify`; Reply health requires exchange evidence. |
+| `AgentContactIdentity+PeerStore.swift` | Peer identity and handles projected from the checked contact store. |
+| `AgentContactRow.swift` | Shared contact health and per-door grants |
+| `AgentDiscoveryOffer.swift` | Retain and update checked peer discovery offers |
+| `AgentDiscoverySession.swift` | `AgentDiscoveryCandidate`, `AgentDiscoverySession`, `app.installed` |
+| `AgentLocalHealth.swift` | Keep exact local contact-health evidence and checked updates |
+| `AgentPeerContact.swift` | Saved contact identity, routes, Trust switches and connection evidence. |
+| `AgentPeerContactState.swift` | Contact connection state and its user-facing meaning. |
+| `AgentPeerCredentials.swift` | Checked peer credential lookup, readiness and dedicated credential binding. |
+| `AgentPeerDiscovery.swift` | `AgentPeerDiscovery`, `probe`, `Launch`, `agentProgramLaunch` |
+| `AgentPeerPolicy.swift` | `AgentPeerPolicy`, `peerFailure`, `peerAuthorizeInterface` |
+| `AgentPeerStore+ConnectionEvidence.swift` | Connection challenge, round-trip proof, availability and evidence repair writes. |
+| `AgentPeerStore+Relinks.swift` | Ordered contact identity relinking and retired conversation links. |
+| `AgentPeerStore.swift` | Checked contact persistence, saved route edits and Table or Trust switches. |
+| `AgentPeerStoreError.swift` | Checked contact-store failures and repair instructions. |
+| `AgentRoundTripProof.swift` | Round-trip route identity, versions and credential evidence. |
+| `PeerTrust.swift` | `PeerTrust` |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Contacts/Transports
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Contacts/Transports/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Contacts/Transports/ -->
+| File | Owns |
+|---|---|
+| `ChatGPTDotConversation.swift` | `ChatGPTDotConversation`, `refresh`, `conversation`, `TurnAdmission` |
+| `ChatGPTDotIPCTransport.swift` | `ChatGPTDotIPCTransport`, `listen`, `reconnect`, `stop`, `readiness` |
+| `DesktopAgentConversationRoute.swift` | Desktop courier turn admission, constrained dispatch and retained send settlement. |
+| `DesktopChatRoute+ThreadMemory.swift` | Opening-message identity retained per desktop contact and thread. |
+| `DesktopChatRoute+Window.swift` | Active AX window, thread, composer, input and reply observation. |
+| `DesktopChatRoute.swift` | Desktop send and read admission with exact-return certainty and settlement. |
+| `DesktopComposer.swift` | The compiled desktop routes' shared step failure and exact composer read. |
+| `DesktopConversationTools.swift` | Verified desktop courier tool dispatch and send evidence. |
+| `DesktopLane.swift` | Desktop ticket ownership, user priority and safe keyboard handover. |
+| `DesktopRouteObservation.swift` | Sendable observation owns locked wake state; AX and workspace events wake cancellable desktop waits. |
+| `GrokBotConnection.swift` | `Resources/abilities/grok-bot-setup.js`, `Parts.call`; Uncertain setup never authorizes resend. |
+| `GrokBotRoute.swift` | Grok send route and retained waiter handoff with cancellation and uncertain-send settlement. |
+| `GrokInboundReply.swift` | `TurnAdmission.admittedRun`, `settle`; Claim and retain handovers through actual exit. |
+| `GrokRequestStore.swift` | Durable Grok request admission, reply retention, recovery and pruning. |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Conversations/Transcripts
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Conversations/Transcripts/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Conversations/Transcripts/ -->
+| File | Owns |
+|---|---|
+| `ChatExport.swift` | Render conversation and message Markdown exports |
+| `ChatMessage.swift` | Checked transcript codec and shared chat protocol conformances |
+| `ChatMessageMetadata+Tags.swift` | Stored tags for setup, transcript and turn failure |
+| `ChatSecretRedactor.swift` | `ChatSecretRedactor` typealias |
+| `ChatSessionDirective.swift` | `ChatSessionDirective.recordURL`. |
+| `ChatSessionIndexReconciler.swift` | `ChatSessionIndexReconciler` actor; `reconcile` selects repairs and commits through ChatSessionIndexFile |
+| `ChatShellConversationRow.swift` | Project conversation titles, previews, sorting and room classification |
+| `ChatShellEnvelope.swift` | Project message provenance and bridge routing metadata |
+| `ChatShellOpeningLine.swift` | Read and cache revision-keyed opening speech and last turns |
+| `ChatStreamingTailBox.swift` | Live streaming tail and its settled content |
+| `ChatTranscriptCache.swift` | `ChatTranscriptCache`; One decoded disk revision shared by transcript readers |
+| `ChatTranscriptDidChange.swift` | Typed transcript invalidation notification |
+| `ChatTranscriptEvidenceRendering.swift` | Persisted receipt evidence for history; a script's calls read as metadata, never raw results |
+| `ChatTranscriptLineCountCache.swift` | `ChatTranscriptLineCountCache`; Revision-validated counts under transcript lock |
+| `ChatTranscriptToolMessageKind.swift` | `ChatTranscriptToolMessageKind` enum; `pendingApprovalID`, `pendingApprovalReason` |
+| `ChatTurnCompleted.swift` | Typed terminal-turn notification |
+| `TranscriptAttachmentPreview+Path.swift` | Read preview metadata from saved attachment paths |
+| `TranscriptAttachmentPreviews.swift` | Prepare and cache attachment thumbnails |
+| `TranscriptReadout+Attachments.swift` | Attach prepared previews to transcript groups and cards |
+| `TranscriptReadout.swift` | Transcript/card structures, page-bounded inline mounts and structural message grouping |
+| `TranscriptRowFace+Mac.swift` | Mac and phone transcript row faces; unreadable tool input names its cause. |
+| `TranscriptsFacade+Reading.swift` | TranscriptsFacade canonical file/index reads, retention and one-revision card/attachment preparation |
+| `TranscriptsFacade+SessionMutations.swift` | Canonical session creation, archive and generation-checked clearing |
+| `TranscriptsFacade.swift` | Root-scoped transcript extents, press, live rows and session publication scheduling |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Engine
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Engine/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Engine/ -->
+| File | Owns |
+|---|---|
+| `AgentVoice.swift` | Agent name grammar and lock-protected live voice shared across presentation surfaces |
+| `AppRelaunch.swift` | Wait for exit before relaunch; request quit when the originating turn settles or stalls. |
+| `BodyField+Rooms.swift` | Room-facing console and application snapshot and the body's four-hour window history |
+| `BodyField.swift` | Gated body joints, turn-free room readings, structural wakes and daily front-app and place happenings |
+| `BodyNerve.swift` | `BodyNerve`: each beat re-reads the body; a newly felt deviation becomes a somatic signal and a fault owes repair, kept with why it is owed (a failure settles only by a pass) |
+| `ChatUpdateNote.swift` | Version note selection and launch transaction with supplied bundle resource/version inputs |
+| `EngineCarriedHabits.swift` | Join terminal and dispatch evidence off-turn to record carried-work trials from the agent's thoughts |
+| `EngineDaySense.swift` | Clock-driven day perception with authorized calendar titles, posted once per local day as a world happening |
+| `HostVerbEffect.swift` | Host action effect prepared by its owner |
+| `MacAssistantParts.swift` | Admit local assistant parts and project native recovery wording |
+| `MindLifetime.swift` | `MindLifetime`: the body's one mind, absent until setup; one serial owner of start, reset and close |
+| `NativeAgentEngine+Composition.swift` | Root-bound body ports forward typed matters to the attention router |
+| `NativeAgentEngine+Launch.swift` | Ordered process admission, resident startup and launch reconciliation |
+| `NativeAgentEngine+LaunchSeeds.swift` | Install, follow and retire bundled ability seeds |
+| `NativeAgentEngine+Quit.swift` | Close admission and drain turn, producer and resident settlement, naming each owner it waits on |
+| `NativeAgentEngine+ResidentRefresh.swift` | `NativeAgentEngine`; Defer mind/context reload until admitted turns settle |
+| `NativeAgentEngine+Tools.swift` | Construct and serve scoped engine app doors |
+| `NativeAgentEngine.swift` | Root composition; Chrome refusals tell ForPerson and Activity follows its changes |
+| `NativeAgentEnginePorts.swift` | Mac app ports supplied at engine construction |
+| `UserFacingError+EngineRoute.swift` | Plain failure remedies and full-width POSIX error interpretation |
+| `WakeResetThrottle.swift` | Throttle and reset URLSession.shared on wake |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Face/Acts
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Face/Acts/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Face/Acts/ -->
+| File | Owns |
+|---|---|
+| `DeskActionOutcome.swift` | Success and wording for a Desk action |
+| `DeskActionResultReader.swift` | Interpret tool receipts for Desk actions |
+| `DeskFaceActions.swift` | Desk's Mac-only places (editors, palette, clipboard, the item shown) as links its rows open, and the owner code behind desk.refresh, desk.remind and desk.veto |
+| `DeskQuickAction+Presentation.swift` | Pending wording for Desk actions |
+| `DeskTaskStart.swift` | Started Desk item and its carrying job |
+| `DeskToolDispatchRouter.swift` | Dispatch a user Desk click through gated admission and report its outcome |
+| `FaceActRouter+Capture.swift` | Finite native capture reads and checked Diagnostics run presentations |
+| `FaceActRouter+Cognition.swift` | Copied Observatory commands use the resident mind's checked outcomes and configuration |
+| `FaceActRouter+CredentialReads.swift` | Credential reconciliation reads owners without repeating saves or provider requests |
+| `FaceActRouter+Owners.swift` | Body onboarding and research acts return their owner's checked outcomes |
+| `FaceActRouter+SettingsConnectors.swift` | Connector settings use credential and allowlist owners, then reconcile their live transport |
+| `FaceActRouter+SettingsPrivacy.swift` | Typed credential redaction for body failures and probe replies before either face transport |
+| `FaceActRouter+SettingsProviders.swift` | Provider acts use checked routing transactions, credential owners and committed account readbacks |
+| `FaceActRouter+SettingsTrust.swift` | Trust revision reads and preset acts with locked edit admission and committed policy readback |
+| `FaceActRouter.swift` | Body act dispatch, renderer-call attachment and connection-owned observation lifetimes |
+| `NativeAgentEngine+Asks.swift` | The user's tap on an ask: Send's one hidden card-answer ingress with the tap's identity added (`{pane or page, asked, tell, controls}` and one plain sentence), in the pane's conversation or, from a kept page, the conversation the tapping window has open; refused while a turn runs there |
+| `NativeAgentEngine+Desk.swift` | Admit new user Desk tasks and start their carrying jobs |
+| `NativeAgentEngine+PageVerbs.swift` | Packet key calls and page-owned verbs through the user's app door |
+| `PursuitVeto.swift` | Settle user vetoes through the Desk store |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Face/Facades
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Face/Facades/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Face/Facades/ -->
+| File | Owns |
+|---|---|
+| `BrowserRuntimeStatus.swift` | Browser recovery availability |
+| `ChatToolCatalogSnapshot+Status.swift` | Read checked tool availability from a catalog snapshot |
+| `CodexAccountModelCatalog.swift` | `CodexAccountModelCatalog.modelCatalogItems`: the Codex models a person can select |
+| `DeskFacade+LoadFailure.swift` | `DeskFacade.loadFailure` |
+| `DeskFacade.swift` | Publish checked Desk board revisions, live updates and waiting counts |
+| `InboxFacade.swift` | Root-specific ForPerson inbox reading, the newest question whose decision is still open, and face-change subscription lifetime |
+| `MacIntegrationFacade.swift` | `MacIntegrationFacade`, `LatestRead`; Shared checked grants and watch readiness |
+| `MemoryFacade.swift` | Canonical memory projections; committed column-region observations and checked graph reads through LatestRead |
+| `NativeAgentEngine+ProviderSettings.swift` | Save a provider group's selection or a provider's key and republish routing to sessions, cognition and the phone |
+| `PersonaFacade.swift` | Checked profile and document publication with independent save/read outcomes |
+| `ProviderChoices.swift` | Provider catalogs and shared descriptor, auth and reasoning conversion |
+| `ProvidersFacade+Accounts.swift` | Checked account contracts, inheritance and committed routing publication |
+| `ProvidersFacade+Adoption.swift` | Transactional Chat adoption preserving intentional overrides and pending edits |
+| `ProvidersFacade+Probe.swift` | `ProvidersFacade`, `clearProvider`; Native probes and matched credential verification |
+| `ProvidersFacade.swift` | One checked root-specific settings/catalog owner across surfaces |
+| `SensesFacade.swift` | `SensesFacade`: the work pane's sense view, current against the senses as last read, refreshed by their owners |
+| `ToolCatalogStatus.swift` | Tool availability and status words |
+| `ToolReceipts.swift` | Frozen tool facts, shared status and exact successful persona-write receipts |
+| `ToolsFacade+CapabilityActions.swift` | Mac actions and browser previews use canonical routes and publish their cached state |
+| `ToolsFacade.swift` | Read and publish tool catalogs, authored tools and action receipts |
+| `TrustFacade.swift` | Checked policy, audit and capability publication through canonical mutation owners |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Face/Projections
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Face/Projections/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Face/Projections/ -->
+| File | Owns |
+|---|---|
+| `ClockFeedState.swift` | Current clock rows or clock-read failure |
+| `ContextReceiptProjection.swift` | `ComposerContextReceiptRow`, `ComposerContextReceipt`, `ComposerContextReceiptState`, `ContextReceipts` |
+| `CountsFeedProjection.swift` | `CountsFeedProjection`: off-main counts and availability assembly, comparison and feed publication |
+| `CountsStatusProjection.swift` | `CountsStatusProjection`: ordered off-main health, capture, download and toast values, plus phone page invalidation |
+| `DeskActivityPresentation.swift` | Desk availability, movement and expiry; a job carrying an item is its movement |
+| `DeskBoardRead.swift` | Checked Desk snapshot and independent source failures |
+| `DeskPagePresentation.swift` | Desk page snapshots, measured activity, parking and next state deadline; stuck-reason and chat-draft words |
+| `EngineFaceCognitionProjection.swift` | Frozen Observatory detail becomes finished controls, sections, body signals and provenance rows |
+| `EngineFaceContextProjection.swift` | Connection-held context summary rows; saved disclosure belongs to the document demand |
+| `EngineFaceMacControlProjection.swift` | Driver and Trust events publish the canonical Mac-control presentation |
+| `EngineFaceMindProjection.swift` | Independently held memory, cognition and event-driven context health presentations |
+| `EngineFaceProjection.swift` | Body owner observations assemble finished Shared presentations off main, without consulting face slots |
+| `EngineFaceThreadProjection.swift` | Finished contact rooms, helper history and record-bound Stop/resend commands |
+| `EngineFaceWorkProjection.swift` | Finished Desk search/details, Make grants and version-bound Sense presentations from body owners |
+| `NamedRow.swift` | Look up exact or named rows and report stale selections |
+| `OtherRunningChats.swift` | Read concurrent work in other conversation rooms |
+| `PanelFreshnessOwner.swift` | `PanelFreshnessOwner`: canonical panel receipts, ordered refresh admission and off-main face publication |
+| `PresentationFaces.swift` | Root-scoped authored copy from frozen inputs; each copy key posts its finished snapshot to the face feed |
+| `PresentationValues.swift` | Shared health and capability presentation values and display-string truncation |
+| `ProviderFaceProjection.swift` | Ordered off-main provider settings and conversation control projection |
+| `RuntimeReadError.swift` | `RuntimeReadError`: unreadable feed detail shared by checked runtime readers |
+| `RuntimeReadProjection.swift` | Checked activity and observed context usage; unknown measurements stay unavailable |
+| `RuntimeReadouts+Configuration.swift` | `RuntimeReadouts.Configuration`; Checked search and routing configuration reads |
+| `RuntimeReadouts+Feeds.swift` | Run history, browser status and bounded evidence tails |
+| `RuntimeSummaryModels.swift` | `KernelGuardrail`, `AutonomyKernelSummary`; Policy-only summaries |
+| `SessionFaceProjection.swift` | Publish ordered session-list, navigation and search faces |
+| `SettingsFeedProjection.swift` | Ordered settings-group admission, off-main projection and equal-value suppression |
+| `TodayConversations.swift` | Read revision-aware Today transcript and contact evidence |
+| `TodayDreamDigest.swift` | Read the latest dream title and mood |
+| `TodayReadout.swift` | Observe, coalesce and publish Today source changes |
+| `TodaySource.swift` | Read distinct Today sources and retain their gaps and destinations |
+| `TodayWords.swift` | Today text, count and time formatting |
+| `TurnCardReadout.swift` | `TurnCardReadout`; Off-main lifecycle and canonical approval projection |
+| `TurnFaceProjection+Record.swift` | Each posted turn face folded into its turn's `TurnRecord` with the lifecycle owner's clock (each conversation's shown turn and the newest 32 turns kept), a turn's record settled at its canonical settlement (its terminal trace persisted), when its conversation's lifecycle leaves or moves to another turn, or when the conversation goes, and each move told once as `TurnRecord.Moved` with the signals of the parts that moved; a settlement with no record is still told as an end |
+| `TurnFaceProjection.swift` | `TurnFaceProjection`: off-main finished turn faces, ordered from canonical owners and deduplicated before posting, each posted face also folded into its turn's record |
+| `TurnRecord.swift` | `TurnRecord`: one turn's record as a view reads it (its declared plan as `turn.plan` holds it, its steps gathered by their stable ids across every face of the turn, each with the agent's own title when it named the step, with the outcomes their receipts gave and when each was first seen finished, the newest 50 kept and at least as many earlier as it saw counted, the ids it let go bounded to as many as it keeps, what is answering, its clock from the lifecycle owner, when the record last moved), settled when the turn ends, and the one message (`Moved`) that says which of its parts moved (`turn.step`, `turn.plan`) and whether it ended |
+| `WorkOverviewRead+Today.swift` | Select Today approvals, Desk counts and conversations |
+| `WorkOverviewRead.swift` | `WorkOverviewRead`, `project`, `row`, `text`; items needing the user's attention and the agent's jobs at work |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Interactions
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Interactions/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Interactions/ -->
+| File | Owns |
+|---|---|
+| `InlineCardModel.swift` | Inline card state, choices and control values. |
+| `InlineCards.swift` | Inline card projection from canonical state, controls and outcomes. |
+| `InlineInteractionCoordinator+ChatLifecycle.swift` | `InlineInteractionCoordinator`; Verify control effects. |
+| `InlineInteractionCoordinator+Continuation.swift` | Claim before replay; settle after Stop; a continuation the app closed during is left waiting with its retry, never run again by itself. |
+| `InlineInteractionCoordinator+MissingProvider.swift` | `InlineInteractionCoordinator.raiseMissingChatProvider`; Text-only resume. |
+| `InlineInteractionCoordinator+Persistence.swift` | Checked same-row persistence and originating envelopes |
+| `InlineInteractionCoordinator+Replay.swift` | Resume approved turns and replay the admitted tool call |
+| `InlineInteractionCoordinator+Verification.swift` | Canonical owners alone confirm completion. |
+| `InlineInteractionCoordinator.swift` | Transcript CAS owns answers; asks are matters born with origin doors and verified answers settle decide; an answered card whose continuation failed reads as went wrong until it continues |
+| `InlineInteractionDelivery.swift` | Transcript-owned asks file one matter with origin doors; inbox pointers read ForPerson |
+| `InlineInteractionModelOverride.swift` | `InlineInteractionModelOverride` enum; `binding` |
+| `InlineInteractionNeed.swift` | `InlineInteractionNeed` enum; `blocksTurn`, `envelope` |
+| `InlineInteractionPlatformPort.swift` | `InlineInteractionPlatformPort`; Platform effects, resolver authority. |
+| `InlineInteractionRegistry.swift` | Checked inline interaction descriptors for connector, provider, permission and capability owners |
+| `InlineInteractionSignatureWitness.swift` | MAC-bound immutable continuation witness; persisted claims grant no signing authority |
+<!-- END GENERATED BLUEPRINT -->
+
+#### LivingStatus
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/LivingStatus/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/LivingStatus/ -->
+| File | Owns |
+|---|---|
+| `EngineCognitionModels.swift` | `LivingStatusSnapshot` and `DreamReport` completion and status interpretation |
+| `LivingStatusFileWatch.swift` | Observe durable inputs to the living-status reading |
+| `LivingStatusOwner.swift` | Coalesce and publish living-status readings |
+| `LivingStatusRefreshCoalescer.swift` | `LivingStatusRefreshCoalescer` struct; `requestRefresh`, `completePass` |
+| `NativeAgentEngine+DiagnosticsLivingStatus.swift` | Attach diagnostics and face observations to living status |
+| `NativeAgentWidgetSnapshot.swift` | Shared widget wire and stale-activity interpretation; compiled directly into the widget extension |
+| `WorkStatusPublication.swift` | Coalesced board publication for attention and widget; unknown identity withholds its name |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Memory
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Memory/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Memory/ -->
+| File | Owns |
+|---|---|
+| `GraphUpkeepOwner.swift` | One owner holds reviewed orphan identities and consumes their Apply token exactly once |
+| `MemorySearchReading.swift` | One memory search's checked reply, independent of later snapshot publication |
+| `MindMemoryJudgment+DigestEvidence.swift` | Redact, shape and budget the bounded judgment evidence packet |
+| `MindMemoryJudgment+Interpretation.swift` | Run the selected after-turn digest and retain its checked answer |
+| `MindMemoryJudgment+Promises.swift` | Group promises against checked open Desk items |
+| `MindMemoryJudgment+Recall.swift` | Score paged recall relevance and cache the checked judgments |
+| `MindMemoryJudgment+Validation.swift` | Check each returned after-turn part against its evidence |
+| `MindMemoryJudgment.swift` | Resolve judgment routes, invoke the provider and map failures |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Parts/HostBindings
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Parts/HostBindings/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Parts/HostBindings/ -->
+| File | Owns |
+|---|---|
+| `OwnedProgramExecution+MacOperation.swift` | Mac operation context from the held execution |
 | `SecretRedactor.swift` | Insert and redact known secret forms in complete values |
 | `SecretStream.swift` | Preserve redaction and UTF-8 boundaries across transport chunks |
 | `ToolHost.swift` | Admitted primitive and nested app-call host |
@@ -3890,23 +4709,260 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/ToolExecution/`
 | `ToolPrimitiveBroker.swift` | Primitive dispatch and resource settlement |
 <!-- END GENERATED BLUEPRINT -->
 
-#### TrustPersistence
+#### PhoneSync/iCloud
 
-Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/TrustPersistence/`
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/PhoneSync/iCloud/`
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/TrustPersistence/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/PhoneSync/iCloud/ -->
 | File | Owns |
 |---|---|
-| `BackupRecord.swift` | Persisted Trust backup catalog metadata. |
-| `BackupRestoreResult.swift` | Trust backup installation, restart and inspection results. |
-| `JSONDecoder+TrustBackup.swift` | Trust backup timestamp decoding. |
-| `ProductionExport+Archive.swift` | Owner-selected copy scopes, coherent SQLite and credential exclusions. |
-| `TrustBackupPersistence+Catalog.swift` | Verified restore points, pins and staged dependencies govern retention. |
-| `TrustBackupPersistence+OffDisk.swift` | Credential-filtered coherent copies; verify before retention. |
-| `TrustBackupPersistence+Restore.swift` | Validate before intent; preserve life and continuity before replacement. |
-| `TrustBackupPersistence+SnapshotValidation.swift` | Complete sealed evidence, canonical persona and contained links. |
-| `TrustBackupPersistence.swift` | Locked scope capture and read-only SQLite; canonical live persona. |
-| `URL+NativeRelativePath.swift` | Component-wise relative URL paths for backup capture and validation. |
+| `CloudKitAccountProbe.swift` | Opt-in CloudKit account status protected by the entitlement preflight. |
+| `ICloudChatReplacementIntent.swift` | Decoded signed phone assistant-message replacement intent. |
+| `ICloudConflatedSender.swift` | Phone progress mailbox and awaited sender closure. |
+| `ICloudIncomingTurnForwarder+Delivery.swift` | Signed phone reply progress, terminal publication and retained delivery. |
+| `ICloudIncomingTurnForwarder.swift` | Signed phone turn admission, handoff control, session and attachment preparation. |
+| `ICloudIncomingTurnPort.swift` | Incoming phone turn engine port: resident chat, helper execution, presentation and control handoff |
+| `ICloudIncomingVerifier+Disposition.swift` | Signed phone-message disposition and timestamp classification. |
+| `ICloudIncomingVerifier.swift` | Checked pairing-secret and signed inbound control verification. |
+| `ICloudPhoneCall.swift` | Signed bridge message and admitted phone route identity. |
+| `ICloudPhoneRoute.swift` | Admitted signed phone route and exact reply destination. |
+| `ICloudSeenIDDefaultsStore.swift` | Checked defaults-backed bounds for signed message replay IDs. |
+| `ICloudTextDeltaCoalescer.swift` | Immediate full snapshots; clock sequences outrank prior runs. |
+| `iCloudBridge+ChatAdmission.swift` | Signed phone chat admission, reply bindings, recovery and settlement. |
+| `iCloudBridge+Connection.swift` | Checked CloudKit/account setup; push and lifecycle events own drains. |
+| `iCloudBridge+DeliveryReceipts.swift` | Signed phone receipts accept their matter's phone obligation at arrival; transport evidence journal |
+| `iCloudBridge+Pairing.swift` | Exact-item reconciliation gates signing; account claims and phone connection facts. |
+| `iCloudBridge+Publication.swift` | Pairing-bound canonical status/catalog groups, presence and progress. |
+| `iCloudBridge+Receiving.swift` | Authenticated phone receipt, retained drains and signed inbound delivery. |
+| `iCloudBridge+ReplyDelivery.swift` | Observed acceptance, retained signed recovery and stable control and reply identities. |
+| `iCloudBridge+SessionDelivery.swift` | Bound device route; conflated progress joins before terminal recovery. |
+| `iCloudBridge.swift` | Canonical chat ledger, regular receive beat and timed bell-first reader while the phone is open. |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Settings
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Settings/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Settings/ -->
+| File | Owns |
+|---|---|
+| `ChatSessionCommands.swift` | Resolve and execute mounted chat-session commands |
+| `MobileTrustAction+PresetAction.swift` | trust preset action receipts |
+| `MobileTrustAction+PresetPolicy.swift` | Plan the policy changes for a mobile Trust preset |
+| `MoodTintPreference.swift` | Persisted mood tint preference |
+| `NotificationDefaults+ToolInput.swift` | `NotificationDefaults`: `parseInput` |
+| `QuietAdminActions.swift` | Register persona and introspection actions |
+| `QuietArgumentRefusal.swift` | Typed argument refusal from an app-owned operation |
+| `QuietBackupRestoreFailure.swift` | Typed backup restore failure and effect evidence |
+| `QuietChatSessionCommandPort.swift` | Mounted chat-session command interface |
+| `QuietChatSessionScope.swift` | Conversation scope for a mounted chat command |
+| `QuietChatTranscriptPort.swift` | Mounted chat transcript reads |
+| `QuietCognitionLane+Settings.swift` | Cognition-lane fields for Settings |
+| `QuietCognitionLane.swift` | Settings identity of a cognition lane |
+| `QuietComposerCommandPort.swift` | Mounted chat composer command interface |
+| `QuietComposerCommands.swift` | Inspect and act on a mounted chat composer |
+| `QuietComposerEffort.swift` | Effort selection interface for a mounted composer |
+| `QuietComposerModel.swift` | Model selection interface for a mounted composer |
+| `QuietComposerOutcome.swift` | Composer command result |
+| `QuietInboxHost+Commands.swift` | Inbox command targeting, authority and receipts |
+| `QuietInboxHost.swift` | Mounted Inbox interface for checked reads and actions |
+| `QuietLowerOnlySettingsHost.swift` | Settings operations, lower-only rows and checked Slack policy |
+| `QuietProviderAccount+Settings.swift` | Provider account fields for Settings |
+| `QuietProviderAccount.swift` | Provider account facts used in Settings |
+| `QuietProviderModel.swift` | Provider model facts used in Settings |
+| `QuietSetting.swift` | Checked setting declaration, read and write |
+| `QuietSettingError.swift` | Typed Settings command failures |
+| `QuietSettingWrite.swift` | Settings write effect and detail |
+| `QuietSettingsHostProvider.swift` | Resolve the mounted Settings host |
+| `QuietToolHost.swift` | UI-backed app actions |
+| `QuietToolPresentationPort.swift` | Page presentation interface |
+| `QuietTrustPresetOutcome.swift` | Receipt for applying a Trust preset |
+| `QuietWriteDetail.swift` | Owned readback detail after a Settings write |
+| `SettingsActions+Authority.swift` | Decision checks, direction rules and value decoding |
+| `SettingsActions+AuthorityRows.swift` | Trust, posture and Mac control settings |
+| `SettingsActions+BotSchedules.swift` | Bot cadence rows; mutation rereads canonical definitions |
+| `SettingsActions+Models.swift` | Group model/account/effort transactions retain inheritance |
+| `SettingsActions+Navigation.swift` | Settings navigation labels from the canonical registry with off-main discovery |
+| `SettingsActions+Personality.swift` | Profile-owned name and checked-Trust dream controls |
+| `SettingsActions+PlatformRows.swift` | Platform, cognition and research settings |
+| `SettingsActions+RowBuilders.swift` | Checked setting constructors and write operations |
+| `SettingsActions.swift` | Ordered catalog assembly and lookup |
+| `SettingsHost.swift` | Mounted Settings interface for checked reads and writes |
+| `ShotgunPreference.swift` | Persisted Shotgun preference |
+| `SimpleViewMode+Preferences.swift` | Stored key and app settings for simple view mode |
+| `TrustPolicyPresetPlan.swift` | Changes and evidence from a checked Trust preset plan |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Surfaces
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Surfaces/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Surfaces/ -->
+| File | Owns |
+|---|---|
+| `ChatSurfaceBackgroundWork.swift` | `ChatSurfaceBackgroundWork`, `makeTelegramChatHandler`, `fileSystemPermissionNotice`; chat delivery |
+| `NativeAgentAppChatSurfaceProfile.swift` | Production chat surface defaults and approval filing |
+| `NativeAgentEngine+ChatSurfaces.swift` | Slack and Telegram ingress; speech permission episodes use the body attention port |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Surfaces/Telegram/PollLoop
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Surfaces/Telegram/PollLoop/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Surfaces/Telegram/PollLoop/ -->
+| File | Owns |
+|---|---|
+| `TelegramLongPollSession.swift` | Per-session offset and health checkpoint state for Telegram long polling. |
+| `TelegramOffsetCursor.swift` | `TelegramOffsetCursor`: monotonic; only missing state bootstraps |
+| `TelegramPollBackoff.swift` | `TelegramExponentialBackoff`, `TelegramErrorLog`: bounded locked rotation |
+| `TelegramPollLoop+Approvals.swift` | `TelegramPollLoop`: an allowlisted sender's card answers go to the card's matter's Inbox row |
+| `TelegramPollLoop+Chat.swift` | Telegram chat turn execution, evidence and terminal outcome. |
+| `TelegramPollLoop+ChatProgress.swift` | `TelegramPollLoop`, `makeTurnProgressCard`, `makeAssistantDelivery`, `makeProgressSink` |
+| `TelegramPollLoop+Commands.swift` | Verified Telegram slash admission and checked command dispatch. |
+| `TelegramPollLoop+Media.swift` | `TelegramPollLoop`: `chatAttachment`, `caption`, `unsupportedAttachmentKind` |
+| `TelegramPollLoop+ModelCommands.swift` | Verified model menu commands, callback admission and model selection. |
+| `TelegramPollLoop+Retry.swift` | Telegram retry continues proven-interrupted work, resends a kept answer or repeats finished work, bound to the conversation, message and requester |
+| `TelegramPollLoop+SessionDelivery.swift` | Resolve bound destinations and join previews before journal recovery |
+| `TelegramPollLoop+StateReceipts.swift` | `TelegramPollLoop`: sole checked state.json reader and mutation owner (`readState`, `mutateState`) for polling and status consumers; only missing state is empty, and unreadable/non-object state fails with a dedicated telegram/state.json error and is never overwritten; bot ingress validates its current identity without global-storage migration; `inferDataRoot`, `writeStatePatch`, `botTokenFingerprint`, `discoverSenders`; bounded setup pages persist in the canonical inbox before the bot cursor advances |
+| `TelegramPollLoop+Status.swift` | Telegram command status and bounded turn previews. |
+| `TelegramPollLoop+Transport.swift` | Checked Bot API calls; one send per admission; server-prescribed pacing and per-chat serialization |
+| `TelegramPollLoop+TurnControls.swift` | `TelegramPollLoop`: `handleTurnControlCallback`, `refreshLiveTurnCard`, `requestLiveTurnStop` |
+| `TelegramPollLoop+Updates.swift` | `TelegramPollLoop`: one claimed update's stages from durable claim to settlement: `processUpdate` (claim, offset, processing, completion), `routeUpdate` (card buttons, then the message), `readIncomingMessage` (sender, mention and attachment admission), `routeCommand`, `startChatTurn` (pinned session, Stop, tracked turn) |
+| `TelegramPollLoop+Voice.swift` | `TelegramPollLoop`: `recordVoiceTranscription`, `voiceTranscriptionNotice`, `voiceAttachment` |
+| `TelegramPollLoop.swift` | Durable admission; complete media preparation; admitted generation never replays from missing output; `tickOutcome` reconciles and processes durable claims before polling and processing new updates |
+| `TelegramUpdate+Wire.swift` | Telegram message, update and poll decoding with exact numeric identity. |
+| `TelegramUpdateClaim.swift` | Durable Telegram claim state, reply evidence and exact wire decoding. |
+| `TelegramUpdateInbox+Pruning.swift` | Bounded pruning of terminal claims with revision and index checks. |
+| `TelegramUpdateInbox+Repair.swift` | Preserve damaged claims and rebuild admission without replaying uncertain updates |
+| `TelegramUpdateInbox.swift` | Checked Telegram update admission, mutation and indexed claim storage; a claim is found through its index by conversation, run and chat, and an unreadable one is set aside alone. |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Turns/Admission
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Admission/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Admission/ -->
+| File | Owns |
+|---|---|
+| `ChatTurnSteering.swift` | Open turns and waiting arrivals; joined-message evidence prevents guessed approval attribution |
+| `FirstRunWelcomeTransaction.swift` | Claimed public welcome; checked receipt settlement |
+| `GlobalHotkeyVoiceTurn.swift` | `GlobalHotkeyVoiceTurn`; Once-only push-to-talk through Mac send |
+| `NativeAgentEngine+IntentChat.swift` | `NativeAgentEngine.replyToIntent`; Capture location before queue admission |
+| `OtherDoorTurns.swift` | Watch and settle other-session activity, one step per call the agent made: a call traced inside another (an `app` call's action, a batch's steps, a pane's first reads) folds into the call that ran it, which carries the worst outcome of what it ran and, as a batch, is named by the steps that ran |
+| `TurnAdmission+AdmittedRun.swift` | Hold one Stop registration on the ingress Turn through producer settlement. |
+| `TurnAdmission.swift` | Order per-session turns and release or hand off their waiting arrivals |
+| `TurnArrival.swift` | Carry a door's words, attachments and row disposition |
+| `TurnRequest.swift` | Build the held turn with explicit ingress facts |
+| `UserTurnStamp.swift` | Verified-user turn stamps with checked locked writes |
+| `VoiceInputCapture.swift` | Consent-driven capture with terminal quality and audio attachments |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Turns/Outcomes
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Outcomes/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Outcomes/ -->
+| File | Owns |
+|---|---|
+| `OutcomeDimensionStateAudit.swift` | Audit outcome evidence and dimension distributions |
+| `OutcomeDimensionStatePopulationReader.swift` | Read bounded transcript and reaction-evidence populations |
+| `OutcomeFeedbackStore.swift` | `OutcomeFeedbackStore`, `recordConversationContinuation`, `reactionEvidenceKeys`. |
+| `OutcomeTraceIdentity.swift` | `OutcomeTraceIdentity` enum; `normalized` |
+| `ResponseOutcomeObservationV2+Turn.swift` | `ResponseOutcomeObservationV2`: `make` |
+| `ResponseOutcomeObservationV2.swift` | Versioned outcome evidence and tool and motor references |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Turns/Presentation
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Presentation/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Presentation/ -->
+| File | Owns |
+|---|---|
+| `BodyChatCommands.swift` | Body-owned Mac admission, selection, commands and turn presentation without a mounted window |
+| `MacChatMessageProvenance.swift` | Fixed provenance labels |
+| `MacChatPersistedTurnLifecycle.swift` | Encode durable lifecycle state and restore proved terminal evidence |
+| `MacChatRetrySnapshot.swift` | `MacChatRetrySnapshot` struct; `capture`, `stillMatchesLocal` |
+| `MacChatSessionTransactions.swift` | `LatestRead`; `write`; Transactional selection and rename |
+| `MacChatTurnActivity.swift` | Classify native chat movement and unstarted results at its activity boundary |
+| `MacChatTurnExecution.swift` | `NativeAgentEngine`, `TurnsFacade.runtime`, `MacChatTurnPresentationPort`; Ordered stream settlement |
+| `MacChatTurnLifecycleReducer.swift` | Reduce checked lifecycle facts into native presentation state |
+| `MacChatTurnLifecycleRestartRepair.swift` | Reconcile persisted lifecycle state with exact transcript proof |
+| `MacChatTurnLifecycleState.swift` | Hold payload-free lifecycle state and accepted evidence |
+| `MacChatTurnLifecycleStore.swift` | `MacChatTurnLifecycleStore`; Exact-turn durable lifecycle |
+| `MacChatTurnPresentationPort+Admission.swift` | Accept native chat turns, name the turn that received each when the sender waits for it, save a continuation only onto the tail it was checked against, and publish start evidence |
+| `MacChatTurnPresentationPort+LifecycleIntake.swift` | Accept and apply native presentation evidence |
+| `MacChatTurnPresentationPort+Retry.swift` | Retry a native chat turn with its retained evidence; its Stop is registered before its lifecycle is published |
+| `MacChatTurnPresentationPort.swift` | `MacChatTurnPresentationPort` protocol; `chatHasConversationRows`, `captureMacWorkContinuation` |
+| `MacChatTurnRuntime+Commands.swift` | Bind native chat turn commands to the runtime |
+| `MacChatTurnRuntime.swift` | Canonical Mac admission, lifecycle and preview state |
+| `MacChatTurnStreamSettlement.swift` | Joined Mac/helper stream settlement |
+| `MacChatTurnTranscriptProofReader.swift` | Read bounded exact terminal proof from a transcript |
+| `MacChatUnreadSessions.swift` | `MacChatUnreadSessions`; Phone activity remains unread until its chat opens |
+| `TurnsFacade+ScreenPreview.swift` | `TurnsFacade.receiveScreenPreview`: off-main encoded masked preview, scoped to its exact active turn |
+| `TurnsFacade.swift` | Operational turn/Stop facade, off-main face publication and independent read-only panes |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Turns/Recovery
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Recovery/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Recovery/ -->
+| File | Owns |
+|---|---|
+| `TurnCheckpointWriter.swift` | Serialize continuation checkpoint writes and advance retained receipts |
+| `TurnContinuationRuntime.swift` | Resume interrupted turns, return Desk waits and settle replies |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Turns/Runner
+
+Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Runner/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Runner/ -->
+| File | Owns |
+|---|---|
+| `AfterReply.swift` | Release and settle private work after a saved reply or abandonment |
+| `ChatAttachmentTypeResolver.swift` | `ChatAttachmentTypeResolver`; Bounded off-main attachment admission |
+| `ChatGeneratedImageArtifacts.swift` | `ChatGeneratedImageArtifacts`; Receipt-backed reply images |
+| `ChatLiveTap.swift` | DeviceSync's live relay for its root's turn deltas and saved answers |
+| `ChatOrchestrationClient+Factories.swift` | `makeChatOrchestrationClient`; `makeGatedToolDispatchClient`; Shared canonical gated construction |
+| `ChatOrchestrationClient+Types.swift` | Chat response, orchestration errors, sink aliases and enqueue receipt |
+| `ChatStreamAccumulator.swift` | Coalesce stream deltas and publish final output |
+| `ChatStreamErrorText.swift` | `ChatStreamErrorText` enum; `normalize` |
+| `ChatTurnFailure.swift` | `ChatTurnFailure`; Retry from exact dispatch/effect evidence |
+| `ChatWrittenFileArtifacts.swift` | `ChatWrittenFileArtifacts`: whole-file receipt selection and canonical recovery references |
+| `CodexCompletionTranscriptEvidence.swift` | Read exact completion, attachment and saved-input evidence |
+| `FirstConversationPersonaProgression.swift` | `FirstConversationPersonaProgression`; One-shot session/title progression |
+| `NativeAgentEngine+SessionDelivery.swift` | Bound-route reply delivery through canonical transcript and transport journals |
+| `ProactiveAssistantSpeech.swift` | `speakProactively`; Locked deduplicated speech and destination reconciliation |
+| `ProducedChatTurn.swift` | Result and delivery evidence held for settlement |
+| `SessionTurnDelivery.swift` | Session-owned live delivery and exact-run repair debt |
+| `StructuredChatExecution.swift` | Pair a chat response with its typed execution outcome |
+| `TurnRunner+AttachmentPersistence.swift` | Persist attachment bytes and apply exact speech corrections |
+| `TurnRunner+Attachments.swift` | Trust-gated images and bounded document excerpts; audio stays attached |
+| `TurnRunner+CognitiveProjection.swift` | Prepare, deliver and commit the turn's cognitive projection |
+| `TurnRunner+Continuation.swift` | Recover saved replies and reconstruct checked continuation input |
+| `TurnRunner+EphemeralToolTurn.swift` | Part and ephemeral turns stamp heard and answer births through success and failure |
+| `TurnRunner+HumanConversationReply.swift` | `TurnRunner`; `appendHumanConversationReply` |
+| `TurnRunner+InteractionTranscript.swift` | `TurnRunner`; Locked card deduplication and redacted receipts (a turn.record receipt saved without its declared plan) |
+| `TurnRunner+LivedObservations.swift` | `TurnRunner`; Explicit provenance and bounded cognitive events |
+| `TurnRunner+OfferedTools.swift` | Filter offered tool schemas in canonical order |
+| `TurnRunner+RuntimeHelpers.swift` | Hash recalled-memory identities for response context comparison |
+| `TurnRunner+SessionIndex.swift` | Publish session titles, counts and transcript generations |
+| `TurnRunner+SessionMeasurement.swift` | `TurnRunner.withSessionContextMeasurement`: Bind request tail fitting to its turn |
+| `TurnRunner+SpeakerEvidence.swift` | Read verified speakers, joined asks and exact quoted requests |
+| `TurnRunner+StandingBotModel.swift` | Helper rounds consume the shared model stream and keep the helper's condition, budget, waiting state and final answer round |
+| `TurnRunner+StreamFacade.swift` | `TurnRunner`,`chatStreamExecution`,`ChatStreamExecution` |
+| `TurnRunner+StructuredChat.swift` | Execute and settle the structured chat transaction |
+| `TurnRunner+ToolDispatching.swift` | `TurnRunner`: `makeTracedGatedDispatcher` |
+| `TurnRunner+ToolReceipts.swift` | `ToolReceipt`, `ToolProgress`; `TurnRunner.persistToolReceipt` |
+| `TurnRunner+TranscriptAppend.swift` | Compose transcript rows, stamp provenance, commit under lock and publish |
+| `TurnRunner+TranscriptFailures.swift` | Record visible transcript failures and find completed runs |
+| `TurnRunner+TranscriptIngress.swift` | Save contact sends and user arrivals, then reconcile ambiguous writes |
+| `TurnRunner+TurnExecution.swift` | Execute turns through admitted routes with resolved budget and provenance |
+| `TurnRunner+TurnSettlement.swift` | One joined settlement stamps answer births, including silence, and preserves terminal evidence |
+| `TurnRunner.swift` | Construct the chat client, bind admitted provider and model, and enter chat |
+| `TurnSettle.swift` | `TurnSettle` enum; `recordDispatch`, `requestedResultIntent`, `takeStreamSuffix`, `transcriptRow` |
 <!-- END GENERATED BLUEPRINT -->
 
 ## Shared Source Map
@@ -3926,52 +4982,42 @@ Directory: `Modules/NativeAgentShared/`
 Directory: `Modules/NativeAgentShared/Sources/NativeAgentShared/`
 
 `LatestRead` owns snapshot publication order within an owner. A read
-returns its own result and publishes unless a later-started operation already
-published or the reader was cancelled. A committed writer publishes through
+returns its own result and may publish unless a later-started operation already
+published or the reader was cancelled. If a conditional publisher declines
+publication, earlier reads stay eligible. A committed writer publishes through
 `write`, clearing earlier reads' publication rights. Keep caller-owned
 publication counters out of this path.
 
-<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentShared/Sources/NativeAgentShared/ Modules/NativeAgentShared/Sources/NativeAgentShared/FaceLink/ -->
+<!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentShared/Sources/NativeAgentShared/Chat/ Modules/NativeAgentShared/Sources/NativeAgentShared/DeviceSync/ Modules/NativeAgentShared/Sources/NativeAgentShared/Experience/ Modules/NativeAgentShared/Sources/NativeAgentShared/FaceLink/ Modules/NativeAgentShared/Sources/NativeAgentShared/FaceLink/Acts/ Modules/NativeAgentShared/Sources/NativeAgentShared/FaceLink/Faces/ Modules/NativeAgentShared/Sources/NativeAgentShared/FaceViews/ Modules/NativeAgentShared/Sources/NativeAgentShared/Faces/ Modules/NativeAgentShared/Sources/NativeAgentShared/MobileSnapshots/ Modules/NativeAgentShared/Sources/NativeAgentShared/PartFace/ Modules/NativeAgentShared/Sources/NativeAgentShared/Primitives/ Modules/NativeAgentShared/Sources/NativeAgentShared/Transcript/ -->
 | File | Owns |
 |---|---|
-| `AppDoorNames.swift` | Page and item aliases and authored-page identity |
-| `ApprovalRequest.swift` | Mac-owned consent, execution evidence and exact chat provenance |
-| `ApprovalsFace.swift` | Finished waiting approval count and read error for the face feed |
-| `Base64URL.swift` | `Data.base64URLEncodedString`: unpadded base64url (RFC 4648 §5) for tokens and credentials |
-| `BoardDocument.swift` | A board kept as a `.board` Make piece: one JSON document of elements, read, changed and written whole |
-| `BoardGeometry.swift` | Shared board frames, hit testing, spatial reading order, containment, anchors and camera transforms |
-| `BoardPainter.swift` | Shared SwiftUI painting of a board in board points, using a host palette |
-| `BridgeError.swift` | iCloud container and pairing failures |
-| `BridgeMessage.swift` | Signed device envelope, exact reply correlation and inner HMAC |
 | `ChatAttachmentTypeResolver.swift` | Chat file types and byte limits, speech correction in attachments, and voice-draft joining |
 | `ChatComposerModelGroup.swift` | Finished provider/model menu groups and their vendor sections |
-| `ChatContentBlock.swift` | Literal code fences and rendered prose blocks |
-| `ChatContentCache.swift` | Process-local bounded FIFO storage for parsed chat |
-| `ChatLinkPolicy.swift` | Allowed link schemes and stripping untrusted links |
-| `ChatMarkdownTable.swift` | `ChatMarkdownTableParser`: pure prose segmentation and alignment/cell parsing of transcript tables |
 | `ChatMessageMetadata.swift` | Persisted attachment, attribution and turn metadata |
 | `ChatMessageOriginMetadata.swift` | Message provenance and recorded user identity |
 | `ChatMessageRecord.swift` | Persisted transcript row, metadata and card references |
-| `ChatRichContentParser.swift` | Checked fenced-code and inline Markdown grammar |
 | `ChatSession.swift` | Saved chat session identity and thread metadata |
 | `ChatSessionNavigation.swift` | Session selection, sidebar order and reading anchors |
 | `ChatSlashCommands.swift` | `ChatSlashCommandRegistry`, `ChatSlashCommandRouting`: one immutable command vocabulary and recognition |
-| `ChatStreamPacer.swift` | Shared timing, reveal and settlement of streaming paragraphs |
 | `ChatThreadKind.swift` | Chat thread classification and surface routing |
 | `ChatTranscriptSnapshot.swift` | Published conversation, generation and paging |
+| `ConversationAnchorPin.swift` | Saved transcript anchor session ID, source and update timestamp |
+| `MultimodalAttachment.swift` | Live attachment identity, media and speech |
+| `NAChatDirection.swift` | Signed message delivery directions |
+| `NAChatMessageCodec.swift` | CloudKit chat record encoding and decoding |
+| `NAChatMessageFields.swift` | Shared CloudKit chat field values |
+| `PersistedAttachment.swift` | Saved attachment reference and preview |
+| `SessionContextStatus.swift` | Conversation input-budget use, turn deltas, selected model and context receipt |
+| `ToolEvent.swift` | Tool invocation and result metadata for a transcript |
+| `UserMessageIntentSignals.swift` | `UserMessageIntentSignals`: lexical signals grant no effect authority; the window and the body read one control-phrase match |
+| `BridgeError.swift` | iCloud container and pairing failures |
+| `BridgeMessage.swift` | Signed device envelope, exact reply correlation and inner HMAC |
 | `CloudKitDeviceTransport+Messages.swift` | Signed sends and serialized two-family drains |
 | `CloudKitDeviceTransport+PairingStatus.swift` | Account-slot claims, pairing, presence and serialized status delivery |
 | `CloudKitDeviceTransport+Pull.swift` | Paginated record pulls with call-local traversal cursors up to the durable server-date watermark |
 | `CloudKitDeviceTransport+Retention.swift` | Bounded oldest-page record retention; subsequent sweeps advance through confirmed deletions |
-| `CloudKitDeviceTransport+Subscriptions.swift` | Visible alerts, silent chat/results and exact registration proof |
+| `CloudKitDeviceTransport+Subscriptions.swift` | Visible alerts, silent chat and exact registration proof |
 | `CloudKitDeviceTransport.swift` | Checked CloudKit account, push and cursor ownership |
-| `Color+Hex.swift` | Fixed and appearance-aware SwiftUI hex colors |
-| `ConnectorSetup.swift` | Canonical connector identity, entry routes and Slack allowlist text parsing |
-| `ContextFillPresentation.swift` | `ContextFillPresentation`: context usage share of a session's window; missing measurements remain unavailable |
-| `ContinuationOnce.swift` | `ContinuationOnce`: first outcome wins; typed Stop/deadline waits preserve writes |
-| `ConversationAnchorPin.swift` | Saved transcript anchor and viewport offset |
-| `CountStatusValues.swift` | `CountStatusValues`: health, capture, download and notice facts drawn through the counts slot |
-| `CountsFace.swift` | `CountsFace`, `CountReading`, `InboxCountsFace`: finished attention, availability and status values for the Mac face |
 | `DeviceApprovalSignature.swift` | `DeviceApprovalSignature`: device identity and approval verification; outer HMAC required |
 | `DeviceCloudKitPreflight.swift` | `DeviceCloudKitPreflight`: entitlement/container admission before constructing CKContainer |
 | `DeviceEventIdentity.swift` | Stable cross-device notification/collapse identity and shared authenticated notification category construction |
@@ -3983,156 +5029,235 @@ publication counters out of this path.
 | `DeviceSyncTransportConstructionFailure.swift` | Transport configuration and entitlement failures |
 | `DeviceSyncTransportResolver+CloudKit.swift` | Entitlement and container checks for CloudKit transport construction |
 | `DeviceSyncTransportResolver.swift` | Checked device-sync transport configuration |
-| `DisplayFrame.swift` | `DisplayFrame`: the Mac window's display rhythm (macOS only); the face feed applies what arrived once per frame |
+| `ICloudBridgeConstants.swift` | Bundle-owned iCloud identity and shared wire/storage namespaces |
+| `ICloudChatFileAccessPolicy.swift` | `ICloudChatFileAccessPolicy.Mode`, `normalized`: invalid modes stay refused |
+| `ICloudTransactionRecord.swift` | Durable request and response identity and state |
+| `NADeviceRole.swift` | Mac and phone sync roles and inbound direction |
+| `NADeviceSyncRecordType.swift` | CloudKit device-sync record families |
+| `NAMacPresence.swift` | Mac presence renewal and phone contact window |
+| `NAPhoneForegroundPresence.swift` | Signed phone activity and verification window |
+| `PhoneConnection.swift` | `NAPhoneConnection`: pairing/transport/exchange assessment; `NAPhoneStanding`: connected and can-approve |
+| `PhoneMacControlAction.swift` | Phone Mac-control routes with native executors; Trust admission stays separate |
+| `PhonePlaceEvent.swift` | `PhonePlaceEvent`: authenticated cross-device place observations |
+| `PhoneRequest.swift` | `PhoneRequest` and `PhoneRequestResult`: typed signed request/result bodies over the existing device chat lane |
+| `PhoneSenseEvent.swift` | Authenticated phone observations and setup evidence; confidence never proves absence |
+| `SecretActionEnvelope.swift` | `SecretActionEnvelope`: shared wire field and decryption for authenticated secret actions |
 | `Experience.swift` | Canonical experiences with birth steering stamps and obligation lifecycle contracts |
-| `FaceActionButtonStyle.swift` | SwiftUI action button appearance and press state |
-| `FaceBesideOrBeneath.swift` | Placement of a row title beside or above its inline group |
-| `FaceCollectionView.swift` | Session-held collection continuations, nested item reads and adaptive selection |
-| `FaceDeliveryReceipt.swift` | Event-settled pipeline delivery with cancellation and owner-close settlement |
-| `FaceDocumentView.swift` | Held document reads and the shared read-only TextKit view, selection, Find and Copy |
-| `FaceDoor.swift` | Drawn acts, held document reads and navigation shared by native page doors |
-| `FaceFeed.swift` | Finished values for faces, replayable connection sinks and remote applied-frame barriers |
-| `FaceFormView.swift` | Shared public and protected field drawing, validation and retained form settlement |
-| `FaceGroupCells.swift` | Adaptive inline group layout and width-only marker |
-| `AgentScreenFace.swift` | Agent screen selection, available rooms and reading state |
+| `Happening.swift` | `Happening` and `Thought`: the one form of every change the agent's attention takes in, and what one thought attended |
+| `RunDocument.swift` | One saved run's complete read-only document, shared by every door |
+| `RunKindVocabulary.swift` | Safe display names for extensible run kinds |
+| `RunRecord.swift` | RunRecord: shared Codable run-history fields |
 | `ArtifactGrant.swift` | Granted artifact bytes or resource reference |
-| `AttachmentTransfer.swift` | Transfer identity and attachment payload |
+| `AttachmentTransfer.swift` | Attachment identity and payload submitted for intake |
 | `CardAnswer.swift` | Exact card revision and submitted fields |
-| `CardIdentity.swift` | Card identity and exact revision |
 | `ChatChoiceEdit.swift` | Chat provider field being edited |
 | `ChatChoiceWrite.swift` | Submitted composer provider choice |
-| `ChosenExclusion.swift` | File or folder exclusion returned by the chooser |
+| `ChosenExclusion.swift` | Application exclusion bundle ID and deletion confirmation returned by the chooser |
 | `ChosenFolder.swift` | Folder selection and granted resource |
-| `CognitionFace.swift` | Resident cognition controls and readback |
 | `CommittedResult.swift` | Committed operation receipt with failure evidence |
 | `ComposerAcceptedEdit.swift` | Accepted draft revision and identity |
-| `ComposerControlsSnapshot.swift` | Composer control state used for a send |
 | `ComposerEditDisposition.swift` | Composer edit acceptance or conflict |
 | `ComposerEditRequest.swift` | Draft and compare-and-set identity |
 | `ComposerEditResult.swift` | Composer edit disposition and readback |
-| `ComposerSnapshot.swift` | Draft text, revision, edit time and attachments |
 | `ConnectorCredentialWrite.swift` | Credential input for a connected account |
 | `ContactSendRequest.swift` | Contact target and outgoing message |
-| `ContactThreadFace.swift` | Contact thread lines, pending flight and commands |
-| `ContactsFace.swift` | Contact inventory and reading state |
-| `ContextFlowHealthFace.swift` | Context-flow health and its detail |
-| `ContextReceiptFace.swift` | Context budget, included layers and read status |
 | `ConversationExportRequest.swift` | Conversation identity and export destination |
-| `ConversationFace.swift` | Selected conversation, reply target and startup state |
 | `DeskCommandRequest.swift` | Desk command and work item identity |
-| `DeskDiagnosticsFace.swift` | Desk diagnostic rows and reading state |
-| `DeskPaletteFace.swift` | Desk search rows, commands and readback |
 | `DocumentRequest.swift` | Session or document subject and requested presentation |
-| `DocumentSubject.swift` | Typed identity of a requested document |
-| `DriverIdentity.swift` | Identity for pointer or keyboard control |
-| `FaceAttachment.swift` | Attachment identity, bytes or granted resource |
-| `FaceClient.swift` | `FaceClient`, `FaceActHandler`: the one way a window view acts on the agent over the pipe |
-| `FaceContact.swift` | Contact identity, portrait and availability |
-| `FaceContactFlight.swift` | Pending contact message and delivery state |
 | `FaceContactThreadCommand.swift` | Contact thread action and target |
-| `FaceContextFlowHealth.swift` | Context-flow health states |
 | `FaceDemand.swift` | Typed on-demand renderer reading |
-| `FaceDestination.swift` | Destination identity and target item |
 | `FaceEffectDisposition.swift` | Completion or skip of a renderer effect |
 | `FaceEffectReceipt.swift` | Scoped renderer-effect settlement |
 | `FaceEffects.swift` | Evidence of effects from an attempted action |
-| `FaceEnvelope.swift` | Complete typed act/call vocabulary and correlated replies on the body–face pipe |
-| `FaceGraphEdge.swift` | Graph edge endpoints, label and weight |
-| `FaceGraphEntity.swift` | Graph entity identity, detail, weight and last observation |
-| `FaceLink+Pipe.swift` | Ordered binary framing and parent/child pipe I/O |
-| `FaceLink.swift` | Typed destinations for chat, pages, cards, dreams and web links |
-| `FaceLinkLog.swift` | Body and face link record of the recent past, turned over at 32 MiB; identities and redacted failures, no payloads |
-| `FaceMakeVersion.swift` | Make version identity, title and source |
 | `FaceNavigationDisposition.swift` | Navigation mount, queue or unavailability |
 | `FaceNavigationRequest.swift` | Destination and presentation policy |
-| `FacePaletteTarget.swift` | Typed destination for a palette search result |
-| `FacePresentationPolicy.swift` | Foreground or quiet presentation policy |
-| `FaceReadState.swift` | Waiting, ready and unavailable feed states |
-| `FaceRect.swift` | Codable rectangle for renderer geometry |
-| `FaceRefreshScope.swift` | Scope for a renderer feed refresh |
-| `FaceResolvedAttachment.swift` | Display source and media kind for an attachment |
-| `FaceSendOptions.swift` | Chat send presentation and turn options |
-| `FaceThreadLine.swift` | Thread line speaker, text and receipt |
-| `FaceValueRegistry.swift` | Stable wire names for every Shared face value; unknown or ambiguous names fail decoding |
-| `FaceVoicePhase.swift` | Voice operation phases |
+| `FaceSendOptions.swift` | Chat send bubble presentation, waiting for the turn that receives the send, and legacy option validation |
 | `FollowOutcome.swift` | Ownership result of a pointer follow request |
 | `GrokCredentialWrite.swift` | Submitted Grok credential fields |
-| `HelperRunsFace.swift` | Helper run results and reading state |
-| `HelpersFace.swift` | Helper inventory and reading state |
-| `KnowledgeGraphFace.swift` | Graph entities, relations and reading state |
-| `LayoutFace.swift` | Checked shell layout and active profile |
-| `MacControlFace.swift` | Mac control choices and reading state |
 | `MacControlRequest.swift` | Named Mac control and supplied arguments |
 | `MakeExportChoice.swift` | Make export destination choice and label |
 | `MakeExportDestination.swift` | Typed destination for a Make export |
 | `MakeExportRequest.swift` | Make reference, version and export destination |
-| `MakePreviewFace.swift` | Selected Make version and preview data |
-| `MakeShelfFace.swift` | Make versions and inventory reading state |
-| `MemoryDiagnosticsFace.swift` | Memory diagnostic values and reading state |
-| `MessageActionFace.swift` | Message action state and failure |
-| `MoodFace.swift` | Current haze mood and priority |
 | `NavigationReceipt.swift` | Navigation disposition and failure |
 | `NotificationResponse.swift` | Notification response identity and selected action |
 | `OAuthPresentationRequest.swift` | Authorization URL and presentation identity |
-| `OnboardingFace.swift` | Onboarding guidance and available steps |
 | `PageActRequest.swift` | Page control, submitted values and operation identity |
 | `PageRenderRequest.swift` | Page raster request, dimensions and barrier |
 | `PageRenderResult.swift` | Raster and barrier acknowledgment |
-| `PaletteFace.swift` | Global search ranks, destinations and readback |
-| `PartFace+CardRow.swift` | Card row projection from a published page |
-| `PointerPresentation.swift` | Pointer position and current presentation |
-| `ProtectedWindow.swift` | Native window identity and bounds |
-| `ProtectedWindowsReport.swift` | Renderer-protected window inventory |
+| `PaneDrawRequest.swift` | The agent's ask to see its own pane or kept page: the face and levers to draw, which pane of the conversation it is, the surface whose look it takes, its width (`PaneRoom.widths`), the pane's own glass look and the turn that asks, so the window can say the user closed the Work pane in it |
 | `ProviderConnectionWrite.swift` | Provider connection credential request |
 | `ProviderTestReply.swift` | Provider connection test outcome |
 | `ProviderTestRequest.swift` | Provider test connection and model selection |
-| `RendererInspectorReport.swift` | Inspector state and decoded renderer geometry |
-| `ResourceGrant.swift` | Named resource bookmark and access mode |
-| `RunFace.swift` | Current run and published operation state |
-| `SceneReport.swift` | Renderer scene presence and geometry report |
-| `SecureCardFace.swift` | Protected card entry fields and controls projected by the interaction owner without secret values |
-| `SendRequest.swift` | Session-bound draft send and its options |
-| `SenseViewFace.swift` | Sense inventory, selected reading and commands |
-| `TranscriptReaderGeometry.swift` | Reader viewport dimensions and content position |
+| `ResourceGrant.swift` | Named resource grant, access mode and checked bookmark resolution |
+| `SendRequest.swift` | Session-bound draft send, its options and the message id the face drew it under |
 | `TranscriptReaderRequest.swift` | Transcript reader operation and geometry |
 | `TrustPresetRequest.swift` | Requested Trust preset and confirmation |
 | `UpdateInteraction.swift` | Requested update interaction |
 | `UpdatePresentationEvent.swift` | Update prompt, progress and result payload |
 | `UpdatePresentationRequest.swift` | Update operation and presentation event |
 | `VisibleReplyReceipt.swift` | Rendered reply identity and visibility |
-| `VisibleReplyTarget.swift` | Session and message identity for a visible reply |
+| `FaceClient.swift` | `FaceClient`, `FaceActHandler`: the one way a window view acts on the agent over the pipe |
+| `FaceEnvelope.swift` | Complete typed act/call vocabulary and correlated replies on the body–face pipe |
+| `FaceLink+Pipe.swift` | Ordered binary framing and parent/child pipe I/O |
+| `FaceLink.swift` | Typed destinations for chat, pages, cards, dreams and web links |
+| `FaceLinkLog.swift` | Body and face link record of the recent past, turned over at 32 MiB; identities and redacted failures, no payloads |
+| `FaceValueRegistry.swift` | Stable wire names for every Shared face value; unknown or ambiguous names fail decoding |
+| `AgentScreenFace.swift` | Selected Agent room, scope, reading text and read state |
+| `CardIdentity.swift` | Card identity and exact revision |
+| `CognitionFace.swift` | Resident cognition controls and readback |
+| `ComposerControlsSnapshot.swift` | Composer control state used for a send |
+| `ComposerSnapshot.swift` | Draft text, revision, edit time and attachments |
+| `ContactThreadFace.swift` | Contact thread lines, pending flight and commands |
+| `ContactsFace.swift` | Contact inventory and reading state |
+| `ContextFlowHealthFace.swift` | Context-flow health and its detail |
+| `ContextReceiptFace.swift` | Context budget, included layers and read status |
+| `ConversationFace.swift` | Selected conversation, reply target and startup state |
+| `DeskDiagnosticsFace.swift` | Desk diagnostic rows and reading state |
+| `DeskPaletteFace.swift` | Desk search rows, commands and readback |
+| `DocumentSubject.swift` | Typed identity of a requested document |
+| `DriverIdentity.swift` | Identity for pointer or keyboard control |
+| `FaceAttachment.swift` | Attachment identity, bytes or granted resource, and the transcript type its kind is saved as |
+| `FaceContact.swift` | Contact identity, portrait and availability |
+| `FaceContactFlight.swift` | Pending contact message and delivery state |
+| `FaceContextFlowHealth.swift` | Context-flow health states |
+| `FaceDestination.swift` | Destination identity, target item and notification page routes |
+| `FaceGraphEdge.swift` | Graph edge endpoints, label and weight |
+| `FaceGraphEntity.swift` | Graph entity identity, detail, weight and last observation |
+| `FaceMakeVersion.swift` | Make version identity, title and source |
+| `FacePaletteTarget.swift` | Typed destination for a palette search result |
+| `FacePresentationPolicy.swift` | Foreground or quiet presentation policy |
+| `FaceReadState.swift` | Waiting, ready and unavailable feed states |
+| `FaceRect.swift` | Codable rectangle for renderer geometry |
+| `FaceRefreshScope.swift` | Scope for a renderer feed refresh |
+| `FaceResolvedAttachment.swift` | Display source and media kind for an attachment |
+| `FaceThreadLine.swift` | Contact thread line identity, speaker, text and date |
+| `FaceVoicePhase.swift` | Voice operation phases |
+| `GlassLook.swift` | `GlassLook`: the look of the HUD's glass the agent tunes, a tint (`#RRGGBB` or a tone token) and a clearness (how much desktop shows through, 0 solid to 0.7 clear), HUD-wide as the standing preference (`nativeagent.hudGlass`, none meaning today's black at 0.33) or one pane's own over it, field by field; the words' own dark edge (`edge`: today's halo up to today's clearness, deepening and widening with it past that); and the ground drawn from it (`Drawn`), kept legible by construction: over a white desktop under the whole stack words can sit on (the pane's ground and brightest sheen, a nested surface's ground and sheen, the hover wash), the ink judged against its own edge over it, the clearness capped and then the tint darkened, its hue kept, until the white words and the secondary words both read at 4.5:1, the floor for text up to 17 points, with the bare stack's contrasts, the edged ones and the solid ground's under Reduce Transparency measured and said, as the window drew it or as saved |
+| `HelperRunsFace.swift` | Helper run results and reading state |
+| `HelpersFace.swift` | Helper inventory and reading state |
+| `KnowledgeGraphFace.swift` | Graph entities, relations and reading state |
+| `LayoutFace.swift` | Checked shell layout and active profile |
+| `MacControlFace.swift` | Mac control allowance, handoff evidence and read state |
+| `MakePreviewFace.swift` | Selected Make version and preview data |
+| `MakeShelfFace.swift` | Make versions and inventory reading state |
+| `MarkPresentation.swift` | One ring the agent points with: screen rect, label, the app it marks and the agent's name, or one of the app's own controls by name for the window process to find |
+| `MemoryDiagnosticsFace.swift` | Memory diagnostic values and reading state |
+| `MessageActionFace.swift` | Message identity and retry and remember availability |
+| `MoodFace.swift` | Current mood warmth and read state |
+| `OnboardingFace.swift` | Onboarding guidance and available steps |
+| `OwnControlName.swift` | `OwnControlName`: the spoken names of the app's own controls the agent may ring by name, matched without case |
+| `PaletteFace.swift` | Global search ranks, destinations and readback |
+| `PaneDrawing.swift` | The window's drawing of the agent's pane: its PNG at 2x, the surface and width it was drawn at and where that width came from, where the pane shows now and, for a live pane, the window's presentation of it, and whether its height was cut |
+| `PaneRoom.swift` | The agent's pane windows as the window process places them: what the agent asks of one (open it, close it or all of a conversation's, a named place, a point, a size, the presentation revision a show published, and whether it comes back quietly) with the accepted values, and the room it answers with: each display's visible frame, the HUD's own panes, the agent's panes (each with its own glass look, when it has one, and what keeps it from drawing, when something does) and the frontmost app's windows (app name and frame; nil when unreadable), in points from the main display's top-left, y down, with the HUD's glass as the window resolved it, whether Reduce Transparency draws it solid, and why a show's height is not settled when it is not, and where the window presents each pane asked about (the shown pane, or every pane a room read names; `Presentation`, from the presentation the window has mounted: visible, drawing, held, held for another conversation, waiting for Advanced, closed by the user, closed or unable to draw, in the window's words) |
+| `PaneViewSight.swift` | What a pane's live page shows as the window process holds it, for the agent's pane.read: its view's key, the admitted address it was given, the address it is on now, its title, its visible text (bounded) and why it could not be read |
+| `PartFace+CardRow.swift` | Card row projection from a published page |
+| `PointerPresentation.swift` | Pointer position and current presentation |
+| `ProtectedWindow.swift` | Native window identity and bounds |
+| `ProtectedWindowsReport.swift` | Renderer-protected window inventory |
+| `RendererInspectorReport.swift` | Renderer Inspector subscription and observation state |
+| `RunFace.swift` | Checked run record and read state |
+| `SceneReport.swift` | Renderer scene identity, destination, sessions and mount state |
+| `SecureCardFace.swift` | Protected card entry fields and controls projected by the interaction owner without secret values |
+| `SenseViewFace.swift` | Selected sense reading, resource grants and read state |
+| `TranscriptReaderGeometry.swift` | Reader viewport dimensions and content position |
+| `VisibleReplyTarget.swift` | Message and turn identity for a visible reply |
 | `VoiceFace.swift` | Voice operation, transcript and phase |
-| `WireFailure.swift` | Structured face failure and localized detail |
-| `WorkDetailFace.swift` | Work item detail, source and available commands |
+| `WorkDetailFace.swift` | Work item detail and source reading |
 | `WorkPaneSnapshot.swift` | Work pane page and presentation state |
+| `WireFailure.swift` | Structured face failure and localized detail |
+| `BoardDocument.swift` | A board kept as a `.board` Make piece: one JSON document of elements, read, changed and written whole |
+| `BoardGeometry.swift` | Shared board frames, hit testing, spatial reading order, containment, anchors and camera transforms |
+| `BoardPainter.swift` | Shared SwiftUI painting of a board in board points, using a host palette |
+| `Color+Hex.swift` | Fixed and appearance-aware SwiftUI hex colors |
+| `ContextFillPresentation.swift` | `ContextFillPresentation`: context usage share of a session's window; missing measurements remain unavailable |
+| `FaceActionButtonStyle.swift` | SwiftUI action button appearance and press state; an unfilled one takes the style's `lever` look when the door supplies one |
+| `FaceBesideOrBeneath.swift` | Placement of a row title beside or above its inline group |
+| `FaceCanvasAsks.swift` | A canvas's asking items as tap targets over its drawing: each item's drawn bounds (a path's own curve, a text's measured lines, its groups' place, turn and scale and the spin or drift the painter samples at the same moment applied, one faded out asking nothing) widened to at least 28 points, the topmost winning, a pointing hand on hover, each an accessibility button named by its label, held while the agent answers |
+| `FaceCanvasPainter.swift` | Paints a canvas scene at its drawn size with no scaled context, so text and symbols resolve at the size they show, its primary, secondary and tertiary the surface's own foreground levels (secondary the door's quiet ink where it names one), a picture drawn upright through Core Graphics with its rows set top down, `good`, `warn` and `bad` their status colours and `accent` the primary ink: groups placed, rotated, scaled and clipped (a clip may fade along a line), a text kept to its width by truncating or shrinking (that fit kept in a store the painter is handed, for the words, font and size it was found at, so a settled moving text finds its fit once per scene and size, not each frame; a gradient text still measures its bounds each time it draws) and its broken lines one pitch apart, a path's lines, quadratic and cubic curves or a smooth curve through its points, each item's shape, paint or gradient, glow, shadow, blur, blend, dash and motion (a drift moving, scaling, turning and fading it between its drawn state and another, the spin and drift sampled once and shared with the asking targets) at one moment, and an image drawn from the still it was handed (contain or cover, clipped to its corners; a quiet named box while it loads, and one saying why when it is refused or failed to load); under Increase Contrast its words draw whole and nothing drawn is fainter than a quarter |
+| `FaceCanvasScene.swift` | A canvas redrawn with a new packet glides: items matched by id, or by index and kind, spring from their old state to the new, a changed number in a text rolls, other paint and text cross-fade, new items fade in and removed ones out; a settled scene splits into runs in drawing order, each still or moving (an item moves when it or anything in it has a motion that moves; one that blends moves with everything under it when anything there moves, so a blend always sees its whole backdrop in one drawing) |
+| `FaceCanvasText.swift` | A canvas text measured in its own font (size, weight, design, steady digits, tracking) in canvas units: the lines a text with lines above 1 breaks into within its width (its own line breaks kept, each line at the last space that fits, else mid-word, the last line holding the rest of its own paragraph, marked with an ellipsis when later paragraphs do not fit, to be cut where it is drawn) and the pitch between them (its font's line times its leading), measured once where the canvas is laid out at the width it is drawn, and its widest line, which bounds the target of a text that asks |
+| `FaceCanvasView.swift` | A canvas block drawn with SwiftUI Canvas, scaled down only to fit its width, never for its height, on its section's leading edge (one with a stretch line widened to the room it is given instead of sitting short of it), its texts with lines broken into the room they take, gliding to each new packet (the whole scene redrawn each frame of the glide), then drawn in its scene's runs one over another: a still run drawn once for its scene, size and look, a moving run redrawn on a timeline that runs only while something moves and the block is seen (its window shown and uncovered, and the block scrolled into view), outside a glide a moving text's width fit found once for its scene and size and found again when the scene, size, Bold Text or text size changes, read as one element with each paragraph its own element in full, drawn under Increase Contrast with its words whole and nothing fainter than a quarter, settled at once when Reduce Motion comes on mid-glide, its asking items tap targets over it that follow its motion on the same timeline schedule as its moving runs, its images' stills held while it shows and handed to the painter as they load, fail or arrive |
+| `FaceCellGrid.swift` | `FaceCellGrid`: a chart's `cell` mark drawn by the face itself: square cells on one pitch fitted in the same layout pass to the width it is offered (10 to 44 points, scrolling sideways when even 10 runs past it), on even 1.5-point gutters, shaded along the first series hue from quiet to full, each row's name on the leading edge beside its row in the caption type and quiet ink (read with its row's values), the column names beneath every column or every few as their widths allow, and beneath them the ramp from the lowest value to the highest with the y's name, the x's name at the trailing end |
+| `FaceChartView.swift` | A chart block drawn with Swift Charts on the door's caption type: smooth round-capped lines, rounded bars stacked, grouped or normalized, areas fading down under their line, points, a sector ring of parts with its total on the door's figure type over its words in caption type, the pair centred in the ring and scaled down together by one factor when it would not fit inside the hole, and a cell grid handed to `FaceCellGrid`; one series in the primary ink and several, or a ring's parts, each in its own categorical hue, never a status colour or the teal, `accent` drawing in the primary ink and only good, warn and bad in theirs; faint hairline gridlines and tick labels with steady digits held off the plot, ticks on a numeric x stepped in bounded count whatever its span, each axis's name at its own end of its axis in the labels' caption type, every secondary word in the door's named quiet ink, the legend where it is asked or several series need it, a numeric x spanning the data's extent with its last x labelled, reference lines and bands with a small label on a chip of the window's ground (above a line across at its leading end) kept inside the chart, and a rule at the pointed x with the values there, one stale note beneath when a bound read is stale, the pointed x the view's own |
+| `FaceCollectionView.swift` | Session-held collection continuations, nested item reads and adaptive selection |
+| `FaceDocumentView.swift` | Held document reads and the shared read-only TextKit view, as tall as its text up to 480 points, markdown with its headings, lists, quotes and code blocks drawn, selection, Find and Copy |
+| `FaceFormView.swift` | Shared public and protected field drawing (a required choice of four or fewer flat options as segments), validation and retained form settlement, and whether a form holds edits not yet submitted |
+| `FaceGaugeView.swift` | A gauge block: its label and value on one line, a round-capped track in a quiet fill that shows at any share with the shown, rounded value's share in neutral ink (a share above 0 at least a cap no wider than 2% of the track; amber at or past its warn line, red at or past its critical line, nothing drawn at 0, full and never past it at the top, a plain note when the value is outside its range), the range's ends beneath unless it is the plain 0 to 100 percent, the share easing on the door's glide (still under Reduce Motion), the track outlined over its fill when contrast is raised, dimmed when stale, and one spoken line |
+| `FaceGroupCells.swift` | Adaptive inline group layout and width-only marker |
 | `FaceMeterBar.swift` | Visual share-of-whole meter in a row |
-| `FacePageSession.swift` | Door-held edits, document demands and subject-owned operations above disposable rows |
 | `FaceProtectedForm.swift` | Transient secret fields use named native receivers outside page edits and retained operations |
-| `FaceReadPage.swift` | Revision-bound document chunks for the signed phone read door |
 | `FaceRowView.swift` | Native row drawing, inline controls and local action settlement |
-| `FaceSectionView.swift` | Shared face sections in native lists or door-supplied cards |
-| `FaceStyle.swift` | Door-supplied card surface, row density, insets, type and the Reduce Motion animation gate |
-| `FaceView.swift` | Shared page renderer, adaptive sections and keyboard row navigation |
+| `FaceSectionView.swift` | Shared face sections in native lists or door-supplied cards, a heading and footer stepped in by the door's heading inset and set apart from their content by its heading gap and, where the door sets one section gap, padded by its row insets when a section opens or closes on them; a canvas's asks tap through only at the Mac; a view, like a leaf, is drawn by the door that can draw it |
+| `FaceSlider.swift` | A bounded number drawn as a slider that holds the drag and settles once when it ends, on its step, or hands each new step to its row while dragging when the row takes it; tick marks only for 10 steps or fewer |
+| `FaceSourceStills.swift` | `FaceSourceStills`: the pictures a view or canvas image shows, loaded once per admitted source and version off the main actor, four at a time (a granted file read through its bookmark, an http(s) picture fetched with no cookies, cache or credentials, each stopped as it reads past 64 MB) and decoded by ImageIO as a thumbnail no longer than 2048 pixels (an animated picture keeps its bytes to play only within 16 MB, 600 frames and 2048 pixels, else its first frame), held while a view shows it, the newest 64 kept, an abandoned load cancelled, a failure kept as its words |
+| `FaceStaleNote.swift` | The one word a composition says when a bound read has gone stale: "Stale, as of" its oldest last good answer as a short time, in the trouble ink inside the door's status well, and nothing while every source is fresh |
+| `FaceStatView.swift` | A stat block: its label as a caption above one leading figure on the door's figure type (steady digits for a number, proportional for words) and its unit beside it, the signed change beneath, a quiet trace under it of the stat's own trace once it holds three numbers (the numbers the agent gave or bound, or the past its bound value's read remembers; drawn only while the value is a number), a plain "No value" while nothing is there, the value rolling to a new number on the door's glide (still under Reduce Motion), dimmed when its source is stale unless contrast is raised, and one spoken line |
+| `FaceStatusTableView.swift` | A status table block on one grid: its column headers in tertiary caption type on the rows' own columns when it has them, then rows of a label in secondary ink and a value on the trailing column (a file path in either drawn as its name, the whole path its tooltip, long words cut in the middle), a numeric column in steady digits at one precision (the most decimals any cell has, at most one) with a quiet bar under each row as long as its magnitude's share of the column's largest, a calm row in neutral ink and a trouble or needsYou status as its value's ink inside the door's status well, said in words where there is no value, a plain "No rows" when empty, a value dimmed (a status ink to its own secondary level) when its row or the whole list is stale, unless contrast is raised, and one stale note for the table, changes easing on the door's glide (still under Reduce Motion), and the table spoken row by row |
+| `FaceStyle.swift` | Door-supplied card and group surfaces, the look of a quiet action button (`lever`; the face's own filled button when nil), the folded-run gap, the one gap between a face's sections the door may set (`gap`, the space seen between them at every boundary, folded runs included: the stack and its columns take off what each section's edges carry in the insets, a section that opens on its heading or closes on its words padding them by the same insets, and a heading sits a small step over its content; unset, the window's section spacing and the folded-run gap), how far a section's heading steps in to meet its content where the card draws no plate, row density, insets, type (a composition's leading figure and caption among it), the status inks, the glide a composition's value eases by, the well that keeps status words legible, the Reduce Motion animation gate, and the quiet ink a door may name for a drawing's secondary words (`faceSecondaryInk`, the HUD's glass ink there, so a chart's or canvas's captions never fall to a dimmer system level) |
+| `FaceTimelineView.swift` | A timeline block: events in their given order on one grid: a dot for each on a thin rail drawn behind the rows from the first dot to the last, then each time in tertiary caption type with steady digits in the grid's time column (an ISO instant as a short time, seconds on every time when two neighbours fall in the same minute, the day added when it is not today, other words as written) beside what happened in primary ink, a plain "Nothing yet" when empty, one stale note, changes easing on the door's glide (still under Reduce Motion), and the events spoken in order |
+| `FaceTone.swift` | `FaceTone`: the shared drawing's one palette: a row tone's ink (quiet ones secondary, attention amber, failed red, done green, live the system accent), the status colour a drawing token wears (`good`, `warn` and `bad` only, so `accent` and every other token draws in the primary ink), twelve categorical series hues (blue, gold, rose, violet, slate and clay, then each deeper, a dark and a light variant apiece, none on a status hue or the teal, one for each of a sector's twelve parts) and the sequential ramp a cell grid shades by (the first series hue from quiet to full) |
+| `FaceView.swift` | Shared page renderer, adaptive sections, the face's columns and folded runs on the door's one section gap (across and down alike as seen), and keyboard row navigation; a line with no title above it is a small caption |
+| `FaceWindowWatch.swift` | `FaceWindowWatch`: tells a face block whether its window is shown and uncovered, read when the block joins a window and each time the window's occlusion changes, never polled |
 | `FaceWordTitle.swift` | Bounded one-line titles and full accessibility labels |
-| `Happening.swift` | `Happening` and `Thought`: the one form of every change the agent's attention takes in, and what one thought attended |
 | `HazeColor.swift` | Saved haze palette and shade projection |
 | `HazeMood.swift` | Room haze opacity and speed by activity |
 | `HazeView.swift` | `HazeView`: shared radial haze rig, overlap cap, weight and tempo; native geometry, lifecycle and phone tab clock |
-| `ICloudBridgeConstants.swift` | Bundle-owned iCloud identity and shared wire/storage namespaces |
-| `ICloudChatFileAccessPolicy.swift` | `ICloudChatFileAccessPolicy.Mode`, `normalized`: invalid modes stay refused |
-| `ICloudTransactionRecord.swift` | Durable request and response identity and state |
+| `NativeAgentRadius.swift` | Shared control and card corner radii |
+| `NativeAgentSpacing.swift` | Shared spacing and page inset dimensions |
+| `NativePanelPresentation.swift` | macOS shared-folder picker, bookmark grants and cancellable save and confirmation sheets |
+| `ProviderAuthModePicker.swift` | Canonical advertised authentication choices; a saved mode the account no longer offers selects nothing |
+| `SelectableFaceRowText.swift` | macOS row text selection and copy |
+| `SharedBoardCanvasView.swift` | Shared board gestures, field edits, spatial accessibility and keyboard navigation |
+| `ShotgunShortcut.swift` | Shared Shotgun keyboard shortcut choices, default, storage key and display titles |
+| `SidebarItem+Rail.swift` | Ordered rail rows and app items from a surface layout |
+| `SidebarItem.swift` | Shell places, destinations, tab homes, door names, labels, symbols, rail rows and ordered page tabs |
+| `SimpleViewMode.swift` | Canonical view preference key and offered window modes |
+| `SkillBuildRequestPresentation.swift` | `SkillBuildRequestPresentation`: typed outcome of the Face's skill-build draft request |
+| `SystemToast.swift` | `SystemToast`, `SystemToastCenter`: replace-by-ID notices and owned dismissal timers |
+| `ToolActivityPresentation.swift` | `ToolActivityPresentation`: bounded display copy; execution stays unchanged |
+| `UserDisplayFormatters.swift` | Shared timestamp, path and compact duration display; timestamp parsing is cached |
+| `View+Message.swift` | Synchronous main-actor notification delivery for mounted views |
+| `AppDoorNames.swift` | Page and item aliases and authored-page identity |
+| `ApprovalsFace.swift` | Finished waiting approval count and read error for the face feed |
+| `CountStatusValues.swift` | `CountStatusValues`: health, capture, download and notice facts drawn through the counts slot |
+| `CountsFace.swift` | `CountsFace`, `CountReading`, `InboxCountsFace`: finished attention, availability and status values for the Mac face |
+| `DisplayFrame.swift` | `DisplayFrame`: the Mac window's display rhythm (macOS only); the face feed applies what arrived once per frame |
+| `FaceDeliveryReceipt.swift` | Event-settled pipeline delivery with cancellation and owner-close settlement |
+| `FaceDoor.swift` | Drawn acts, held document reads and navigation shared by native page doors |
+| `FaceFeed.swift` | Finished values for faces (each slot a batch removes, or a full replacement leaves out, told to `removed`), replayable connection sinks and remote applied-frame barriers |
+| `FacePageSession.swift` | Door-held edits, document demands and subject-owned operations above disposable rows; on a conversation pane (its host hands the session the presentation it draws: version, page revision, face), an act that hands the face's values onward (an ask, Send or Keep) first sets each edit still pending in the pane's own setters, found under the section identity the face draws them with (`FaceView.drawnID`) (text fields, folded or filtered or not, and pane forms, through the form's own validation), one at a time, each from the revision the last one published, checking before each step that the same presentation still holds that control, then acts at the newest revision; any other setter's draft waits for the user's own submission, protected entry is never touched, and an edit not taken keeps every draft and sends nothing; and a `pane.set` slider's moves sent while dragging at the Mac: one in flight, the next only after it was accepted and the page's revision moved, the release by the same rule, a failure settled as the release's |
+| `FaceReadPage.swift` | Revision-bound document chunks for the signed phone read door |
+| `InspectorFace.swift` | Inspector membership, redacted cards and pure shared collection/document projection |
+| `MemoriesFaceTarget.swift` | `MemoriesFaceTarget`: the exact places a Memories row leads (graph, upkeep, a memory, a rejected proposal) |
+| `NativeCollectionPages.swift` | Shared graph collection and item projections from canonical device or body readings |
+| `NativePersonInput.swift` | Shared user-input provenance for body input and renderer hand-back controls |
+| `OwnControls.swift` | `OwnControls`: each named control of the app's own while it is mounted, and where it shows on screen now when the agent rings it by name |
+| `PageCatalogPublished.swift` | Notification announcing publication of the page catalog |
+| `PageFacePublished.swift` | Notification carrying the published page identity |
+| `PanelFreshnessFace.swift` | Shared panel refresh receipts and selected panel reading state |
+| `ProviderCatalogFaceValues.swift` | Shared provider catalog display values |
+| `ProviderRoutingFaceValues.swift` | Checked routing and preference values shared by execution and faces |
+| `ProviderSettingsFaceValues.swift` | Finished provider settings, conversation controls and catalog values for the face feed |
+| `QuietToolPage.swift` | Shared page definitions and authored-page descriptions |
+| `SessionListFace.swift` | Conversation column rows and reading state |
+| `SessionNavigationFace.swift` | Session index readiness and navigation issue readback |
+| `SessionRowFace.swift` | Conversation list row title, preview and unread state |
+| `SessionSearchFace.swift` | Conversation search results and reading state |
+| `SettingsFace.swift` | Finished settings groups, preference scalars and permission-dock words at the settings feed key |
+| `SurfaceLayout.swift` | Saved layout vocabulary, seed and projection to surfaces |
+| `SurfaceLayoutAvailability.swift` | Checked layout readback and shipped content names |
+| `SurfaceLayoutFailure.swift` | Layout repair location, detail and action |
+| `TurnFace.swift` | `TurnFace`, `TurnSessionsFace`, `TurnElsewhereLine`: turn values and quiet cross-conversation movement drawing |
+| `WorkPaneFace.swift` | Shared Work pages: Steps, Screen, version-bound Make controls and owner-resolved preview leaves |
+| `ApprovalRequest.swift` | Mac-owned consent, execution evidence and exact chat provenance |
+| `ConnectorSetup.swift` | Canonical connector identity, entry routes and Slack allowlist text parsing |
 | `InboxAction.swift` | Shared signed iPhone-to-Mac inbox envelope; Codable wire schema for both transports and platforms |
 | `InboxWireModels.swift` | Inbox rows and `InboxActionVocabulary`: signed actions; `view` stays phone-local |
-| `InspectorFace.swift` | Inspector membership, redacted cards and pure shared collection/document projection |
 | `InspectorModels.swift` | Shared checked content-free Inspector turn summaries and mobile tool catalog rows |
-| `JSONByteScanner.swift` | JSON byte spans; callers own validation and duplicate keys |
 | `KnowledgeGraphEdgeWireSnapshot.swift` | `KnowledgeGraphEdgeWireSnapshot`: checked edge decoding; platforms own UI identity |
-| `LatestRead.swift` | `LatestRead`: owner-isolated reads return their result; publication advances only |
-| `MacClipboard.swift` | Main-actor replacement of the Mac pasteboard with plain text |
 | `MacControlPolicyWireSnapshot.swift` | `MacControlPolicyWireSnapshot`: policy projection; TrustCenter owns authority |
 | `MacControlWorkbenchAction.swift` | Workbench action routes and category-policy availability shared by body and renderer |
-| `MacVolumeRequest.swift` | Absolute Mac output volume percentage bounds |
-| `MemoriesFaceTarget.swift` | `MemoriesFaceTarget`: the exact places a Memories row leads (graph, upkeep, a memory, a rejected proposal) |
+| `MacVolumeRequest.swift` | Absolute Mac output volume percentage bounds and range text |
 | `MemoryModels.swift` | Memory/proposal values preserve absence and source timestamps |
 | `MobileAppSettings.swift` | `MobileAppSetting`: owner-projected settings; unavailable rows retain read failures |
 | `MobileConnectorSnapshot.swift` | MobileConnectorSnapshot: credential-free connector state and available phone controls |
@@ -4140,110 +5265,77 @@ publication counters out of this path.
 | `MobileHelpers.swift` | Revisioned helper edits and reading copies; explicit Fast intent |
 | `MobileSnapshotStatus.swift` | `NAMobileSnapshotGroup`, `groups`: live phone snapshot input declarations |
 | `MobileTelegramSnapshot.swift` | Credential-free Telegram settings, model and poll-loop readback |
-| `MobileTrustAction.swift` | Closed `MobileTrustAction` requests; TrustCenter retains policy authority |
+| `MobileTrustAction.swift` | Trust preset identifiers, labels and Full Mac disclosure shared by the Mac composer and phone Trust page |
 | `MobileVoicePreference.swift` | Read-only Mac voice preference carried by the core mobile snapshot |
 | `MobileWorkActivity.swift` | Bounded mobile experience projection, activity DTOs and revisioned experience snapshot |
+| `OrganismLivingStatus.swift` | `OrganismLivingStatusFile`: read-only body status; unavailable stays explicit |
+| `PersonaDocument.swift` | Shared finished personality document used by the editor and agent pages |
+| `PersonaModels.swift` | Shared persona values and name validation; PersonaEngine owns identity |
+| `ProviderAuthStatus.swift` | `ProviderAuthStatus`: credential-proof display; providers own dispatch eligibility |
+| `ProviderCatalogStatus.swift` | `NAProviderCatalogStatusCodec`: credential-free metadata over device status |
+| `ProviderCatalogWireModels.swift` | Shared provider/model values and group vocabulary; callers own reasoning policy |
+| `RuntimeHealth.swift` | RuntimeHealth: Doctor verdict, independent runtime reachability and report availability |
+| `TrustPolicy.swift` | Shared checked policy presentation and its typed surface values |
+| `PartFace+Ask.swift` | `PartFace.Ask`: a thing on a face (a row's button, a canvas item) whose tap is the user's word to the agent, its bound `page.ask` call, its hold while the agent answers, its button, and where a face's asks are found |
+| `PartFace+Binding.swift` | Binding by name: a composition field's path into its view's reads (`reads.<name>.<key>…`, one `[]` taking each element of a list) bounded before it is split and refused with its shape (a refusal never echoes the path; a miss echoes it clipped to 60 UTF-8 bytes), resolved to the value there or to why it is not there, a list's fields all taken from one list (its first rows only, each element's missing key or wrong kind named with its row), each bound field marked stale with the last time its read confirmed its answer, and a bound field that does not resolve left empty, never guessed |
+| `PartFace+Canvas.swift` | A canvas block's logical space and the items drawn on it in order (rect, ellipse, line, path of lines and curves, arc, text, symbol, image, group), its colours, limits, its stretch line (given more room than its width, each top-level item's x at or right of it moves with the trailing edge, so a box that crosses it widens), its flow (a text with lines above 1 broken into the lines it takes at any depth, every top-level item below a top-level one moving down by the lines it added and the canvas growing by them) and its reading: one entry per item, a group's words within its entry, then each paragraph's text in full |
+| `PartFace+CanvasCraft.swift` | A canvas item's craft: a paint that is a colour or a linear, radial or angular gradient, its glow, shadow, clip (which may fade) and motion (a named one or a drift between its drawn state and another), the fields each kind takes, and the flat order its reading follows, an asking item read as one that asks |
+| `PartFace+Chart.swift` | A chart block's mark (line, bar, area, point, a sector's parts of a whole or a cell grid's rows), axis labels, series of points (given, or bound to one list of its reads, x counting the elements only when it is not bound, a bound point whose x misses or is not the chart's one axis kind left out and named with its row), how several bar or area series stack, its grid, legend and tick hints, its reference lines and bands, the stale freshness its binds took, and its reading as a compact table, a sector's parts with their shares and total, with each reference named and its staleness said |
+| `PartFace+Composition.swift` | Compositions as one family: the block kinds that are finished parts the agent fills with data (stat, gauge, status table, timeline), a face's binds (theirs, a chart series' and a view's src) resolved against its reads with what did not resolve kept on its block, a stat with no trace of its own tracing its drawn values from the face last drawn, the reads its binds name, a composition's reading (with those binds named, the first six and how many more), and the number and change words they share |
+| `PartFace+Gauge.swift` | A gauge composition: a bounded value with its label, unit and range (its min 0 only when neither given nor bound, so a min that does not resolve leaves no range), its share of the range held to 0 through 1 and said plainly when the value falls outside it, its figures whole except one decimal under 10 when it carries one ("58%"), that one rounded figure also giving its share, its optional warn and critical lines (lower is worse with low_is_bad; one outside a range its bound ends give is ignored and named among the binds that missed) and the level that figure has passed, the fields it binds (value, min, max) and which are stale, and its reading |
+| `PartFace+Stat.swift` | A stat composition: one number or short value with its label, unit and optional signed change (a data size read in its largest sensible unit to three significant figures, its change kept in the unit and precision it was given), its trace (given, bound to a list, or a bound value's own read's past), the fields it binds (value, delta, trace) and which of them are stale, and its reading |
+| `PartFace+StatusTable.swift` | A status table composition: optional column headers, rows of a label, a value and an optional status (a file path kept whole to 1024 characters, bound or given) (calm, trouble, or needsYou only while the row waits on the user), each row binding its own fields or the table taking its rows from one list in its reads (every field from that list, an element's missing key or wrong kind named with its row, a status that is not one of the three reported as a row's own is), which fields are stale, and its reading |
+| `PartFace+Text.swift` | Page prose, committed form values and Table boundary readings |
+| `PartFace+Timeline.swift` | A timeline composition: events in the order given, each a time (an ISO 8601 instant drawn as a short time, or the agent's own words) and what happened, given or taken from one list in the view's reads (an element's missing key or wrong kind named with its row), which fields are stale, and its reading |
+| `PartFace+View.swift` | A view: one source of pixels the agent names with `src` (a file on this Mac, an http(s) address, a Make piece, or the path or address a read gives through bind), drawn at its section's full width or as a canvas image; its grammar, its medium decided by what it names (a picture, a movie, a document Quick Look shows, a live page, a piece; an address with no telling extension is a page, a picture where a picture is asked for), its frame from aspect or height before any pixel arrives, what the core admitted for each source or why not, the live budget a pane and all panes keep, and its reading |
+| `PartFace.swift` | Shared page values, documents, typed forms, charts, canvases, compositions, views, columns and installed-phone notes; feed keys and catalog |
+| `PartFaceSnapshot+Text.swift` | Snapshot prose and native levers for the agent door and Telegram |
+| `Base64URL.swift` | `Data.base64URLEncodedString`: unpadded base64url (RFC 4648 §5) for tokens and credentials |
+| `ContinuationOnce.swift` | `ContinuationOnce`: first outcome wins; typed Stop/deadline waits preserve writes |
+| `JSONByteScanner.swift` | JSON byte spans; callers own validation and duplicate keys |
+| `LatestRead.swift` | `LatestRead`: owner-isolated reads return their result; publication advances only |
+| `MacClipboard.swift` | Checked main-actor replacement of the Mac pasteboard with plain text |
 | `ModuleLog.swift` | Module diagnostic formatting and credential scrubbing |
-| `MultimodalAttachment.swift` | Live attachment identity, media and speech |
-| `NAChatDirection.swift` | Signed message delivery directions |
-| `NAChatMessageCodec.swift` | CloudKit chat record encoding and decoding |
-| `NAChatMessageFields.swift` | Shared CloudKit chat field values |
-| `NADeviceRole.swift` | Mac and phone sync roles and inbound direction |
-| `NADeviceSyncRecordType.swift` | CloudKit device-sync record families |
-| `NAMacPresence.swift` | Mac presence renewal and phone contact window |
-| `NAPhoneForegroundPresence.swift` | Signed phone activity and verification window |
-| `NativeAgentRadius.swift` | Shared control and card corner radii |
-| `NativeAgentSpacing.swift` | Shared spacing and page inset dimensions |
-| `NativeCollectionPages.swift` | Shared graph collection and item projections from canonical device or body readings |
-| `NativePanelPresentation.swift` | macOS shared-folder picker, bookmark grants and cancellable save and confirmation sheets |
-| `NativePersonInput.swift` | Shared user-input provenance for body input and renderer hand-back controls |
 | `NativeTimestampFormat.swift` | Per-thread wire timestamp formats and Foundation parsers; explicit precision, UTC suffixes and calendar-day zones |
 | `NotificationCenter+Synchronous.swift` | Synchronous delivery of typed messages on the posting thread or requested queue |
 | `OperationWaitBudget.swift` | Wait ceiling while the producer retains settlement |
-| `OrganismLivingStatus.swift` | `OrganismLivingStatusFile`: read-only body status; unavailable stays explicit |
-| `PageCatalogPublished.swift` | Notification announcing publication of the page catalog |
-| `PageFacePublished.swift` | Notification carrying the published page identity |
-| `PanelFreshnessFace.swift` | Shared panel refresh receipts and selected panel reading state |
-| `PartFace+Text.swift` | Page prose, committed form values and Table boundary readings |
-| `PartFace.swift` | Shared page values, documents, typed forms and installed-phone notes; feed keys and catalog |
-| `PartFaceSnapshot+Text.swift` | Snapshot prose and native levers for the agent door and Telegram |
-| `PersistedAttachment.swift` | Saved attachment reference and preview |
-| `PersonaDocument.swift` | Shared finished personality document used by the editor and agent pages |
-| `PersonaModels.swift` | Shared persona values and name validation; PersonaEngine owns identity |
-| `PhoneConnection.swift` | `NAPhoneConnection`: pairing/transport/exchange assessment; `NAPhoneStanding`: connected and can-approve |
-| `PhoneMacControlAction.swift` | Phone Mac-control routes with native executors; Trust admission stays separate |
-| `PhonePlaceEvent.swift` | `PhonePlaceEvent`: authenticated cross-device place observations |
-| `PhoneRequest.swift` | `PhoneRequest` and `PhoneRequestResult`: typed signed request/result bodies over the existing device chat lane |
-| `PhoneSenseEvent.swift` | Authenticated phone observations and setup evidence; confidence never proves absence |
-| `ProviderAuthModePicker.swift` | Canonical advertised authentication choices; a saved mode the account no longer offers selects nothing |
-| `ProviderAuthStatus.swift` | `ProviderAuthStatus`: credential-proof display; providers own dispatch eligibility |
-| `ProviderCatalogFaceValues.swift` | Shared provider catalog display values |
-| `ProviderCatalogStatus.swift` | `NAProviderCatalogStatusCodec`: credential-free metadata over device status |
-| `ProviderCatalogWireModels.swift` | Shared provider/model values and group vocabulary; callers own reasoning policy |
-| `ProviderRoutingFaceValues.swift` | Checked routing and preference values shared by execution and faces |
-| `ProviderSettingsFaceValues.swift` | Finished provider settings, conversation controls and catalog values for the face feed |
-| `QuietToolPage.swift` | Shared page definitions and authored-page descriptions |
-| `RunDocument.swift` | One saved run's complete read-only document, shared by every door |
-| `RunKindVocabulary.swift` | Safe display names for extensible run kinds |
-| `RunRecord.swift` | RunRecord: shared Codable run-history fields |
-| `RuntimeHealth.swift` | RuntimeHealth: Doctor verdict, independent runtime reachability and report availability |
 | `SHA256Hex.swift` | `SHA256Hex`: the full lowercase hexadecimal SHA-256 of bytes or of UTF-8 text |
 | `ScopedWaiter.swift` | `ScopedWaiter`: one-shot parking; cancellation and deadlines release only their parker |
-| `SecretActionEnvelope.swift` | `SecretActionEnvelope`: shared wire field and decryption for authenticated secret actions |
-| `SelectableFaceRowText.swift` | macOS row text selection and copy |
-| `SessionContextStatus.swift` | Conversation input-budget use, turn deltas, selected model and context receipt |
-| `SessionListFace.swift` | Conversation column rows and reading state |
-| `SessionNavigationFace.swift` | Selected session and navigation readback |
-| `SessionRowFace.swift` | Conversation list row title, preview and unread state |
-| `SessionSearchFace.swift` | Conversation search results and reading state |
-| `SettingsFace.swift` | Finished settings groups, preference scalars and permission-dock words at the settings feed key |
-| `SharedBoardCanvasView.swift` | Shared board gestures, field edits, spatial accessibility and keyboard navigation |
-| `SheetTable.swift` | A table kept as a CSV or TSV file, read and written by the standard quoting rules |
-| `ShotgunShortcut.swift` | Shared Shotgun keyboard shortcut cases, storage key and display titles |
-| `SidebarItem+Rail.swift` | Ordered rail rows and app items from a surface layout |
-| `SidebarItem.swift` | Shell places, destinations, tab homes, door names, labels, symbols, rail rows and ordered page tabs |
-| `SimpleViewMode.swift` | Canonical view preference key and offered window modes |
-| `SkillBuildRequestPresentation.swift` | `SkillBuildRequestPresentation`: typed outcome of the Face's skill-build draft request |
 | `SpeechUtterance.swift` | `SpeechUtterance`: original recognition evidence and compact uncertainty |
 | `StableHash.swift` | SHA-256 identity UUIDs over exact UTF-8, full hex over sorted JSONEncoder output, and FNV-1a-64 |
 | `StoreReloadDebouncer.swift` | `StoreReloadDebouncer`, `Timer`: one reload in flight until actual exit |
-| `StreamingParagraphText.swift` | Visible streaming paragraph words and incomplete markup edges |
-| `SurfaceLayout.swift` | Saved layout vocabulary, seed and projection to surfaces |
-| `SurfaceLayoutAvailability.swift` | Checked layout readback and shipped content names |
-| `SurfaceLayoutFailure.swift` | Layout repair location, detail and action |
-| `SystemToast.swift` | `SystemToast`, `SystemToastCenter`: replace-by-ID notices and owned dismissal timers |
 | `TextClipping.swift` | Character prefixes with required nonnegative limits or negative limits meaning unlimited |
 | `TextNormalization.swift` | Trimmed lowercase, collapsed whitespace and lowercase word keys shared across surfaces |
-| `ToolActivityPresentation.swift` | `ToolActivityPresentation`: bounded display copy; execution stays unchanged |
-| `ToolEvent.swift` | Tool invocation and result metadata for a transcript |
+| `TrimmedText.swift` | `trimmedNonEmpty` on `String` and `String?`: whitespace and newlines trimmed, nil when nothing is left |
+| `TurnSecretRedactor.swift` | `TurnSecretRedactor`: shared credential recognition; callers own size bounds |
+| `VolumeIO.swift` | Serial off-pool filesystem work; issued writes own physical completion |
+| `ChatContentBlock.swift` | Literal code fences and rendered prose blocks |
+| `ChatContentCache.swift` | Process-local bounded FIFO storage for parsed chat |
+| `ChatLinkPolicy.swift` | Allowed link schemes and stripping untrusted links |
+| `ChatMarkdownTable.swift` | `ChatMarkdownTableParser`: pure prose segmentation and alignment/cell parsing of transcript tables |
+| `ChatRichContentParser.swift` | Checked fenced-code and inline Markdown grammar |
+| `ChatStreamPacer.swift` | Shared timing, reveal and settlement of streaming paragraphs |
+| `SheetTable.swift` | A table kept as a CSV or TSV file, read and written by the standard quoting rules |
+| `StreamingParagraphText.swift` | Visible streaming paragraph words and incomplete markup edges |
 | `TranscriptAttachmentHosts.swift` | `TranscriptAttachmentHosts`, `TranscriptAttachmentFrame`: one retained hosted view per attachment block, measured at the column width and placed over its paragraph, and the self-measuring root it draws in |
 | `TranscriptAttachmentPreview.swift` | Embedded PNG preview for a transcript attachment |
 | `TranscriptAttributes.swift` | Codable transcript attributes preserved by the press and TextKit's native bridge |
 | `TranscriptBlock+MessageActions.swift` | Structural admission for transcript message actions |
-| `TranscriptBuild.swift` | Content-keyed conversation blocks for the press and phone |
+| `TranscriptBuild.swift` | Content-keyed conversation blocks for the press and phone, and the blocks of a message the window drew before the body saved it |
 | `TranscriptDocument.swift` | The conversation as one document on Mac and iPhone: blocks, attachment references, the block ids both sides derive |
 | `TranscriptLayout.swift` | `TranscriptParagraph`, `TranscriptFragment`, `TranscriptFoldFragment`, `TranscriptLayoutDelegate`, `TranscriptAttachment`, `TranscriptShapes`: paragraph kinds and gaps, fragment and bubble geometry, the fold chevron, fold hiding, attachment room and decoration shapes for Mac and phone |
 | `TranscriptLiveMarkdown.swift` | Incremental complete markdown blocks, one reparsed open tail and source-to-glyph reveal cuts |
 | `TranscriptMarkdown.swift` | A message's markdown as document pieces (paragraphs, lists, headings, quotes, code, tables), stamped as blocks |
 | `TranscriptPress.swift` | Actor-owned transcript blocks, rendered paragraphs and acknowledged per-reader edit scripts |
 | `TranscriptReaderCore+Copy.swift` | Visible selection and Markdown copy projection |
-| `TranscriptReaderCore.swift` | TextKit document edits, place, paced reveal, folds and hosted views |
+| `TranscriptReaderCore.swift` | TextKit document edits, the reader's place held by line, paced reveal, folds and hosted views; paragraphs fitted to the reader's own width; the user's sent messages drawn after the document's end until it carries them |
 | `TranscriptReaderReceipt.swift` | Press script and reveal acknowledgments |
 | `TranscriptReaderRules.swift` | Platform policy inputs for transcript readers |
-| `TranscriptRenderer.swift` | `TranscriptRenderer`, `TranscriptLook`, `TranscriptFoldLink`: one block as one styled paragraph on the press, shared header and provenance heights, and each platform's look |
+| `TranscriptRenderer.swift` | `TranscriptRenderer`, `TranscriptLook`, `TranscriptFoldLink`: one block as one styled paragraph on the press, shared header and provenance heights, and each platform's look, the Mac's whole look here so the body's press and the window draw a paragraph alike |
 | `TranscriptRevealMapping.swift` | Parser-position glyph cuts shared by Mac and phone transcript renderers |
 | `TranscriptRow.swift` | The row a conversation's face is built from, the same on the Mac and the iPhone, and its groups: tool runs, mirrored cards, replies, quiet gaps, and the reply that hosts a run's cards |
 | `TranscriptRowFace.swift` | Mac-owned transcript presentation carried to the phone |
-| `TrimmedText.swift` | `trimmedNonEmpty` on `String` and `String?`: whitespace and newlines trimmed, nil when nothing is left |
-| `TrustPolicy.swift` | Shared checked policy presentation and its typed surface values |
-| `TurnFace.swift` | `TurnFace`, `TurnSessionsFace`, `TurnElsewhereLine`: turn values and quiet cross-conversation movement drawing |
-| `TurnSecretRedactor.swift` | `TurnSecretRedactor`: shared credential recognition; callers own size bounds |
-| `UserDisplayFormatters.swift` | Shared timestamp, path and compact duration display; timestamp parsing is cached |
-| `UserMessageIntentSignals.swift` | `UserMessageIntentSignals`: lexical signals grant no effect authority; the window and the body read one control-phrase match |
-| `View+Message.swift` | Synchronous main-actor notification delivery for mounted views |
 | `VoiceNoteBubble.swift` | Mac/phone voice-note face; original audio, playback and expandable transcript |
-| `VolumeIO.swift` | Serial off-pool filesystem work; issued writes own physical completion |
-| `WorkPaneFace.swift` | Shared Work pages: Steps, Screen, version-bound Make controls and owner-resolved preview leaves |
 <!-- END GENERATED BLUEPRINT -->
 
 ## Parts
@@ -4316,26 +5408,11 @@ TextKit edits. The press releases older paragraphs after the opening script
 is both applied and drawn. The controller joins the cancelled input drain
 before removing the reader. See [Mobile companion](mobile_companion.md).
 
-<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/ -->
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Chat/ -->
 | File | Owns |
 |---|---|
-| `ActionResponseWaiters.swift` | Signed action-response wait, arrival and settlement |
-| `ActivityView.swift` | Phone Activity and Inbox review, signed decisions and navigation |
-| `AdvancedPresentation.swift` | Shared mobile presentation and design samples |
-| `AdvancedSnapshotRefreshOutcome.swift` | Checked diagnostics snapshot refresh result |
-| `AdvancedView.swift` | Agent and Advanced indexes over shared faces, local destinations and native pairing |
-| `AgentNameCache.swift` | Pairing-bound lookup and storage of the display name |
-| `AliveCards.swift` | Native card surfaces, sections, pairing-row insets and footnotes |
-| `AliveConnection.swift` | Shared Mac connection wording, pairing guidance and snapshot freshness |
-| `AliveControls.swift` | Status lights, search, glass controls and haze swatches |
-| `AlivePage.swift` | Native list page, headers, list environment and scroll-edge fades |
-| `AlivePalette.swift` | Phone haze colours, contrast tokens and page metrics |
-| `AliveRoom.swift` | Phone room and chat-driven mood presenting the shared `HazeView` |
-| `AliveWords.swift` | Count and identifier wording for phone screens |
 | `ChatModels.swift` | Chat values, runtime controls and Mac transcript projection onto ChatMessage |
 | `ChatPresentation.swift` | Chat controls and picker presentation; model controls read the shared `iCloudSyncEngine.surfaceModels` projection |
-| `ChatReplyNotificationKeys.swift` | Sendable pairing and session keys for a reply alert |
-| `ChatReplyNotificationPresentation.swift` | Whether the foreground conversation owns a reply alert |
 | `ChatStore+ICloudReplies.swift` | Signed delivery evidence before early exits; shared terminal/snapshot settlement preserves partial words |
 | `ChatStore+PendingExchanges.swift` | Durable reply observation; unknown delivery retains its exact request and late replies |
 | `ChatStore+Refresh.swift` | Pairing-checked transcript refresh and current conversation adoption |
@@ -4352,32 +5429,103 @@ before removing the reader. See [Mobile companion](mobile_companion.md).
 | `ChatView+Thread.swift` | Conversation document, Inbox cards and actions, composer, Latest and shared options sheet |
 | `ChatView.swift` | Conversation state, session navigation and anchor reconciliation; composes thread, composer, choices and notices |
 | `ComposerUITextView.swift` | UIKit editor width and intrinsic size invalidation |
-| `ComposerVoiceMicrophone.swift` | Mic gestures and accessible dictation, voice-note recording, cancel and lock |
-| `ContentView.swift` | Phone shell, primary navigation and pending notification destinations |
-| `DiagnosticsView.swift` | Mac diagnostics face and phone push, verification, refusal and connection evidence |
-| `DictationComposer.swift` | Capped full-width dictation and live waveform; redraw independently of chat |
-| `FaceActOutcome+Phone.swift` | Phone action failure with dispatch effect evidence |
-| `FaceRouter.swift` | Shell link handling for faced pages |
-| `FailingMacRecord.swift` | Durable Mac record refusal and reason |
-| `Haptics.swift` | Phone interaction and reply haptics scoped to capture state |
-| `ICloudBridgeRejectedMessage.swift` | Rejected message identity and its expected reply |
-| `ICloudUnverifiedRecord.swift` | Retained unverified signed transport record |
-| `InboxAction+Phone.swift` | Signed phone Inbox action identity and stamping |
-| `InboxItemRecord.swift` | Phone Inbox row projection from the shared wire record |
-| `InboxStore.swift` | Inbox refresh; the Mac's routed alert is the phone's only inbox alert |
-| `KnowledgeGraphView.swift` | Device-local graph pages, held queries and revision-bound collection/item reads |
-| `MacActionReceipts.swift` | Mac Tools receipt identities, original retry values and approval reconciliation |
-| `MacBridgeClient.swift` | Signed iCloud chat transport, pairing and connection observation |
-| `MacSnapshotFreshnessBadge.swift` | Group rebuild failure and phone snapshot freshness display |
-| `MacSnapshotRead.swift` | Mac capture revision and decoded payload |
-| `MacToolsPresentation.swift` | Mac policy remedies, requested volume and off-main Spotlight result decoding |
-| `MacToolsView.swift` | Shared forms and receipt rows over policy-gated signed Mac controls |
 | `MobileAgentThreadView.swift` | Shared contact conversation rows and retained message form over the signed Mac owner |
-| `MobileAppIntents.swift` | Named-agent Siri/Shortcuts actions, including authenticated foreground talk entry and ordinary Ask replies |
-| `MobileAttachmentMenu.swift` | Phone photo, file and paste attachment entry |
+| `MobileAttachmentMenu.swift` | Phone photo and file attachment menu |
 | `MobileChatComposerField.swift` | Composer draft field, layout and focus binding |
 | `MobileChatDraft.swift` | Observable phone composer draft |
 | `MobileComposerTextView.swift` | UIKit text and focus bridging for the SwiftUI composer |
+| `PhoneCamera.swift` | Native camera picker and image selection delivery |
+<!-- END GENERATED BLUEPRINT -->
+
+### Diagnostics
+
+The companion source map above locates `DiagnosticsView`.
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Diagnostics/ -->
+| File | Owns |
+|---|---|
+<!-- END GENERATED BLUEPRINT -->
+
+#### Advanced
+
+Directory: `iOS/NativeAgentMobile/Sources/Advanced/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Advanced/ -->
+| File | Owns |
+|---|---|
+| `AdvancedView.swift` | Agent and Advanced indexes over shared faces, local destinations and native pairing |
+| `DiagnosticsView.swift` | Mac diagnostics face and phone push, verification, refusal and connection evidence |
+| `KnowledgeGraphView.swift` | Device-local graph pages, held queries and revision-bound collection/item reads |
+| `TurnInspectorView.swift` | Device-local summary faces, bounded continuations and demanded count evidence |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Design
+
+Directory: `iOS/NativeAgentMobile/Sources/Design/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Design/ -->
+| File | Owns |
+|---|---|
+| `AdvancedPresentation.swift` | Shared mobile presentation and design samples |
+| `AliveCards.swift` | Native card surfaces, sections, pairing-row insets and footnotes |
+| `AliveConnection.swift` | Shared Mac connection wording, pairing guidance and snapshot freshness |
+| `AliveControls.swift` | Status lights, search, glass controls and haze swatches |
+| `AlivePage.swift` | Native list page, headers, list environment and scroll-edge fades |
+| `AlivePalette.swift` | Phone haze colours, contrast tokens and page metrics |
+| `AliveRoom.swift` | Phone room and chat-driven mood presenting the shared `HazeView` |
+| `AliveWords.swift` | Count and identifier wording for phone screens |
+| `Haptics.swift` | Phone interaction and reply haptics scoped to capture state |
+| `NativeAgentDesign.swift` | `NativeAgentAppearance` (the phone's color-scheme control), `AppFont` and `AppMotion` tokens |
+| `NativeAgentMobileTheme.swift` | Phone appearance tokens and card presentation shared with the Share extension |
+| `SystemToastBar.swift` | Phone toast presentation and dismissal |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Inbox
+
+Directory: `iOS/NativeAgentMobile/Sources/Inbox/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Inbox/ -->
+| File | Owns |
+|---|---|
+| `ActivityView.swift` | Phone Activity and Inbox review, signed decisions and navigation |
+| `InboxAction+Phone.swift` | Signed phone Inbox action identity and stamping |
+| `InboxStore.swift` | Inbox refresh; the Mac's routed alert is the phone's only inbox alert |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Launch
+
+Directory: `iOS/NativeAgentMobile/Sources/Launch/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Launch/ -->
+| File | Owns |
+|---|---|
+| `ContentView.swift` | Phone shell, primary navigation and pending notification destinations |
+| `NativeAgentDeepLinkSendHook.swift` | One-shot staging and delivery of launch text |
+| `NativeAgentLaunchArgumentPresentation.swift` | Launch argument decoding for pairing and local alerts |
+| `NativeAgentMobileApp.swift` | App scene, service bootstrap and process launch hooks |
+<!-- END GENERATED BLUEPRINT -->
+
+#### MacTools
+
+Directory: `iOS/NativeAgentMobile/Sources/MacTools/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/MacTools/ -->
+| File | Owns |
+|---|---|
+| `MacActionReceipts.swift` | Mac Tools receipt identities, original retry values and approval reconciliation |
+| `MacToolsPresentation.swift` | Mac policy remedies, requested volume and off-main Spotlight result decoding |
+| `MacToolsView.swift` | Shared forms and receipt rows over policy-gated signed Mac controls |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Pages
+
+Directory: `iOS/NativeAgentMobile/Sources/Pages/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Pages/ -->
+| File | Owns |
+|---|---|
+| `FaceActOutcome+Phone.swift` | Phone action failure with dispatch effect evidence |
+| `FaceRouter.swift` | Shell link handling for faced pages |
 | `MobileDemandFacePage.swift` | On-demand page item and its navigation |
 | `MobileDeskBoard.swift` | Table board drawing, note edits and settlement |
 | `MobileDocumentPage.swift` | Signed document demand and native reader mounting |
@@ -4385,70 +5533,112 @@ before removing the reader. See [Mobile companion](mobile_companion.md).
 | `MobileFacePage.swift` | Mounted phone page shell and page stack |
 | `MobileFaceRow.swift` | Phone row rendering and link handling |
 | `MobileFaceRows.swift` | Remote page rows and leaf rendering |
-| `MobileIntentRuntime.swift` | Paired Shortcuts agent validation, chat replies and approval settlement |
 | `MobileLocalFaceOwner.swift` | Local phone page and document reading contract |
 | `MobileLocalFaceRows.swift` | Read-only rows using the local phone owner |
-| `MobileNotificationActions.swift` | Verified notification approvals, replies and navigation |
 | `MobileRemoteFaceDoor.swift` | Phone page reading, release and action dispatch |
-| `MobileSpeechAnalyzer.swift` | On-device timed recognition, name context and PCM conversion; detector events retain capture |
 | `MobileTablePage.swift` | Phone Table page and slice navigation |
 | `MobileTableSlice.swift` | Canvas preview of a Table slice |
-| `MobileTalkAudio.swift` | Full-duplex voice capture, timed on-device recognition and quiet acknowledgment |
-| `MobileTranscriptAttachments.swift` | The phone's hosted attachment views on the Shared hosts: message and Inbox data, box, host, model and what each attachment draws |
-| `MobileTranscriptBuilder.swift` | Off-main phone rows and door inputs; Shared press and display feed |
-| `MobileTranscriptController.swift` | The phone's glass on the Shared reader core: text view and scroll, press calls, action links, edit menu and copy |
-| `MobileTranscriptFragments.swift` | The phone's user bubble (with its provenance line, as on the Mac) and code fragments; the shared delegate picks them |
-| `MobileTranscriptStyle.swift` | The phone's transcript look (UIKit tokens at the reader's text size) for the press's Shared renderer, and action links |
-| `MobileTranscriptView.swift` | The phone's conversation as one selectable document: the text view, its host handle and actions |
+| `RunDetailView.swift` | Saved run detail uses the signed document door and shared TextKit renderer |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Pairing
+
+Directory: `iOS/NativeAgentMobile/Sources/Pairing/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Pairing/ -->
+| File | Owns |
+|---|---|
+| `AgentNameCache.swift` | Pairing-bound lookup and storage of the display name |
+| `PairingStore.swift` | Sole phone identity/Keychain transaction owner; checked pairing evidence governs sense/delivery retention |
+| `PairingView.swift` | Phone pairing entry, connection status and repair guidance |
+<!-- END GENERATED BLUEPRINT -->
+
+#### PhoneRequests
+
+Directory: `iOS/NativeAgentMobile/Sources/PhoneRequests/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/PhoneRequests/ -->
+| File | Owns |
+|---|---|
+| `PhoneRequestSheet.swift` | Consent and input presentation for phone requests |
+| `PhoneRequests.swift` | Signed phone request lifecycle, persistence and device effects |
+<!-- END GENERATED BLUEPRINT -->
+
+#### PhoneSenses
+
+Directory: `iOS/NativeAgentMobile/Sources/PhoneSenses/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/PhoneSenses/ -->
+| File | Owns |
+|---|---|
+| `PhoneBodyReadings.swift` | Wake-only body readings; network and photo callbacks own pending queries |
+| `PhonePlaces.swift` | Opt-in places and pairing-bound outbox; per-observation admission errors and receipt-driven delivery |
+| `PhoneSenses.swift` | Opt-in sense outbox; callback-owned wake readings and pairing-bound durable delivery |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Push
+
+Directory: `iOS/NativeAgentMobile/Sources/Push/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Push/ -->
+| File | Owns |
+|---|---|
+| `ChatReplyNotificationKeys.swift` | Sendable pairing and session keys for a reply alert |
+| `ChatReplyNotificationPresentation.swift` | Whether the foreground conversation owns a reply alert |
+| `MobileNotificationActions.swift` | Verified notification approvals, replies and navigation |
 | `NativeAgentAPNSEnvironment.swift` | Development and production APNs environments |
 | `NativeAgentAPNSEnvironmentResolver.swift` | APNs environment from the provisioning profile |
-| `NativeAgentBridgeNotificationScheduler.swift` | Signed bridge alert admission and local scheduling |
-| `NativeAgentDeepLinkSendHook.swift` | One-shot staging and delivery of launch text |
-| `NativeAgentDesign.swift` | `NativeAgentAppearance` (the phone's color-scheme control), `AppFont` and `AppMotion` tokens |
-| `NativeAgentLaunchArgumentPresentation.swift` | Launch argument decoding for pairing and local alerts |
-| `NativeAgentMobileApp.swift` | App scene, service bootstrap and process launch hooks |
+| `NativeAgentBridgeNotificationScheduler.swift` | Signed bridge alert admission and receipt; CloudKit renders every alert |
 | `NativeAgentMobilePushDelegate.swift` | APNs registration and remote transport recovery |
-| `NativeAgentMobileTheme.swift` | Phone appearance tokens and card presentation shared with the Share extension |
 | `NativeAgentNotificationDelegate.swift` | Foreground notification presentation and response handling |
 | `NativeAgentNotificationDelegatePresentation.swift` | Foreground interruption and response routing policy |
-| `NativeAgentNotificationEventGate.swift` | Event identity and local alert deduplication |
+| `NativeAgentNotificationEventGate.swift` | Event identity of a received alert |
 | `NativeAgentNotificationLaunchIntent.swift` | Durable notification destination and one-shot navigation |
 | `NativeAgentPushRecovery.swift` | Background execution, push recovery and settlement |
 | `NativeAgentPushTokenSyncCache.swift` | Pairing-scoped push token registration receipt |
 | `NativeAgentRemotePushCompletionGate.swift` | Once-only remote push completion and applied data |
-| `NetworkPathObserver.swift` | Phone network path reachability and change publication |
-| `PairingStore.swift` | Sole phone identity/Keychain transaction owner; checked pairing evidence governs sense/delivery retention |
-| `PairingView.swift` | Phone pairing entry, connection status and repair guidance |
-| `PhoneBodyReadings.swift` | Wake-only body readings; network and photo callbacks own pending queries |
-| `PhoneCamera.swift` | Native camera picker and image selection delivery |
-| `PhoneLocalSettings.swift` | Owner-declared local controls; signed requests read current owners and use consent sheets for raises |
-| `PhonePlaces.swift` | Opt-in places and pairing-bound outbox; per-observation admission errors and receipt-driven delivery |
-| `PhoneRequestSheet.swift` | Consent and input presentation for phone requests |
-| `PhoneRequests.swift` | Signed phone request lifecycle, persistence and device effects |
-| `PhoneSenses.swift` | Opt-in sense outbox; callback-owned wake readings and pairing-bound durable delivery |
-| `PhoneThinkingLight.swift` | Mac-published turn activity indicator and animation |
-| `PhoneTurnActivity+Work.swift` | `PhoneTurnActivity`: `setEnabled`, `receive`, `resumeWorkActivities`; shared projected activity |
-| `PhoneTurnActivity.swift` | Phone Live Activity lifecycle and Mac work readback |
-| `ProviderControlsRefreshOutcome.swift` | Checked provider controls refresh and its feedback |
 | `PushReceiptLedger.swift` | On-device APNs delivery receipt recording |
-| `RunDetailView.swift` | Saved run detail uses the signed document door and shared TextKit renderer |
-| `SettingsSnapshotRefreshOutcome.swift` | Per-field settings snapshot refresh result |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Settings
+
+Directory: `iOS/NativeAgentMobile/Sources/Settings/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Settings/ -->
+| File | Owns |
+|---|---|
+| `PhoneLocalSettings.swift` | Owner-declared local controls; signed requests read current owners and use consent sheets for raises |
 | `SettingsViewFull.swift` | Device settings, appearance and release version; shared refresh/availability; push diagnostics in Status |
-| `SkillManifestEntry.swift` | Decoded phone capability inventory entry |
-| `SyncError.swift` | Phone syncing, delivery and persistence failures |
-| `SystemToastBar.swift` | Phone toast presentation and dismissal |
-| `TalkModeController.swift` | Session-bound hands-free talk; detector endpoints, final recognition, speech and explicit End |
-| `TalkModeView.swift` | Haze call face, latest words and mute/end; accessible motion/transparency and speaking presence |
-| `TrustFilePolicy.swift` | Received file grants and denials |
 | `TrustPolicy.swift` | Aggregate phone Trust readback and file access |
 | `TrustTrainingPolicy.swift` | Received training consent and activity policy |
-| `TurnInspectorView.swift` | Device-local summary faces, bounded continuations and demanded count evidence |
-| `VoiceInputController.swift` | Session-bound capture; recognition completion or cancellation settles the draft |
-| `VoiceOutputController.swift` | Phone speech playback and interruption |
-| `iCloudBridge+CloudKit.swift` | Pairing-bound reads while the phone is open, presence beat and lifecycle-fenced recovery |
-| `iCloudBridge+Observers.swift` | Consumer attachment and retained receive wakeup |
-| `iCloudBridge+Sending.swift` | Signed send and unresolved delivery tracking |
-| `iCloudBridge.swift` | Authenticated receive admission, consumer dispatch and durable settlement |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Shortcuts
+
+Directory: `iOS/NativeAgentMobile/Sources/Shortcuts/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Shortcuts/ -->
+| File | Owns |
+|---|---|
+| `MobileAppIntents.swift` | Named-agent Siri/Shortcuts actions, including authenticated foreground talk entry and ordinary Ask replies |
+| `MobileIntentRuntime.swift` | Paired Shortcuts agent validation, chat replies and approval settlement |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Sync
+
+Directory: `iOS/NativeAgentMobile/Sources/Sync/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Sync/ -->
+| File | Owns |
+|---|---|
+| `AdvancedSnapshotRefreshOutcome.swift` | Checked diagnostics snapshot refresh result |
+| `FailingMacRecord.swift` | Durable Mac record refusal and reason |
+| `MacSnapshotFreshnessBadge.swift` | Group rebuild failure and phone snapshot freshness display |
+| `MacSnapshotRead.swift` | Mac capture revision and decoded payload |
+| `NetworkPathObserver.swift` | Phone network path reachability and change publication |
+| `ProviderControlsRefreshOutcome.swift` | Checked provider controls refresh and its feedback |
+| `SettingsSnapshotRefreshOutcome.swift` | Per-field settings snapshot refresh result |
+| `SyncError.swift` | Phone syncing, delivery and persistence failures |
 | `iCloudSyncEngine+Actions.swift` | Signed submissions, verified response settlement and event-held action waits |
 | `iCloudSyncEngine+Commands.swift` | Signed phone commands for Mac controls, contact threads, settings and provider selection |
 | `iCloudSyncEngine+FaceReads.swift` | Signed document and structured page demands, revision-checked cursors and owner release |
@@ -4462,13 +5652,65 @@ before removing the reader. See [Mobile companion](mobile_companion.md).
 | `iCloudSyncEngine.swift` | Published phone snapshots, pairing lifecycle and delivery clocks |
 <!-- END GENERATED BLUEPRINT -->
 
-### Diagnostics
+#### Sync/iCloud
 
-The companion source map above locates `DiagnosticsView`.
+Directory: `iOS/NativeAgentMobile/Sources/Sync/iCloud/`
 
-<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Diagnostics/ -->
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Sync/iCloud/ -->
 | File | Owns |
 |---|---|
+| `ActionResponseWaiters.swift` | Signed action-response wait, arrival and settlement |
+| `ICloudBridgeRejectedMessage.swift` | Rejected message identity and its expected reply |
+| `ICloudUnverifiedRecord.swift` | Retained unverified signed transport record |
+| `PairedMacClient.swift` | Signed iCloud chat transport, pairing and connection observation |
+| `iCloudBridge+CloudKit.swift` | Pairing-bound reads while the phone is open, presence beat and lifecycle-fenced recovery |
+| `iCloudBridge+Observers.swift` | Consumer attachment and retained receive wakeup |
+| `iCloudBridge+Sending.swift` | Signed send and unresolved delivery tracking |
+| `iCloudBridge.swift` | Authenticated receive admission, consumer dispatch and durable settlement |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Transcript
+
+Directory: `iOS/NativeAgentMobile/Sources/Transcript/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Transcript/ -->
+| File | Owns |
+|---|---|
+| `MobileTranscriptAttachments.swift` | The phone's hosted attachment views on the Shared hosts: message and Inbox data, box, host, model and what each attachment draws |
+| `MobileTranscriptBuilder.swift` | Off-main phone rows and door inputs; Shared press and display feed |
+| `MobileTranscriptController.swift` | The phone's glass on the Shared reader core: text view and scroll, press calls, action links, edit menu and copy |
+| `MobileTranscriptFragments.swift` | The phone's user bubble (with its provenance line, as on the Mac) and code fragments; the shared delegate picks them |
+| `MobileTranscriptStyle.swift` | The phone's transcript look (UIKit tokens at the reader's text size) for the press's Shared renderer, and action links |
+| `MobileTranscriptView.swift` | The phone's conversation as one selectable document: the text view, its host handle and actions |
+<!-- END GENERATED BLUEPRINT -->
+
+#### TurnActivity
+
+Directory: `iOS/NativeAgentMobile/Sources/TurnActivity/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/TurnActivity/ -->
+| File | Owns |
+|---|---|
+| `PhoneThinkingLight.swift` | Mac-published turn activity indicator and animation |
+| `PhoneTurnActivity+Work.swift` | `PhoneTurnActivity`: `setEnabled`, `receive`, `resumeWorkActivities`; shared projected activity |
+| `PhoneTurnActivity.swift` | Phone Live Activity lifecycle and Mac work readback |
+<!-- END GENERATED BLUEPRINT -->
+
+#### Voice
+
+Directory: `iOS/NativeAgentMobile/Sources/Voice/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Voice/ -->
+| File | Owns |
+|---|---|
+| `ComposerVoiceMicrophone.swift` | Mic gestures and accessible dictation, voice-note recording, cancel and lock |
+| `DictationComposer.swift` | Capped full-width dictation and live waveform; redraw independently of chat |
+| `MobileSpeechAnalyzer.swift` | On-device timed recognition, name context and PCM conversion; detector events retain capture |
+| `MobileTalkAudio.swift` | Full-duplex voice capture, timed on-device recognition and quiet acknowledgment |
+| `TalkModeController.swift` | Session-bound hands-free talk; detector endpoints, final recognition, speech and explicit End |
+| `TalkModeView.swift` | Haze call face, latest words and mute/end; accessible motion/transparency and speaking presence |
+| `VoiceInputController.swift` | Session-bound capture; recognition completion or cancellation settles the draft |
+| `VoiceOutputController.swift` | Phone speech playback and interruption |
 <!-- END GENERATED BLUEPRINT -->
 
 ## Executable Architecture Policy
@@ -4501,18 +5743,18 @@ The block uses repository-relative paths.
     {"id": "retired-mobile-transport", "files": ["docs/mobile_companion.md"], "forbiddenPatterns": ["daemon forwarding|from daemon|daemon HTTP|/v1/missions` from daemon"], "caseInsensitive": true, "message": "mobile companion docs must stay iCloud/Swift-runtime oriented"},
     {"id": "retired-approval-runtime", "files": ["docs/approval-schema.md"], "forbiddenPatterns": ["Mac daemon|running daemon|native_agentd\\.py|_internal_approval_token|daemon's live process|local loopback HTTP path"], "caseInsensitive": true, "message": "approval docs must describe durable Swift-owned approval execution"},
     {"id": "retired-ios-project-comment", "files": ["iOS/NativeAgentMobile/project.yml"], "forbiddenPatterns": ["LAN daemon|Tailscale.*server URL"], "caseInsensitive": true, "message": "iOS project comments must not describe retired LAN daemon setup"},
-    {"id": "retired-ios-action-routing", "files": ["iOS/NativeAgentMobile/Sources/iCloudSyncEngine.swift", "iOS/NativeAgentMobile/Sources/iCloudSyncEngine+Actions.swift", "iOS/NativeAgentMobile/Sources/iCloudSyncEngine+Transactions.swift", "iOS/NativeAgentMobile/Sources/iCloudSyncEngine+Setup.swift", "iOS/NativeAgentMobile/Sources/iCloudSyncEngine+Snapshots.swift"], "forbiddenPatterns": ["dispatches to daemon|daemon endpoint"], "caseInsensitive": true, "message": "iOS comments must route to MacSyncEngine and Swift runtime"},
-    {"id": "retired-ios-pairing-comment", "files": ["iOS/NativeAgentMobile/Sources/PairingStore.swift"], "forbiddenPatterns": ["<lan-ip>:8765|LAN daemon"], "caseInsensitive": true, "message": "iOS pairing comments must not document retired LAN pairing as current setup"},
-    {"id": "retired-ios-kg-comment", "files": ["iOS/NativeAgentMobile/Sources/KnowledgeGraphView.swift"], "forbiddenPatterns": ["Mac daemon|old daemon /v1"], "caseInsensitive": true, "message": "iOS knowledge graph comments must describe iCloud snapshots and retired envelopes accurately"},
-    {"id": "retired-ios-onboarding-comment", "files": ["iOS/NativeAgentMobile/Sources/NativeAgentMobileApp.swift"], "forbiddenPatterns": ["/v1/onboarding/start|now-dead daemon|post-wave-20 daemon"], "caseInsensitive": true, "message": "iOS onboarding comments must not point to retired onboarding HTTP routes"},
-    {"id": "retired-ios-http-runtime", "files": ["iOS/NativeAgentMobile/Sources/MacBridgeClient.swift"], "forbiddenPatterns": ["daemon HTTP server|Mac daemon returned HTTP"], "caseInsensitive": true, "message": "iOS bridge facade must not describe a live daemon HTTP runtime"},
+    {"id": "retired-ios-action-routing", "files": ["iOS/NativeAgentMobile/Sources/Sync/iCloudSyncEngine.swift", "iOS/NativeAgentMobile/Sources/Sync/iCloudSyncEngine+Actions.swift", "iOS/NativeAgentMobile/Sources/Sync/iCloudSyncEngine+Transactions.swift", "iOS/NativeAgentMobile/Sources/Sync/iCloudSyncEngine+Setup.swift", "iOS/NativeAgentMobile/Sources/Sync/iCloudSyncEngine+Snapshots.swift"], "forbiddenPatterns": ["dispatches to daemon|daemon endpoint"], "caseInsensitive": true, "message": "iOS comments must route to MacSyncEngine and Swift runtime"},
+    {"id": "retired-ios-pairing-comment", "files": ["iOS/NativeAgentMobile/Sources/Pairing/PairingStore.swift"], "forbiddenPatterns": ["<lan-ip>:8765|LAN daemon"], "caseInsensitive": true, "message": "iOS pairing comments must not document retired LAN pairing as current setup"},
+    {"id": "retired-ios-kg-comment", "files": ["iOS/NativeAgentMobile/Sources/Advanced/KnowledgeGraphView.swift"], "forbiddenPatterns": ["Mac daemon|old daemon /v1"], "caseInsensitive": true, "message": "iOS knowledge graph comments must describe iCloud snapshots and retired envelopes accurately"},
+    {"id": "retired-ios-onboarding-comment", "files": ["iOS/NativeAgentMobile/Sources/Launch/NativeAgentMobileApp.swift"], "forbiddenPatterns": ["/v1/onboarding/start|now-dead daemon|post-wave-20 daemon"], "caseInsensitive": true, "message": "iOS onboarding comments must not point to retired onboarding HTTP routes"},
+    {"id": "retired-ios-http-runtime", "files": ["iOS/NativeAgentMobile/Sources/Sync/iCloud/PairedMacClient.swift"], "forbiddenPatterns": ["daemon HTTP server|Mac daemon returned HTTP"], "caseInsensitive": true, "message": "iOS bridge facade must not describe a live daemon HTTP runtime"},
     {"id": "retired-skill-manifest-runtime", "files": ["docs/skill_manifest_spec.md"], "forbiddenPatterns": ["(?i)\\bdaemon\\b|native_agentd\\.py|daemon's venv Python|Daemon-Side"], "caseInsensitive": true, "message": "skill manifest spec must describe the Swift runtime rather than daemon-owned skills"},
     {"id": "retired-release-migration-instructions", "files": ["docs/release-migration.md"], "forbiddenPatterns": ["127\\.0\\.0\\.1:8765|native_agentd\\.py|Verify daemon started|Bundled Python hash verification"], "caseInsensitive": true, "message": "release migration docs must not prescribe retired daemon/Python runtime checks"},
     {"id": "retired-example-oauth-callback", "files": ["docs/example_manifests/slack.json", "docs/example_manifests/gmail.json", "docs/example_manifests/google_calendar.json", "docs/example_manifests/notion.json"], "forbiddenPatterns": ["127\\.0\\.0\\.1:8765"], "caseInsensitive": true, "message": "example OAuth manifests must use current nativeagent:// callback URIs"},
     {"id": "retired-core-machinery", "roots": ["Modules/NativeAgentCore/Sources"], "forbidden": ["OperationalTransitionShadow", "personal_trace_shadow", "WorkshopTerminalOutcomeInterpreter"]},
-    {"id": "retired-adaptive-effort", "files": ["Modules/NativeAgentCore/Sources/MacNerves/ApprovalInbox/SwiftNativeApprovalInbox.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/SwiftNativeChatOrchestrationClient.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/StructuredChatExecution.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/ChatOrchestration+ToolLoop.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/ChatOrchestrationClient+Factories.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/SwiftNativeChatOrchestrationClient+TranscriptIngress.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/SwiftNativeChatOrchestrationClient+TranscriptAppend.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/SwiftNativeChatOrchestrationClient+TranscriptFailures.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/SwiftNativeChatOrchestrationClient+SessionIndex.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/SwiftNativeChatOrchestrationClient+StructuredChat.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/AppActionEnvironment.swift", "Sources/NativeAgentApp/AppModel.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/EngineRuntime/TurnsFacade.swift", "Sources/NativeAgentApp/AppApprovalTransactionEffects.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/ApprovalTransactions/ApprovalExecution.swift"], "forbiddenPatterns": ["adaptiveReasoningEffort"], "caseInsensitive": true},
-    {"id": "resident-mind-convergence", "files": ["Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/SwiftNativeChatOrchestrationClient.swift"], "required": ["checkedRouteAdmission"], "forbidden": []},
-    {"id": "resident-mind-convergence", "files": ["Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/SwiftNativeTurnEngine+ContextPreparation.swift"], "required": ["provider.admissionReused"], "forbidden": []},
+    {"id": "retired-adaptive-effort", "files": ["Modules/NativeAgentCore/Sources/MacNerves/ApprovalInbox/ApprovalInbox.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Runner/TurnRunner.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Runner/StructuredChatExecution.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Execution/TurnEngine+ToolLoop.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Runner/ChatOrchestrationClient+Factories.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Runner/TurnRunner+TranscriptIngress.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Runner/TurnRunner+TranscriptAppend.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Runner/TurnRunner+TranscriptFailures.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Runner/TurnRunner+SessionIndex.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Runner/TurnRunner+StructuredChat.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Admission/AppActionEnvironment.swift", "Sources/NativeAgentApp/AppModel/AppModel.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Presentation/TurnsFacade.swift", "Sources/NativeAgentApp/Platform/AppApprovalTransactionEffects.swift", "Modules/NativeAgentCore/Sources/BodyRuntime/Approvals/ApprovalExecution.swift"], "forbiddenPatterns": ["adaptiveReasoningEffort"], "caseInsensitive": true},
+    {"id": "resident-mind-convergence", "files": ["Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Runner/TurnRunner.swift"], "required": ["checkedRouteAdmission"], "forbidden": []},
+    {"id": "resident-mind-convergence", "files": ["Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Execution/TurnEngine+ContextPreparation.swift"], "required": ["provider.admissionReused"], "forbidden": []},
     {"id": "resident-mind-convergence", "files": ["Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/CognitiveSubstrate+Maintenance.swift"], "required": ["persistMaintenanceTransition"], "forbidden": ["try await persistSnapshot(", "try await persistThoughtSeedFamily(", "try await recordReceiptChecked("]},
     {"id": "resident-mind-convergence", "files": ["Modules/NativeAgentCore/Sources/SenseCore/TurnTrace/TurnTraceBus.swift"], "required": ["_FIFO<TrackedEvent>", "persistLane", "capacity: 4096", "func flush(turnId:"], "forbidden": []},
     {"id": "core-does-not-import-app", "roots": ["Modules/NativeAgentCore/Sources"], "forbiddenImports": ["NativeAgentApp"]}

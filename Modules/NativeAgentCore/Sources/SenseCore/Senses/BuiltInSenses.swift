@@ -15,7 +15,6 @@ public enum BuiltInSenses {
         ("builtin-connectors", .stream(id: "connectors")),
     ]
 
-    // Specific grown/JS senses must win exact lookup before these generic readers.
     public static func fallbackCorner(for corner: SenseCorner) -> SenseCorner? {
         switch corner {
         case .app: .app(bundleID: "*")
@@ -26,7 +25,6 @@ public enum BuiltInSenses {
         }
     }
 
-    /// Install after the registry; missing or malformed kit resources must fail launch rather than masquerade as an empty kit.
     public static func registerAll() async throws {
         guard let registry = SensesHub.shared.registry else {
             throw SenseFailure(code: "source_unavailable", message: "The senses registry is not installed.")

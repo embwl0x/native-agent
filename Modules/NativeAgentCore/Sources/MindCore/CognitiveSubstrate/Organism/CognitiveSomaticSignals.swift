@@ -3,12 +3,9 @@ import PersistenceCore
 // Blueprint: | `CognitiveSomaticSignals.swift` | `CognitiveSomaticSignals` enum; `signal`, `safeSourceComponent` |
 
 public enum CognitiveSomaticSignals {
-    /// Closed producer/adapter contract for cognitive evidence whose somatic consequence is already owned by the exact ProviderRouting lifecycle. The cognitive
-    /// event still circulates through the substrate; only the second, uncorrelated body signal is suppressed.
     public static let somaticOwnerMetadataKey = "somaticOwner"
     public static let providerLifecycleSomaticOwner = "provider_lifecycle"
 
-    /// Infrastructure evidence updates body health and posture; human causes, caring, work, sleep and interests move feelings.
     public static func movesFeelings(_ kind: SomaticSignalKind) -> Bool {
         switch kind {
         case .toolStarted, .toolSucceeded, .toolFailed, .toolCancelled,
@@ -22,22 +19,24 @@ public enum CognitiveSomaticSignals {
         }
     }
 
-    /// Only verified motor effects, effectful tool outcomes and clean skill runs support agency/confidence. Reads and transport acceptance establish no
-    /// outcome.
     public static func ownOutcomeDose(_ event: CognitiveEvent) -> (agency: Double, confidence: Double)? {
         guard event.turnKind.contributesToLivedState else { return nil }
         let verification = stringValue(event.metadata["verification"])
         let risk = stringValue(event.metadata["trustRisk"])
-        let effectful = ["medium", "high", "critical"].contains(risk ?? "")
-            || stringValue(event.metadata["effects"]) == "occurred"
-        let skill = (stringValue(event.metadata["toolName"]) ?? "").hasPrefix("skill")
+        let expected = switch event.metadata["appraisalExpectsEffect"] {
+        case .bool(let value)?: value
+        default: ["medium", "high", "critical"].contains(risk ?? "")
+        }
+        let effectful = expected || stringValue(event.metadata["effects"]) == "occurred"
+        let skill = (event.metadata["appraisalExpectsEffect"] != nil || risk != nil)
+            && (stringValue(event.metadata["toolName"]) ?? "").hasPrefix("skill")
         switch event.kind {
         case .toolSucceeded:
             if verification == "satisfied" { return (0.05, 0.05) }
-            if skill && risk != nil { return (0.03, 0.04) }
+            if skill { return (0.03, 0.04) }
             return effectful ? (0.04, 0.03) : nil
         case .toolFailed:
-            return verification == "failed" || effectful || (skill && risk != nil) ? (0, -0.03) : nil
+            return verification == "failed" || effectful || skill ? (0, -0.03) : nil
         default:
             return nil
         }
@@ -68,7 +67,6 @@ public enum CognitiveSomaticSignals {
     private static func somaticKind(for event: CognitiveEvent) -> SomaticSignalKind? {
         switch event.kind {
         case .organismResolutionFelt:
-            // Minted FROM the organism's own resolution drain — feeding it back would loop the body into itself.
             return nil
         case .userMessageReceived:
             return .userSpoke
@@ -89,7 +87,6 @@ public enum CognitiveSomaticSignals {
                 == providerLifecycleSomaticOwner {
                 return nil
             }
-            // Only the explicit lifecycle marker suppresses a second body signal; absent ownership evidence must not suppress a real failure.
             return .providerFailed
         case .providerVitalsShift:
             return providerVitalsSignalKind(from: event)
@@ -100,7 +97,6 @@ public enum CognitiveSomaticSignals {
         }
     }
 
-    /// Vitals metadata carries direction; unreadable direction is concerning rather than evidence of recovery.
     public static let vitalsDirectionMetadataKey = "vitalsDirection"
 
     private static func providerVitalsSignalKind(from event: CognitiveEvent) -> SomaticSignalKind {
@@ -217,7 +213,6 @@ public enum CognitiveSomaticSignals {
         "trustRisk",
         OrganismSemanticExpectation.mintMetadataKey,
         OrganismSemanticExpectation.reactionMetadataKey,
-        // Peer identity travels in sourceOrgan, preserving the twelve-key metadata budget.
     ]
 
     private static func stringValue(_ value: JSONValue?) -> String? {
@@ -227,7 +222,6 @@ public enum CognitiveSomaticSignals {
 
     static func safeSourceComponent(_ value: String?) -> String? {
         guard let value, !value.isEmpty else { return nil }
-        // Share `JSONValueBounding` credential detection so source components and metadata cannot disagree about secrets.
         guard !JSONValueBounding.containsSecretLikeValue(value) else { return nil }
         return String(value.prefix(60))
     }

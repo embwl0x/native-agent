@@ -1,0 +1,337 @@
+import Foundation
+import PersistenceCore
+import SenseCore
+import NativeAgentShared
+// Blueprint: | `ChatToolOutcome.swift` | ChatToolOutcome refusal shaping, result projection and checked outcome classification |
+
+public enum ChatToolOutcome {
+    public static func refusedBeforeRunning(_ refusal: JSONValue) -> JSONValue {
+        guard case .object(var fields) = refusal, fields["effects"] == nil else { return refusal }
+        fields["effects"] = .string("none")
+        return .object(fields)
+    }
+
+    public static func refusedBeforeRunning(code: String, detail: String, extra: [String: JSONValue] = [:]) -> JSONValue {
+        var fields = extra.filter { !["message", "error", "outcome"].contains($0.key) }
+        if fields["decided_by"] == nil { fields["decided_by"] = .string("agent") }
+        fields["status"] = .string("refused")
+        fields["reason"] = .string(code)
+        fields["detail"] = .string(detail)
+        fields["execution"] = .string("not_run")
+        fields["effects"] = .string("none")
+        fields["side_effects"] = .object(["notes_raised": .array([]), "knocks_delivered": .int(0)])
+        return .object(fields)
+    }
+
+    public static func refusedBeforeRunning(owner refusal: JSONValue) -> JSONValue {
+        var fields = refusal.objectValue ?? [:]
+        let code = fields.removeValue(forKey: "reason")?.stringValue ?? fields["failure_code"]?.stringValue ?? "refused"
+        let detail = [fields.removeValue(forKey: "detail"), fields["message"], fields["error"]].lazy.compactMap { $0?.stringValue }
+            .first { !$0.isEmpty } ?? ""
+        return refusedBeforeRunning(code: code, detail: detail, extra: fields)
+    }
+
+    public static func isWaitingInteraction(_ output: JSONValue, verdict: ExactResultClass? = nil) -> Bool {
+        guard case .object(let object) = output,
+              case .string(let raw)? = object["status"] else { return false }
+        guard raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            == "needs_input" else { return false }
+        return (verdict ?? exactResultClass(output)) == .unknown
+    }
+
+    public static func carriesFailureEvidence(_ output: JSONValue) -> Bool {
+        exactResultClass(output).isFailure
+    }
+
+    public static func isToolHandBack(_ output: JSONValue) -> Bool {
+        let reply = ToolResult(output)
+        guard let fields = output.objectValue, let status = reply.status, !reply.carriesFailureEvidence else { return false }
+        if case .array(let receipts)? = fields["receipts"],
+           receipts.contains(where: { exactResultClass($0, inspectWrappedResult: true).isFailure }) { return false }
+        switch fields["reason"] {
+        case .string("person_arrival"):
+            return status == "skipped" || status == "partial"
+        case .string("owner_withdrawal"):
+            if status == "partial", case .array(let unrun)? = fields["unrun"] { return !unrun.isEmpty }
+            return status == "skipped" && fields["execution"] == .string("not_run") && fields["effects"] == .string("none")
+        default: return false
+        }
+    }
+
+    public static func hasReadEvidence(_ output: JSONValue, completeOnly: Bool = false, withinPage: Bool = false, verdict: ExactResultClass? = nil) -> Bool {
+        let verdict = verdict ?? exactResultClass(output)
+        guard verdict == .succeeded || verdict == .unknown, output != .null else { return false }
+        guard case .object(let fields) = output else { return true }
+        guard fields["needs"] == nil, fields["not_run_status"] == nil else { return false }
+        if case .string(let availability)? = fields["source_availability"], availability != "available",
+           exactResultClass(.object(["status": .string(availability)])) != .succeeded { return false }
+        let paged = fields["has_more"] == .bool(true)
+        let partial = fields["status"] == .string("partial") || fields["partial"] == .bool(true)
+            || (!withinPage || !paged) && fields["truncated"] == .bool(true)
+            || !withinPage && paged || fields["reply_truncated"] == .bool(true) || fields["more_matches_in_page"] == .bool(true)
+            || (fields["coverage"]?.objectValue?["complete_in_declared_scope"] ?? fields["coverage"]?.objectValue?["complete"]) == .bool(false)
+        if completeOnly && partial { return false }
+        return verdict == .succeeded || partial || (fields["status"] == nil && fields["state"] == nil)
+    }
+
+    public enum DisplayOutcome: String, Equatable, Sendable {
+        case pending = "Running"
+        case succeeded = "Completed"
+        case refused = "Refused"
+        case partial = "Partial"
+        case connectionFailed = "Connection failed"
+        case unknown = "Outcome unknown"
+        case failed = "Failed"
+        case needsYou = "Needs you"
+        case asked = "Asked you first"
+    }
+
+    public static func permissionCardIsUp(_ output: JSONValue) -> Bool {
+        let fields = output.objectValue
+        let card = fields?["permission_card"] ?? fields?["result"]?.objectValue?["permission_card"]
+        return card?.objectValue?["status"] == .string("up")
+    }
+
+    public enum FoldStatus: Equatable, Sendable {
+        case plain, failed, needsYou, asked
+    }
+
+    public static func projection(
+        kind: String?, ok: Bool?, result: JSONValue?, hasResult: Bool, resultStatus: String? = nil,
+        interactionState: String? = nil
+    ) -> (status: FoldStatus, outcome: DisplayOutcome) {
+        guard kind == InlineInteractionWire.transcriptKind else {
+            if let result, isToolHandBack(result) {
+                return (.plain, displayOutcome(result: result, ok: ok, hasResult: hasResult))
+            }
+            return (ok == false ? .failed : .plain,
+                    displayOutcome(result: result, ok: ok, hasResult: hasResult))
+        }
+        for recorded in [resultStatus, interactionState] {
+            switch (recorded ?? "").lowercased() {
+            case "pending", "running": return (.needsYou, .needsYou)
+            case "settled", "declined", "superseded", "cancelled": return (.asked, .asked)
+            case "failed": return (.failed, .failed)
+            default: continue
+            }
+        }
+        guard let result, case .object(let fields) = result,
+              case .string(let status)? = fields["status"] else { return (.needsYou, .needsYou) }
+        let reply = ToolResult(result)
+        guard let ownerStatus = reply.status, status.lowercased() == ownerStatus else { return (.asked, .asked) }
+        switch ownerStatus {
+        case InlineInteractionWire.waitingStatus, "pending", "running":
+            return reply.carriesFailureEvidence ? (.failed, .failed) : (.needsYou, .needsYou)
+        case "failed", "error": return (.failed, .failed)
+        default: return (.asked, .asked)
+        }
+    }
+
+    public static func displayOutcome(result: JSONValue?, ok: Bool?, hasResult: Bool) -> DisplayOutcome {
+        guard hasResult else { return ok == false ? .failed : (ok == nil ? .pending : .unknown) }
+        guard let value = result else { return ok == false ? .failed : .unknown }
+        let reply = ToolResult(value)
+        let classification = ChatToolOutcome.recordedResultClass(value) ?? reply.outcome
+        let macOutcome = MacControlReceiptOutcome.projecting(envelope: value)
+        let fields: [String: JSONValue] = { if case .object(let fields) = value { return fields }; return [:] }()
+        let status = fields["status"]?.stringValue == nil ? nil : reply.status
+        let error = fields["error"]?.stringValue == nil ? nil : reply.failure
+        switch classification {
+        case .succeeded:
+            if fields["streamClosed"] == .bool(true) { return .connectionFailed }
+            if fields["partial"] == .bool(true) { return .partial }
+            return .succeeded
+        case .refused: return .refused
+        case .failed:
+            if status == "failed", let error, error.hasPrefix("tool denied: "), fields["reason"] == .string(error) {
+                return .refused
+            }
+            if status == "failed", error == "streamClosed", fields["reason"] == .string("streamClosed") {
+                return .connectionFailed
+            }
+            if fields["streamClosed"] == .bool(true) { return .connectionFailed }
+            return .failed
+        case .cancelled, .timeout: return .unknown
+        case .unknown:
+            if fields["streamClosed"] == .bool(true) { return .connectionFailed }
+            if reply.isWaitingInteraction { return .needsYou }
+            if status == "partial" || fields["partial"] == .bool(true) { return .partial }
+            if macOutcome == .effectUnconfirmed { return .unknown }
+            if reply.status.map(inProgressStatuses.contains) == true || macOutcome == .running { return .pending }
+            return .unknown
+        }
+    }
+
+    public static func displaySummary(result: JSONValue) -> String {
+        explanation(result) ?? "The request failed."
+    }
+
+    public static func explanation(_ output: JSONValue) -> String? {
+        sentence(output, keys: ["detail", "message", "summary", "reason", "error"], limit: 600)
+    }
+
+    public static func remedy(_ output: JSONValue) -> String? {
+        let reply = ToolResult(output)
+        if let remedy = reply.remedy,
+           let instruction = sentence(remedy, keys: ["instruction"], limit: 300) {
+            return instruction
+        }
+        return sentence(output, keys: ["remedy", "next_step"], limit: 300)
+    }
+
+    private static func sentence(_ output: JSONValue, keys: [String], limit: Int) -> String? {
+        guard case .object(let fields) = output else { return nil }
+        for key in keys {
+            guard case .string(let text)? = fields[key] else { continue }
+            let line = TurnTraceRedactor.redactText(text).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            if !line.isEmpty { return String(line.prefix(limit)) }
+        }
+        return nil
+    }
+
+    public static func errorMessage(_ error: any Error) -> String {
+        let raw = (error as? LocalizedError)?.errorDescription
+            ?? ((error as Any) as? CustomStringConvertible)?.description
+            ?? String(describing: error)
+        let redacted = TurnTraceRedactor.redactText(raw)
+        let home = NSHomeDirectory().trimmingCharacters(in: .whitespacesAndNewlines)
+        let pathSafe = home.isEmpty ? redacted : redacted.replacingOccurrences(of: home, with: "~")
+        return String(pathSafe.prefix(2_000))
+    }
+    public enum ExactResultClass: String, Sendable, Equatable, Codable {
+        case succeeded
+        case failed
+        case refused
+        case cancelled
+        case timeout
+        case unknown
+
+        public var isFailure: Bool { self != .succeeded && self != .unknown }
+
+        public var receipt: (status: String, ok: Bool?, label: String) {
+            switch self {
+            case .succeeded: ("succeeded", true, "Completed")
+            case .failed: ("failed", false, "Failed")
+            case .refused: ("refused", false, "Refused")
+            case .cancelled: ("cancelled", nil, "Cancelled")
+            case .timeout: ("timed_out", false, "Timed out")
+            case .unknown: ("outcome_unknown", nil, "Outcome unconfirmed")
+            }
+        }
+
+        public func receiptFields(recordedStatus: String?, failureDetail: JSONValue) -> [String: JSONValue] {
+            let facts = receipt
+            var fields: [String: JSONValue] = [
+                "status": .string(self == .unknown ? recordedStatus ?? facts.status : facts.status)
+            ]
+            fields["ok"] = facts.ok.map(JSONValue.bool)
+            if facts.ok == false { fields["error"] = failureDetail }
+            return fields
+        }
+    }
+
+    package static let successStatuses: Set<String> = [
+        "completed", "ok", "success", "passed",
+        "succeeded", "loaded", "unloaded", "deleted",
+        "saved", "updated", "sent", "delivered", "configured", "already_configured",
+        "connected", "disconnected", "replied", "read",
+        "reviewed", "withdrawn", "archived", "recorded", "no_change",
+        "prepared",
+    ]
+
+    package static let failureStatuses: Set<String> = [
+        "denied", "error", "failed", "failure", "rejected", "refused", "blocked", "unavailable", "needs_permission", "not_found",
+        "not_supported", "no_outbound_route", "readback_unavailable", "blocked_by_trust", "record_changed", "file_changed",
+        "needs_setup", "needs_authentication", "auth-required", "authentication-required", "chat_failed", "no_reply", "reconnect_required",
+            "session_unavailable", "needs_topic",
+    ]
+
+    package static let inProgressStatuses: Set<String> = [
+        "accepted", "continued", "held", "pending", "queued", "running", "scheduled", "submitted", "waiting",
+        "working", "enqueued", "joined",
+    ]
+
+    package static let pendingStatuses: Set<String> = inProgressStatuses.union([
+        "attention", "awaiting_approval", "dry_run",
+        "needs_input",
+        "pending_approval", "partial", "ready",
+        "started", "waiting_approval", "skipped", "unknown", "warning",
+        "interrupted", "outcome_unknown", "needs_attention", "approval_required", "approval_filed", "requires_interaction",
+    ])
+
+    package static func saysOutcomeOpen(_ output: JSONValue) -> Bool {
+        guard case .object(let object) = output else { return output == .null }
+        if case .string(let raw)? = object["status"] ?? object["state"],
+           pendingStatuses.contains(raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) { return true }
+        if case .bool(true)? = object["dryRun"] ?? object["dry_run"] { return true }
+        if object["httpStatus"] == .int(202) { return true }
+        switch MacControlReceiptOutcome.projecting(envelope: output) {
+        case .running?, .effectUnconfirmed?: return true
+        default: return false
+        }
+    }
+
+    public static func recordedResultClass(_ output: JSONValue) -> ExactResultClass? {
+        guard case .object(let object) = output,
+              case .string(let projection)? = object["transcript_projection"],
+              ["bounded_read_receipt", "bounded_tool_receipt"].contains(projection),
+              case .string(let original)? = object["original_result_class"] else { return nil }
+        return ExactResultClass(rawValue: original)
+    }
+
+    public static func exactResultClass(_ output: JSONValue) -> ExactResultClass {
+        exactResultClass(output, inspectWrappedResult: true)
+    }
+
+    private static func exactResultClass(_ output: JSONValue, inspectWrappedResult: Bool) -> ExactResultClass {
+        guard case .object(let object) = output else {
+            return output == .null ? .unknown : .succeeded
+        }
+        if case .string(let written)? = object["result_class"], let ending = ExactResultClass(rawValue: written) { return ending }
+        switch MacControlReceiptOutcome.projecting(envelope: output) {
+        case .succeeded?: return .succeeded
+        case .failed?: return .failed
+        case .refused?: return .refused
+        case .cancelled?: return .cancelled
+        case .timedOut?: return .timeout
+        case .running?, .effectUnconfirmed?: return .unknown
+        case nil: break
+        }
+        let status: String? = {
+            guard case .string(let raw)? = object["status"] ?? object["state"] else { return nil }
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }()
+        let completed = status.map(successStatuses.contains) == true
+        if case .bool(true)? = object["refused"] { return .refused }
+        if let status, ["denied", "rejected", "refused"].contains(status) { return .refused }
+        if let status, ["cancelled", "canceled", "stopped"].contains(status) { return .cancelled }
+        if inspectWrappedResult, case .object? = object["result"], let result = object["result"] {
+            switch exactResultClass(result, inspectWrappedResult: false) {
+            case .refused: return .refused
+            case .cancelled: return .cancelled
+            case .failed: return .failed
+            case .timeout: return .timeout
+            case .succeeded, .unknown: break
+            }
+        }
+        if let error = object["error"], error != .null,
+           error.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != true { return .failed }
+        if let code = object["error_code"], code != .null, !(status == "partial" && object["ok"] == .bool(true)) { return .failed }
+        if object["outcome"] == .string("unmet") || object["outcome"] == .string("failed") { return .failed }
+        if object["ok"] == .bool(false) || object["success"] == .bool(false) { return .failed }
+        if case .bool(true)? = object["isError"] { return .failed }
+        if case .bool(true)? = object["is_error"] { return .failed }
+        if case .bool(true)? = object["failed"] { return .failed }
+        if !completed, case .bool(true)? = object["timed_out"] { return .timeout }
+        if case .bool(true)? = object["timeout"] { return .timeout }
+        if let status, failureStatuses.contains(status) { return .failed }
+        if let status, ["timeout", "timed_out"].contains(status) { return .timeout }
+        if !completed, let exitCode = object["exit_code"]?.doubleValue, exitCode != 0 { return .failed }
+        if saysOutcomeOpen(output) { return .unknown }
+        if completed || object["ok"] == .bool(true) || object["success"] == .bool(true)
+            || object["outcome"] == .string("succeeded") || object["execution"] == .string("executed") { return .succeeded }
+        if object["exit_code"]?.doubleValue == 0 { return .succeeded }
+        let namesAnEnding = ["status", "state", "outcome", "verification", "original_result_class"].contains { object[$0] != nil }
+        return namesAnEnding ? .unknown : .succeeded
+    }
+}

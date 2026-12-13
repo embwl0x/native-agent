@@ -1,0 +1,202 @@
+import Foundation
+import Darwin
+import NativeAgentShared
+import NativeAgentCore
+import PersistenceCore
+import SenseCore
+// Blueprint: | `AgentJobStore.swift` | Locked and checked job persistence, report storage, an ended line's reopening and retention. |
+
+public struct AgentJobStore: Sendable {
+    public let fileURL: URL
+    static let retained = 256
+    static let readable = 16 * 1024 * 1024
+
+    public struct Failure: Error, LocalizedError, Sendable {
+        public let message: String
+        public var errorDescription: String? { message }
+    }
+
+    public init(dataRoot: URL) { fileURL = dataRoot.appendingPathComponent("agents/jobs.json") }
+
+    private var files: URL { fileURL.deletingLastPathComponent().appendingPathComponent("jobs", isDirectory: true) }
+
+    func reportURL(_ id: String, _ digest: String) -> URL { files.appendingPathComponent(id + "." + digest + ".report.md") }
+
+    func saveReport(_ text: String, for id: String) throws -> String {
+        let data = Data(text.utf8), digest = SHA256Hex.of(data)
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try DurableFiles.writeDataAtomicDurable(data, to: reportURL(id, digest))
+        return digest
+    }
+
+    func wholeReport(_ job: AgentJob) throws -> String? {
+        guard let digest = job.report?.whole else { return nil }
+        guard Self.isDigest(digest) else { throw CocoaError(.fileReadCorruptFile) }
+        let data = try Data(contentsOf: reportURL(job.id, digest))
+        guard SHA256Hex.of(data) == digest else { throw CocoaError(.fileReadCorruptFile) }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func isDigest(_ text: String) -> Bool {
+        text.utf8.count == 64 && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    func glances() throws -> [AgentScreen.JobGlance] {
+        try jobs().sorted { $0.startedAt > $1.startedAt }.map { job in
+            AgentScreen.JobGlance(id: job.id, agent: job.agent, name: job.name, own: job.isOwn, state: job.state.rawValue,
+                working: !job.state.isTerminal, brief: job.brief, desk: job.desk, at: job.startedAt, helper: job.helper?.name)
+        }
+    }
+
+    public func jobs() throws -> [AgentJob] { try locked { try load() } }
+
+    public func job(_ id: String) throws -> AgentJob {
+        guard let job = try jobs().first(where: { $0.id == id }) else {
+            throw Failure(message: "No job is called \(id). agent.contacts lists who you can give work to.")
+        }
+        return job
+    }
+
+    func insert(_ job: AgentJob) async throws {
+        let before = try jobs()
+        var settled: [String: String] = [:]
+        if before.count >= Self.retained {
+            let open: Set<String>
+            do {
+                open = Set(try await Attention.owed(dataRoot: fileURL.deletingLastPathComponent().deletingLastPathComponent())
+                    .compactMap { $0.happening?.subject })
+            } catch {
+                throw Failure(message: """
+                    \(Self.retained) jobs are kept and none was retired to make room, because which ended jobs still have a return \
+                    open in Attention could not be read: \(error.localizedDescription)
+                    """)
+            }
+            for job in before where job.state.isTerminal && job.returnOwed != true && !open.contains("job:" + job.id) { settled[job.id] = job.returnOnce }
+        }
+        try locked {
+            var rows = try load()
+            guard !rows.contains(where: { $0.id == job.id }) else { throw Failure(message: "Job \(job.id) already exists; nothing was started.") }
+            rows.append(job)
+            while rows.count > Self.retained, let oldest = rows.indices.filter({
+                rows[$0].state.isTerminal && rows[$0].returnOwed != true && settled[rows[$0].id] == rows[$0].returnOnce })
+                .min(by: { rows[$0].updatedAt < rows[$1].updatedAt }) { rows.remove(at: oldest) }
+            guard rows.count <= Self.retained else {
+                throw Failure(message: "\(Self.retained) jobs are running or awaiting return. Nothing was started.")
+            }
+            try save(rows)
+            retireFiles(keeping: Set(rows.map(\.id)))
+        }
+    }
+
+    private func retireFiles(keeping live: Set<String>) {
+        guard (try? FileManager.default.attributesOfItem(atPath: files.path)[.type]) as? FileAttributeType == .typeDirectory,
+              let names = try? FileManager.default.contentsOfDirectory(atPath: files.path) else { return }
+        for name in names {
+            let parts = name.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+            guard let id = parts.first, AgentJob.isID(id), !live.contains(id),
+                  parts == [id, "patch"] || (parts.count == 4 && parts[1].utf8.count == 64 && parts[2...] == ["report", "md"]) else { continue }
+            _ = unlink(files.appendingPathComponent(name).path)
+        }
+    }
+
+    func withdraw(_ id: String) throws {
+        try locked {
+            var rows = try load()
+            rows.removeAll { $0.id == id && $0.state == .working && $0.session == nil }
+            try save(rows)
+        }
+    }
+
+    @discardableResult
+    func update(_ id: String, _ change: (inout AgentJob) throws -> Void) throws -> AgentJob {
+        try locked {
+            var rows = try load()
+            guard let i = rows.firstIndex(where: { $0.id == id }) else { throw Failure(message: "Job \(id) is no longer in \(fileURL.path).") }
+            let before = rows[i]
+            try change(&rows[i])
+            guard rows[i] != before else { return rows[i] }
+            rows[i].updatedAt = Date()
+            if rows[i].state.isTerminal, rows[i].endedAt == nil { rows[i].endedAt = rows[i].updatedAt }
+            try save(rows)
+            return rows[i]
+        }
+    }
+
+    func reopen(_ id: String, _ change: (inout AgentJob) throws -> Bool) throws -> AgentJob? {
+        try locked {
+            var rows = try load()
+            guard let i = rows.firstIndex(where: { $0.id == id }) else { throw Failure(message: "Job \(id) is no longer in \(fileURL.path).") }
+            let superseded = rows[i].report?.whole
+            guard try change(&rows[i]) else { return nil }
+            rows[i].updatedAt = Date()
+            try save(rows)
+            if let superseded, Self.isDigest(superseded), rows[i].report?.whole != superseded { _ = unlink(reportURL(id, superseded).path) }
+            return rows[i]
+        }
+    }
+
+    func finish(_ id: String, _ change: (inout AgentJob) -> Void) throws -> AgentJob? {
+        var owesReturn = false
+        let job = try update(id) {
+            guard !$0.state.isTerminal else { return }
+            change(&$0)
+            if $0.state.isTerminal, $0.stoppedByHer != true {
+                $0.returnOwed = true
+                owesReturn = true
+            }
+        }
+        return owesReturn ? job : nil
+    }
+
+    func confirmReturn(_ id: String) throws {
+        try locked {
+            var rows = try load()
+            guard let i = rows.firstIndex(where: { $0.id == id && $0.returnOwed == true }) else { return }
+            rows[i].returnOwed = nil
+            try save(rows)
+        }
+    }
+
+    func locked<T>(_ work: () throws -> T) throws -> T {
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                               attributes: [.posixPermissions: 0o700])
+        return try CredentialFileLock.withLock(fileURL, work)
+    }
+
+    func savedBytes() throws -> Data? {
+        do { return try Data(contentsOf: fileURL) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+    }
+
+    func decodeJobs(_ data: Data) throws -> [AgentJob] {
+        guard data.count <= Self.readable else { throw Failure(message: "\(fileURL.path) is too large to read safely; it was left as it is.") }
+        let rows = try JSONDecoder().decode([AgentJob].self, from: data)
+        guard Set(rows.map(\.id)).count == rows.count, rows.allSatisfy({ AgentJob.isID($0.id) }) else {
+            throw Failure(message: "Saved jobs contain an invalid or duplicate job identity.")
+        }
+        return rows
+    }
+
+    private func load() throws -> [AgentJob] {
+        var rows: [AgentJob]
+        do {
+            guard let data = try savedBytes() else { return [] }
+            rows = try decodeJobs(data)
+        } catch { throw repairFailure(error) }
+        let life = try DataRootLife.current(in: fileURL.deletingLastPathComponent().deletingLastPathComponent())
+        for i in rows.indices where DataRootLife.life(of: rows[i].lifeID) != life {
+            rows[i].returnOwed = nil
+            guard !rows[i].state.isTerminal else { continue }
+            rows[i].state = .stopped
+            rows[i].restored = true
+            rows[i].detail = "Stopped (restored): this job ran in an earlier life of this data root. Its session is not resumed."
+        }
+        return rows
+    }
+
+    func save(_ rows: [AgentJob]) throws {
+        let data = try JSONEncoder().encode(rows)
+        guard data.count <= Self.readable else { throw Failure(message: "Saving would make \(fileURL.path) too large to read; nothing was saved.") }
+        try DurableFiles.writeDataAtomicDurable(data, to: fileURL)
+    }
+}

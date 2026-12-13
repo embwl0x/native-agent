@@ -1,5 +1,3 @@
-// Studio stance scales measured work feeling; neutral entries move nothing. Stable journal ids publish pointers, never response prose or social affect.
-
 import Foundation
 import NativeAgentShared
 import NativeAgentCore
@@ -8,14 +6,10 @@ import SenseCore
 // Blueprint: | `CognitiveSubstrate+StudioEvents.swift` | Studio journal event and felt projections, ingestion and cognitive delivery bus |
 
 public extension CognitiveEvent {
-    /// Owner-measured feeling uses this metadata contract.
     static let feltValenceMetadataKey = "feltValence"
     static let feltArousalMetadataKey = "feltArousal"
-    /// Retain journal identity so dream summaries cite the source.
-    static let studioEntryIDMetadataKey = "studioEntryId"
     static let studioStanceMetadataKey = "studioStance"
 
-    /// Measured feeling replaces per-kind inference so one entry cannot count twice.
     var carriesMeasuredFeltValence: Bool {
         switch metadata[Self.feltValenceMetadataKey] {
         case .some(.double), .some(.int): true
@@ -34,7 +28,6 @@ public struct StudioJournalFelt: Sendable, Equatable {
 
 public extension CognitiveSubstrate {
 
-    /// Share the body's measured-resolution ceiling to keep work feeling composed.
     static let studioJournalFeltCeiling = 0.7
 
     func studioJournalFelt(for entry: StudioJournalEntry) -> StudioJournalFelt {
@@ -56,38 +49,35 @@ public extension CognitiveSubstrate {
         for entry: StudioJournalEntry
     ) throws -> CognitiveEvent? {
         let title = entry.work.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty, !entry.id.isEmpty else { return nil }
+        guard !title.isEmpty else { return nil }
+        let subject = CognitiveSubjectReference(
+            type: CognitiveSubjectReference.studioEntryType, id: entry.id,
+            label: TextClipping.prefixOrWhole(title, maxCharacters: 120))
+        guard let entryID = subject.studioEntryID else { return nil }
+        let eventID = "studio_journal:\(entryID)"
         let felt = studioJournalFelt(for: entry)
         guard let occurredAt = NativeTimestampFormat.parseISO8601FractionalFirst(entry.recordedAt) else {
-            throw CognitiveArtifactCodec.FieldFailure(path: "studio_journal:\(entry.id).recordedAt")
+            throw CognitiveArtifactCodec.FieldFailure(path: "\(eventID).recordedAt")
         }
-        // A continuity node names the act and points to the journal; copying the judgment would create competing records.
         let summary = "Journal entry on \(TextClipping.prefixOrWhole(title, maxCharacters: 120)) "
             + "— stance \(entry.stance.kind.rawValue)."
         return CognitiveEvent(
-            id: "studio_journal:\(entry.id)",
+            id: eventID,
             kind: .assistantTurnCompleted,
-            subject: CognitiveSubjectReference(
-                type: "studio_entry",
-                id: entry.id,
-                label: TextClipping.prefixOrWhole(title, maxCharacters: 120)
-            ),
+            subject: subject,
             sourceClass: .selfReported,
             occurredAt: occurredAt,
             summary: summary,
-            // A neutral entry is not merely valence-zero, it is unimportant: nothing about it should draw attention it did not earn.
             importance: abs(felt.valence).clamped01(),
             metadata: [
                 CognitiveEvent.feltValenceMetadataKey: .double(felt.valence),
                 CognitiveEvent.feltArousalMetadataKey: .double(felt.arousal),
-                CognitiveEvent.studioEntryIDMetadataKey: .string(entry.id),
                 CognitiveEvent.studioStanceMetadataKey: .string(entry.stance.kind.rawValue),
                 "studioOriginKind": .string(entry.origin.kind.rawValue),
             ]
         )
     }
 
-    /// Put one filed entry on the bus. Idempotent by the event's stable id: the field's seen-event check makes a replay inert.
     func ingestStudioJournalEntry(_ entry: StudioJournalEntry) async {
         do {
             guard let event = try studioJournalEvent(for: entry) else { return }
@@ -113,7 +103,6 @@ public actor StudioJournalCognitiveBus {
         warnedAboutMissingSink = false
     }
 
-    /// Publish a filed entry after its durable write. Missing delivery is reported; it cannot undo that write.
     public func publish(_ entry: StudioJournalEntry) async {
         guard let sink else {
             if !warnedAboutMissingSink {

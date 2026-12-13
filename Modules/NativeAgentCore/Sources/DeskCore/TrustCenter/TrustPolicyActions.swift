@@ -28,7 +28,6 @@ public struct TrustPolicyActions: Sendable {
         ])
     }
 
-    /// Compare edited-field baselines under the canonical write lock so conflicts refuse while unrelated choices survive.
     public func saveMacControlPolicy(
         _ policy: MacControlPolicyWireSnapshot,
         comparedTo baseline: MacControlPolicyWireSnapshot,
@@ -42,7 +41,7 @@ public struct TrustPolicyActions: Sendable {
             dataRoot: dataRoot,
             guardedByLockedPolicy: { locked in
                 try guardedByLockedPolicy?(locked)
-                let current = try TrustPolicy(policyObject: SwiftNativeTrustCenter.normalizeTrustPolicy(locked))
+                let current = try TrustPolicy(policyObject: TrustCenter.normalizeTrustPolicy(locked))
                     .macControlPolicy ?? MacControlPolicyWireSnapshot()
                 let currentValues = current.wireValue.mapValues { JSONValue(fromFoundation: $0) }
                 guard changedKeys.allSatisfy({ currentValues[$0] == baselineValues[$0] }) else {

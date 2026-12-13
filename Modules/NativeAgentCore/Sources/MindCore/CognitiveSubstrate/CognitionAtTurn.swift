@@ -7,7 +7,6 @@ public struct CognitionAtTurn: Sendable, Equatable {
     public let capsule: CognitiveCapsule?
     public let posture: OrganismBehaviorPosture?
     public let capsulePresentationCommit: CognitiveCapsulePresentationCommit?
-    /// Trace `mind.why` only after delivery so previews cannot claim a cue was read.
     public let why: JSONValue?
 
     public init(

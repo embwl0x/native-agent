@@ -1,4 +1,3 @@
-
 import SenseCore
 import Foundation
 import NativeAgentShared
@@ -12,15 +11,16 @@ public enum MemoryMoments {
     public static let kind = "moment"
     public static let sourcePrefix = "moment-promoter"
 
-    /// Both lane and kind establish moment identity; rows without a lane still carry their kind.
     public static func isMoment(_ metadata: JSONValue?) -> Bool {
-        guard case .object(let obj)? = metadata else { return false }
-        if case .string(let value)? = obj["lane"] { return value == lane }
-        if case .string(let value)? = obj["kind"] { return value == kind }
-        return false
+        let fields = metadata?.objectValue
+        return isMoment(lane: fields?["lane"]?.stringValue, kind: fields?["kind"]?.stringValue)
     }
 
-    /// Keep the conversation seat visible without treating acceptance as proof that the user said it. The promoter's source names the original seat.
+    static func isMoment(lane: String?, kind: String?) -> Bool {
+        if let lane { return lane == Self.lane }
+        return kind == Self.kind
+    }
+
     public static func recallOrigin(source: String?, metadata: JSONValue?, dataRoot: URL = defaultDataRoot()) -> JSONValue? {
         guard isMoment(metadata) || source?.hasPrefix("\(sourcePrefix):") == true else { return nil }
         let sourceSession = source.flatMap {

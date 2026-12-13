@@ -9,7 +9,6 @@ public enum SenseCorner: Hashable, Codable, Sendable {
     case stream(id: String)
     case need(id: String)
 
-    /// Use prefixed registry keys to distinguish apps from files and other corners.
     public var key: String {
         switch self {
         case .app(let id): "app:\(id)"

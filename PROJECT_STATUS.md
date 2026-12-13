@@ -6,7 +6,7 @@ where behavior depends on a live service or surface.
 ## What the checkout does
 
 `NativeAgentEngine` runs in the Mac app. `TurnAdmission` connects chat ingress
-to `SwiftNativeChatOrchestrationClient`. The same `Turn` reaches provider
+to `TurnRunner`. The same `Turn` reaches provider
 requests, `AppToolExecutor` and settlement. `Attention` commits happenings to
 `ExperienceStore` for `NativeCognitionRuntime`. Scheduled work reaches the
 body through `OneClock` and authored behavior runs through `OwnedProgramRunner`.
@@ -15,7 +15,7 @@ follows those connections through the Face.
 
 | Area | Current source |
 |---|---|
-| Work and helpers | `SwiftNativeDeskStore` holds Desk work. Find helper admission and execution in the [Architecture Blueprint](docs/ARCHITECTURE_BLUEPRINT.md#high-level-flow). See [Desk](docs/DESK.md) and [Session conversations](docs/session-conversations.md). |
+| Work and helpers | `DeskStore` holds Desk work. Find helper admission and execution in the [Architecture Blueprint](docs/ARCHITECTURE_BLUEPRINT.md#high-level-flow). See [Desk](docs/DESK.md) and [Session conversations](docs/session-conversations.md). |
 | Growth | `AbilityStore` holds installed executable parts. `InstalledSkillInventory` reads built-in guidance from the persona. See the [part contract](docs/skill_manifest_spec.md#the-one-form). |
 | Web search | `WebSearchRoutes` reads the configured SearXNG service. Missing setup returns `searxng_not_configured`. See [One Door](docs/ONE_DOOR.md#extending-the-agents-reach). |
 | Mac presentation | `MainWindowContent` mounts the window shell. See [Where things are](docs/WHERE_THINGS_ARE.md) and [Face Link](Modules/NativeAgentCore/FACE_LINK.md). |
@@ -35,7 +35,7 @@ follows those connections through the Face.
   `AppActionEnvironment` handles a returned permission remedy.
   `InlineInteractionCoordinator` files inline permission cards.
   `NativeAgentChatApprovalFiler` files ordinary pending approvals in
-  `SwiftNativeApprovalInbox`.
+  `ApprovalInbox`.
 
 Use the [documentation guide](docs/README.md) for other owner contracts and
 [AGENTS.md](AGENTS.md) for checkout verification.

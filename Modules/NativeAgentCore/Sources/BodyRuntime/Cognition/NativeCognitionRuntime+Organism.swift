@@ -7,7 +7,7 @@ import NativeAgentCore
 import DeskCore
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `NativeCognitionRuntime+Organism.swift` | Admit organism signals and affect updates |
+// Blueprint: | `NativeCognitionRuntime+Organism.swift` | Organism signals, affect updates and debug override receipts |
 
 extension NativeCognitionRuntime {
     func startApprovalLifecycleObservationIfNeeded() async {
@@ -31,12 +31,11 @@ extension NativeCognitionRuntime {
         return UUID(uuidString: id)
     }
 
-    /// Save an already-life retry before acknowledging approval so live and nightly recovery paths share durable proof.
     public func applyCareLifeApproval(_ record: ApprovalRecord) async {
         guard record.decision == "approved", let id = Self.careLifeCardCareID(record) else { return }
         guard await substrateForIntegration().deepenCareToLife(id, source: "approval:\(record.id)") else { return }
         do {
-            try await SwiftNativeApprovalInbox(root: dataRoot).annotateExecution(
+            try await ApprovalInbox(root: dataRoot).annotateExecution(
                 record.id, executedAction: .object(["op": .string("care_life"), "careId": .string(id.uuidString),
                                                     "applied": .bool(true)]),
                 detail: "It is part of who I am now (life depth).")
@@ -45,10 +44,8 @@ extension NativeCognitionRuntime {
         }
     }
 
-    /// Restore only pending expectations; replaying terminal decisions would create fresh relief.
-    /// Preserve correlation across restart and ignore duplicate timestamps.
     func reconcilePendingApprovalExpectationsAtBootstrap() async {
-        let inbox = SwiftNativeApprovalInbox(root: dataRoot)
+        let inbox = ApprovalInbox(root: dataRoot)
         guard let pending = try? await inbox.list(filter: .pending) else { return }
         for record in pending {
             let source = Self.approvalLifecycleSource(for: record)
@@ -57,8 +54,6 @@ extension NativeCognitionRuntime {
                 sourceOrgan: source,
                 correlationID: record.id
             )
-            // Retained continuity already owns a live expectation; replay would inflate evidence and shift its horizon.
-            // Rearm only missing or expired rows still pending in the canonical inbox.
             if existing?.status == .pending { continue }
             await ingestApprovalLifecycleEvent(
                 ApprovalLifecycleEvent(phase: .requested, record: record),
@@ -110,7 +105,6 @@ extension NativeCognitionRuntime {
         "approval.\(record.action.isEmpty ? "unknown" : record.action)"
     }
 
-    /// Ingest notable resolutions directly into substrate, never back through the somatic bus, to prevent a body feedback loop.
     func drainFeltResolutionsIntoSubstrate(mindEpoch: UInt64? = nil) async {
         for felt in await organismKernel.drainResolutionFelt() {
             let isRelief = felt.kind == .relief
@@ -151,7 +145,6 @@ extension NativeCognitionRuntime {
         }
     }
 
-    /// Dormant bodies owe no effect; awake bodies acknowledge only durable identity claims so retries cannot sleep twice.
     public func completeDreamSignal(id: UUID, occurredAt: Date, metadata: [String: JSONValue], epoch: UInt64, parent: Turn) async throws -> Bool {
         await bootstrap()
         guard !isFlushedForTermination else {
@@ -159,7 +152,6 @@ extension NativeCognitionRuntime {
         }
         if let bootstrapFailure { throw PersistenceCoreError.ioFailure(bootstrapFailure) }
         guard await substrate.forgettingEpochs().mind == epoch else { throw CognitiveWriteDiscarded() }
-        // Dream completion is independent of optional body effects; the journal checkpoint witnesses no-effect settlement.
         if !(await organismKernel.snapshot().enabled) {
             _ = await runEventDrivenReplay(
                 reason: "replay_event:\(SomaticSignalKind.dreamCompleted.rawValue)", material: nil)
@@ -172,11 +164,9 @@ extension NativeCognitionRuntime {
             try Task.checkCancellation()
             let signal = SomaticSignal(id: id, kind: .dreamCompleted, sourceOrgan: "dream",
                 occurredAt: occurredAt, intensity: 0.62, valence: 0.35, arousal: 0.12, metadata: metadata)
-            // Once admitted, Stop cannot abandon the body mutation's save.
-            let saved = await settle { [self] in
-                await self.settleDreamSignal(signal, mindEpoch: epoch, parent: parent)
+            try await settle { [self] in
+                try await self.settleDreamSignal(signal, mindEpoch: epoch, parent: parent).get()
             }
-            try saved.get()
         } else {
             guard await persistOrganismContinuity(reason: "dream:\(id.uuidString)") else {
                 throw PersistenceCoreError.ioFailure("dream completion body claim is not durable")
@@ -267,11 +257,8 @@ extension NativeCognitionRuntime {
         } catch {
             nativeLog("[organism] %@ field repair failed: %@", kind.rawValue, DreamPart.redact(error.localizedDescription))
         }
-        // Replay follows canonical dream/REM writes and rereads their durable owners; the signal carries no payload.
-        // One daily integrity pass covers out-of-process writes and crash-window event loss.
         if !isAdmissionClosed, kind == .dreamCompleted || kind == .remIntegrated {
             let reason = "replay_event:\(kind.rawValue)"
-            // Replay owns flight and terminal accounting; journal acknowledgement prevents duplicate dream reflection.
             _ = await runEventDrivenReplay(reason: reason, material: reflectionMaterial)
         }
     }
@@ -281,7 +268,6 @@ extension NativeCognitionRuntime {
         preferenceDefaults.set(enabled, forKey: Self.organismKernelEnabledKey)
         await refreshConfiguration()
         if enabled {
-            // Enabling effects cannot reload continuity over the body restored during opening.
             await refreshOrganismBodySchema(reason: "enabled")
             await persistOrganismContinuity(reason: "enabled")
         }
@@ -292,43 +278,57 @@ extension NativeCognitionRuntime {
     public func setOrganismDebugBodyOverride(
         scenario rawScenario: String,
         ttlSeconds: TimeInterval = 120
-    ) async throws -> OrganismSnapshot {
+    ) async throws -> (snapshot: OrganismSnapshot, debug: OrganismDebugBodyOverrideStatus) {
         let normalized = rawScenario.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let scenario = OrganismDebugBodyScenario(rawValue: normalized) else {
             throw OrganismDebugBodyOverrideError.unknownScenario(rawScenario)
         }
         let ttl = min(600, max(5, ttlSeconds))
-        organismDebugBodyOverride = OrganismDebugBodyOverride(
+        let override = OrganismDebugBodyOverride(
             scenario: scenario,
             expiresAt: Date().addingTimeInterval(ttl)
         )
-        await refreshOrganismBodySchema(reason: "debug override")
-        let snapshot = await organismKernel.snapshot()
-        publishRuntimeChange(reason: "organism:debug_override")
-        return snapshot
+        let snapshot = await applyOrganismDebugBodyOverride(override)
+        return (snapshot, OrganismDebugBodyOverrideStatus(scenario: override.scenario, expiresAt: override.expiresAt))
     }
 
     public func clearOrganismDebugBodyOverride() async -> OrganismSnapshot {
-        organismDebugBodyOverride = nil
+        await applyOrganismDebugBodyOverride(nil)
+    }
+
+    private func applyOrganismDebugBodyOverride(_ override: OrganismDebugBodyOverride?) async -> OrganismSnapshot {
+        organismDebugBodyOverride = override
+        let previous = organismDebugOverrideSettled
+        let settled = ScopedWaiter()
+        organismDebugOverrideSettled = settled
+        defer {
+            if organismDebugOverrideSettled === settled { organismDebugOverrideSettled = nil }
+            settled.resume()
+        }
+        if let previous { await Task { await previous.park() }.value }
+
+        if let override {
+            let (liveRead, fixedAt, sample) = await liveOrganismBodySample()
+            let canonicalAffect = await substrate.canonicalAffectProjection(at: fixedAt)
+            let simulated = Self.simulatedOrganismBodyRead(base: liveRead, scenario: override.scenario, now: fixedAt)
+            let read = await organismKernel.refreshBodySchemaAndFrozenRead(simulated, sample: sample, canonicalAffect: canonicalAffect,
+                                                                           fixedAt: fixedAt)
+            publishRuntimeChange(reason: "organism:debug_override")
+            return read.snapshot
+        }
+        let sample = await organismKernel.beginBodySample()
+        let (pressure, fixedAt) = await resourcePressureSample()
         let phoneDelivery = await organismKernel.latestPrediction(ofKind: .phoneDelivery)
         var liveRead = await Self.makeOrganismBodyRead(
             dataRoot: dataRoot,
             mobileConfigured: await checkedPhoneNotificationConfiguration(),
+            now: fixedAt,
             phoneDeliveryPrediction: phoneDelivery
         )
-        liveRead.resourcePressureReading = (await resourcePressureSample()).reading
-        await organismKernel.refreshBodySchema(liveRead)
-        let snapshot = await organismKernel.snapshot()
+        liveRead.resourcePressureReading = pressure
+        let read = await organismKernel.refreshBodySchemaAndFrozenRead(liveRead, sample: sample, fixedAt: fixedAt)
         publishRuntimeChange(reason: "organism:debug_override_cleared")
-        return snapshot
-    }
-
-    public func organismDebugBodyOverrideStatus() async -> OrganismDebugBodyOverrideStatus? {
-        guard let override = activeOrganismDebugBodyOverride(now: Date()) else { return nil }
-        return OrganismDebugBodyOverrideStatus(
-            scenario: override.scenario,
-            expiresAt: override.expiresAt
-        )
+        return read.snapshot
     }
 
     public func organismSnapshot() async -> OrganismSnapshot {
@@ -336,7 +336,6 @@ extension NativeCognitionRuntime {
         return await organismKernel.snapshot()
     }
 
-    /// Keep substrate and body epochs aligned on every exit so later caring, reaction and correction effects remain admissible.
     func syncBodyEpoch() async {
         let read = await organismKernel.epochAtRevision()
         await substrate.adoptBodyEpoch(read.epoch, revision: read.revision)
@@ -367,7 +366,6 @@ extension NativeCognitionRuntime {
                 error: "The organism kernel is disabled."
             )
         }
-        // Reset's new epoch excludes old body effects, never mind effects; failed saves restore damaged-continuity protection.
         let wasRestoreFrozen = organismRestoreFailedHard
         if reset {
             persistedOrganismFile = nil
@@ -395,7 +393,6 @@ extension NativeCognitionRuntime {
         return OrganismContinuityApplyOutcome(status: .applied, snapshot: snapshot, error: nil)
     }
 
-    /// Push quiet-hours invalidation into the body clock; unavailable preferences supply no diurnal input.
     private func refreshOrganismDiurnalClockIfInvalidated() async {
         guard !isFlushedForTermination, sourceWakes.clockDirty else { return }
         sourceWakes.clockDirty = false
@@ -405,25 +402,45 @@ extension NativeCognitionRuntime {
             await organismKernel.configureDiurnalClock(nil)
             return
         }
-        await organismKernel.configureDiurnalClock(
-            window.flatMap { OrganismDiurnalClock(quietStartHour: $0.startHour, quietEndHour: $0.endHour) }
-        )
+        if let window {
+            await organismKernel.configureDiurnalClock(
+                OrganismDiurnalClock(quietStartHour: window.startHour, quietEndHour: window.endHour)
+            )
+            return
+        }
+        await organismKernel.configureDiurnalClock(knownRhythm()?.nightCenterHour.flatMap { OrganismDiurnalClock(troughHour: $0) })
     }
 
     func refreshOrganismBodySchema(reason _: String) async {
-        let (sample, fixedAt) = await organismBodySample()
+        let (read, fixedAt, sample) = await organismBodySample()
         let canonicalAffect = await substrate.canonicalAffectProjection(at: fixedAt)
         await organismKernel.refreshBodySchema(
-            sample,
-            canonicalAffect: canonicalAffect
+            read,
+            sample: sample,
+            canonicalAffect: canonicalAffect,
+            fixedAt: fixedAt
         )
     }
 
-    func organismBodySample() async -> (read: OrganismBodyRead, fixedAt: Date) {
+    func organismBodySample() async -> (read: OrganismBodyRead, fixedAt: Date, sample: OrganismKernel.BodySample) {
+        let (liveRead, fixedAt, sample) = await liveOrganismBodySample()
+        if let override = organismDebugBodyOverride, override.expiresAt > fixedAt {
+            return (Self.simulatedOrganismBodyRead(
+                base: liveRead,
+                scenario: override.scenario,
+                now: fixedAt
+            ), fixedAt, sample)
+        }
+        organismDebugBodyOverride = nil
+        return (liveRead, fixedAt, sample)
+    }
+
+    private func liveOrganismBodySample() async -> (read: OrganismBodyRead, fixedAt: Date, sample: OrganismKernel.BodySample) {
+        let sample = await organismKernel.beginBodySample()
         let (resourcePressure, fixedAt) = await resourcePressureSample()
         await refreshOrganismDiurnalClockIfInvalidated()
         var liveRead: OrganismBodyRead
-        if let cached = cachedBodyRead, fixedAt.timeIntervalSince(cached.at) < 2.0 {
+        if let cached = cachedBodyRead, (0..<2.0).contains(fixedAt.timeIntervalSince(cached.at)) {
             liveRead = cached.read
         } else {
             liveRead = await bodyReadOrder.read({
@@ -443,24 +460,6 @@ extension NativeCognitionRuntime {
         } else {
             liveRead.providerPathBelief = nil
         }
-        if let override = organismDebugBodyOverride, override.expiresAt > fixedAt {
-            return (Self.simulatedOrganismBodyRead(
-                base: liveRead,
-                scenario: override.scenario,
-                now: fixedAt
-            ), fixedAt)
-        } else {
-            organismDebugBodyOverride = nil
-            return (liveRead, fixedAt)
-        }
-    }
-
-    private func activeOrganismDebugBodyOverride(now: Date) -> OrganismDebugBodyOverride? {
-        guard let override = organismDebugBodyOverride else { return nil }
-        guard override.expiresAt > now else {
-            organismDebugBodyOverride = nil
-            return nil
-        }
-        return override
+        return (liveRead, fixedAt, sample)
     }
 }

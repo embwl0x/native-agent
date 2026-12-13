@@ -6,14 +6,11 @@ import NativeAgentShared
 // Blueprint: | `CaringReceiptLog.swift` | Read and amend checked caring receipts |
 
 
-/// Record appraisal interpretations and the body's later response as immutable details of the same heard experience (the appraised turn's
-/// `Turn.id`). The row's `turn` stays the cognitive subject (`session:message`) the substrate names it by.
 actor CaringReceiptLog {
     private let dataRoot: URL
 
     init(dataRoot: URL) { self.dataRoot = dataRoot }
 
-    /// Record verdict metadata, never message text. `heard` is the appraised turn's id; empty when the moment did not carry it.
     func record(
         _ request: CaringAppraisalRequest, heard: String, model: String?, surface: String,
         verdict: CaringAppraisalVerdict?
@@ -42,7 +39,6 @@ actor CaringReceiptLog {
         } catch { retainFailure(error, session: receiptSessionKey(request.session), turn: request.turn) }
     }
 
-    /// Match the sink's shortened session ID to the receipt's stored prefix.
     private func receiptSessionKey(_ session: String) -> String {
         String(session.prefix(8))
     }
@@ -115,8 +111,6 @@ actor CaringReceiptLog {
             tap: "Repair the caring details in the experience record; settle the receipt only, without repeating the feeling or dose.")
     }
 
-    /// A dosing detail requires a recorded appraisal and is about the same heard experience, read from that appraisal; absence remains repair owed,
-    /// and repeated settlement writes nothing.
     private func amend(session: String, turn: String, dosing: Dosing) async {
         do { try await amendChecked(session: session, turn: turn, dosing: dosing) }
         catch { retainFailure(error, session: session, turn: turn) }

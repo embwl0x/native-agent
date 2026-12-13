@@ -10,9 +10,7 @@ public enum PairedPhoneAuthority {
         public let id: String
         public let publicKey: Data
         public var status: Status
-        /// The phone acknowledged this Mac's acceptance. Until it does, that acceptance is owed to the phone and resent.
         public var confirmed: Bool?
-        /// This acceptance's identity, new each time the phone becomes paired; only an acknowledgement echoing it settles what is owed.
         public var acceptance: String?
 
         public init(id: String, publicKey: Data, status: Status, confirmed: Bool? = nil, acceptance: String? = nil) {

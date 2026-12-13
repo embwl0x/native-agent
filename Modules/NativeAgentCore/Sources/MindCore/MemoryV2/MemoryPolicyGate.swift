@@ -1,6 +1,4 @@
 import NativeAgentShared
-// Reread saved authority at each use so settings take effect on the next turn. Missing keys share TrustCenter defaults; saved damage stays unavailable. Keep
-// the reader in MemoryV2 so every consuming module shares it.
 
 import Foundation
 import NativeAgentCore
@@ -10,10 +8,9 @@ import DeskCore
 
 public enum MemoryPolicyGate {
 
-    /// Synchronous memory readers use TrustCenter's checked snapshot; the typed policy owns missing-field defaults.
     private static func policy(dataRoot: URL?) throws -> TrustMemoryPolicy {
         let root = dataRoot ?? PersistenceCore.defaultDataRoot()
-        let snapshot = try SwiftNativeTrustCenter(dataRoot: root).loadAuthorizationSnapshotChecked()
+        let snapshot = try TrustCenter(dataRoot: root).loadAuthorizationSnapshotChecked()
         return try TrustPolicy(policyObject: snapshot.policy).memoryPolicy ?? TrustMemoryPolicy()
     }
 
@@ -21,7 +18,6 @@ public enum MemoryPolicyGate {
         try policy(dataRoot: dataRoot).knowledge_graph_enabled
     }
 
-    /// A disabled mind setting and unreadable storage remain different outcomes.
     public static func knowledgeGraphFailure(dataRoot: URL) -> ToolFailureError? {
         do {
             if try knowledgeGraphEnabled(dataRoot: dataRoot) { return nil }

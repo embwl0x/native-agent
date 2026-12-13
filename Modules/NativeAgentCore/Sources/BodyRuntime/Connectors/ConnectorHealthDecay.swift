@@ -17,7 +17,6 @@ public enum ConnectorHealthDecay {
 
     public static let configuredAuth = "configured"
 
-    /// Only credential-backed runtime receipts may stamp proof; saved registry bytes cannot grant it.
     public static let proofSourceKey = "healthProofSource"
 
     public static let credentialProofSource = "credential"
@@ -28,7 +27,6 @@ public enum ConnectorHealthDecay {
         window: TimeInterval = provenWindow
     ) -> Verification {
         guard let lastSuccessAt else { return .configured }
-        // Future timestamps still prove a call happened; clock skew must not imply decay.
         return now.timeIntervalSince(lastSuccessAt) <= window ? .fresh : .stale
     }
 
@@ -58,7 +56,6 @@ public enum ConnectorHealthDecay {
             out["healthStatus"] = .string(unverifiedHealth)
             out["lastCheckedAt"] = .string(NativeTimestampFormat.fractionalUTCOffset(lastSuccessAt!))
         case .configured:
-            // Without a real check there is no honest lastCheckedAt to retain.
             out["authState"] = .string(configuredAuth)
             out["healthStatus"] = .string(unverifiedHealth)
             out["lastCheckedAt"] = .null

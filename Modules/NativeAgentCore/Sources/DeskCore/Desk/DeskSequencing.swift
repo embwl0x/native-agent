@@ -4,18 +4,12 @@ import PersistenceCore
 
 // Blueprint: | `DeskSequencing.swift` | `DeskSequencing.compute`: blockedness derives from edges without unblocking writes |
 
-// Derive blockedness from stored edges so settlement releases dependents without a second writer.
-// Inject now so every projection uses the same instant.
-// Authored feeds can contain cycles despite write gates; bound both graph walks to keep reads responsive.
-
-/// Bound pathological traversal so malformed feeds cannot hang every Desk read.
 let deskMaxGraphDepth = 512
 
 public enum DeskSequencing {
 
     public struct ItemPlan: Sendable, Equatable {
         public var handle: String
-        /// Only live nonterminal Desk blockers bind; experience conditions wait for a durable release.
         public var effectiveBlockers: [String]
         public var isDeferred: Bool
         public var isReady: Bool
@@ -52,6 +46,10 @@ public enum DeskSequencing {
             self.nextUp = nextUp
             self.children = children
         }
+
+        package func nextUp(in items: [DeskItem]) -> [String] {
+            DeskSequencing.nextUp(in: items, plans: byHandle)
+        }
     }
 
     public static let nextUpCap = 5
@@ -67,7 +65,6 @@ public enum DeskSequencing {
         }
     }
 
-    /// Malformed defer dates cannot silently hide work from both next-up and staleness.
     public static func isDeferred(_ item: DeskItem, now: Date) -> Bool {
         guard let raw = item.deferUntil?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
@@ -79,7 +76,6 @@ public enum DeskSequencing {
         item.status == .blocked && !item.requiresOwnerInput && !isDeferred(item, now: now)
     }
 
-    /// "Until a day" ends when that local day starts, so the day written is the day the work is back; an ISO instant keeps its exact time.
     public static func parseDeferStamp(_ raw: String) -> Date? {
         DeskClock.parseDay(raw) ?? DeskClock.parseISO(raw)
     }
@@ -96,7 +92,6 @@ public enum DeskSequencing {
         byHandle.reserveCapacity(items.count)
         for item in items { byHandle[item.handle] = item }
 
-        // Experience waits require a durable release so every Desk reader observes the same condition.
         func blocks(_ handle: String) -> Bool {
             if handle.hasPrefix("exp:") { return true }
             guard let item = byHandle[handle] else { return false }
@@ -110,8 +105,6 @@ public enum DeskSequencing {
             deferred[item.handle] = isDeferred(item, now: now)
         }
 
-        // An item needs its blockers and its unfinished children (it cannot finish before them). A cycle in what items need never
-        // clears, and an ancestor's internal wait holds none of the work it needs.
         var needs: [String: [String]] = [:]
         for item in items {
             needs[item.handle] = (effectiveBlockers[item.handle] ?? []).filter { !$0.hasPrefix("exp:") }
@@ -132,7 +125,6 @@ public enum DeskSequencing {
             return reached
         }
 
-        // Ancestor waits propagate to descendants; visited handles keep authored parent cycles finite.
         func ancestorObstructs(_ handle: String) -> Bool {
             var seen: Set<String> = [handle]
             var current = byHandle[handle]?.parent
@@ -144,7 +136,6 @@ public enum DeskSequencing {
                     in: .whitespacesAndNewlines).isEmpty == false { return true }
                 if deferred[cur] == true { return true }
                 if waitsOutsideSubtree.contains(cur) { return true }
-                // An internal wait exempts the work it needs: its named blockers, what they need, and the work beneath them.
                 if let blockers = effectiveBlockers[cur], !blockers.isEmpty, seen.isDisjoint(with: needed(by: cur)) { return true }
                 if onCycle.contains(cur) { return true }
                 current = ancestor.parent
@@ -158,8 +149,7 @@ public enum DeskSequencing {
             let blockers = effectiveBlockers[item.handle] ?? []
             let isDef = deferred[item.handle] ?? false
             let cyc = onCycle.contains(item.handle)
-            let descendants = SwiftNativeDeskStore.descendants(of: item.handle, in: children, maxDepth: deskMaxGraphDepth)
-            // External waits still obstruct even the descendants this item directly waits on.
+            let descendants = DeskStore.descendants(of: item.handle, in: children, maxDepth: deskMaxGraphDepth)
             if !blockers.isEmpty {
                 let internalHandles = Set(descendants.map(\.handle))
                 if blockers.contains(where: { !internalHandles.contains($0) }) { waitsOutsideSubtree.insert(item.handle) }
@@ -184,21 +174,23 @@ public enum DeskSequencing {
         for item in items where plans[item.handle]?.isReady == true && ancestorObstructs(item.handle) {
             plans[item.handle]?.isReady = false
         }
+        return Plan(byHandle: plans, nextUp: nextUp(in: items, plans: plans), children: children)
+    }
+
+    private static func nextUp(in items: [DeskItem], plans: [String: ItemPlan]) -> [String] {
         let ready = items.filter { plans[$0.handle]?.isReady == true }
         let ordered = ready.sorted { a, b in
             let ra = statusRank(a.status), rb = statusRank(b.status)
             if ra != rb { return ra < rb }
             if a.openedAt != b.openedAt { return a.openedAt < b.openedAt }
-            let sa = SwiftNativeDeskStore.aliasSeq(a.alias), sb = SwiftNativeDeskStore.aliasSeq(b.alias)
+            let sa = DeskStore.aliasSeq(a.alias), sb = DeskStore.aliasSeq(b.alias)
             if sa != sb { return sa < sb }
             return a.handle < b.handle
         }
-        return Plan(byHandle: plans, nextUp: Array(ordered.prefix(nextUpCap).map(\.handle)), children: children)
+        return ordered.prefix(nextUpCap).map(\.handle)
     }
 
 
-    /// Mark only the active-stack suffix when DFS closes a cycle.
-    /// Visit each node once and cap depth so malformed graphs cannot hang a read.
     static func cycleNodes(in items: [DeskItem], effectiveBlockers: [String: [String]]) -> Set<String> {
         var visited: Set<String> = []
         var onStack: Set<String> = []
@@ -214,7 +206,6 @@ public enum DeskSequencing {
                 return
             }
             if visited.contains(node) {
-                // Reaching a cyclic node does not place this caller on that cycle.
                 return
             }
             visited.insert(node)

@@ -37,9 +37,7 @@ public struct MemoryDisclosureClassification: Sendable, Codable, Equatable {
     }
 }
 
-/// Share record disclosure between automatic Context and explicit recall; TrustCenter independently authorizes the tool.
 public enum MemoryRecordDisclosurePolicy {
-    /// Persisted surface IDs share disclosure scope; standing bots use the agent's Trust for local-private memories.
     public static let allSurfaces: Set<String> = [
         "chat", "telegram", "ios", "slack", "bridge", "bot", WorkshopSurfaceVocabulary.canonical,
     ]
@@ -47,10 +45,8 @@ public enum MemoryRecordDisclosurePolicy {
         "chat", "telegram", "ios", "bridge", "bot", WorkshopSurfaceVocabulary.canonical,
     ]
 
-    /// The disclosure scope of a turn surface: the agent-bridge surface shares the `bridge` scope; every other surface is its own scope.
     public static func canonicalSurface(_ value: String) -> String {
         let normalized = TextNormalization.trimmedLowercased(value)
-        // PeerTurnEffectPolicy fences effects; peer sessions retain ordinary bridge recall.
         return normalized == "agent-bridge" ? "bridge" : normalized
     }
 
@@ -98,7 +94,6 @@ public enum MemoryRecordDisclosurePolicy {
         )
     }
 
-    /// Expired validity withholds current disclosure without deleting historical truth.
     public static func isTemporallyEligible(validTo: String?, at now: Date) -> Bool {
         guard let validTo else { return true }
         guard let expiry = MemoryRecallScoring.parseTimestamp(validTo) else { return false }

@@ -4,10 +4,8 @@ import Darwin
 import PersistenceCore
 // Blueprint: | `DeskCompactionBase.swift` | Check the persisted Desk fold base and round trip |
 
-/// Carry state and raw-history ledgers through the compacted prefix so replay can safely use only the tail.
 struct DeskCompactionBase: Sendable {
     let state: DeskState
-    /// Keep alias high-water across truncation so archived siblings' aliases cannot be reused.
     let aliasHighWater: [String: Int]
     let lastNonTerminal: [String: DeskNonTerminalRecord]
     let lastCompactedOpId: String
@@ -26,12 +24,10 @@ struct DeskCompactionBase: Sendable {
         ])
     }
 
-    /// Compaction-base decode requires every row and ledger key; the tail cannot replace missing data.
     static func fromJSON(_ value: JSONValue) -> DeskCompactionBase? {
         guard case .object(let obj) = value,
               case .int(1)? = obj["version"],
               let stateVal = obj["state"], let state = DeskState.fromJSON(stateVal),
-              // The sole snapshot must preserve every stored value.
               deskBaseRoundTripIsFaithful(decoded: state, onDisk: stateVal),
               case .string(let lastCompactedOpId)? = obj["lastCompactedOpId"],
               !lastCompactedOpId.isEmpty,
@@ -61,7 +57,6 @@ struct DeskCompactionBase: Sendable {
     }
 }
 
-/// Preserve exact accounting; synthesized ledgers or clamped bounds would change saved state.
 func deskBaseRoundTripIsFaithful(decoded state: DeskState, onDisk: JSONValue) -> Bool {
     state.toJSON() == onDisk
 }

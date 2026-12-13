@@ -1,4 +1,4 @@
-// Blueprint: | `ContextInjectionPolicy.swift` | Context privacy, injection policy and content roles |
+// Blueprint: | `ContextInjectionPolicy.swift` | Context privacy, injection policy, content roles and `ContextSourceRange` UTF-8 range validation |
 
 public enum ContextPrivacy: String, Codable, CaseIterable, Sendable {
     case localPrivate = "local_private"

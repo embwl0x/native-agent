@@ -2,13 +2,11 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `AgentA2APushReceiver.swift` | `AgentA2APushReceiver`, `receive`, `consume`; Push hints wake canonical task reads. |
 
-/// Pushes only wake the per-contact bounded mailbox; GetTask remains authoritative.
 public actor AgentA2APushReceiver {
     public static let shared = AgentA2APushReceiver()
     private var hints: [(peer: String, task: String, pending: Bool)] = []
     private var invalidator: (owner: UUID, wake: @Sendable (String, String) -> Void)?
 
-    /// Register before reading and replay retained hints to close the registration race.
     public func installInvalidator(owner: UUID, wake: @escaping @Sendable (String, String) -> Void) {
         guard invalidator?.owner != owner, !Task.isCancelled else { return }
         invalidator = (owner, wake)
@@ -35,7 +33,7 @@ public actor AgentA2APushReceiver {
             _ = try AgentA2AStream.normalize([seed, value], interface: interface, requestID: nil, expectedTaskID: id)
             taskID = id
         }
-        guard let taskID else { return } // A direct message has no GetTask route.
+        guard let taskID else { return }
         hints.removeAll { $0.peer == peerID && $0.task == taskID }
         hints.append((peerID, taskID, true))
         if hints.filter({ $0.peer == peerID }).count > 128,

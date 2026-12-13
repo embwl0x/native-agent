@@ -1,13 +1,10 @@
-import NativeAgentShared
 import Synchronization
 import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `ForPerson.swift` | Delivery queue, acceptance and destination-bound settlement |
+// Blueprint: | `ForPerson.swift` | Delivery queue, acceptance and destination-bound settlement; a matter keeps the destination it was first committed to; one reading of what is addressed to the user, an exact matter resolved durably by id |
 
-/// What is for the user, held in memory: every experience addressed to `person` that is open or settled in the last 30 days (newest 500).
-/// Loaded once from the record; its own writes feed it before they return, and other owners' writes reach it through the store's write stream.
 public actor ForPerson {
     public enum Reading: String, Sendable { case unread, read, archived, dismissed }
     public enum PutAway: String, Sendable { case archived, dismissed, resolved }
@@ -40,8 +37,8 @@ public actor ForPerson {
 
     public nonisolated let root: URL
     private var reading: [String: Experience] = [:]
-    /// The phone's canonical event id for each matter in the reading, so a receipt finds its matter without a query.
     private var byPhoneEvent: [String: String] = [:]
+    private var windows = Windows()
     private var loaded: Task<Result<Void, Error>, Never>?
     private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
 
@@ -55,10 +52,10 @@ public actor ForPerson {
 
     public func matter(_ id: String) async throws -> Experience? {
         try await load()
-        return reading[id]
+        if let held = reading[id] { return held }
+        return try await ExperienceStore.at(root).experience(id).flatMap { $0.addressedTo.contains(Self.person) ? $0 : nil }
     }
 
-    /// The 64-hex id the phone carries for a matter (its alerts, receipts and actions only accept canonical ids).
     public nonisolated static func phoneEvent(_ id: String) -> String {
         NativeAgentDeviceEventIdentity.notification(userInfo: ["itemId": id])
     }
@@ -68,11 +65,18 @@ public actor ForPerson {
         return byPhoneEvent[event.lowercased()].flatMap { reading[$0] }
     }
 
-    /// The inbox wire, the same for the Mac and the phone's `inbox.json`. The inbox is a reading, never a copy of a conversation: a matter is a row
-    /// when it asks the user, when something went wrong, or when it has no thread; words or a done whose thread is a conversation live there (its doors
-    /// still reach the user's phone).
     public func inbox() async throws -> [InboxItemRecord] {
         try await matters().filter { Self.isRow($0) }.compactMap(Self.card)
+    }
+
+    package func inboxCard(_ handle: String, fromDeskRead: Bool = false) async throws -> InboxItemRecord? {
+        let cards = try await inbox()
+        if !fromDeskRead, let exact = cards.first(where: { $0.id == handle }) { return exact }
+        return cards.first { card in
+            card.id == handle || (fromDeskRead && "card:" + card.id == handle)
+                || card.interaction_id == handle || card.interaction_id.map { "card:" + $0 } == handle
+                || card.related_approval_id == handle || card.related_approval_id.map { "approval:" + $0 } == handle
+        }
     }
 
     public static func isRow(_ matter: Experience) -> Bool {
@@ -82,8 +86,8 @@ public actor ForPerson {
     public static func thread(_ matter: Experience) -> Door? {
         let doors = matter.owes.values.compactMap { Door(address: $0.to) }.filter { $0 != .phone && $0 != .mac }
         if let door = doors.sorted(by: { $0.address < $1.address }).first { return door }
-        guard let open = matter.face?.row?.open, open.hasPrefix("chat:") else { return nil }
-        return .conversation(String(open.dropFirst(5)))
+        guard let open = matter.face?.row?.open, case .chat(let session)? = FaceLink(open) else { return nil }
+        return .conversation(session)
     }
 
     public func changes() -> AsyncStream<Void> {
@@ -95,12 +99,10 @@ public actor ForPerson {
         }
     }
 
-    /// Deliveries the router still owes, oldest first (a conversation's door is its owner's); `retrying` adds the ones a door refused.
     public func owed(retrying: Bool = false) async throws -> [(matter: Experience, door: Door)] {
-        try await matters().reversed().flatMap { matter in
+        try await matters().reversed().filter(Self.acceptsReservations).flatMap { matter in
             matter.owes.compactMap { key, owed -> (matter: Experience, door: Door)? in
-                // A retry also takes a reservation whose send never started (a quit between reserve and send), so it is sent, not stranded.
-                guard key.hasPrefix("deliver:"), owed.phase == .owed || retrying && (owed.phase == .rejected || owed.phase == .reserved),
+                guard key.hasPrefix("deliver:"), Self.canReserveDelivery(owed.phase, retrying: retrying),
                       let door = Door(address: owed.to), door.surface != "conversation" else { return nil }
                 return (matter, door)
             }
@@ -116,8 +118,6 @@ public actor ForPerson {
     }
 
 
-    /// Births the matter with its doors (fixed at birth), or refreshes the face of the one already told. A matter the user or its owner settled is not
-    /// told again: a new happening mints a new id.
     @discardableResult
     public func tell(_ matter: Matter, doors: [Door], steeredBy: [String] = ["unrecorded"]) async throws -> Filed {
         if let open = matter.open, !PartFace.isLink(open) {
@@ -134,7 +134,7 @@ public actor ForPerson {
                 return
             }
             guard Self.reading(current) != .archived, Self.reading(current) != .dismissed else { filed.withLock { $0 = .settled }; return }
-            let face = matter.face(at: current.face?.row?.at ?? current.at)
+            let face = matter.face(at: current.face?.row?.at ?? current.at, open: current.face?.row?.open)
             guard current.face != face else { return }
             try await store.append([.face(face)], to: matter.id)
             filed.withLock { $0 = .refreshed }
@@ -143,7 +143,6 @@ public actor ForPerson {
     }
 
 
-    /// An owner's later outcome revises the existing face, including history, without reopening consent or owing a second delivery.
     @discardableResult
     public func updateFace(_ matter: Matter) async throws -> Filed {
         try await load()
@@ -167,41 +166,68 @@ public actor ForPerson {
         }
     }
 
+    public func mark(_ id: String, progress: String) async throws {
+        try await write(id) { store in try await store.append([.progress(progress)], to: id) }
+    }
+
     public func putAway(_ id: String, _ how: PutAway) async throws {
         try await write(id) { store in
             guard let current = try await store.experience(id), current.outcome == nil else { return }
             let domain = how == .resolved ? current.face?.from ?? Self.person : Self.person
             let outcome = Experience.Outcome(domain: domain, status: how.rawValue, at: NativeTimestampFormat.fractionalZulu(Date()))
-            let ask: [ExperienceStore.Change] = current.owes["decide"]?.phase.isSettled == false ? [.letGo(key: "decide", reason: .cancelled)] : []
-            // A send already in flight settles from its own transport result or receipt; only deliveries not yet started are let go.
-            let unstarted = Self.unsettledDeliveries(current).filter { current.owes[$0]?.phase != .dispatchStarted }
-            try await store.append([.outcome(outcome)] + ask + unstarted.map { .letGo(key: $0, reason: .cancelled) }, to: id)
+            try await Self.close(id, Close(accepted: nil, letGo: .cancelled, outcome: outcome), in: store)
         }
     }
 
-    /// The ask's own owner saw it answered where it lives (the Desk, its card), or gave it up; the doors still owed let it go with it.
     public func answered(_ id: String, evidence: Experience.Ref?, letGo reason: ObligationPhase.LetGo = .abandoned) async throws {
         try await write(id) { store in
-            guard let current = try await store.experience(id), current.owes["decide"]?.phase.isSettled == false else { return }
-            let settle: ExperienceStore.Change = evidence.map { .obligation(key: "decide", phase: .accepted, evidence: $0) }
-                ?? .letGo(key: "decide", reason: reason)
-            try await store.append([settle] + Self.unsettledDeliveries(current).map { .letGo(key: $0, reason: .cancelled) }, to: id)
+            try await Self.close(id, Close(accepted: evidence, letGo: reason), in: store)
         }
     }
 
+    @discardableResult
+    package static func recordAnswer(_ root: URL, _ id: String, evidence: Experience.Ref?,
+                                     letGo reason: ObligationPhase.LetGo = .abandoned) -> Task<Void, Never> {
+        ExperienceStore.record(root, id, [.matter(id, Close(accepted: evidence, letGo: reason))])
+    }
 
-    /// Durable before the transport runs: a door owed or refused is reserved under a new attempt, unless the matter is already answered or put away.
-    public func reserve(_ id: String, _ door: Door) async throws -> Attempt? {
-        let attempt = Attempt(matter: id, door: door, id: UUID().uuidString.lowercased())
-        let won = Atomic(false)
-        try await write(id) { store in
-            guard let current = try await store.experience(id), current.outcome == nil, current.owes["decide"]?.phase.isSettled != true,
-                  // A reservation whose send never started (a quit between reserve and send) is reserved again, never stranded; a started send waits for evidence.
-                  let owed = current.owes[door.key], owed.phase == .owed || owed.phase == .rejected || owed.phase == .reserved else { return }
-            try await store.append([.obligation(key: door.key, phase: .reserved, attempt: attempt.id)], to: id)
-            won.store(true, ordering: .releasing)
+    public struct Close: Codable, Sendable, Equatable {
+        public var changes: [ExperienceStore.Change]
+        public var accepted: Experience.Ref?
+        public var letGo: ObligationPhase.LetGo
+        public var outcome: Experience.Outcome?
+
+        public init(changes: [ExperienceStore.Change] = [], accepted: Experience.Ref?, letGo: ObligationPhase.LetGo = .abandoned,
+                    outcome: Experience.Outcome? = nil) {
+            self.changes = changes
+            self.accepted = accepted
+            self.letGo = letGo
+            self.outcome = outcome
         }
-        return won.load(ordering: .acquiring) ? attempt : nil
+    }
+
+    static func close(_ id: String, _ close: Close, in store: isolated ExperienceStore) throws {
+        guard let current = try store.experience(id) else { return }
+        var changes = close.changes
+        if current.owes["decide"] != nil || close.outcome != nil {
+            if let outcome = close.outcome { changes.append(.outcome(outcome)) }
+            if current.owes["decide"]?.phase.isSettled == false {
+                changes.append(close.accepted.map { ExperienceStore.Change.obligation(key: "decide", phase: .accepted, evidence: $0) }
+                    ?? .letGo(key: "decide", reason: close.letGo))
+            }
+            changes += deliveryClosures(current)
+        }
+        guard !changes.isEmpty else { return }
+        try store.append(changes, to: id)
+    }
+
+    public func reserve(_ id: String, _ door: Door, retrying: Bool) async throws -> Attempt? {
+        let held = Mutex<String?>(nil)
+        try await write(id) { store in
+            let attempt = try await store.reserveDelivery(id, door, retrying: retrying)
+            held.withLock { $0 = attempt }
+        }
+        return held.withLock { $0.map { Attempt(matter: id, door: door, id: $0) } }
     }
 
     public func started(_ attempt: Attempt) async throws {
@@ -210,12 +236,16 @@ public actor ForPerson {
         }
     }
 
-    /// The transport's verdict: accepted, rejected or outcome_unknown. A receipt that landed first already settled it.
     public func finished(_ attempt: Attempt, _ phase: ObligationPhase) async throws {
         try await write(attempt.matter) { store in
-            guard let owed = try await store.experience(attempt.matter)?.owes[attempt.door.key], !owed.phase.isSettled,
-                  owed.attempt == attempt.id else { return }
-            try await store.append([.obligation(key: attempt.door.key, phase: phase, attempt: attempt.id)], to: attempt.matter)
+            let key = attempt.door.key
+            guard let current = try await store.experience(attempt.matter), let owed = current.owes[key],
+                  !owed.phase.isSettled, owed.attempt == attempt.id else { return }
+            let verdict: ExperienceStore.Change = phase == .letGo
+                ? .letGo(key: key, reason: .cancelled) : .obligation(key: key, phase: phase, attempt: attempt.id)
+            var changes = [verdict]
+            if phase == .rejected, !Self.acceptsReservations(current) { changes.append(.letGo(key: key, reason: .cancelled)) }
+            try await store.append(changes, to: attempt.matter)
         }
     }
 
@@ -226,23 +256,32 @@ public actor ForPerson {
         }
     }
 
-    public func letGo(_ id: String, _ door: Door, _ reason: ObligationPhase.LetGo) async throws {
+    @discardableResult
+    public func cancelUnstarted(_ id: String, _ door: Door) async throws -> Bool {
+        let cancelled = Mutex(false)
         try await write(id) { store in
-            guard try await store.experience(id)?.owes[door.key] != nil else { return }
-            try await store.append([.letGo(key: door.key, reason: reason)], to: id)
+            guard let owed = try await store.experience(id)?.owes[door.key], Self.canCancelDelivery(owed.phase) else { return }
+            try await store.append([.letGo(key: door.key, reason: .cancelled)], to: id)
+            cancelled.withLock { $0 = true }
         }
+        return cancelled.withLock { $0 }
     }
 
 
-    /// One record read on first use; the write stream, opened before that read so no write falls between them, keeps it after that.
     private func load() async throws {
         if loaded == nil {
             let store = ExperienceStore.at(root)
             loaded = Task {
                 let written = await store.written(addressedTo: Self.person)
                 do {
-                    let recent = try await store.addressed(to: Self.person, after: Date().addingTimeInterval(-Self.horizon), limit: Self.bound)
-                    for matter in try await recent + store.open(addressedTo: Self.person) { feed(matter) }
+                    let initial = try await Self.initialReading(store)
+                    for matter in initial.reading { feed(matter) }
+                    for matter in initial.open where !Self.acceptsReservations(matter) && !Self.deliveryClosures(matter).isEmpty {
+                        ExperienceStore.record(root, matter.id) { store in
+                            guard let current = try await store.experience(matter.id), !Self.acceptsReservations(current) else { return }
+                            try await store.append(Self.deliveryClosures(current), to: matter.id)
+                        }
+                    }
                 } catch { return .failure(error) }
                 Task { for await matter in written { await self.feed(matter) } }
                 return .success(())
@@ -255,38 +294,25 @@ public actor ForPerson {
         }
     }
 
-    /// An answer anywhere closes it everywhere: once the user's `decide` settles, the doors still owed let it go.
     private func feed(_ matter: Experience) {
-        // Newer is the later committed event, not the later wall clock: a clock moved backward never hides a committed change.
-        if let held = reading[matter.id] {
-            if let heldSequence = held.sequence, let sequence = matter.sequence {
+        let earlier = reading[matter.id]
+        if let earlier {
+            if let heldSequence = earlier.sequence, let sequence = matter.sequence {
                 if heldSequence > sequence { return }
-            } else if (held.updatedAt ?? held.at) > (matter.updatedAt ?? matter.at) { return }
+            } else if (earlier.updatedAt ?? earlier.at) > (matter.updatedAt ?? matter.at) { return }
         }
-        // The write stream and the writer's readback meet here. An unchanged matter is no change, including a no-op tell/answer.
-        guard reading[matter.id] != matter else { return }
+        guard earlier != matter else { return }
+        if let earlier { windows.remove(earlier) }
         reading[matter.id] = matter
         byPhoneEvent[Self.phoneEvent(matter.id)] = matter.id
-        if matter.owes["decide"]?.phase.isSettled == true, !Self.unsettledDeliveries(matter).isEmpty {
-            let root = root
-            ExperienceStore.record(root, matter.id) { store in
-                guard let current = try await store.experience(matter.id) else { return }
-                let keys = Self.unsettledDeliveries(current)
-                if !keys.isEmpty { try await store.append(keys.map { .letGo(key: $0, reason: .cancelled) }, to: matter.id) }
-            }
-        }
-        if reading.count > Self.bound {
-            let settled = reading.values.filter { !$0.isOpen }.sorted { ($0.updatedAt ?? $0.at) < ($1.updatedAt ?? $1.at) }
-            for old in settled.prefix(reading.count - Self.bound) {
-                reading[old.id] = nil
-                byPhoneEvent[Self.phoneEvent(old.id)] = nil
-            }
+        if let evicted = windows.admit(matter) {
+            reading[evicted] = nil
+            byPhoneEvent[Self.phoneEvent(evicted)] = nil
         }
         for observer in observers.values { observer.yield(()) }
         NotificationCenter.default.post(ForPerson.DidChange())
     }
 
-    /// Ordered with every other owner's writes to the same experience; the reading takes the result before the call returns.
     private func write(_ id: String, _ body: @escaping @Sendable (ExperienceStore) async throws -> Void) async throws {
         try await load()
         let failure = Mutex<Error?>(nil)
@@ -302,12 +328,25 @@ public actor ForPerson {
 
     private func removeObserver(_ id: UUID) { observers[id] = nil }
 
-    private static func unsettledDeliveries(_ matter: Experience) -> [String] {
-        matter.owes.filter { $0.key.hasPrefix("deliver:") && !$0.value.phase.isSettled }.map(\.key).sorted()
+    private static func canCancelDelivery(_ phase: ObligationPhase) -> Bool {
+        !phase.isSettled && phase != .dispatchStarted && phase != .outcomeUnknown
+    }
+
+    static func canReserveDelivery(_ phase: ObligationPhase, retrying: Bool) -> Bool {
+        phase == .owed || retrying && (phase == .rejected || phase == .reserved)
+    }
+
+    static func acceptsReservations(_ matter: Experience) -> Bool {
+        matter.outcome == nil && matter.owes["decide"]?.phase.isSettled != true
+    }
+
+    private static func deliveryClosures(_ matter: Experience) -> [ExperienceStore.Change] {
+        matter.owes.filter { key, obligation in
+            key.hasPrefix("deliver:") && canCancelDelivery(obligation.phase)
+        }.keys.sorted().map { .letGo(key: $0, reason: .cancelled) }
     }
 
 
-    /// A matter with a row is a card; the wire keeps the shape the user's phones already read.
     static func card(_ matter: Experience) -> InboxItemRecord? {
         guard let face = matter.face, let row = face.row, let from = face.from else { return nil }
         let reading = reading(matter)

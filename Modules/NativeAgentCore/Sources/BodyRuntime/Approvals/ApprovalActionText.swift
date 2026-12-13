@@ -1,0 +1,26 @@
+import Foundation
+import MacNerves
+import NativeAgentCore
+import PersistenceCore
+
+// Blueprint: | `ApprovalActionText.swift` | `ApprovalActionText`: approval action/reason presentation; original arguments remain execution authority |
+
+public enum ApprovalActionText {
+    public static func isInternalField(_ key: String) -> Bool {
+        let key = key.lowercased()
+        return key.hasPrefix("__") || key == "id" || key == "ids"
+            || key.hasSuffix("_id") || key.hasSuffix("_ids")
+            || key.hasSuffix("id") || key.hasSuffix("ids")
+    }
+
+    public static func sentence(tool: String, input: [String: JSONValue] = [:]) -> String {
+        "Allow this: \(ApprovalWords.call(tool: tool, input: .object(input)).act)?"
+    }
+
+    public static func reason(_ reason: String?, tool: String, input: [String: JSONValue] = [:]) -> String {
+        guard let reason, !reason.isEmpty else {
+            return sentence(tool: tool, input: input)
+        }
+        return reason
+    }
+}

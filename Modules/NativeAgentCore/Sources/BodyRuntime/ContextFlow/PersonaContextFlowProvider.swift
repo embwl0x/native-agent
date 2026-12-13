@@ -28,8 +28,8 @@ actor PersonaContextFlowProvider: ContextRequiredDocumentMirrorProviding {
         let standardizedRoot = dataRoot.standardizedFileURL
         let persona = standardizedRoot
             == PersistenceCore.defaultDataRoot().standardizedFileURL
-            ? SwiftNativePersonaEngine(dataRoot: standardizedRoot)
-            : SwiftNativePersonaEngine.isolated(dataRoot: standardizedRoot)
+            ? PersonaEngine(dataRoot: standardizedRoot)
+            : PersonaEngine.isolated(dataRoot: standardizedRoot)
         self.compiler = PersonaCompiler(engine: persona)
     }
 
@@ -130,7 +130,6 @@ actor PersonaContextFlowProvider: ContextRequiredDocumentMirrorProviding {
             .filter { !$0.surfaceOverride }
             .sorted { $0.canonicalOrder < $1.canonicalOrder }
         let documents = try canonicalDocuments.map { source in
-            // Mirror provenance shares makeBuild's descriptor inputs; only canonical documents reach this map, and they permit every surface.
             let locator = Self.locator(personaID: personaID, document: source)
             return try RequiredDocument(
                 id: RequiredDocumentID(rawValue: "\(source.id).md"),

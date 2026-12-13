@@ -3,7 +3,6 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `Modules/NativeAgentCore/Sources/SenseCore/Senses/SenseSandboxProfile.swift` | Deny-default helper reach and exact-IP network fences |
 
-/// Supply code and material over the supervised plug so the sandbox needs no direct source access.
 public enum SenseSandboxProfile {
     public static let senseLibraries = ["frame.js", "lib/zip.js", "lib/xml.js", "lib/documents.js", "lib/iwork.js", "lib/rtf.js"]
     public static let analyzerLibraries = ["analyzer/acorn.js", "analyzer/program.js"]
@@ -18,7 +17,6 @@ public enum SenseSandboxProfile {
             .map { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent($0) }
     }
 
-    /// Filesystem identity fences alternate spellings; a path stat cannot resolve is judged by its nearest resolvable ancestor.
     public static func containsResolved(_ candidate: URL, roots: [URL]) throws -> Bool {
         let identities = try roots.compactMap { root -> stat? in
             var info = stat()
@@ -32,7 +30,6 @@ public enum SenseSandboxProfile {
         var ancestor = candidate
         while true {
             var info = stat()
-            // A spelling stat cannot resolve cannot be opened either; its nearest resolvable ancestor decides.
             if stat(ancestor.path, &info) == 0,
                identities.contains(where: { $0.st_dev == info.st_dev && $0.st_ino == info.st_ino }) { return true }
             let parent = ancestor.deletingLastPathComponent()
@@ -45,7 +42,6 @@ public enum SenseSandboxProfile {
         ([dataRoot, personaRoot] + credentialRoots, NativeAgentWorkspaceRoot.resolve(dataRoot: dataRoot))
     }
 
-    /// App delivery may reach the workspace, but the helper must not directly reach it or other private roots.
     public static func requirePublicPath(_ path: String, dataRoot: URL, personaRoot: URL) throws {
         let candidate = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
             .standardizedFileURL.resolvingSymlinksInPath()
@@ -103,7 +99,6 @@ public enum SenseSandboxProfile {
             }
             rules.append("(allow file-read-data (subpath \(path(URL(fileURLWithPath: readPath)))))")
         }
-        // Resolve before launch because Seatbelt must fence exact IPs; DNS changes require a fresh profile.
         for host in reach.hosts {
             guard !host.isEmpty, host.utf8.count <= 253,
                   host.unicodeScalars.allSatisfy({
@@ -138,7 +133,6 @@ public enum SenseSandboxProfile {
                 \"com.apple.trustd\") (global-name \"com.apple.trustd.agent\"))
                 """)
         }
-        // Private-root denies must win over root reach; workspace access belongs only to app-side delivery.
         for root in exclusions(dataRoot: dataRoot, personaRoot: personaRoot).roots {
             rules.append("(deny file-read* file-write* (subpath \(path(root))))")
         }

@@ -6,10 +6,9 @@ import PersistenceCore
 // Blueprint: | `PersonaCompiler+Normalization.swift` | `PersonaCompiler.decodeProfile`. |
 
 extension PersonaCompiler {
-    /// Decode only the saved schema; damaged fields cannot become genesis defaults because onboarding owns creation.
     public static func decodeProfile(raw: [String: Any]) throws -> CompiledPersonalityProfile {
         func invalid(_ path: String, _ expected: String) -> PersonaEngineError {
-            .underlying("memory/profile.json.\(path) must be \(expected). Repair that field before continuing.")
+            .underlying("memory/profile.json.\(path) must be \(expected).")
         }
         func text(_ key: String, cap: Int? = nil, nonempty: Bool = false) throws -> String {
             guard let value = raw[key] as? String else { throw invalid(key, "text") }

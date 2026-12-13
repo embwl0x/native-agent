@@ -12,7 +12,7 @@ extension NativeCognitionRuntime {
         to: Date,
         dataRoot: URL
     ) async -> CognitiveCueRead<[String]> {
-        async let deskRead = Result { try await SwiftNativeDeskStore(dataRoot: dataRoot).liveState() }
+        async let deskRead = Result { try await DeskStore(dataRoot: dataRoot).liveState() }
         var items: [String] = []
         var unreadable: [String] = []
         let deskState: DeskState?
@@ -36,7 +36,6 @@ extension NativeCognitionRuntime {
         return CognitiveCueRead(items, unreadable: unreadable)
     }
 
-    /// A Desk item speaks for the user only when every step it carries was steered by peers the user trusts.
     nonisolated static func deskProvenanceTrusted(_ item: DeskItem, trusts: (String) -> Bool) -> Bool {
         item.refs.allSatisfy { ref in
             guard case .step(let step) = ref.kind else { return true }

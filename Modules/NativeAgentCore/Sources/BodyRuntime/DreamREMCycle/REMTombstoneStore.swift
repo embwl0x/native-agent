@@ -3,7 +3,6 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `REMTombstoneStore.swift` | Fingerprint denials and read and write checked REM tombstones |
 
-/// Keep tombstone fingerprint normalization stable so durable rejection identity cannot drift.
 public func _tombstone_fp(_ text: String) -> String {
     let pieces = text.lowercased()
         .split(whereSeparator: { $0.isWhitespace })
@@ -27,7 +26,6 @@ public struct REMTombstoneRecord: Codable, Sendable, Equatable {
     }
 }
 
-/// Unreadable rejection state must abort so rejected lessons cannot return or be erased by a later write.
 public enum REMTombstoneStoreError: Error, LocalizedError, Equatable, Sendable {
     case unreadable(path: String)
     case malformed(path: String)
@@ -50,7 +48,6 @@ public actor REMTombstoneStore {
         self.path = dir.appendingPathComponent(".rem_tombstones.json")
     }
 
-    /// Only missing storage means no tombstones; unreadable rejection authority remains unavailable.
     public func loadAll() throws -> [String: REMTombstoneRecord] {
         let data: Data
         do {
@@ -68,7 +65,7 @@ public actor REMTombstoneStore {
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys, .prettyPrinted]
         let data = try enc.encode(dict)
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: path)
+        try DurableFiles.writeDataAtomicDurable(data, to: path)
     }
 
     public func record(_ proposal: REMProposalRow, reason: String) async throws {
@@ -81,14 +78,13 @@ public actor REMTombstoneStore {
             reason: reason,
             preview: String(proposedText.prefix(200))
         )
-        try await SwiftNativePersistenceCore.withFileLock(path) {
+        try await DurableFiles.withFileLock(path) {
             var dict = try await self.loadAll()
             dict[fp] = record
             try await self.saveAll(dict)
         }
     }
 
-    /// Reload denials after model work so concurrent rejections apply to the whole batch.
     public func filterTombstoned(_ proposals: [REMProposalRow]) throws -> [REMProposalRow] {
         guard !proposals.isEmpty else { return [] }
         let dict = try loadAll()

@@ -5,7 +5,6 @@ import PersistenceCore
 import NativeAgentCore
 // Blueprint: | `AgentWorkspaceSavedReply.swift` | `AgentWorkspaceSavedReply` struct; `title`, `evidence` |
 
-/// A selected shelf reference, not another reply store. The normal reader rechecks identity/access before its bounded answer accompanies a follow-up.
 struct AgentWorkspaceSavedReply: Sendable {
     let entryID: String
     let botID: String
@@ -57,7 +56,6 @@ struct AgentWorkspaceSavedReply: Sendable {
               parsedBot == UUID(uuidString: botID),
               case .string(let answer)? = row["answer"],
               case .string(let status)? = row["run_status"], !status.isEmpty else { return nil }
-        // Compare the whole answer, including changes beyond the shared window. Incidental read timestamps/names must not make unchanged evidence stale.
         let evidence: [String: JSONValue] = ["answer": .string(answer), "run_status": .string(status),
             "status_detail": row["status_detail"] ?? .null, "run_at": row["runAt"] ?? .null]
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]

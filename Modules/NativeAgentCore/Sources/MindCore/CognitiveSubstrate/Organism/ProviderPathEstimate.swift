@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `ProviderPathEstimate.swift` | Provider path estimate, belief category and codec |
+// Blueprint: | `ProviderPathEstimate.swift` | Provider path estimate and belief category |
 
 public enum ProviderPathBeliefState: String, Codable, Sendable, Equatable {
     case healthy
@@ -9,7 +9,7 @@ public enum ProviderPathBeliefState: String, Codable, Sendable, Equatable {
     case unobserved
 }
 
-public struct ProviderPathEstimate: Codable, Sendable, Equatable {
+public struct ProviderPathEstimate: Sendable, Equatable {
     public let generatedAt: Date
     public let estimate: Double
     public let freshness: Double
@@ -41,24 +41,6 @@ public struct ProviderPathEstimate: Codable, Sendable, Equatable {
         )
         self.state = derived.state
         self.bodySchemaProvidersHealthy = derived.compatibility
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case generatedAt, estimate, freshness, uncertainty, evidenceCount
-        case newestEvidenceAt, state
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(
-            generatedAt: try container.decode(Date.self, forKey: .generatedAt),
-            estimate: try container.decode(Double.self, forKey: .estimate),
-            freshness: try container.decode(Double.self, forKey: .freshness),
-            uncertainty: try container.decode(Double.self, forKey: .uncertainty),
-            evidenceCount: try container.decode(Int.self, forKey: .evidenceCount),
-            newestEvidenceAt: try container.decodeIfPresent(Date.self, forKey: .newestEvidenceAt)
-        )
-        _ = try container.decode(ProviderPathBeliefState.self, forKey: .state)
     }
 
     private static func categorize(

@@ -6,8 +6,6 @@ import DeskCore
 import Synchronization
 // Blueprint: | `MacAttentionSessionStore.swift` | Mac driver and attention session authority, observation and takeover |
 
-/// Keep only ephemeral driver/session state, coarse activity and the fused-view ID; never screenshots, text or key contents. Stop/expiry clears view continuity
-/// while passive takeover observation survives until shutdown. Only explicit handoff grants driver authority again.
 public actor MacAttentionSessionStore {
     public static let shared = MacAttentionSessionStore(screenViewStore: .shared)
 
@@ -31,7 +29,7 @@ public actor MacAttentionSessionStore {
     private let screenViewStore: MacScreenViewStore
     private var session: Session?
     private var sessionGeneration: UInt64 = 0
-    private var observation: (any MacAXEffectObservation)?
+    private var observation: (any MacAttentionObservation)?
     private var expiryTask: Task<Void, Never>?
     private var isShutDown = false
     private struct DriverState {
@@ -40,16 +38,31 @@ public actor MacAttentionSessionStore {
         var driverGeneration: UInt64 = 0
         var handbackGeneration: UInt64 = 0
         weak var inputBinding: MacDriverBinding?
+
+        func permitsDriver(_ generation: UInt64) -> Bool {
+            driverOpen && agentDriving && generation == driverGeneration
+        }
+
+        func permitsBackground(_ handback: UInt64) -> Bool {
+            driverOpen && handback == handbackGeneration
+        }
     }
     private nonisolated let driverState = Mutex(DriverState())
     private var driverObservers: [UUID: AsyncStream<UInt64>.Continuation] = [:]
 
     public nonisolated func permitsDriver(_ generation: UInt64) -> Bool {
-        driverState.withLock { $0.driverOpen && $0.agentDriving && generation == $0.driverGeneration }
+        driverState.withLock { $0.permitsDriver(generation) }
     }
 
     nonisolated func permitsBackground(_ handback: UInt64) -> Bool {
-        driverState.withLock { $0.driverOpen && handback == $0.handbackGeneration }
+        driverState.withLock { $0.permitsBackground(handback) }
+    }
+
+    nonisolated func withDriverEmission<Result: Sendable>(_ generation: UInt64, handback: UInt64, _ emit: () -> Result) -> Result? {
+        driverState.withLock { state in
+            guard state.permitsDriver(generation), state.permitsBackground(handback) else { return nil }
+            return emit()
+        }
     }
 
     public nonisolated var currentDriverAllowed: Bool {
@@ -72,10 +85,13 @@ public actor MacAttentionSessionStore {
         Task { await self.publishDriver() }
     }
 
-    /// Only the user's explicit UI handoff calls this, or a bind under the Full Mac they granted; never a tool or view on its own.
     @discardableResult public func giveAgentControl(userGeneration: UInt64) -> Bool {
-        ensureDriverObservation(eventSource: defaultMacAttentionEventSource())
-        guard observation != nil else { return false }
+        ensureDriverObservation(eventSource: defaultMacAttentionEventSource(), retryIncomplete: true)
+        return grantDriver(userGeneration: userGeneration)
+    }
+
+    @discardableResult private func grantDriver(userGeneration: UInt64) -> Bool {
+        guard observation?.coversGlobalInput == true else { return false }
         let changed = driverState.withLock {
             guard $0.driverOpen, !$0.agentDriving, $0.driverGeneration == userGeneration else { return false }
             let (next, overflow) = $0.driverGeneration.addingReportingOverflow(1)
@@ -94,29 +110,31 @@ public actor MacAttentionSessionStore {
         let fullMac = try await Self.savedFullMac()
         let (allowed, generation) = driverState.withLock { ($0.agentDriving, $0.driverGeneration) }
         let handoff = observation != nil && !allowed && !fullMac
+        let state: FaceReadState = observation?.coversGlobalInput == false
+            ? .unavailable(.init(code: "mac_input_observer_unavailable",
+                message: "The global input monitor is unavailable. Foreground control requires it.", cause: nil, effects: .none))
+            : .ready
         return MacControlFace(driverAllowed: allowed, handoffWouldChange: handoff,
-            handoffGeneration: generation, driver: nil, state: .ready)
+            handoffGeneration: generation, state: state)
     }
 
     public func bindDriver(eventSource: any MacAttentionEventSource = defaultMacAttentionEventSource()) async throws -> MacDriverBinding {
-        ensureDriverObservation(eventSource: eventSource)
-        // Full Mac grants the next act; physical input revokes earlier bindings. Input during the policy read prevents reacquiring foreground control;
-        // background authority remains granted.
+        ensureDriverObservation(eventSource: eventSource, retryIncomplete: true)
         let generation = makeDriverBinding().generation
         var granted = currentDriverAllowed
         if !granted, try await Self.savedFullMac() {
             granted = true
-            giveAgentControl(userGeneration: generation)
+            grantDriver(userGeneration: generation)
         }
         return makeDriverBinding(granted: granted)
     }
 
     private static func savedFullMac() async throws -> Bool {
         do {
-            let snapshot = try await SwiftNativeTrustCenter().loadAuthorizationSnapshotChecked()
+            let snapshot = try await TrustCenter().loadAuthorizationSnapshotChecked()
             return PermissionLaw.posture(snapshot.policy) == .fullMac
         } catch {
-            throw SwiftNativeTrustCenter.policyUnavailable(error.localizedDescription)
+            throw TrustCenter.policyUnavailable(error.localizedDescription)
         }
     }
 
@@ -149,11 +167,14 @@ public actor MacAttentionSessionStore {
         for observer in driverObservers.values { observer.yield(generation) }
     }
 
-    private func ensureDriverObservation(eventSource: any MacAttentionEventSource) {
-        guard !isShutDown, observation == nil, eventSource.isAvailable else { return }
+    private func ensureDriverObservation(eventSource: any MacAttentionEventSource, retryIncomplete: Bool = false) {
+        guard !isShutDown, eventSource.isAvailable else { return }
+        if let observation {
+            guard retryIncomplete, !observation.coversGlobalInput else { return }
+            observation.stop()
+        }
         let coalescer = MacAttentionEventCoalescer()
         observation = eventSource.start { [weak self] activity in
-            // Revoke before hopping to the actor: a synchronous typing loop must see physical input even while this actor is occupied.
             if activity.kind.isPhysicalUserInput { self?.takeUserControl() }
             guard coalescer.shouldEmit(kind: activity.kind, atUptime: ProcessInfo.processInfo.systemUptime) else { return }
             Task { await self?.record(activity) }
@@ -171,7 +192,6 @@ public actor MacAttentionSessionStore {
         driverObservers.values.forEach { $0.finish() }
     }
 
-    /// Terminal domain retirement, distinct from stopping a bounded view session. The engine drain owns calling this; no later bind/start reopens admission.
     public func shutdown() async {
         guard !isShutDown else { return }
         isShutDown = true
@@ -223,7 +243,6 @@ public actor MacAttentionSessionStore {
 
     @discardableResult
     public func stopAttentionSession(sessionId: String? = nil) async -> Bool {
-        // An owned release cannot stop a session that replaced it while work suspended.
         if let sessionId, session?.id != sessionId { return false }
         let wasActive = session != nil
         stopInternal()
@@ -239,7 +258,6 @@ public actor MacAttentionSessionStore {
         await screenViewStore.invalidate()
     }
 
-    /// A capture acknowledges only activity through userSequence so later input still invalidates it.
     public func observed(
         sessionId: String,
         viewId: String,
@@ -264,31 +282,38 @@ public actor MacAttentionSessionStore {
         context: MacOperationContext
     ) async -> MacAttentionActionPermission {
         await expireIfNeeded(now: now)
-        guard let binding = context.driver, binding.allowsAction(context: context) else {
-            return .refused(reason: Self.driverRefusal(context: context), current: snapshot(context: context))
+        guard let binding = context.driver else {
+            return .refused(.takeover, message: Self.driverRefusal(context: context), current: snapshot(context: context))
+        }
+        if let refusal = binding.emissionRefusal(background: context.background, context: context) {
+            let message = switch refusal {
+            case .deadline: "The Mac action deadline expired before the next effect was admitted."
+            case .cancelled: "The Mac action was cancelled before the next effect was admitted."
+            default: Self.driverRefusal(context: context)
+            }
+            return .refused(refusal, message: message, current: snapshot(context: context))
         }
         guard let current = session else { return .allowed }
         guard sessionId == current.id else {
-            return .refused(
-                reason: "attention_session_required: an explicit Mac attention session is active; "
+            return .refused(.sessionRequired,
+                message: "attention_session_required: an explicit Mac attention session is active; "
                     + "act with its session and latest observed user sequence, or stop it",
                 current: snapshot(context: context)!
             )
         }
-        // Background work never waits for physical input because it uses none of the user's input resources.
         if context.background { return .allowed }
         if observedUserSequence != current.userSequence
             || current.observedUserSequence != current.userSequence {
-            return .refused(
-                reason: "human_takeover: physical user input occurred after the agent's last fused view; "
+            return .refused(.takeover,
+                message: "human_takeover: physical user input occurred after the agent's last fused view; "
                     + "yield until the user explicitly returns Mac control",
                 current: snapshot(context: context)!
             )
         }
         guard current.observedSequence == current.sequence,
               current.latestViewId != nil else {
-            return .refused(
-                reason: "scene_changed: the active app or screen changed after the agent's last fused view; "
+            return .refused(.sceneChanged,
+                message: "scene_changed: the active app or screen changed after the agent's last fused view; "
                     + "take a fresh mac.look before acting again",
                 current: snapshot(context: context)!
             )
@@ -296,7 +321,6 @@ public actor MacAttentionSessionStore {
         return .allowed
     }
 
-    /// Driver revocation happened synchronously at the observer. This actor projects the pulse into the current optional view session.
     func record(_ activity: MacAttentionActivity) async {
         await screenViewStore.invalidate(for: activity)
         guard var current = session else { return }
@@ -346,7 +370,6 @@ public actor MacAttentionSessionStore {
     }
 
     private func stopInternal() {
-        // Also supersede a start still awaiting screen invalidation.
         sessionGeneration &+= 1
         expiryTask?.cancel()
         expiryTask = nil
@@ -365,7 +388,6 @@ public actor MacAttentionSessionStore {
                 when they press Resume in Shotgun or ask you to; an action before that would take it back from under their hands.
                 """
     }
-    /// Desktop-send refusals need their own wording because they can prove no message was sent.
     public static func sendRefusal(context: MacOperationContext) -> String {
         context.driver?.handedBack == true
             ? "human_takeover: Mac control was explicitly handed back. Return control to NativeAgent before continuing; nothing was sent."

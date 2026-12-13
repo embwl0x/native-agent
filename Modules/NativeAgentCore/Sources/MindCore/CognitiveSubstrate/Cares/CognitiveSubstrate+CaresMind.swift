@@ -1,0 +1,292 @@
+import Foundation
+import NativeAgentCore
+import PersistenceCore
+import SenseCore
+// Blueprint: | `CognitiveSubstrate+CaresMind.swift` | `CognitiveSubstrate`: care pressure, meaning comparisons, the stories attention reads and the hour's wondering |
+
+extension CognitiveSubstrate {
+    public static let careReleasePressure = 0.35
+    static let dateLedgerCapacity = 16
+    static let caresForHourLimit = 3
+
+
+    public static func carePressure(_ care: CognitiveCare, at now: Date) -> Double {
+        care.pressure(at: now)
+    }
+
+    public func caresPressing(for speaker: String?, at now: Date) -> [(care: CognitiveCare, pressure: Double)] {
+        guard configuration.enabled else { return [] }
+        return Self.caresPressing(among: Array(cares.values),
+            for: speaker.map { CognitiveCareProvenance.personKey($0, aliases: carePersonAliases) }
+                .flatMap { carePeopleReadFailure == nil || CognitiveCareProvenance.independentPersonKey($0) ? $0 : nil }, at: now)
+    }
+
+    private static func caresPressing(among candidates: [CognitiveCare], for speaker: String?, at now: Date)
+        -> [(care: CognitiveCare, pressure: Double)] {
+        let key = speaker.map(CognitiveCareProvenance.personKey)
+        return candidates
+            .filter { $0.fadedAt == nil && ($0.with.isEmpty || key.map($0.with.contains) == true) }
+            .map { ($0, Self.carePressure($0, at: now)) }
+            .sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0.updatedAt > $1.0.updatedAt }
+    }
+
+    func careCosines(to text: String, among candidates: [CognitiveCare], turn: Turn?) async throws -> [UUID: Double]? {
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, !candidates.isEmpty else { return [:] }
+        guard let lookup = try await careVectorLookup(queries: [query], among: candidates, turn: turn),
+              let queryVector = lookup.queries[query] else { return nil }
+        return lookup.cares.mapValues { VectorMath.cosine(queryVector, $0) }
+    }
+
+    func careVectorLookup(queries: [String], among candidates: [CognitiveCare], falsifiers: [UUID: String] = [:], turn: Turn?) async throws
+        -> (epoch: String, queries: [String: [Float]], cares: [UUID: [Float]], falsifiers: [UUID: [Float]])? {
+        var selected: [UUID: [Float]] = [:]
+        var stale: [CognitiveCare] = []
+        let epoch = mindEpoch
+        let embeddingEpoch = try await dependencies.embeddingEpoch()
+        for care in candidates {
+            if let embeddingEpoch, let cached = careVectors[care.id], cached.epoch == embeddingEpoch,
+               cached.text == Self.careEmbeddingText(care) {
+                selected[care.id] = cached.vector
+            } else { stale.append(care) }
+        }
+        let staleEpochs = Set(stale.compactMap { careVectors[$0.id]?.epoch })
+        var selectedFalsifiers: [UUID: [Float]] = [:]
+        let staleFalsifiers = falsifiers.filter { id, text in
+            if let embeddingEpoch, let cached = falsifierVectors[id], cached.epoch == embeddingEpoch, cached.text == text {
+                selectedFalsifiers[id] = cached.vector
+                return false
+            }
+            return true
+        }
+        let queries = Set(queries).union(staleFalsifiers.values).sorted()
+        guard let batch = try await dependencies.embedTexts(queries + stale.map(Self.careEmbeddingText)) else { return nil }
+        if let embeddingEpoch, batch.epoch != embeddingEpoch {
+            throw CognitiveCareNotSaved(detail: "The resident embedding epoch changed during care lookup; these vectors cannot be compared.")
+        }
+        let vectors = batch.vectors
+        guard vectors.count == stale.count + queries.count else {
+            throw CognitiveCareNotSaved(detail: """
+                The resident embedder returned the wrong number of vectors; repair the embedding owner before interpreting cares.
+                """)
+        }
+        if !careEmbeddingSettled {
+            careEmbeddingSettled = true
+            RepairOwed.settle(conversationDataRoot, operation: "cognition.cares.embedding", evidence: .init(source: "memory/embedding", id: batch.epoch))
+        }
+        for (care, vector) in zip(stale, vectors.dropFirst(queries.count)) {
+            selected[care.id] = vector
+            if !forgettingInFlight, mindEpoch == epoch {
+                careVectors[care.id] = (Self.careEmbeddingText(care), batch.epoch, vector)
+            }
+        }
+        TurnTraceBus.fireFromContext(kind: "care.vector_lookup", payload: .object([
+            "embeddingEpoch": .string(batch.epoch),
+            "reused": .int(Int64(candidates.count - stale.count)),
+            "recomputed": .int(Int64(stale.count)),
+            "invalidatedEpochs": .array(staleEpochs.filter { $0 != batch.epoch }.sorted().map { .string($0) }),
+        ]), turn: turn)
+        let words = Dictionary(uniqueKeysWithValues: zip(queries, vectors))
+        for (id, text) in staleFalsifiers {
+            guard let vector = words[text] else { throw CognitiveCareNotSaved(detail: "The embedding batch is missing a stance's words.") }
+            selectedFalsifiers[id] = vector
+            if !forgettingInFlight, mindEpoch == epoch { falsifierVectors[id] = (text, batch.epoch, vector) }
+        }
+        return (batch.epoch, words, selected, selectedFalsifiers)
+    }
+
+    static func careMeaningStanding(_ cosines: [UUID: Double], among inventory: [CognitiveCare])
+        -> [(care: CognitiveCare, deviation: Double)] {
+        let scored = inventory.compactMap { care in cosines[care.id].map { (care, $0) } }
+        let standing = VectorMath.standout(scored.map { $0.1 })
+        return scored.indices.compactMap { index in
+            guard let deviation = standing[index],
+                  deviation >= ContextSelectionConfiguration.memoryStandoutDeviations else { return nil }
+            return (care: scored[index].0, deviation: deviation)
+        }.sorted { $0.deviation != $1.deviation ? $0.deviation > $1.deviation : $0.care.id.uuidString < $1.care.id.uuidString }
+    }
+
+    static func caresStandingOut(_ cosines: [UUID: Double], among candidates: [CognitiveCare],
+                                 eligible: (CognitiveCare) -> Bool = { _ in true })
+        -> [(care: CognitiveCare, cosine: Double)] {
+        let values = candidates.compactMap { care in cosines[care.id].map { (care: care, cosine: $0) } }
+        return standingOut(values.map(\.cosine)).compactMap { index in
+            eligible(values[index].care) ? values[index] : nil
+        }
+    }
+
+    private static func standingOut(_ cosines: [Double]) -> [Int] {
+        let bar = VectorMath.chanceBar(among: cosines.count)
+        let standing = VectorMath.standout(cosines)
+        return cosines.indices.filter { standing[$0].map { $0 >= bar } ?? false }
+            .sorted { cosines[$0] > cosines[$1] }
+    }
+
+    package func newsIntentionsTouched(by line: String, among intentions: [(id: String, words: String)]) async -> [String]? {
+        guard !intentions.isEmpty else { return [] }
+        guard configuration.enabled else { return nil }
+        let query = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
+        let terms = Self.associationTerms(in: query)
+        let live = cares.values.filter {
+            $0.fadedAt == nil && !isSuppressed("care:" + $0.id.uuidString, messageTerms: terms)
+        }
+        let careScores: [UUID: Double]
+        let vectors: [[Float]]
+        do {
+            guard let lookup = try await careVectorLookup(queries: [query] + intentions.map(\.words), among: live, turn: nil),
+                  let queryVector = lookup.queries[query] else { return nil }
+            careScores = lookup.cares.mapValues { VectorMath.cosine(queryVector, $0) }
+            vectors = [queryVector] + (try intentions.map { intention in
+                guard let vector = lookup.queries[intention.words] else {
+                    throw CognitiveCareNotSaved(detail: "The resident embedder omitted an intention vector.")
+                }
+                return vector
+            })
+        } catch { oweCareEmbedding(error); return nil }
+        let background = live.compactMap { careScores[$0.id] }
+        let scores = background + vectors.dropFirst().map { VectorMath.cosine(vectors[0], $0) }
+        return Self.standingOut(scores).compactMap { index in
+            index >= background.count ? intentions[index - background.count].id : nil
+        }
+    }
+
+    static func boundDateLedger(_ ledger: inout [String: Date]) {
+        guard ledger.count > dateLedgerCapacity else { return }
+        for key in ledger.sorted(by: { $0.value < $1.value }).prefix(ledger.count - dateLedgerCapacity).map(\.key) {
+            ledger.removeValue(forKey: key)
+        }
+    }
+
+
+    public func careStories() -> [CognitiveCare]? {
+        configuration.enabled ? Array(cares.values) : nil
+    }
+
+    func foldCareWake(_ context: AfterTurnContext, judgments: [CognitiveCareJudgment],
+                      stamp: CognitiveFoldStamp, momentID: String) async throws {
+        await waitForMaintenanceTransition()
+        guard configuration.enabled, context.mindEpoch == mindEpoch else { return }
+        let ids = Set(context.careWakes.compactMap { CognitiveCare.survivorID(for: $0.careID, among: cares) })
+        let admitted = judgments.filter { judgment in
+            guard judgment.by.current == .agent, case .existing(let id) = judgment.target,
+                  let survivor = CognitiveCare.survivorID(for: id, among: cares) else { return false }
+            return ids.contains(survivor)
+        }
+        let event = context.event
+        let provenance = CognitiveCareProvenance(speaker: "self", trusted: true, appAuthored: true,
+            source: "exchange:\(event.sessionId ?? "")/\(event.metadata["messageId"]?.stringValue ?? event.subject.id)",
+            at: event.occurredAt)
+        _ = try await applyCareJudgments(admitted, provenance: provenance,
+            generation: caringAppraisalGeneration, stamp: stamp, momentID: momentID)
+    }
+
+
+    public func pinConcern(_ text: String? = nil, in named: String? = nil, source: String) async throws -> String? {
+        guard configuration.enabled else { return nil }
+        let generation = caringAppraisalGeneration
+        let pressing = caresPressing(for: nil, at: dependencies.now())
+            .first { $0.pressure > 0 && $0.care.origin != .seed }?.care
+        guard let concern = (text ?? pressing?.open ?? pressing?.about)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !concern.isEmpty else { return nil }
+        let trimmed = named?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let words: String? = trimmed.isEmpty ? nil : trimmed
+        let holder: CognitiveCare?
+        if let words {
+            let key = Self.normalizedCareText(words)
+            holder = cares.values.first { $0.origin != .seed && Self.normalizedCareText($0.about) == key }
+        } else {
+            holder = text == nil ? pressing : nil
+        }
+        let target: CognitiveCareJudgment.Target = holder.map { .existing($0.id) }
+            ?? .new(about: String((words ?? careTitle(from: concern)).prefix(CognitiveCare.aboutCharacters)), between: false)
+        let saved = try await applyCareJudgments([
+            .init(target: target, moved: 0, by: .agent, felt: "kept open", note: "pinned concern", open: concern)
+        ], provenance: .init(speaker: CognitiveCare.ownerKey, trusted: true, appAuthored: true,
+                            source: source, at: dependencies.now()), generation: generation)
+        return saved.isEmpty ? nil : concern
+    }
+
+    public func feelRhythmBreak(_ event: CognitiveEvent) async throws -> Bool? {
+        guard event.subject.type == "person_rhythm", event.kind == .organismResolutionFelt else { return false }
+        guard configuration.enabled else { return nil }
+        let epoch = mindEpoch
+        let admitted = await ingestResident(event)
+        try requireMindEpoch(epoch)
+        guard configuration.enabled, admitted.semanticMetadata["appraisalDisabled"] != .bool(true) else { return nil }
+        if case .string(let why)? = admitted.semanticMetadata["appraisalUnavailable"] {
+            throw CognitiveCareNotSaved(detail: "The break could not be appraised: " + why)
+        }
+        guard admitted.accepted || field.hasSeenEvent(event) else { return false }
+        await waitForMaintenanceTransition()
+        try requireMindEpoch(epoch)
+        guard configuration.enabled else { return nil }
+        if let kept = cares.values.first(where: { $0.story.contains(where: { $0.source == event.id }) }) {
+            try await saveCares([kept.id], at: dependencies.now())
+            return true
+        }
+        let touched = try await appraisalCares(in: event.summary, requiresEmbedding: true)
+        try requireMindEpoch(epoch)
+        guard configuration.enabled else { return nil }
+        guard let target = touched.first, cares[target.id]?.fadedAt == nil else { return true }
+        let judgment = CognitiveCareJudgment(target: .existing(target.id), moved: 0, by: .agent,
+                                             felt: "noticed", note: event.summary)
+        let provenance = CognitiveCareProvenance(speaker: CognitiveCare.ownerKey, trusted: true,
+            appAuthored: true, source: event.id, at: event.occurredAt)
+        let saved = try await applyCareJudgments([judgment], provenance: provenance, generation: caringAppraisalGeneration)
+        return saved.isEmpty ? nil : true
+    }
+
+    public func caresForHour() -> (cares: [CognitiveCare], generation: UInt64) {
+        let offered = caresPressing(for: nil, at: dependencies.now())
+            .filter { $0.care.open != nil }
+            .prefix(Self.caresForHourLimit)
+            .map(\.care)
+        return (offered, caringAppraisalGeneration)
+    }
+
+    package func hourAppetite(meeting encounter: String, at now: Date) async throws -> (unfamiliarity: Double, closureRate: Double)? {
+        guard configuration.enabled, !forgettingInFlight else { return nil }
+        let generation = caringAppraisalGeneration
+        let own = cares.values.filter { $0.fadedAt == nil && $0.with.isEmpty && $0.depth != .life }
+        guard let cosines = try await careCosines(to: encounter, among: own, turn: nil),
+              let nearest = cosines.values.max(),
+              configuration.enabled, !forgettingInFlight, caringAppraisalGeneration == generation else { return nil }
+
+        var lived = Set<String>()
+        var closed = Set<String>()
+        for care in own {
+            for moment in care.story where Self.feltOwnMovement(moment) {
+                let age = now.timeIntervalSince(moment.at)
+                guard (0...Self.moodActivationWindow).contains(age) else { continue }
+                guard moment.moved != 0 || moment.answered == true || moment.stanceChange != nil
+                    || moment.closedGap == true else { continue }
+                lived.insert(moment.source)
+                if moment.closedGap == true { closed.insert(moment.source) }
+            }
+        }
+        let rate = lived.isEmpty ? 0 : Double(closed.count) / Double(lived.count)
+        return ((1 - nearest).clamped01(), rate)
+    }
+
+    public func noteHourWondering(_ question: String, continuing: UUID?, generation: UInt64, source: String) async throws -> Bool {
+        guard configuration.enabled else { throw CognitiveCareNotSaved(detail: "the inner life is off") }
+        await waitForMaintenanceTransition()
+        if let kept = cares.values.first(where: { $0.story.contains(where: { $0.source == source }) }) {
+            try await saveCares([kept.id], at: dependencies.now())
+            return true
+        }
+        var match: CognitiveCare?
+        if let continuing, let care = cares[continuing], care.origin != .seed { match = care }
+        let target: CognitiveCareJudgment.Target = match.map { .existing($0.id) }
+            ?? .new(about: String(careTitle(from: question).prefix(CognitiveCare.aboutCharacters)),
+                    between: false)
+        let judgment = CognitiveCareJudgment(
+            target: target, moved: 0.5, by: .agent, felt: "curious",
+            note: "my hour", open: question)
+        let provenance = CognitiveCareProvenance(
+            speaker: CognitiveCare.ownerKey, trusted: true, appAuthored: true, source: source, at: dependencies.now())
+        let saved = try await applyCareJudgments([judgment], provenance: provenance, generation: generation)
+        return !saved.isEmpty
+    }
+}

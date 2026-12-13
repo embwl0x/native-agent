@@ -5,17 +5,19 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `AgentLineProcess.swift` | `AgentLineProcess`: one approved program speaking line-delimited JSON over stdio, in its own process group |
 
-/// One approved program speaking line-delimited JSON over stdio, in its own process group: the wire under the job doors of command-line agents. It has
-/// no deadline: the program runs until it ends, its owner stops it, or the app quits and its input closes.
 package actor AgentLineProcess {
     package enum Failure: Error, LocalizedError {
         case tooLarge
         case unreadable(String)
+        case pipeSetupAfterLaunch(cause: any Error, terminationUnconfirmed: String?)
 
         package var errorDescription: String? {
             switch self {
             case .tooLarge: "The program wrote a line over 16 MiB; its output was not read further."
             case .unreadable(let detail): "The program wrote a line that is not JSON: \(detail)"
+            case .pipeSetupAfterLaunch(let cause, let terminationUnconfirmed):
+                "The program launched, but its pipes could not be set up: \(cause.localizedDescription). "
+                    + (terminationUnconfirmed ?? "Its process group was terminated.")
             }
         }
     }
@@ -30,26 +32,33 @@ package actor AgentLineProcess {
     private let tree: ProcessTreeSnapshot
     private var stopping: Task<String?, Never>?
 
-    /// Spawns only the approved bytes; a program that changed since approval does not start.
     package init(executable: String, arguments: [String], directory: URL, environment: [String: String],
-                 approved: AgentACPExecutable) throws {
+                 approved: AgentACPExecutable) async throws {
         let input = Pipe(), output = Pipe()
         let pid = try AgentACPProcess.spawn(executable: executable, arguments: arguments, directory: directory,
             environment: environment, input: input, output: output, approvedExecutable: approved)
         let tree = ProcessTreeReaper.snapshot(rootPID: pid)
-        // Close parent copies of child ends so EOF is observable.
         try? input.fileHandleForReading.close()
         try? output.fileHandleForWriting.close()
         let reader: AgentACPPipeReader
         let writer: AgentACPPipeWriter
+        var openedReader: AgentACPPipeReader? = nil
         do {
             reader = try AgentACPPipeReader(handle: output.fileHandleForReading)
+            openedReader = reader
             writer = try AgentACPPipeWriter(handle: input.fileHandleForWriting) { reader.cancel(throwing: AgentACPClient.Failure.interrupted) }
         }
         catch {
             try? input.fileHandleForWriting.close()
-            Task.detached { await AgentACPProcess.finish(pid, snapshot: tree) }
-            throw error
+            try? output.fileHandleForReading.close()
+            let terminationUnconfirmed = await settle { [openedReader] in
+                if let openedReader {
+                    openedReader.cancel()
+                    await openedReader.closed.park()
+                }
+                return await AgentACPProcess.finish(pid, snapshot: tree)
+            }
+            throw Failure.pipeSetupAfterLaunch(cause: error, terminationUnconfirmed: terminationUnconfirmed)
         }
         try? output.fileHandleForReading.close()
         let pair = AsyncThrowingStream<JSONValue, Error>.makeStream(bufferingPolicy: .unbounded)
@@ -91,7 +100,6 @@ package actor AgentLineProcess {
         }
     }
 
-    /// A blank line carries nothing; any other line is the protocol and must be JSON.
     private static func parse(_ line: Data) throws -> JSONValue? {
         guard line.contains(where: { ![9, 10, 13, 32].contains($0) }) else { return nil }
         do { return try JSONValue.parse(line) }
@@ -104,17 +112,15 @@ package actor AgentLineProcess {
 
     package func interrupt(_ value: JSONValue) async throws {
         let frame = try AgentACPPipeWriter.frame(value)
-        try await settle { [writer] in Result { try writer.interrupt([(frame, nil)]) } }.get()
+        try await settle { [writer] in try writer.interrupt([(frame, nil)]) }
     }
 
     package func closeInput() {
-        // stop() ends the group whether or not the program saw end of input.
         writer.close()
     }
 
     package nonisolated func failOutput(_ error: any Error) { reader.cancel(throwing: error) }
 
-    /// Ends the program's process group after `grace`. Returns why termination is unconfirmed, or nil. The first stop's answer is every stop's answer.
     @discardableResult
     package func stop(grace: Duration = .milliseconds(200)) async -> String? {
         if let stopping { return await stopping.value }

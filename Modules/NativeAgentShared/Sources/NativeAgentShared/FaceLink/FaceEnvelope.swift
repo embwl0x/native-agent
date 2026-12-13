@@ -2,7 +2,7 @@ import Foundation
 // Blueprint: | `FaceEnvelope.swift` | Complete typed act/call vocabulary and correlated replies on the body–face pipe |
 
 public enum FaceEnvelope: Sendable {
-    public static let protocolVersion = 4
+    public static let protocolVersion = 5
     case feed(FaceBatch)
     case call(id: UInt64, FaceCall)
     case reply(id: UInt64, FaceReply)
@@ -31,8 +31,6 @@ public enum FaceAct: Codable, Sendable {
     case send(SendRequest)
     case stop(session: String, expectedTurn: String?)
     case regenerate(session: String, message: String, choice: RetryChoice)
-    /// The user's revision of the agent's message: `from` is the text the editor started from (both sides of the comparison read it), `text` their
-    /// version, sent as their message; the agent's next turn there is handed both.
     case revise(session: String, message: String, from: String, text: String)
     case exportConversation(ConversationExportRequest)
     case appendSlashHelp(session: String)
@@ -93,17 +91,17 @@ public enum FaceAct: Codable, Sendable {
     case voice(VoiceAct)
     case handBackMacControl(expectedGeneration: UInt64)
     case reportScene(SceneReport)
-    case followSettled(origin: String, landing: String, outcome: FollowOutcome)
+    case followSettled(id: UUID)
     case reportProtectedWindows(ProtectedWindowsReport)
-    case reportOverlayWindow(number: Int?)
+    case reportOverlayWindows(numbers: [Int])
     case reportInspector(RendererInspectorReport)
     case notificationResponse(NotificationResponse)
+    case hudUp
     case quitBody
 }
 
 public enum TranscriptReceipt: Codable, Sendable {
     case complete
-    case viewport(blocks: Set<String>)
     case applied(script: UUID)
     case painted(script: UUID)
     case rejected(script: UUID, cause: String)
@@ -120,6 +118,7 @@ public enum UpdateCommand: String, Codable, Sendable {
 public enum OnboardingAct: Codable, Sendable {
     case start
     case greet
+    case resumeGreeting
     case complete(agentName: String, personaType: String, userName: String)
     case resume
     case repairProfile(agentName: String, personaType: String, userName: String)
@@ -160,6 +159,7 @@ public enum FaceActReply: Codable, Sendable {
     case providerTest(ProviderTestReply)
     case trust(TrustSettingsFace)
     case persona(PersonaSettingsFace)
+    case onboarding(disposition: OnboardingDisposition, detail: String?)
     case card(CardActionResult)
     case observation(id: UUID)
     case voice(VoiceFace)
@@ -182,7 +182,7 @@ public enum FaceCall: Codable, Sendable {
     case closeComposerCard
     case showCardControl(identity: CardIdentity, presentation: CardControlPresentation)
     case closeCardControl(CardIdentity)
-    case showWorkPane(tab: String, reference: String?, turn: String?)
+    case showWorkPane(tab: String, reference: String?, turn: String)
     case hideWorkPane
     case readWorkPane
     case desk(DeskPresentationRequest)
@@ -198,13 +198,17 @@ public enum FaceCall: Codable, Sendable {
     case showPermissionGuidance(capability: String, bodyBundleURL: String)
     case closePermissionGuidance(capability: String)
     case renderPage(PageRenderRequest)
+    case drawPane(PaneDrawRequest)
+    case framePane(PaneRoom.Ask)
+    case readPaneViews(page: String)
+    case setHUD(chatFolded: Bool?, locked: Bool?)
     case stepAside(driver: DriverIdentity?)
     case toggleShotgun
     case agentHandsMoved(driver: DriverIdentity?)
     case agentPointerMoved(PointerPresentation)
+    case agentMarked(MarkPresentation?)
     case passPointerThrough(operation: UUID, x: Double, y: Double, driver: DriverIdentity?)
     case restorePointerInteraction(operation: UUID)
-    /// Answers at once whether the window process's keyboard is free; a held keyboard refuses the agent's key, never parks it.
     case checkKeyboard
     case readInspectorHealth
     case rearmInspectorSubscription(view: UUID, subscription: UUID?)
@@ -238,6 +242,10 @@ public enum FaceReply: Codable, Sendable {
     case oauthCallback(url: String)
     case cancelled
     case rendered(PageRenderResult)
+    case paneDrawn(PaneDrawing)
+    case paneRoom(PaneRoom)
+    case paneViews([PaneViewSight])
+    case hudState(chatFolded: Bool, locked: Bool, changed: Bool, room: PaneRoom)
     case effect(FaceEffectReceipt)
     case inspector(RendererInspectorReport)
     case refused(WireFailure)

@@ -25,14 +25,13 @@ public enum MemoryCommitArguments {
             topics.append(.string(topic))
         }
         if !topics.isEmpty, let kind,
-           !["correction", "instruction", "preference", MemoryKindStamp.genericCommitKind].contains(kind) {
+           !MemoryKindStamp.agreementKinds.union([MemoryKindStamp.genericCommitKind]).contains(kind) {
             throw MemoryV2Error.underlying("context_topics scopes agreements (correction, instruction, preference, note); a \(kind) has no scope: save it again without context_topics")
         }
         return topics.isEmpty ? nil : topics
     }
 }
 
-/// Evidence is recorded by `propose`, never inferred from a source label.
 public struct MemoryProposalEvidence: Sendable {
     public let sessionIDs: [String]
     public let recurrenceCount: Int?
@@ -122,7 +121,6 @@ public struct MemoryV2RecallResponse: Sendable, Equatable {
     public var hits: [MemoryRecallHit]
     public var scored: [ScoredMemoryRecord]
     public var total: Int
-    /// When true, total is only a lower bound; the remaining ranking is unjudged.
     public var capped: Bool
     public var hasMore: Bool
     public var nextOffset: Int?
@@ -157,7 +155,6 @@ public struct ProposalRecord: Sendable, Codable, Equatable, Identifiable {
     public var source: String?
     public var status: String
     public var createdAt: String
-    /// When the row left `pending`, anchoring supersession-link recovery; nil while pending.
     public var resolvedAt: String?
     public var rejectionReason: String?
     public var metadata: JSONValue?
@@ -187,8 +184,6 @@ public struct ProposalRecord: Sendable, Codable, Equatable, Identifiable {
 
 
 public enum MemoryPatchContract {
-    /// Untyped metadata round-trips pinning, tags, importance and duplicate counts. Exclude kind: semantic classification and approved backfill own
-    /// its typed writer. Exclude roots: the store alone writes them, from a restatement it turns into roots itself.
     public static let untypedPassthroughKeys: Set<String> = [
         "pinned", "tags", "importance", "recall_count", "source_history", "duplicate_occurrences",
     ]
@@ -197,7 +192,6 @@ public enum MemoryPatchContract {
 
 public struct SupersedingAcceptance: Sendable, Equatable {
     public let targetId: String
-    /// Acceptance requires a target fingerprint; proposals without one stay pending for re-review.
     public let expectedContentHash: String
     public let reason: String
     public let restatesOwnPast: Bool

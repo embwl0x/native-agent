@@ -76,7 +76,6 @@ public enum MacContactsExecutor {
         }
     }
 
-    /// Runs before protocol normalization and again at the concrete owner. Internal transport metadata is not a public Contacts argument.
     public static func validateArguments(tool: String, input: [String: JSONValue]) throws {
         guard let schema = parameters(for: tool) else { return }
         let arguments = input.filter { !$0.key.hasPrefix("__") }
@@ -87,17 +86,10 @@ public enum MacContactsExecutor {
     }
 
 
-    /// Status reads never prompt; limited access is available only on macOS 15 and later.
     public static func currentAuthorizationStatus() -> String {
-        let status = CNContactStore.authorizationStatus(for: .contacts)
-        if status.rawValue == 4 { return "limited" }
-        switch status {
-        case .authorized: return "granted"
-        case .denied: return "denied"
-        case .restricted: return "restricted"
-        case .notDetermined: return "not_determined"
-        @unknown default: return "not_determined"
-        }
+        let authorization = SystemPermissionPreflight.contactsAuthorization()
+        if authorization.limited { return "limited" }
+        return authorization.grant == .notDetermined ? "not_determined" : authorization.grant.rawValue
     }
 
 
@@ -130,6 +122,7 @@ public enum MacContactsExecutor {
             var result: [String: JSONValue] = [
                 "status": .string("completed"),
                 "count": .int(Int64(serialized.count)),
+                "total": .int(Int64(matches.count)),
                 "contacts": .array(serialized),
                 "lookup": .string(selected.kind.rawValue),
             ]
@@ -180,7 +173,6 @@ public enum MacContactsExecutor {
             target = try store.unifiedContact(withIdentifier: identifier, keysToFetch: writeKeys)
         }
         if let existing = target {
-            // Copy the selected card to preserve fields the update does not name.
             guard let copy = existing.mutableCopy() as? CNMutableContact else {
                 return failedEnvelope(reason: "Failed to copy existing contact for update")
             }
@@ -366,7 +358,6 @@ public enum MacContactsExecutor {
         throw ToolFailureError("Supply query, identifier, name, phone or email.", argumentPath: "$", effects: .none, code: "invalid_input")
     }
 
-    /// No item may disappear. Omission/[] add nothing; null and malformed entries fail.
     private static func parseLabeledValues(_ value: JSONValue?, field: String) throws -> [(label: String, value: String)] {
         guard let value else { return [] }
         guard case .array(let items) = value else {
@@ -390,7 +381,6 @@ public enum MacContactsExecutor {
         let scalars = s.unicodeScalars
         guard !scalars.isEmpty else { return false }
         guard scalars.allSatisfy({ allowed.contains($0) }) else { return false }
-        // Require at least 3 digits so single dashes / dots don't qualify.
         let digitCount = s.filter { $0.isNumber }.count
         return digitCount >= 3
     }
@@ -400,7 +390,6 @@ public enum MacContactsExecutor {
     }
 
 
-    /// Contacts accepts custom labels, so unknown labels retain their spelling.
     private static func contactLabel(forPhone label: String) -> String {
         switch label.lowercased() {
         case "mobile", "cell", "cell phone": return CNLabelPhoneNumberMobile

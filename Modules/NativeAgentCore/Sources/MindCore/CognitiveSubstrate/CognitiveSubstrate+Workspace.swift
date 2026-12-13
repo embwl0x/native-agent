@@ -5,14 +5,10 @@ import PersistenceCore
 // Blueprint: | `CognitiveSubstrate+Workspace.swift` | `CognitiveSubstrate`: `workspaceSnapshot`, `frozenRead` from copied fields |
 
 extension CognitiveSubstrate {
-    /// Use the caller's once-settled field for selection and durability so a second decay/sort cannot diverge at the same timestamp.
     func workspaceSnapshot(
         at now: Date,
         settledNodes: [CognitiveNode]
     ) -> CognitiveWorkspaceSnapshot {
-        guard configuration.enabled else {
-            return CognitiveWorkspaceSnapshot(generatedAt: now, items: [])
-        }
         let associatedNodeIds = field.associatedNodeIDs()
         let dyn = dynamics
         let currentAffect = projectedAffect(at: now, dynamics: dyn)
@@ -26,15 +22,11 @@ extension CognitiveSubstrate {
         )
     }
 
-    /// Settle one copied continuity field at an explicit timestamp. The resulting snapshot/workspace may be rendered into a frozen provider packet without
-    /// advancing the live field's decay anchors.
     public func frozenRead(at fixedAt: Date) -> CognitiveFrozenRead {
         let frozenConfiguration = configuration
         let frozenDynamics = dynamics
         let fixedAffect = projectedAffect(at: fixedAt, dynamics: frozenDynamics)
         let fixedMood = derivedMood(at: fixedAt, dynamics: frozenDynamics, affect: fixedAffect)
-        // Sound selection must happen after the capsule has derived this turn's actual felt mode/valence. Capture its immutable inputs here instead of
-        // preselecting with nil/default register values.
         let frozenSoundLandingScores = soundLandingScoreSnapshot()
         let frozenPresentationState = capsulePresentationState
         let frozenSuppressions = associationSuppressions
@@ -50,18 +42,13 @@ extension CognitiveSubstrate {
             nodes: settledNodes,
             persistenceHealth: persistenceHealth
         )
-        let workspace: CognitiveWorkspaceSnapshot
-        if frozenConfiguration.enabled, ablations["workspace"] != false {
-            workspace = makeWorkspaceSnapshot(
-                at: fixedAt,
-                nodes: settledNodes,
-                associatedNodeIds: copiedField.associatedNodeIDs(),
-                mood: fixedMood,
-                affect: fixedAffect
-            )
-        } else {
-            workspace = CognitiveWorkspaceSnapshot(generatedAt: fixedAt, items: [])
-        }
+        let workspace = makeWorkspaceSnapshot(
+            at: fixedAt,
+            nodes: settledNodes,
+            associatedNodeIds: copiedField.associatedNodeIDs(),
+            mood: fixedMood,
+            affect: fixedAffect
+        )
         return CognitiveFrozenRead(
             fixedAt: fixedAt,
             configuration: frozenConfiguration,
@@ -96,7 +83,6 @@ extension CognitiveSubstrate {
         mood: CognitiveMoodReading,
         affect currentAffect: CognitiveAffectState
     ) -> CognitiveWorkspaceSnapshot {
-        // Classify and score before selecting so reasons describe the actual ranking.
         let scored = nodes.filter { workspaceEligible($0) }.map { node in
             (
                 node: node,
@@ -119,7 +105,6 @@ extension CognitiveSubstrate {
         var inhibited: [UUID] = []
         var seenSubjects: Set<String> = []
         var keptSystemItems = 0
-        // Bound each session's user turns while storage remains per turn.
         var userTurnsPerSession: [String: Int] = [:]
         let maximumUserTurnsPerSession = 2
         let maximumSystemItems = max(1, min(3, configuration.maximumWorkspaceItems / 3))
@@ -192,7 +177,7 @@ extension CognitiveSubstrate {
     }
 
     func workspaceEligible(_ node: CognitiveNode) -> Bool {
-        node.turnKind.contributesToLivedState
+        configuration.enabled && ablations["workspace"] != false && node.turnKind.contributesToLivedState
     }
 
     func capsuleEligibleWorkspaceNode(_ node: CognitiveNode) -> Bool {
@@ -287,7 +272,6 @@ extension CognitiveSubstrate {
         case .system: turnKindMultiplier = 0.5
         case .debug: turnKindMultiplier = 0.05
         case .verification: turnKindMultiplier = 0.18
-        // Card copy is real product text and stays findable, but it is boilerplate the agent emitted, not something to think about.
         case .mechanical: turnKindMultiplier = 0.1
         }
         return (base * turnKindMultiplier).clamped01()

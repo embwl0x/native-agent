@@ -3,7 +3,6 @@ import Synchronization
 
 // Blueprint: | `ContextHealthEvents.swift` | Root-owned context health invalidations; readers subscribe before reading and release on cancellation |
 
-/// Payload-free edges make health readers measure the owner instead of retaining another health snapshot.
 public final class ContextHealthEvents: Sendable {
     private let readers = Mutex<[UUID: AsyncStream<Void>.Continuation]>([:])
 

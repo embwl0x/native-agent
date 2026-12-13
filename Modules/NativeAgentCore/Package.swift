@@ -17,7 +17,7 @@ let libraries = [
 
 let package = Package(
     name: "NativeAgentCore",
-    platforms: [.macOS("26.0")],  // Liquid Glass floor
+    platforms: [.macOS("26.0")],
     products: libraries.map { .library(name: $0, targets: [$0]) },
     dependencies: [
         .package(url: "https://github.com/jpsim/Yams.git", from: "6.2.2"),
@@ -35,6 +35,7 @@ let package = Package(
         ),
         .target(
             name: "NativeAgentChromeRelayCore",
+            dependencies: [.target(name: "PersistenceCore")],
             linkerSettings: [.linkedFramework("Security")]
         ),
         .target(
@@ -113,8 +114,8 @@ let package = Package(
                 .product(name: "Yams", package: "Yams"),
             ],
             resources: [
-                .copy("AgentConversations/Resources/grok-routine.json"),
-                .copy("AgentConversations/Resources/agent-hosts.json"),
+                .copy("Contacts/Hosts/Resources/grok-routine.json"),
+                .copy("Contacts/Hosts/Resources/agent-hosts.json"),
             ]
         ),
     ]

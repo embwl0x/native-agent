@@ -3,12 +3,12 @@ import GRDB
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `ExperienceStore+Fold.swift` | Validates experience births and folds checked changes into readable rows |
+// Blueprint: | `ExperienceStore+Fold.swift` | Validates experience births and folds checked changes into readable rows, collecting each obligation's dated phases when asked |
 
 extension ExperienceStore {
     static func projectionRows(_ db: Database) throws -> [Experience] {
         try fold(db, matching: """
-            experience.id IN (
+            (experience.open OR experience.kind != 'thought') AND experience.id IN (
                 SELECT id FROM experience WHERE open
                 UNION ALL
                 SELECT id FROM (SELECT id FROM experience ORDER BY updated_at DESC LIMIT 64)
@@ -27,6 +27,7 @@ extension ExperienceStore {
     public struct Folded: Sendable {
         public var experiences: [Experience] = []
         public var unreadable: [Unreadable] = []
+        public var histories: [String: JSONValue] = [:]
     }
 
     public struct UnreadableBirth: Error, LocalizedError, Sendable {
@@ -42,24 +43,40 @@ extension ExperienceStore {
         return read.experiences
     }
 
-    /// Every record that folds, and each one that does not, named by id with its cause; one bad record never hides the others.
     static func foldReadable(_ db: Database, matching: String, arguments: StatementArguments = [],
-                                     order: String = "experience.id") throws -> Folded {
+                                     order: String = "experience.id", history: Bool = false) throws -> Folded {
         var folded = Folded()
         var current: Experience?
         var currentID: String?
+        var owes: [String: [JSONValue]] = [:], outcomeAt: JSONValue = .null
+        func step(_ key: String, _ phase: ObligationPhase, _ at: String, _ attempt: String?) {
+            owes[key, default: []].append(.object(["phase": .string(phase.rawValue), "at": .string(at),
+                                                   "attempt": attempt.map(JSONValue.string) ?? .null]))
+        }
+        func settle() {
+            guard let current else { return }
+            folded.experiences.append(current)
+            if history { folded.histories[current.id] = .object(["owes": .object(owes.mapValues(JSONValue.array)), "outcome_at": outcomeAt]) }
+        }
         for row in try Row.fetchAll(db, sql: """
-            SELECT experience.id, experience.at AS born_at, born, updated_at, seq, event FROM experience
+            SELECT experience.id, experience.at AS born_at, born, updated_at, seq, event, event.at AS event_at FROM experience
             LEFT JOIN event ON event.experience_id = experience.id
             WHERE \(matching) ORDER BY \(order), event.seq
             """, arguments: arguments) {
             let id: String = row["id"]
             if currentID != id {
-                if let current { folded.experiences.append(current) }
+                settle()
                 currentID = id
                 current = nil
+                owes = [:]
+                outcomeAt = .null
                 do {
-                    current = try birth(row)
+                    let born = try birth(row)
+                    current = born
+                    if history, let at = row["born_at"] as String? {
+                        for key in born.owes.keys.sorted() { if let owed = born.owes[key] { step(key, owed.phase, at, owed.attempt) } }
+                        if born.outcome != nil { outcomeAt = .string(at) }
+                    }
                 } catch {
                     folded.unreadable.append(.init(id: id, at: (row["born_at"] as String?) ?? "", seq: 0,
                                                    cause: error))
@@ -68,15 +85,22 @@ extension ExperienceStore {
             }
             guard var next = current else { continue }
             do {
-                _ = try replay(row, into: &next)
+                let change = try replay(row, into: &next)
                 current = next
+                if history, let at = row["event_at"] as String? {
+                    switch change {
+                    case .obligation(let key, let phase, let attempt, _)?: step(key, phase, at, attempt)
+                    case .letGo(let key, _)?: step(key, .letGo, at, nil)
+                    case .outcome?: outcomeAt = .string(at)
+                    default: break
+                    }
+                }
             } catch {
-                // The record stops at its first event that will not fold; a partial record is never handed on as whole.
                 current = nil
                 folded.unreadable.append(.init(id: id, at: (row["born_at"] as String?) ?? "", seq: row["seq"], cause: error))
             }
         }
-        if let current { folded.experiences.append(current) }
+        settle()
         return folded
     }
 
@@ -95,10 +119,12 @@ extension ExperienceStore {
     static func replay(_ row: Row, into experience: inout Experience) throws -> Change? {
         guard let event: String = row["event"] else { return nil }
         let change: Change
-        do { change = try decoder.decode(Change.self, from: Data(event.utf8)) } catch {
+        do {
+            change = try decoder.decode(Change.self, from: Data(event.utf8))
+            _ = try apply(change, to: &experience)
+        } catch let error as LawError { throw error } catch {
             throw LawError.unreadable(row["id"], row["seq"], decodeFailure(error))
         }
-        _ = try apply(change, to: &experience)
         experience.sequence = row["seq"]
         return change
     }
@@ -121,7 +147,6 @@ extension ExperienceStore {
         }
     }
 
-    /// Keep change admission and replay under one law.
     static func apply(_ change: Change, to experience: inout Experience) throws -> Bool {
         let id = experience.id
         switch change {
@@ -137,7 +162,8 @@ extension ExperienceStore {
         case .claim(let claim):
             guard !experience.claims.contains(claim) else { return false }
             experience.claims.append(claim)
-        case .outcome(let outcome):
+        case .outcome(let saved):
+            let outcome = try saved.checked(for: experience.kind)
             guard experience.outcome != outcome else { return false }
             guard experience.outcome == nil else { throw LawError.secondOutcome(id) }
             experience.outcome = outcome

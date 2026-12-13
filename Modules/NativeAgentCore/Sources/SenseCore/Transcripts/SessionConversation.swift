@@ -5,7 +5,6 @@ import PersistenceCore
 
 // Blueprint: | `SessionConversation.swift` | `SessionConversation`: Row-backed kind and stamped index reads |
 
-/// A session's row says whose conversation it is. IDs are locators only. Reuse a loaded index for batch reads; this value owns no storage.
 public struct SessionConversation: Sendable {
     private let kinds: [String: ChatThreadKind]
     private let helperSessions: Set<String>
@@ -33,7 +32,6 @@ public struct SessionConversation: Sendable {
         )
     }
 
-    /// Reuse a raw index already read by a transcript transaction.
     public init(rows: [[String: JSONValue]]) {
         let helpers = rows.reduce(into: [String: Bool]()) { result, row in
             guard case .string(let id)? = row["id"] else { return }
@@ -51,12 +49,10 @@ public struct SessionConversation: Sendable {
         sessionID.flatMap { kinds[$0] }
     }
 
-    /// Read the helper creator's recorded owner; conversation kind alone cannot identify which helper owns it.
     public func isHelper(_ sessionID: String?) -> Bool {
         sessionID.map { helperSessions.contains($0) } ?? false
     }
 
-    /// Admission must distinguish a checked missing row from unavailable ownership.
     public static func checkedIsHelper(_ sessionID: String?, dataRoot: URL = defaultDataRoot(), includingArchived: Bool = false) throws -> Bool {
         guard let sessionID else { return false }
         let hot = try Self(dataRoot: dataRoot)
@@ -73,7 +69,6 @@ public struct SessionConversation: Sendable {
         return try Self.checkedArchivedIndex(dataRoot).kind(sessionID)
     }
 
-    /// An exact locator reads the row that owns it, hot before archived; a name resolves only when one current row has that title.
     package static func checkedRow(_ id: String, dataRoot: URL, matchingTitle: Bool = false) throws -> [String: JSONValue]? {
         let hot = try ChatSessionIndexFile.snapshot(at: dataRoot.appendingPathComponent("chat/sessions.json"))
         if let row = hot.byID[id] { return row }
@@ -87,14 +82,12 @@ public struct SessionConversation: Sendable {
         kind(threadKind: session.threadKind, source: session.source, sourceKey: session.sourceKey)
     }
 
-    /// Creator declarations outrank saved kind; unclassified rows require source evidence to preserve Trust and authorship.
     public static func kind(threadKind: String?, source: String?, sourceKey: String? = nil) -> ChatThreadKind {
         if let declared = ChatThreadKind.creatorDeclaration(source: source, sourceKey: sourceKey) { return declared }
         if let recorded = ChatThreadKind.parse(threadKind), recorded != .unclassified { return recorded }
         return source.map(ChatThreadKind.inferred(fromSource:)) ?? .unclassified
     }
 
-    /// No row or an unreadable index proves no kind. Never guess from the ID.
     public static func kind(_ sessionID: String?, dataRoot: URL = defaultDataRoot(), includingArchived: Bool = false) -> ChatThreadKind? {
         guard let sessionID else { return nil }
         guard let hot = hotIndex(dataRoot) else { return nil }
@@ -103,7 +96,6 @@ public struct SessionConversation: Sendable {
         return cold.kind(sessionID)
     }
 
-    // One-id questions run on every turn and every care event: each index is parsed once per write, keyed by its file stamp (any write moves it).
     private static let parsed = Mutex<[String: (stamp: SnapshotTailOpLog.FileStamp, value: SessionConversation)]>([:])
 
     private static func checkedHotIndex(_ dataRoot: URL) throws -> SessionConversation {
@@ -148,7 +140,6 @@ public struct SessionConversation: Sendable {
         try await ChatSessionIndexFile.mutate(at: path) { rows in
             if let index = rows.firstIndex(where: { $0["id"] == .string(sessionID) }) {
                 rows[index]["threadKind"] = .string(kind.rawValue)
-                // The session's owner (the one that mints it) names its source; another declarer only reads it.
                 if createIfMissing { rows[index]["source"] = .string(source) }
             } else if createIfMissing {
                 rows.append(["id": .string(sessionID), "title": .string(title), "source": .string(source),

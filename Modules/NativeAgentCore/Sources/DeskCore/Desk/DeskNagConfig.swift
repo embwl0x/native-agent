@@ -1,17 +1,13 @@
 import NativeAgentCore
+import NativeAgentShared
 import Foundation
 import PersistenceCore
 // Blueprint: | `DeskNagConfig.swift` | `DeskNagLane`, `DeskNagPanelModel`; canonical nag scope interpretation |
-
-// Preferences live outside work history so replay cannot resurrect an old mute.
-// Each deliberate unmute or enable opens one attention window: at most one nag per item.
-// Staleness alone cannot notify; muted evaluation freezes baselines so drift remains visible on unmute.
 
 public enum DeskNagScopeKind: String, Sendable, CaseIterable, Equatable {
     case project, item
 }
 
-/// Item scope wins over project scope so one card can be muted inside an enabled project.
 public struct DeskNagScope: Sendable, Equatable {
     public var kind: DeskNagScopeKind
     public var id: String
@@ -31,7 +27,6 @@ public struct DeskNagScope: Sendable, Equatable {
         ])
     }
 
-    /// Reject only the malformed scope row so one bad entry cannot silently disable the saved configuration.
     public static func fromJSON(_ value: JSONValue) -> DeskNagScope? {
         guard case .object(let obj) = value,
               case .string(let rawKind)? = obj["kind"],
@@ -50,7 +45,6 @@ public struct DeskNagScope: Sendable, Equatable {
 public struct DeskNagObservation: Sendable, Equatable {
     public var updatedAt: String
     public var effectiveBlockerCount: Int
-    /// Positive readiness makes a false-to-true transition mean the defer date elapsed.
     public var deferElapsed: Bool
 
     public init(updatedAt: String, effectiveBlockerCount: Int, deferElapsed: Bool) {
@@ -94,7 +88,6 @@ public enum DeskNagConfigSchema {
         "updatedAt", "effectiveBlockerCount", "deferElapsed",
     ]
 
-    /// Validate every nested key and field type before decoding or replacing saved preferences.
     public static func unexpectedKeys(in value: JSONValue) -> [String] {
         guard case .object(let object) = value else { return [] }
         var unexpected = object.keys
@@ -122,16 +115,13 @@ public enum DeskNagConfigSchema {
 }
 
 public struct DeskNagConfig: Sendable, Equatable {
-    /// Default off: nagging requires the user’s opt-in.
     public var enabled: Bool
     public var scopes: [DeskNagScope]
     public var mutedUntil: String?
     public var windowId: Int
-    /// Digest mentions cannot consume the per-item nag budget for the current window.
     public var ledger: [String: Int]
     public var observed: [String: DeskNagObservation]
 
-    /// One far-future sentinel represents indefinite mute without a second state flag.
     public static let indefiniteMuteSentinel = "9999-12-31"
 
     public init(
@@ -151,17 +141,16 @@ public struct DeskNagConfig: Sendable, Equatable {
     }
 
 
-    /// Treat malformed mute dates as unmuted so bad input cannot silently suppress notifications forever.
+    var muteStamp: String? { mutedUntil.trimmedNonEmpty }
+
+    package var muteEnd: Date? { muteStamp.flatMap(DeskSequencing.parseDeferStamp) }
+
     public func isMuted(now: Date) -> Bool {
-        guard let raw = mutedUntil?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty,
-              let until = DeskSequencing.parseDeferStamp(raw) else { return false }
-        return until > now
+        muteEnd.map { $0 > now } == true
     }
 
     public func muteHasElapsed(now: Date) -> Bool {
-        guard let raw = mutedUntil?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return false }
-        return !isMuted(now: now)
+        muteEnd.map { $0 <= now } == true
     }
 
     public func scopeEnabled(for item: DeskItem) -> Bool {
@@ -177,7 +166,6 @@ public struct DeskNagConfig: Sendable, Equatable {
     }
 
 
-    /// Enabling opens a new window so prior nags do not consume the new attention budget.
     public func settingGlobal(_ on: Bool) -> DeskNagConfig {
         var next = self
         next.enabled = on
@@ -198,7 +186,6 @@ public struct DeskNagConfig: Sendable, Equatable {
         return next
     }
 
-    /// Muting suspends attention without rearming an item’s consumed budget.
     public func muted(until: String?) -> DeskNagConfig {
         var next = self
         let trimmed = until?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -206,7 +193,6 @@ public struct DeskNagConfig: Sendable, Equatable {
         return next
     }
 
-    /// Unmuting opens a new window and pairs with a drift digest so resumption is informed.
     public func unmuted() -> DeskNagConfig {
         var next = self
         next.mutedUntil = nil
@@ -215,7 +201,6 @@ public struct DeskNagConfig: Sendable, Equatable {
     }
 
 
-    /// Omit empty collections so an untouched preference remains human-readable.
     public func toJSON() -> JSONValue {
         var obj: [String: JSONValue] = [
             "version": .int(Int64(DeskNagConfigSchema.version)),
@@ -231,9 +216,6 @@ public struct DeskNagConfig: Sendable, Equatable {
 }
 
 
-/// Lock the preference file independently so config writes need not wait for Desk appends.
-/// A lost evaluation tick preserves its baseline, leaving the delta visible on the next read.
-/// Local export and phone sync exclude this preference; off-disk backup retains it.
 public struct DeskNagConfigStore: Sendable {
     public let dataRoot: URL
 
@@ -247,10 +229,16 @@ public struct DeskNagConfigStore: Sendable {
             .appendingPathComponent("nag_config.json")
     }
 
-    public func loadChecked() async throws -> DeskNagConfig {
-        let raw = try await SwiftNativePersistenceCore.readJSON(configPath, ifMissing: .null)
-        if raw == .null, !FileManager.default.fileExists(atPath: configPath.path) {
-            return DeskNagConfig()
+    @concurrent public func loadChecked() async throws -> DeskNagConfig {
+        try readConfig()
+    }
+
+    private func readConfig() throws -> DeskNagConfig {
+        let raw: JSONValue
+        do { raw = try JSONValue.parse(Data(contentsOf: configPath)) }
+        catch let error as CocoaError where error.isFileAbsent { return DeskNagConfig() }
+        catch {
+            throw UnavailableSettings(cause: error.localizedDescription)
         }
         guard case .object(let object) = raw,
               object["version"] == nil || object["version"] == .int(Int64(DeskNagConfigSchema.version)),
@@ -283,7 +271,8 @@ public struct DeskNagConfigStore: Sendable {
                 throw UnavailableSettings()
             }
         }
-        try Self.checkWindow(config)
+        do { try Self.checkWindow(config) }
+        catch { throw UnavailableSettings(cause: error.localizedDescription) }
         return config
     }
 
@@ -293,33 +282,43 @@ public struct DeskNagConfigStore: Sendable {
 
     private struct WindowExhausted: LocalizedError {
         var errorDescription: String? {
-            "The reminder window counter is exhausted. Saved reminder settings were left unchanged."
+            "The reminder window counter is exhausted."
         }
     }
 
     private struct UnavailableSettings: LocalizedError {
+        var cause: String? = nil
+
         var errorDescription: String? {
-            "I couldn’t read your reminder settings. I’ve left them unchanged. Try opening them with the app version that last saved them."
+            "Desk reminder settings are unreadable. Set them again with desk.nag using enable, disable or mute."
+                + (cause.map { " " + $0 } ?? "")
         }
     }
 
-    /// Read-modify-write under the same flock so chat and background mutations cannot lose one another.
     @discardableResult
     public func update(_ transform: @Sendable (DeskNagConfig) -> DeskNagConfig) async throws -> DeskNagConfig {
-        try await updating { (transform($0), ()) }.config
+        try await updating(replacingUnreadable: true) { (transform($0), ()) }.config
     }
 
-    /// Compute proposals outside the lock, then compare their source before any baseline or window commits.
     public func updating<T: Sendable>(
         _ transform: @Sendable (DeskNagConfig) throws -> (DeskNagConfig, T)
     ) async throws -> (config: DeskNagConfig, value: T) {
-        try await SwiftNativePersistenceCore.withFileLock(configPath) {
-            let current = try await loadChecked()
-            let (next, value) = try transform(current)
+        try await updating(replacingUnreadable: false, transform)
+    }
+
+    private func updating<T: Sendable>(
+        replacingUnreadable: Bool,
+        _ transform: @Sendable (DeskNagConfig) throws -> (DeskNagConfig, T)
+    ) async throws -> (config: DeskNagConfig, value: T) {
+        try await DurableFiles.withFileLock(configPath) {
+            let current: DeskNagConfig?
+            do { current = try readConfig() }
+            catch is UnavailableSettings where replacingUnreadable { current = nil }
+            let (next, value) = try transform(current ?? DeskNagConfig())
             try Self.checkWindow(next)
-            // Unchanged config is not rewritten, so the file watcher stays quiet.
             if next != current {
-                try await SwiftNativePersistenceCore.writeJSON(next.toJSON(), to: configPath)
+                let bytes = try next.toJSON().serializedData(pretty: true)
+                try DurableFiles.writeDataAtomicDurable(bytes, to: configPath, replacingDamaged: current == nil)
             }
             return (next, value)
         }

@@ -66,11 +66,11 @@ struct MemoryContext: ContextCompiledProjectionProvider, Sendable {
     private let dataRoot: URL
 
     private static let schemaVersion = "memory-context-projection-v6"
-    private let memory: SwiftNativeMemoryV2
+    private let memory: MemoryStore
     private let provenanceIndex: MemoryAtomRecordIndex
 
     init(
-        memory: SwiftNativeMemoryV2 = SwiftNativeMemoryV2.shared,
+        memory: MemoryStore = MemoryStore.shared,
         provenanceIndex: MemoryAtomRecordIndex,
         dataRoot: URL = PersistenceCore.defaultDataRoot()
     ) {
@@ -134,15 +134,12 @@ struct MemoryContext: ContextCompiledProjectionProvider, Sendable {
         do {
             let ids = atoms.compactMap(\.1)
             let byID = try await memory.uniqueContextRecords(ids: ids)
-            // A queued invalidation may not have published yet. Never deliver an atom whose attribution differs from its roots under live Trust.
-            // One live trust read for this whole pass; every record's roots see the same picture.
             let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, atoms.compactMap { $0.1.flatMap { byID[$0] }?.extras })
             let staleProvenance = atoms.filter { atom, id in
                 guard let id, let record = byID[id] else { return false }
                 return !Self.provenanceMatches(record, atom: atom, trust: trust)
             }
             if !staleProvenance.isEmpty {
-                // Credential availability can change outside the contact writer. An observed mismatch must request the reading it awaits.
                 await DerivedStateInvalidationCenter.shared.publish(DerivedSourceChange(
                     namespace: "agent-trust", stableID: "contacts", operation: .reconcile,
                     canonicalLocator: dataRoot.appendingPathComponent("agents/peers.json").standardizedFileURL.path,
@@ -198,8 +195,7 @@ struct MemoryContext: ContextCompiledProjectionProvider, Sendable {
     }
 
     static func recordID(inLocator locator: String) -> String? {
-        guard let range = locator.range(of: "/records/id:") else { return nil }
-        return String(locator[range.upperBound...])
+        ContextPersonaSourceNaming.memoryRecord(in: locator).map { String($0.id) }
     }
 
     func didPublish(generation: ContextStoredGeneration, replacedSourceIDs: Set<ContextSourceID>?, previous: ContextStoredGeneration?) {
@@ -258,11 +254,9 @@ private extension MemoryContext {
         }
 
         let updatedAt = try NativeContextProjectionText.requiredDate(record.updatedAt, owner: "memory \(recordID) updatedAt")
-        // Age is when the agent first knew it: the earliest root. Unreadable roots fail this one record.
         let roots = try MemoryRoot.ordered(MemoryRoot.roots(in: record.extras).map { MemoryDataProvenance.presented($0, trust: trust) })
         guard let first = roots.first else { throw MemoryRoot.Unreadable("memory \(recordID) has no roots") }
         let createdAt = try NativeContextProjectionText.requiredDate(first.at, owner: "memory \(recordID) first known")
-        // Returning from an archive encodes it again without changing when it was first known.
         let recallSeedAt = try NativeContextProjectionText.requiredDate(
             record.extras?.objectValue?[MemoryBringBack.originKey] == nil ? first.at : record.createdAt, owner: "memory \(recordID) recall encoding")
         let tags = normalizedTags(record.tags)
@@ -297,15 +291,7 @@ private extension MemoryContext {
         guard !surfaces.isEmpty else { return nil }
 
         let locatorDigest = ContextStableID.digest(parts: [recordID])
-        let personaScope: String = {
-            guard let rawPersona = disclosure.personaID else { return "shared" }
-            let normalized = rawPersona.trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-            guard !normalized.isEmpty else { return "shared" }
-            return "personas/\(ContextStableID.digest(parts: [normalized]))"
-        }()
-        let locator = "memory-v2/\(personaScope)/records/id:\(recordID)"
-        // Keep record/atom identity stable when disclosure scope changes: the locator carries persona scope, the source identity does not.
+        let locator = ContextPersonaSourceNaming.memoryLocator(for: recordID, personaName: disclosure.personaID)
         let sourceID = Self.sourceID(recordID)
         let descriptor = ContextSourceDescriptor(
             id: sourceID,
@@ -338,7 +324,6 @@ private extension MemoryContext {
             label: correction ? "explicit correction" : (pinned ? "pinned memory" : "adaptive memory")
         ))
         if case .array(let values)? = record.extras?.objectValue?["context_topics"] {
-            // Identity is read from this projection's injected root, through the profile cache that observes renames, never a default install.
             let names = try MemoryRecallQueryExpansion.names(storeDirectory: dataRoot.appendingPathComponent("memory"))
             let identities = Set([names.agent, names.user].compactMap { $0 }.map(TextNormalization.lowercaseWords))
             for case .string(let topic) in values.prefix(8) {
@@ -353,7 +338,6 @@ private extension MemoryContext {
         }
         let confidence = finite(record.confidence) ?? 1
         let importance = finite(record.importance) ?? 0
-        // Canonical SQLite supplies no learned decay seed; feedback owns adaptation.
         let decayState: Double = 1
         let sourceHash = ContextStableID.digest(parts: [
             schemaVersion,
@@ -382,7 +366,6 @@ private extension MemoryContext {
             canonicalJSONString(.object(MemoryDataProvenance.fields(in: record.extras, trust: trust))) ?? "",
         ] + (body == embeddingText ? [] : [embeddingText]) + (record.validFrom == nil ? [] : ["validity-start"]))
 
-        // Canonical saves and epoch convergence own the vector; metadata changes can republish an atom without predicting its words again.
         let embedding: ContextEmbedding?
         if let epoch = stored.embeddingEpoch, !epoch.isEmpty,
            let vector = stored.embedding, !vector.isEmpty, vector.allSatisfy(\.isFinite) {
@@ -463,7 +446,6 @@ private extension MemoryContext {
         _ text: String, record: MindCore.MemoryRecord, maximumUTF8Bytes: Int
     ) -> String {
         let warning = MemorySenseProvenance.warning(in: record.extras)
-        // The block already labels records as historical; repeat only dates to preserve room for memory content.
         func day(_ raw: String?) -> String? {
             guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), value.utf8.count <= 64,
                   !NativeContextProjectionText.containsDisallowedControl(value), NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(value) != nil else { return nil }
@@ -487,7 +469,6 @@ private extension MemoryContext {
         let afterPrefix = maximumUTF8Bytes - prefixBytes
         guard afterPrefix > suffix.utf8.count else { return text }
         let available = afterPrefix - suffix.utf8.count
-        // A custom tiny budget must not discard the canonical fact merely because a complete date label cannot fit. Standard budget is 16 KiB.
         guard available > 0 else { return text }
         var excerpt = ""
         var bytes = 0

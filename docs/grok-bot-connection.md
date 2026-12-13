@@ -15,9 +15,13 @@ the bundled, editable `grok-bot-setup` ability for its setup words. The agent
 takes the steps in Grok Bot's chat. The ability asks Grok to create or reuse
 one active routine named `NativeAgent reply <contact UUID>`, keeps the address
 and key out of chat and uses the exact reply instruction supplied by the
-native owner. An unavailable ability returns `needs_attention`; available
-steps return `needs_agent_steps`. The owner preserves a paste that completes
-while setup is obtaining its words. `set up` describes the saved webhook.
+native owner. Setup uses the saved chat or selected label. If neither exists,
+it requires the checked recipe's chat name before creating the contact,
+writing connection keys, or clearing webhook credentials. An unavailable
+target or ability returns `needs_attention`. Available steps return
+`needs_agent_steps`. The owner preserves a paste that completes while setup
+is obtaining its words.
+`set up` describes the saved webhook.
 For interrupted setup on a retained contact, `GrokBotConnection` returns a
 name-based `agent.connect` in `next_call` with `stopped` or `needs_attention`.
 
@@ -35,7 +39,7 @@ Grok Bot controls approval of its routine and local execution.
 ## Delivery and disconnect
 
 Send with `agent.message` and inspect the retained exchange with `agent.read`.
-`SwiftToolDispatcher` refuses to send through an old Grok desktop contact
+`ToolDispatcher` refuses to send through an old Grok desktop contact
 with `reconnect_required` and a name-based `agent.connect` remedy.
 `GrokBotConnection` can launch the installed app without waiting for its
 window. If the app is missing, it refuses before posting. `GrokBotRoute`
@@ -66,7 +70,7 @@ records restoration debt without sending another webhook. `GrokRequestStore`
 protects failed-restoration receipts and receipts with open restoration debt
 from pruning. An unreadable debt record skips pruning and leaves sends available.
 
-Disconnect by the exact `peer:<id>`. `SwiftToolDispatcher.hostDisconnect`
+Disconnect by the exact `peer:<id>`. `ToolDispatcher.hostDisconnect`
 deletes the Grok link and contact credentials and marks the contact disconnected.
 `GrokBotConnection` removes the row. If a setup chat was recorded, it asks
 the setup ability for steps to remove only that contact's routine. If the

@@ -4,13 +4,9 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `SessionIdentityTrace.swift` | Session identity events, mint sites and trace attribution |
 
-/// Session identity emits through bounded, drop-on-backpressure `TurnTraceBus.fire` without awaiting observers or persistence. Resolutions outside a bound turn
-/// still emit, stamped with `unboundTurnId`.
 public enum SessionIdentityTrace {
     public static let kind = "session.identity"
-    /// Bump the schema tag only for a breaking payload change.
     public static let schema = "session.identity.v1"
-    public static let unboundTurnId = "unbound"
 
     public enum MintSite: String, Sendable, Equatable, CaseIterable {
         case telegramSessionStore = "telegram_session_store"
@@ -20,7 +16,6 @@ public enum SessionIdentityTrace {
         case requested
         case mapped
         case minted
-        /// Adopt a concurrent first message's identity under the same lock to avoid duplicate sessions.
         case adopted
     }
 
@@ -40,10 +35,9 @@ public enum SessionIdentityTrace {
             "mintSite": .string(mintSite.rawValue),
             "resolvedBy": .string(resolvedBy.rawValue),
         ]
-        // A null threadKey records a site with no thread key; an absent field is missing evidence.
         payload["threadKey"] = threadKey.map(JSONValue.string) ?? .null
         return TurnTraceEvent(
-            turnId: turnId ?? TurnTraceContext.turnId ?? unboundTurnId,
+            turnId: turnId ?? TurnTraceContext.turnId ?? "unknown",
             ts: ts,
             kind: kind,
             sessionId: sessionId,

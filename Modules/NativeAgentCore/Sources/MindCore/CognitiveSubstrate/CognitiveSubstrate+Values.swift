@@ -42,7 +42,6 @@ extension CognitiveSubstrate {
             "tool observation",
             "bridge-passthrough",
             "provider path is live",
-            // Runtime pressure is operational evidence, not a lived concern; it cannot lead a capsule cue or shoulder tap.
             "re-check high-pressure cognitive state",
         ])
     }
@@ -68,7 +67,6 @@ extension CognitiveSubstrate {
         ])
     }
 
-    /// Pure substring matching lets studio valence and relational warmth read text without entering the actor.
     nonisolated func containsAny(_ text: String, _ needles: [String]) -> Bool {
         needles.contains { text.contains($0) }
     }

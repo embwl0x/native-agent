@@ -14,7 +14,7 @@ function run(input) {
     return face(input);
 }
 function face(input) {
-    const summaries = {stop:"Stop the current task",new:"Start a fresh conversation",retry:"Try your last message again",
+    const summaries = {stop:"Stop the current task",new:"Start a fresh conversation",retry:"Continue unfinished work; resend delivers a saved answer, again repeats a finished one",
         approve:"Approve a pending request",deny:"Deny a pending request",help:"What you can type here"};
     const rows = input.commands.map(command => {
         if (!Object.prototype.hasOwnProperty.call(summaries,command.name)) throw new Error("Unknown native Telegram menu command: " + command.name);

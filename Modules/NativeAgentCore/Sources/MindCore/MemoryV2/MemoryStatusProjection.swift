@@ -10,7 +10,6 @@ public enum MemoryRecoveryReadout {
     }
 
     @concurrent public static func getMemoryV2Status(dataRoot: URL) async throws -> MemoryV2Status {
-        // Counts stay in SQLite; embedding fields share one runtime snapshot.
         var memCount: Int?
         var activeCount: Int?
         var pinnedCount: Int?
@@ -18,7 +17,7 @@ public enum MemoryRecoveryReadout {
         var storageReadable = false
         var storageFailure: String?
         do {
-            let storage = try await SwiftNativeMemoryV2.resolvedStorage(dataRoot: dataRoot)
+            let storage = try await MemoryStore.resolvedStorage(dataRoot: dataRoot)
             let counts = try await storage.statusCounts()
             storageReadable = true
             memCount = counts.memories
@@ -28,7 +27,7 @@ public enum MemoryRecoveryReadout {
         } catch {
             storageFailure = String(describing: error)
         }
-        let runtimeSnapshot = await SwiftNativeMemoryV2.resolvedOwner(dataRoot: dataRoot).embeddingRuntimeSnapshot()
+        let runtimeSnapshot = await MemoryStore.resolvedOwner(dataRoot: dataRoot).embeddingRuntimeSnapshot()
         let effective = runtimeSnapshot?.effectiveBackend
         let isReal = (effective == ManagedEmbeddingProvider.coreMLBackend)
         let backend = runtimeSnapshot.map { "\($0.modelId)/d\($0.dimensions)" }
@@ -66,10 +65,8 @@ public enum MemoryRecoveryReadout {
         )
     }
 
-    /// Count every canonical occurrence in the requested weeks, including graduated rows, before bounding examples. Incomplete history fails explicitly;
-    /// disclosure withholds text but never counts.
     @concurrent public static func misses(dataRoot: URL, weeks: [String], surface: String? = nil) async throws -> [MemoryMissLesson] {
-        let storage = try await SwiftNativeMemoryV2.resolvedStorage(dataRoot: dataRoot)
+        let storage = try await MemoryStore.resolvedStorage(dataRoot: dataRoot)
         let calendar = Calendar(identifier: .iso8601)
         let windows = try weeks.map { week -> DateInterval in
             let parts = week.components(separatedBy: "-W")
@@ -125,7 +122,6 @@ public enum MemoryRecoveryReadout {
         "instruction", "correction", "preference", "policy", "user", "agent", "claude", "codex", "nativeagent",
     ]
 
-    /// Stamp one lesson tag when kept; derive unstamped labels with the same subject, tag/topic and first-clause priority.
     public static func lesson(metadata: JSONValue?, text: String) -> String {
         func tag(_ text: String) -> String {
             text.lowercased().split { !$0.isLetter && !$0.isNumber }.prefix(4).joined(separator: "-")
@@ -155,7 +151,7 @@ public struct MemoryV2NativeStackSnapshot: Sendable, Equatable {
     public var coreMLLoadCount: Int
     public var requestedEmbeddingBackend: String
     public var effectiveEmbeddingBackend: String
-    public var spotlightReindexed: Bool
+    public var spotlightReindexed: Bool?
     public var spotlightIndexedCount: Int
     public var spotlightLastError: String? = nil
     public var cloudKitAccountStatus: String
@@ -169,7 +165,7 @@ public struct MemoryV2NativeStackSnapshot: Sendable, Equatable {
         coreMLLoadCount: 0,
         requestedEmbeddingBackend: "unknown",
         effectiveEmbeddingBackend: "unknown",
-        spotlightReindexed: false,
+        spotlightReindexed: nil,
         spotlightIndexedCount: 0,
         cloudKitAccountStatus: "checking…"
     )
@@ -178,17 +174,24 @@ public struct MemoryV2NativeStackSnapshot: Sendable, Equatable {
         dataRoot: URL
     ) async -> MemoryV2NativeStackSnapshot {
         var snap = MemoryV2NativeStackSnapshot.empty
-        var spotlightEligibleCount = 0
-        var storageGeneration: String?
-
         do {
-            let store = try await SwiftNativeMemoryV2.resolvedStorage(dataRoot: dataRoot)
+            let store = try await MemoryStore.resolvedStorage(dataRoot: dataRoot)
             _ = try await store.statusCounts()
             snap.storageReadable = true
-            let spotlightSnapshot = try await store.spotlightSnapshot()
-            spotlightEligibleCount = spotlightSnapshot.items.count
-            storageGeneration = spotlightSnapshot.fingerprint
             snap.spotlightLastError = await store.spotlightProjectionFailure
+            do {
+                let spotlightSnapshot = try await store.spotlightSnapshot()
+                do {
+                    let confirmed = try MemoryIndexer.confirmsGeneration(spotlightSnapshot.fingerprint, dataRoot: dataRoot)
+                    let indexed = confirmed && snap.spotlightLastError == nil
+                    snap.spotlightReindexed = indexed
+                    if indexed { snap.spotlightIndexedCount = spotlightSnapshot.items.count }
+                } catch {
+                    snap.spotlightLastError = "Could not read the Spotlight generation marker. \(error.localizedDescription)"
+                }
+            } catch {
+                snap.spotlightLastError = "Could not read the canonical Spotlight snapshot. \(error.localizedDescription)"
+            }
         } catch {
             snap.storageReadable = false
         }
@@ -201,18 +204,7 @@ public struct MemoryV2NativeStackSnapshot: Sendable, Equatable {
             snap.coreMLModelLabel = "bge-large-en-v1.5 unavailable"
         }
 
-        // Disk reachability cannot prove inference works; take loaded state, load error and count from the runtime snapshot.
-        snap.applyEmbeddingRuntime(await SwiftNativeMemoryV2.resolvedOwner(dataRoot: dataRoot).embeddingRuntimeSnapshot())
-
-        // Spotlight proof is valid only for the current canonical generation.
-        let spotMarker = SwiftNativeMemoryIndexer.markerURL(dataRoot: dataRoot)
-        if snap.spotlightLastError == nil, let storageGeneration,
-           let markerData = try? Data(contentsOf: spotMarker),
-           String(data: markerData, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) == SwiftNativeMemoryIndexer.markerPrefix + storageGeneration {
-            snap.spotlightReindexed = true
-            snap.spotlightIndexedCount = spotlightEligibleCount
-        }
+        snap.applyEmbeddingRuntime(await MemoryStore.resolvedOwner(dataRoot: dataRoot).embeddingRuntimeSnapshot())
 
         return snap
     }

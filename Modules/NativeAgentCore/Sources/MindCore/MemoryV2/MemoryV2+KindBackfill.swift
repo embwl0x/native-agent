@@ -1,6 +1,3 @@
-// Only approval writes proposed kinds. Match card and approval IDs so inbox decisions reach the same owner. Stamp staging idempotently; cancellation permits
-// restaging, denial prevents reproposal. Inject approval creation and pending scans from the app; ForPerson owns the visible matter.
-
 import Foundation
 import SenseCore
 import GRDB
@@ -10,7 +7,6 @@ import NativeAgentShared
 
 // Blueprint: | `MemoryV2+KindBackfill.swift` | Approved canonical category writes; the approval is the one matter the user sees and its owner draws its face |
 
-/// Staging stamps: local backup/export and memory PrivacyMap, no phone sync.
 public enum MemoryKindBackfill {
 
     public static let action = "memory.kind_backfill"
@@ -22,7 +18,6 @@ public enum MemoryKindBackfill {
 
     public struct RowProposal: Sendable, Equatable {
         public let id: String
-        /// MemoryStorage.contentHash of the content at staging time — the apply-time stale guard (content drift → skip, never overwrite).
         public let contentHash: String
         public let contentPreview: String
         public let proposedKind: String
@@ -47,7 +42,6 @@ public enum MemoryKindBackfill {
         try await OnDeviceClassification.classify(content: content, into: taxonomy)
     }
 
-    /// Classify the complete candidate set. A row the classifier cannot label stays exactly as it is and is named when the rest are proposed.
     public static func classify(
         rows: [StoredMemory],
         classifier: @Sendable (String, [String]) async throws -> String
@@ -80,7 +74,6 @@ public enum MemoryKindBackfill {
     }
 
 
-    /// Reuse pending approvals before staging so interrupted stamp writes cannot duplicate cards. Stamp the returned approval ID after creation.
     @discardableResult
     @concurrent public static func stageIfNeeded(
         dataRoot: URL,
@@ -96,7 +89,6 @@ public enum MemoryKindBackfill {
             return nil
         }
 
-        // Find prior approvals before classification so an interrupted stamp write cannot duplicate the card.
         let pending: [(id: String, payload: JSONValue)]
         do {
             pending = try await listPendingBackfills()
@@ -147,7 +139,7 @@ public enum MemoryKindBackfill {
         do {
             try Task.checkCancellation()
             let approvalId = try await createApproval(body)
-            try await settle { Result { try writeStamp(approvalId: approvalId, dataRoot: dataRoot) } }.get()
+            try await settle { try writeStamp(approvalId: approvalId, dataRoot: dataRoot) }
             return approvalId
         } catch is CancellationError {
             return nil
@@ -184,21 +176,30 @@ public enum MemoryKindBackfill {
         payload.objectValue?["kind"]?.stringValue
     }
 
-    public static func rowProposals(fromPayload payload: JSONValue) -> [RowProposal] {
-        guard case .object(let obj) = payload,
-              case .array(let rows)? = obj["rows"] else { return [] }
-        return rows.compactMap { row in
+    public static func rowProposals(fromPayload payload: JSONValue) throws -> [RowProposal] {
+        guard case .array(let rows)? = payload.objectValue?["rows"] else { return [] }
+        var seen: Set<String> = []
+        return try rows.enumerated().map { index, row in
             guard case .object(let r) = row,
                   case .string(let id)? = r["id"], !id.isEmpty,
-                  case .string(let hash)? = r["content_hash"], !hash.isEmpty,
-                  case .string(let kind)? = r["proposed_kind"], !kind.isEmpty
-            else { return nil }
+                  case .string(let hash)? = r["content_hash"],
+                  hash.utf8.count == 64, hash.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+                  case .string(let kind)? = r["proposed_kind"], MemoryKindStamp.taxonomy.contains(kind),
+                  seen.insert(id).inserted else {
+                throw invalidPayload("row \(index + 1) has an invalid or duplicate ID, content hash or proposed kind")
+            }
             let preview: String = {
                 if case .string(let p)? = r["content_preview"] { return p }
                 return ""
             }()
             return RowProposal(id: id, contentHash: hash, contentPreview: preview, proposedKind: kind)
         }
+    }
+
+    private static func invalidPayload(_ detail: String) -> ToolFailureError {
+        ToolFailureError("Memory kind backfill payload is invalid: \(detail).", effects: .none,
+            code: "memory_kind_backfill_invalid_payload", status: .refused,
+            instruction: "Inspect the saved approval and its row proposals.", recovery: .inspect)
     }
 
 
@@ -209,8 +210,6 @@ public enum MemoryKindBackfill {
         public init() {}
     }
 
-    /// Validate target existence, staged content hash, classifiable kind and taxonomy inside one merge transaction. Missing or invalid rows fail; changed rows
-    /// skip as stale. Fire normal projections after commit. Applying updates the decay clock conservatively, never aging a row before approval.
     public static func apply(
         _ rows: [RowProposal],
         storage: MemoryStorage
@@ -258,7 +257,7 @@ public enum MemoryKindBackfill {
             "approval_id": .string(approvalId),
             "staged_at": .string(NativeTimestampFormat.fractionalZulu(Date())),
         ])
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(stamp.serializedData(pretty: true), to: path)
+        try DurableFiles.writeDataAtomicDurable(stamp.serializedData(pretty: true), to: path)
         RepairOwed.settle(dataRoot, operation: "memory.kind_backfill",
             evidence: .init(source: "approval", id: approvalId))
     }
@@ -270,7 +269,6 @@ public enum MemoryKindBackfill {
             words: "Memory classification is still owed: \(error.localizedDescription). Repair the classifier or named store before staging the complete card.")
     }
 
-    /// Canceled decision (or a failed apply): clear the stamp so the next pass re-detects and re-stages a fresh card.
     public static func clearStamp(dataRoot: URL) {
         do { try FileManager.default.removeItem(at: stampPath(dataRoot: dataRoot)) }
         catch let error as CocoaError where error.code == .fileNoSuchFile { return }
@@ -279,7 +277,6 @@ public enum MemoryKindBackfill {
 }
 
 extension MemoryStorage {
-    /// Nil means missing; false means the approved classification is stale.
     func applyKindBackfill(_ proposal: MemoryKindBackfill.RowProposal) async throws -> Bool? {
         let result = try await dbPool.write { db -> (Bool?, StoredMemory?) in
             guard var memory = try Row.fetchOne(

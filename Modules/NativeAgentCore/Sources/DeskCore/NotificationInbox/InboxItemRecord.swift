@@ -4,7 +4,6 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `InboxItemRecord.swift` | Inbox wire meaning: presentation, reading status, owner attention and system lanes |
 
-/// Producers declare card meaning; missing presentation stays unclassified rather than inferred. The source field is required.
 extension InboxSourcePresentation {
     public var row: JSONValue {
         .object(["icon": .string(icon), "badge": .string(badge), "words": .string(words),
@@ -48,13 +47,11 @@ extension InboxItemRecord {
     }
 }
 
-/// Meaning belongs to the wire's declared fields, never inferred presentation prose.
 extension InboxItemRecord {
     public var normalizedStatus: String {
         status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
-    /// Unread/active ordering for the phone's inbox, separate from obligations.
     public var isActivityPending: Bool {
         normalizedStatus == "unread" || normalizedStatus == "active"
     }
@@ -75,7 +72,6 @@ extension InboxItemRecord {
         "memory_kind_backfill",
     ]
 
-    /// Classify the kind component of proactive_autonomy sources so unrelated proactive cards do not share a category.
     public static let systemLaneProactiveKinds: Set<String> = [
         "scheduler_health",
         "approval_backlog",
@@ -91,7 +87,6 @@ extension InboxItemRecord {
                 return true
             }
         }
-        // Maintenance and loop-failure producers declare prefixed source identities.
         if lower.hasPrefix("background_loop") || lower.hasPrefix("loop-failure:") { return true }
         return false
     }

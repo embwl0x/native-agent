@@ -3,22 +3,23 @@ import PersistenceCore
 // Blueprint: | `FileSenseRegistry+Sharing.swift` | Portable code/record export to the chosen destination |
 
 extension FileSenseRegistry {
-    /// Export only explicitly manifested source and metadata; the directory and notebook are private.
     struct Bundle: Encodable, Sendable {
         var format = 1
         var record: SenseRecord
         var codeFiles: [String: Data]
     }
 
-    public func exportBundle(id: String, to destination: URL) async throws {
+    public func exportBundle(id: String, version reviewedVersion: Int, digest: String?, to destination: URL) async throws {
         try await withStore { store in
             let version = store.senses[try Self.index(id, in: store)].current
+            guard version.record.version == reviewedVersion, version.record.candidateDigest == digest else {
+                throw Self.failure("The reviewed sense version is no longer selected. Refresh the page before sharing.")
+            }
             guard version.record.language != .native else { throw Self.failure("Built-in native code cannot be shared as a portable sense.") }
             if let failure = version.sourceFailure { throw Self.failure(failure) }
             guard let names = version.files else { throw Self.failure("Sense source membership has not been checked.") }
             let files = try self.sourceFiles(version.record).filter { names.contains($0.key) }
             var record = version.record
-            // Local paths and usage history must not travel with code.
             record.reach.readPaths = []
             record.uses = 0
             record.corrections = 0
@@ -38,7 +39,6 @@ extension FileSenseRegistry {
             }
             guard !FileManager.default.fileExists(atPath: target.path) else { throw Self.failure("Export destination already exists.") }
             _ = try Self.safeURL(target.lastPathComponent, under: target.deletingLastPathComponent())
-            // Hard links publish atomically without replacement; Foundation cannot combine atomic and withoutOverwriting options.
             let stage = target.deletingLastPathComponent().appendingPathComponent(".sense-export-\(UUID().uuidString)")
             do {
                 try bytes.write(to: stage, options: .withoutOverwriting)

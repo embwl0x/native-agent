@@ -47,7 +47,6 @@ struct ChromeExtensionFiles {
         }
         let bundledURL = resources.appendingPathComponent("NativeAgentChrome/manifest.json")
         watchedPaths.insert(bundledURL)
-        // File identity catches bundle replacement even with unchanged version and modification date.
         let revision = try FileManager.default.attributesOfItem(atPath: bundledURL.path) as NSDictionary
         let shipped: (url: URL, revision: NSDictionary, key: String, id: String, version: String)
         if let bundled, bundled.url == bundledURL, bundled.revision == revision {
@@ -59,7 +58,6 @@ struct ChromeExtensionFiles {
             guard let key = manifest["key"] as? String, let bytes = Data(base64Encoded: key) else {
                 throw ChromeControlRuntimeError.connectionUnavailable("NativeAgent's shipped Chrome manifest has no valid extension identity key.")
             }
-            // Chrome derives a stable extension id from the public key's first 128 SHA-256 bits, encoded a-p.
             let alphabet = Array("abcdefghijklmnop")
             let id = SHA256.hash(data: bytes).prefix(16).map {
                 String(alphabet[Int($0 >> 4)]) + String(alphabet[Int($0 & 15)])
@@ -77,7 +75,6 @@ struct ChromeExtensionFiles {
                 throw ChromeControlRuntimeError.connectionUnavailable("Chrome's profile inventory contains an invalid folder.")
             }
             let profileURL = root.appendingPathComponent(name, isDirectory: true)
-            // Both Chrome preference stores are authoritative; contradictory paths prove no folder.
             for filename in ["Preferences", "Secure Preferences"] {
                 let url = profileURL.appendingPathComponent(filename)
                 watchedPaths.insert(url)
@@ -107,8 +104,6 @@ struct ChromeExtensionFiles {
                 code: Self.codeDigest(folder: URL(fileURLWithPath: path), manifest: manifest, paths: &watchedPaths))
     }
 
-    /// Match background.js: sorted "<path>\n<bytes>\n" SHA-256 records, first eight bytes in hex. Roots and static imports serve completeness and watches;
-    /// unreadable paths remain watched with a nil digest.
     static func codeDigest(folder: URL, manifest: [String: Any], paths: inout Set<URL>) -> String? {
         var queue = ["manifest.json"]
         if let background = manifest["background"] as? [String: Any], let worker = background["service_worker"] as? String { queue.append(worker) }

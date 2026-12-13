@@ -285,7 +285,7 @@ function read(selection, limit, whole, offset, folder) {
     }
     const result = {status:gaps.length ? "partial" : "completed", source:"applescript",
         access:{automation:"confirmed", operation:"read", note_records:rows.length},
-        count:rows.length, total, notes:rows, gaps, total_is_complete:gaps.length === 0};
+        count:rows.length, total, notes:rows, notes_total:total, gaps, total_is_complete:gaps.length === 0};
     if (total > rows.length) result.message = "Showing " + rows.length + " of " + total + "; narrow with query, or read one with title.";
     // No matching title or id is a successful empty read.
     if (whole && rows.length === 0 && gaps.length === 0) {

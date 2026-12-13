@@ -9,7 +9,6 @@ private let nestedOpenLog = ModuleLog(category: "Receipts")
 public struct DeskContinuation: Codable, Sendable, Equatable {
     public enum State: String, Codable, Sendable { case running, ready, blocked, complete, canceled, stopped }
     package static let parkedReason = "task_parked"
-    /// Retain only bounded, redacted summaries and verifier references because raw calls can carry secrets.
     public struct Step: Codable, Sendable, Equatable {
         public var id: String
         public var tool: String
@@ -21,7 +20,6 @@ public struct DeskContinuation: Codable, Sendable, Equatable {
         public var requestID: String?
         public var readOnly = false
         public var runID: String?
-        /// Identical effects share a digest so they can be recognized across proposals.
         public var effect: String?
 
         public init(id: String, tool: String, input: String, reference: [String: JSONValue]? = nil, effect: String? = nil) {
@@ -80,10 +78,8 @@ public struct DeskContinuation: Codable, Sendable, Equatable {
         self.helperDefinition = helperDefinition
     }
 
-    /// Nested queued, running, unknown or unverified effects cannot settle from the outer receipt alone.
     public static func receiptIsUnresolved(_ value: JSONValue) -> Bool {
         guard let path = unresolvedPath(value, depth: 0, path: "") else { return false }
-        // A root path starts with "."; only deeper paths reveal missing child evidence in the outer receipt.
         let location = path.split(separator: "=", maxSplits: 1).first.map(String.init) ?? path
         if location.dropFirst().contains(where: { $0 == "." || $0 == "[" }), case .object(let outer) = value {
             let who = ["action", "tool", "verb", "kind", "source"].compactMap { outer[$0]?.scalarText }.first ?? "?"
@@ -170,23 +166,21 @@ public enum DeskContinuationError: Error, LocalizedError {
 }
 
 public actor DeskContinuationTurn {
-    private let store: SwiftNativeDeskStore
+    private let store: DeskStore
     private var record: DeskContinuation
     private var handle: String?
     private var writing = false
     private var writers: [ScopedWaiter] = []
     private var fenced = false
     private var parked = false
-    /// A pending step not begun by this process has lost its receipt.
     private var begun: Set<String> = []
 
-    public init(store: SwiftNativeDeskStore, record: DeskContinuation, handle: String? = nil) {
+    public init(store: DeskStore, record: DeskContinuation, handle: String? = nil) {
         self.store = store
         self.record = record
         self.handle = handle
     }
 
-    /// Move every pre-attachment step onto the task so unresolved effects keep their verifier.
     public func attach(handle: String, remainingWork: String) async throws {
         await acquireWriter()
         defer { releaseWriter() }
@@ -200,7 +194,6 @@ public actor DeskContinuationTurn {
         guard record.settled.count + record.pending.count <= 128 else { throw DeskContinuationError.full }
         let item = try await store.liveState().items.first { $0.handle == handle }
         guard let item, !item.status.isTerminal else { throw DeskContinuationError.conflict }
-        // A new life starts fresh; same-life unresolved effects remain owned even after Stop.
         if let previous = item.continuation {
             guard [.complete, .canceled, .blocked, .stopped].contains(previous.state) else { throw DeskContinuationError.conflict }
             guard previous.state == .stopped || previous.pending.isEmpty else { throw DeskContinuationError.unsafe }
@@ -221,7 +214,6 @@ public actor DeskContinuationTurn {
         parked = false
     }
 
-    /// Re-admit a receipt-less call as the same step so settlement resolves its original obligation.
     @discardableResult
     public func begin(_ step: DeskContinuation.Step, peerSources: [String]) async throws -> DeskContinuation.Step {
         await acquireWriter()
@@ -253,8 +245,6 @@ public actor DeskContinuationTurn {
         return inFlight
     }
 
-    /// Only a definite outcome settles; owner-run effects wait on their domain receipt.
-    /// Other unresolved effects stop the continuation and ask at turn end.
     public func settle(_ step: DeskContinuation.Step, result: String, settled: Bool,
                        owner: String? = nil, ownerID: String? = nil, requestID: String? = nil,
                        peerSources: [String]) async throws {
@@ -288,7 +278,6 @@ public actor DeskContinuationTurn {
                 record.reason = "effect_outcome_unknown"
             } else {
                 record.state = state == .complete && (parked || !record.pending.isEmpty || record.resumeCount > 0) ? .ready : state
-                // Only a turn that finished parks; an interrupted one keeps its reason, so recovery still checks its checkpoint.
                 record.reason = parked && state == .complete && record.state == .ready ? DeskContinuation.parkedReason : reason
             }
         }
@@ -369,8 +358,6 @@ public actor DeskContinuationTurn {
         } catch {
             fenced = true
             if let actual = try? await store.continuation(handle), actual.revision == next.revision {
-                // A committed append can precede a compaction failure. Settle against that revision, keeping the
-                // old pending list when dispatch refused the proposal.
                 if proposed == nil { record = actual }
                 else { record.revision = actual.revision }
             }

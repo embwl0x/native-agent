@@ -1,7 +1,6 @@
 import NativeAgentCore
 // Blueprint: | `SenseLiveWatch.swift` | Live watch identity and report port |
 
-/// Live subscription evidence must follow the actual owner lifetime rather than the sense's declared mode.
 public struct SenseLiveWatch: Sendable, Hashable {
     public let address: String
     public let senseID: String

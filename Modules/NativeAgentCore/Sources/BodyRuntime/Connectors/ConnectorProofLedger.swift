@@ -5,10 +5,8 @@ import PersistenceCore
 // Blueprint: | `ConnectorProofLedger.swift` | Checked writes and reads of connector proof receipts. |
 
 public enum ConnectorProofLedger {
-    /// Exclude dry_run: a preview never reaches the provider.
     public static let successStatuses: Set<String> = ["succeeded", "completed", "ok"]
 
-    /// Bound refresh parsing; a short tail can underclaim configured versus stale, but cannot fabricate health.
     public static let maxTailBytes = 512 * 1024
 
     public static func latestByConnector(
@@ -23,8 +21,7 @@ public enum ConnectorProofLedger {
         maxTailBytes: Int = maxTailBytes
     ) throws -> [String: (at: Date, succeeded: Bool, authorizationFailed: Bool)] {
         var newest: [String: (at: Date, succeeded: Bool, authorizationFailed: Bool)] = [:]
-        guard let read = try SwiftNativePersistenceCore.tailPhysicalLines(path, limit: .max, maxBytes: maxTailBytes) else { return newest }
-        // Only a real leading fragment is omitted by the physical-line owner.
+        guard let read = try DurableFiles.tailPhysicalLines(path, limit: .max, maxBytes: maxTailBytes) else { return newest }
         for line in read.lines.dropFirst(read.leadingFragment ? 1 : 0) {
             guard String(data: line, encoding: .utf8) != nil,
                   case .object(let row) = try JSONValue.parse(line) else { throw ledgerUnavailable(path) }
@@ -35,7 +32,6 @@ public enum ConnectorProofLedger {
             guard successStatuses.contains(status) || status == "failed" else { continue }
             let rejection = connectionRejection(row["output"])
             if status == "failed", rejection == nil { continue }
-            // Local status success proves no transport; a failed credential check still invalidates an earlier successful call.
             if let action = row["actionId"]?.stringValue?.lowercased(),
                status != "failed", action.hasSuffix(".status") {
                 continue
@@ -55,7 +51,6 @@ public enum ConnectorProofLedger {
                 """])
     }
 
-    /// True for rejected authorization, false for a failed transport, nil for action/local failures that say nothing about the connection's health.
     private static func connectionRejection(_ output: JSONValue?) -> Bool? {
         guard case .object(let fields)? = output else { return nil }
         let error = fields["error"]?.stringValue?.lowercased() ?? ""

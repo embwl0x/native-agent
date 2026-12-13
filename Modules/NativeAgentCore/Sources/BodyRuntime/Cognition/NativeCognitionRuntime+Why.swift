@@ -6,8 +6,6 @@ import SenseCore
 // Blueprint: | `NativeCognitionRuntime+Why.swift` | Read checked explanation evidence and disclose it at its permitted scope |
 
 extension NativeCognitionRuntime {
-    /// Keep each turn's evidence, including acts that never reached a why or terminal row: this day's and the previous day's whole days, each its
-    /// own bounded read. Unreadable details cannot be assigned to a turn; only a failed record read fails the ledger read.
     private static func whyEvents(dataRoot: URL) async throws -> (events: [TurnTraceEvent], traceGaps: [JSONValue]) {
         let reader = TurnTraceRecentReader(dataRootOverride: dataRoot)
         let now = Date()
@@ -61,7 +59,6 @@ extension NativeCognitionRuntime {
         return lane
     }
 
-    /// The same structural evidence check serves gap reporting and selected-row disclosure.
     private static func whyEvidence(_ payload: JSONValue) -> (lane: String, sources: Set<String>)? {
         guard let lane = whyLane(payload) else { return nil }
         var sources: Set<String> = []
@@ -168,27 +165,30 @@ extension NativeCognitionRuntime {
         return .object(out)
     }
 
-    /// Recheck current memory disclosure; a trace copy cannot grant access after policy changes.
     private func disclosedWhyPayload(_ payload: JSONValue, surface: String) async -> (lane: String, payload: JSONValue)? {
         guard let evidence = Self.whyEvidence(payload) else { return nil }
         if evidence.lane != "memory",
            MemoryRecordDisclosurePolicy.classify(
             personaID: nil, status: nil, lifecycle: nil, tags: nil, metadata: nil
            )?.permits(surface: surface, personaID: nil) != true { return nil }
-        let memory = SwiftNativeMemoryV2.resolvedOwner(dataRoot: dataRoot)
+        let memory = MemoryStore.resolvedOwner(dataRoot: dataRoot)
+        var unreadable: Set<String> = []
         for source in evidence.sources where source.hasPrefix("memory:") {
             let id = String(source.dropFirst(7))
-            guard (try? await memory.readMemoryRecord(id: id, surface: surface)) != nil else {
-                return nil
-            }
+            if (try? await memory.readMemoryRecord(id: id, surface: surface)) == nil { unreadable.insert(source) }
         }
-        // Gap prose lacks source provenance for current disclosure checks and may quote memories or peers.
+        if evidence.lane != "memory", !unreadable.isEmpty { return nil }
         func redactGapText(_ value: JSONValue) -> JSONValue {
             switch value {
             case .object(var object):
                 if case .string(let source)? = object["source"], source.hasPrefix("gap:") {
                     object.removeValue(forKey: "text")
                     object["text_withheld"] = .bool(true)
+                }
+                if case .string(let source)? = object["source"], unreadable.contains(source) {
+                    object.removeValue(forKey: "source")
+                    object.removeValue(forKey: "atom")
+                    object["record_withheld"] = .string("not readable here now")
                 }
                 return .object(object.mapValues(redactGapText))
             case .array(let values): return .array(values.map(redactGapText))

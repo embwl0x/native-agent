@@ -56,7 +56,15 @@ function face(input) {
     }
     const rows = [...groups.values()].sort((a,b) => (b.settled === null ? b.first : b.settled) - (a.settled === null ? a.first : a.settled) || compare(a.id,b.id));
     const releases = rows.filter(a => ["declined","letGo"].includes(a.outcome)).length;
-    const shown = rows.slice(0,12).map(a => {
+    const replays = new Map(), listed = [];
+    for (const a of rows) {
+        const key = a.outcome === "proposed" && a.replayOnly ? a.title + "\u0000" + a.lineage : null;
+        if (key !== null && replays.has(key)) { replays.get(key).members.push(a); continue; }
+        a.members = [a];
+        if (key !== null) replays.set(key, a);
+        listed.push(a);
+    }
+    function drawn(a) {
         const replayed = a.outcome === "proposed" && a.replayOnly;
         const outcome = replayed ? "replayed" : a.outcome;
         const reason = a.reason || (replayed ? replayReason(a) : "");
@@ -65,15 +73,27 @@ function face(input) {
         const body = a.lineage.startsWith("rem:") && a.body && a.body !== reason ? a.body : "";
         const tone = outcome === "approved" || outcome === "held" ? "done"
             : outcome === "proposed" || outcome === "unavailable" ? "attention" : "quiet";
-        return {id:a.id, title:a.title, detail:reason || undefined, value:[verdictWords,steps].filter(Boolean).join(" · "), tone,
+        return {id:a.id, title:a.title, detail:reason || undefined, verdictWords, value:[verdictWords,steps].filter(Boolean).join(" · "), tone,
             rows:body ? [{id:a.id+":rem",title:"REM evidence",detail:body}] : undefined};
+    }
+    const shown = listed.slice(0,12).map(a => {
+        const {verdictWords, ...row} = drawn(a);
+        if (a.members.length === 1) return row;
+        const seen = new Set(), distinct = a.members.filter(m => { const k = clause(m.body) || m.title; if (seen.has(k)) return false; seen.add(k); return true; });
+        if (distinct.length === 1) return {...row, value:verdictWords + " · " + a.members.length + " times"};
+        return {id:"replays:" + a.id, title:a.title, detail:row.detail, value:verdictWords + " · " + distinct.length + " dreams", tone:row.tone,
+            rows:distinct.map(m => {
+                const {verdictWords: _, ...member} = drawn(m);
+                return {...member, title:clause(m.body) || m.title, detail:undefined};
+            })};
     });
     const transitions = input.transitions;
-    if (!rows.length && !transitions.length) return {sections:[{id:"week",rows:[{id:"empty",title:"Nothing settled this week."}]}]};
-    if (rows.length > 12) shown.push({id:"omitted",title:"and " + (rows.length-12) + " more this week, not shown"});
+    const title = "Growth this week";
+    if (!rows.length && !transitions.length) return {sections:[{id:"week",title,rows:[{id:"empty",title:"Nothing settled this week."}]}]};
+    if (listed.length > 12) shown.push({id:"omitted",title:"and " + (listed.length-12) + " more this week, not shown"});
     if (!releases) shown.push({id:"no-releases",title:"Nothing was rejected or released this week."});
     transitions.slice(-3).forEach((t,i) => shown.push({id:"undertone:"+i,
         title:"Undertone " + t.before + " → " + t.after,
         detail:"Faded " + t.faded + ", " + t.source + " moved it " + t.moved, tone:"quiet"}));
-    return {sections:[{id:"week",rows:shown}]};
+    return {sections:[{id:"week",title,rows:shown}]};
 }

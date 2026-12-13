@@ -1,0 +1,208 @@
+import Foundation
+import NativeAgentCore
+import MindCore
+import NativeAgentShared
+import ProviderRouting
+import SenseCore
+import DeskCore
+import PersistenceCore
+// Blueprint: | `MindMemoryJudgment+Interpretation.swift` | Run the selected after-turn digest and retain its checked answer |
+
+extension MindMemoryJudgment {
+    private static func fittingLongMemories(in text: String, route: JudgmentRoute, call: LLMCall,
+        shorter: @Sendable (String) async throws -> String) async -> String {
+        func length(_ statement: String) -> Int {
+            statement.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines).count
+        }
+        guard var fields = try? JSONValue.decodeCompletion(text, as: [String: JSONValue].self),
+              case .array(var memories)? = fields["memories"] else { return text }
+        let long = memories.indices.filter { memories[$0].objectValue?["statement"]?.stringValue.map { length($0) > MemoryManagerLane.statementCap } == true }
+        guard !long.isEmpty else { return text }
+        var leftOut: [Int] = []
+        var stopped = false
+        for (asked, index) in long.enumerated() {
+            guard !stopped, asked < 2, case .object(var candidate) = memories[index], let statement = candidate["statement"]?.stringValue else {
+                leftOut.append(index); continue
+            }
+            guard let said = try? await shorter(statement).trimmingCharacters(in: .whitespacesAndNewlines) else {
+                stopped = Task.isCancelled
+                leftOut.append(index); continue
+            }
+            if (MemoryManagerLane.statementFloor...MemoryManagerLane.statementCap).contains(length(said)) {
+                candidate["statement"] = .string(said)
+                memories[index] = .object(candidate)
+            } else { leftOut.append(index) }
+        }
+        for index in leftOut.sorted(by: >) { memories.remove(at: index) }
+        if !leftOut.isEmpty {
+            TurnTraceBus.fire(TurnTraceEvent(turnId: call.turn?.id ?? TurnTraceContext.turnId ?? "unknown",
+                kind: "memory.rejected", sessionId: call.session, surface: route.surface,
+                payload: .object(["purpose": .string(call.purpose), "reason": .string("statement_over_bound"),
+                    "left_out": .int(Int64(leftOut.count)),
+                    "complaint": .string("memory candidates over \(MemoryManagerLane.statementCap) characters were left out of this judgment")]),
+                turn: call.turn))
+        }
+        fields["memories"] = .array(memories)
+        guard let data = try? JSONValue.object(fields).serializedData(pretty: false) else { return text }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+
+    public func interpret(_ request: MemoryManagerRequest, context: AfterTurnContext?,
+                          factsEnabled: Bool, admitted: ModelAdmission, call: LLMCall) async throws -> AfterTurnInterpretation? {
+        let route = Self.judgmentRoute(admitted: admitted)
+        guard var turn = call.turn else {
+            throw PartCallError(code: "door_unavailable", message: "The turn digest needs its originating turn.")
+        }
+        if turn[AppActionBinding.Parts.self] == nil {
+            let catalogRoot = turn.dataRoot
+            turn[AppActionBinding.Parts.self] = { try NativeAgentEngine.forRoot(catalogRoot).partBinding($0, $1) }
+        }
+        let root = turn.dataRoot
+        let parts = Parts(root: root)
+        let program: OwnedProgram, version: String
+        do {
+            guard let selected = try parts.abilities.selectedPart(DigestPart.id), let file = selected.file,
+                  let fingerprint = selected.row["codeFingerprint"]?.stringValue else {
+                throw Parts.missing(DigestPart.id)
+            }
+            let candidate = try parts.store.selection(file).candidate
+            guard candidate.digest == fingerprint else {
+                throw Parts.revisionFailure("state_changed", "The selected digest contract changed.", id: DigestPart.id)
+            }
+            program = candidate.program
+            version = fingerprint
+        } catch {
+            if error is CancellationError { throw error }
+            throw PartCallError(code: (error as? ToolFailureError)?.code ?? (error as? SenseFailure)?.code ?? "digest_selection",
+                message: error.localizedDescription)
+        }
+        let usesEvidenceArgument = if case .array(let required)? = program.schema.objectValue?["required"] {
+            required.contains(.string("evidence"))
+        } else { false }
+        let acts = request.completedActs.map(\.digestEvidence)
+        let personWords = TurnSecretRedactor.redactText(request.personWords)
+        let momentsApart = !usesEvidenceArgument && program.schema.objectValue?["properties"]?.objectValue?["open_moments"] != nil
+        let evidence = try Self.digestEvidence(request, context: context, turn: turn, surface: call.surface,
+            factsEnabled: factsEnabled, acts: acts, personWords: personWords, usesEvidenceArgument: usesEvidenceArgument, momentsApart: momentsApart,
+            limit: program.inputLimit)
+        let system = try Self.digestSystem(request, context: context)
+        let parse: @Sendable (JSONValue) throws -> AfterTurnInterpretation = { value in
+            guard let object = value.objectValue else {
+                throw route.failed(.missingSections, recovery: "The digest must return a judgment object.")
+            }
+            return try Self.parseInterpretation(object, request: request, context: context,
+                evidence: evidence, personWords: personWords, acts: acts, factsEnabled: factsEnabled, route: route)
+        }
+        let digest = DigestPart(parse: parse) { prompt in
+            let required = [evidence.incoming, evidence.reply, evidence.settlement, evidence.openMoments, evidence.beliefTarget ?? ""]
+                + evidence.memoryLines
+            guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  required.allSatisfy({ $0.isEmpty || prompt.range(of: $0, options: .literal) != nil }) else {
+                throw PartCallError(code: "bad_digest_policy", message: "The digest prompt must show the supplied exchange, prior statement, memory rows and settlement evidence intact.")
+            }
+            let repair = try Self.repairInstruction(request.judgmentRejections.filter { request.judges($0.key) })
+            let omitted = AfterTurnPart.allCases.filter { request.blockedJudgments[$0] != nil }.map(\.rawValue)
+            let unavailable = omitted.isEmpty ? "" : "\n\nEvidence is unavailable for these parts. Omit them: " + omitted.joined(separator: ", ")
+            let judged = try await judgedText(prompt: prompt + repair + unavailable, system: system,
+                purpose: call.purpose == "memory_held" ? "memory_held" : "memory_interpret",
+                policyScope: .interpretation, route: route, call: call)
+            let memoriesAllowed = factsEnabled && !request.careWake && !request.settlesOnly
+                && request.judges(.memories)
+            let text = !memoriesAllowed ? judged : await Self.fittingLongMemories(in: judged, route: route, call: call) { statement in
+                try await self.judgedText(
+                    prompt: statement,
+                    system: SystemPromptSegments(stable: "You are given one statement. Say it as one plain sentence of at most "
+                        + "\(MemoryManagerLane.statementCap) characters, keeping its meaning. Return only that sentence: no JSON, no quotes, no comment.",
+                        dynamic: ""),
+                    purpose: call.purpose == "memory_held" ? "memory_held" : "memory_interpret",
+                    policyScope: .interpretation, route: route, call: call)
+            }
+            return try await Self.settledObject(text: text, route: route, call: call) { fields in
+                let value = JSONValue.object(fields)
+                return DigestPart.Answer(value: value, judgment: try parse(value))
+            }
+        }
+        turn[DigestPart.Key.self] = digest
+        let result = try await NativeAgentEngine.forRoot(root).withPartDoor(
+            envelope: TurnEnvelope.native("background:memory-digest"), fileAccess: turn.fileAccess ?? "auto",
+            turn: turn.with(\.peerSteering, nil)
+        ) { door in
+            await parts.call(id: DigestPart.id, input: evidence.input, requiredFingerprint: version,
+                within: .init(actions: [], capabilities: [.model]), invocation: door.invocation, as: JSONValue.self)
+        }
+        switch result {
+        case .success:
+            guard let judgment = await digest.judgment else {
+                throw PartCallError(code: "bad_digest_policy", message: "The digest did not settle a verified judgment.")
+            }
+            return judgment
+        case .failure(let error) where error.code == "cancelled":
+            if let judgment = await digest.judgment { return judgment }
+            throw CancellationError()
+        case .failure(let error) where error.code == "digest_parts_owed":
+            if let judgment = await digest.judgment { return judgment }
+            throw error
+        case .failure(let error):
+            if let failure = await digest.modelFailure { throw failure }
+            throw error
+        }
+    }
+
+
+    actor DigestPart {
+        enum Key: NativeAgentCore.TurnPart { static let unset: DigestPart? = nil }
+        static let id = "native-turn-digest"
+        private let parse: @Sendable (JSONValue) throws -> AfterTurnInterpretation
+        struct Answer: Sendable {
+            let value: JSONValue
+            let judgment: AfterTurnInterpretation
+        }
+
+        private let model: @Sendable (String) async throws -> Answer
+        private var started = false
+        private var answer: Answer?
+        private(set) var modelFailure: AfterTurnMemoryFailure?
+        private(set) var judgment: AfterTurnInterpretation?
+
+        init(parse: @escaping @Sendable (JSONValue) throws -> AfterTurnInterpretation,
+             model: @escaping @Sendable (String) async throws -> Answer) {
+            self.parse = parse
+            self.model = model
+        }
+
+        static func helperUnavailable(_ code: String) -> Bool {
+            ["busy", "spawn_busy", "spawn_failed", "helper_unavailable", "helper_missing", "helper_not_executable", "crashed"].contains(code)
+        }
+
+        func judge(_ arguments: [String: JSONValue]) async throws -> JSONValue {
+            guard !started, arguments.count == 2, arguments["purpose"] == .string("turn_digest"),
+                  let prompt = arguments["prompt"]?.stringValue else {
+                throw PartCallError(code: "bad_digest_policy", message: "The digest may call the Memory route once with purpose turn_digest and a prompt.")
+            }
+            started = true
+            do {
+                let response = try await model(prompt)
+                answer = response
+                return response.value
+            } catch {
+                modelFailure = error as? AfterTurnMemoryFailure
+                throw error
+            }
+        }
+
+        func verify(_ value: JSONValue) throws -> AfterTurnInterpretation {
+            guard let answer, value.objectValue?["status"] != .string("refused") else {
+                throw PartCallError(code: "bad_digest_policy", message: "The digest must return its proposed judgment after an accepted Memory answer.")
+            }
+            var verified = try parse(value)
+            for (part, detail) in answer.judgment.rejections ?? [:] {
+                verified.reject(part, detail: detail)
+            }
+            return verified
+        }
+
+        func keep(_ judgment: AfterTurnInterpretation) { self.judgment = judgment }
+    }
+}

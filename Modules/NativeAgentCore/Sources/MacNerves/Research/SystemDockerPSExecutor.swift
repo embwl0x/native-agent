@@ -37,7 +37,6 @@ public final class SystemDockerPSExecutor: Sendable {
             try await startDockerDesktop(dockerPath: dockerPath)
         }
         let port = String(url.port ?? 80)
-        // Only a complete listing with no SearXNG in it means "no backend"; a listing Docker could not give is an error.
         let ids = try await run(arguments: ["ps", "--all", "--quiet"])
         let candidates = ids.split(whereSeparator: \.isWhitespace).map(String.init)
         guard candidates.allSatisfy({ $0.allSatisfy(\.isHexDigit) }) else {

@@ -36,20 +36,7 @@ extension BrowserActionRoutes {
                 dataRoot: dataRoot,
                 imageSink: imageSink, retainRead: captureSource || captureScreenshot ? nil : retainRead
             )
-            // Core projects both aliases into one receipt; an app-owned append would duplicate browser.navigate.
-            return NativeActionReceipt(
-                id: run.id,
-                actionId: action.id,
-                name: action.name,
-                kind: action.kind,
-                status: run.status,
-                dryRun: run.dryRun,
-                approvalId: run.approvalId,
-                createdAt: run.createdAt,
-                url: run.url,
-                sourceReceipt: run.sourceReceipt,
-                screenshotReceipt: run.screenshotReceipt
-            )
+            return NativeActionReceipt(browserRun: run, actionId: action.id, name: action.name, kind: action.kind)
 
         case "browser.read_text", "browser.read_links", "browser.screenshot":
             if dryRun {

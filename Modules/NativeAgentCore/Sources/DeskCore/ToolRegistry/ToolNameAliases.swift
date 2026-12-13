@@ -6,10 +6,7 @@ import NativeAgentShared
 // Blueprint: | `ToolNameAliases.swift` | `ToolNameAliases`: one public argument/schema projection |
 
 
-/// Internal IDs and public actions share one explicit binding map; translation grants no visibility or catalog membership. Provider ingress owns wire-safe
-/// names.
 public enum ToolNameAliases {
-    /// Folded calls re-enter their executor's gates; direct model calls receive only a hint. Duplicate names log instead of trapping.
     public static let foldedTools: [String: String] = {
         var out: [String: String] = [:]
         for (tool, id) in foldedEntries.map({ ($0.key, $0.value) })
@@ -38,7 +35,7 @@ public enum ToolNameAliases {
         "forget_memory": "memory.forget", "memory_proposals_pending": "memory.proposals",
         "memory_proposal_review": "memory.review", "search_kg": "graph.search",
         "scratchpad_read": "chat.scratch_read",
-        "bot_list": "bot.list", "bot_create": "bot.create", "bot_update": "bot.update", "bot_pause": "bot.pause",
+        "bot_list": "bot.list", "bot_create": "bot.create", "bot_update": "bot.update", "bot_learn": "bot.learn", "bot_pause": "bot.pause",
         "bot_delete": "bot.delete", "bot_run_once": "bot.run_once", "bot_ask": "bot.ask",
         "shelf_read": "bot.replies", "shelf_entry": "bot.reply",
         "get_persona_doc": "persona.doc", "persona_read": "persona.read", "persona_write": "persona.write",
@@ -79,7 +76,7 @@ public enum ToolNameAliases {
         "search_chat_history": "chat.search",
         "read_chat_message": "chat.message", "chat_reply": "chat.reply",
         "tool_result_page": "result.page",
-        "screen": "mac.look", "act": "mac.act", "go": "mac.go", "wait": "mac.wait", "read": "mac.read",
+        "screen": "mac.look", "point": "mac.point", "act": "mac.act", "go": "mac.go", "wait": "mac.wait", "read": "mac.read",
         "menu": "mac.menu", "menu_press": "mac.menu_press", "clipboard_read": "mac.clipboard_read",
         "clipboard_write": "mac.clipboard_write", "system_info": "mac.system_info", "mac_volume": "mac.volume", "activity_query": "mac.activity",
         "mac_screenshot_save": "mac.screenshot_save", "mac_location": "mac.location", "location_read": "location.read",
@@ -94,30 +91,20 @@ public enum ToolNameAliases {
         "agent_connect": ["name": "agent"],
     ]
 
-    /// The app tool's own keys. Keys beginning with __ belong to the gate chain. `because` quotes a request for the call; an action that
-    /// declares `because` (setting.set) takes it as its own.
     public static let appDoorKeys: Set<String> = ["page", "item", "action", "args", "actions", "preview", "expected_version", "find", "script",
-                                                  "because"]
+                                                  "because", "step"]
+    public static let stepLimit = 80
     public static let appStepKeys: Set<String> = ["expect", "as", "cleanup"]
     public static let appDeedKeys: Set<String> = ["then_say", "with"]
 
-    /// The door's reading keys: beside an action they read nothing, so an action that declares one of these names takes it as its own.
     public static let appReaderKeys: Set<String> = ["page", "item", "find"]
-    /// The words an action's address goes by; an action that declares exactly one of them is addressed by any of them.
     public static let addressWords: Set<String> = ["id", "item", "handle"]
 
-    /// One reading of an app call. A call that names an action and has no args object takes every key outside the app tool's own as that
-    /// action's arguments, and a reading key the action declares too, or an item where the action declares one address word. A call that
-    /// has args keeps each key where it was sent, so a key beside args is refused, never merged into them; only the door's own preview,
-    /// expected_version and because, sent inside args, are read as the door's.
     public static func doorCall(_ tool: String, _ input: [String: JSONValue]) -> [String: JSONValue] {
         guard canonical(tool) == "app", case .string(let action)? = input["action"],
               !action.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return input }
         let binding = AppActionBinding.declaredBinding(action)
         let declared = binding?.declaredArguments ?? []
-        // The door's own keys sent inside args are still the door's, unless the action takes an argument by that name: a preview stays
-        // a preview, a version guard still guards, and the user's quoted request is still the gate's to read. An action the agent
-        // authored declares its arguments in its own part, unread here, so its args stay as sent.
         if case .object(var args)? = input["args"], binding != nil {
             var call = input
             for key in ["preview", "expected_version", "because"] where call[key] == nil && !declared.contains(key) {
@@ -129,8 +116,8 @@ public enum ToolNameAliases {
         }
         guard input["args"] == nil || input["args"] == .null else { return input }
         var taken = appReaderKeys.intersection(declared)
-        // An action that declares `because` (setting.set) takes the door's own as its argument.
         if declared.contains("because") { taken.insert("because") }
+        if declared.contains("step") { taken.insert("step") }
         if declared.intersection(addressWords).count == 1 { taken.insert("item") }
         let own = appDoorKeys.union(appStepKeys).union(appDeedKeys).subtracting(taken)
         let args = input.filter { !own.contains($0.key) && !$0.key.hasPrefix("__") }
@@ -138,6 +125,14 @@ public enum ToolNameAliases {
         var call = input.filter { own.contains($0.key) || $0.key.hasPrefix("__") }
         call["args"] = .object(args)
         return call
+    }
+
+    public static func stepWords(_ name: String, input: JSONValue) -> String? {
+        guard canonical(name) == "app", case .object(let given) = input,
+              case .string(let raw)? = doorCall(name, given)["step"] else { return nil }
+        let words = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty, words.count <= stepLimit, !words.contains(where: \.isNewline) else { return nil }
+        return words
     }
 
     package static let batchTextKeys = ["page", "item", "find", "expected_version"]
@@ -158,7 +153,6 @@ public enum ToolNameAliases {
         renamed(args, Dictionary(uniqueKeysWithValues: (doorArgNames[tool] ?? [:]).map { ($0.value, $0.key) }))
     }
 
-    /// Project the current executor schema, including its root form constraints. Argument names change only at this object level, never inside its data.
     public static func doorSchema(_ tool: String, _ schema: JSONValue) -> JSONValue {
         guard case .object(var fields) = schema else { return schema }
         let names = doorArgNames[tool] ?? [:]
@@ -185,7 +179,6 @@ public enum ToolNameAliases {
         var result: [String: JSONValue] = [:]
         for key in fields.keys.sorted() {
             let name = names[key] ?? key
-            // Keep conflicting spellings visible for validation, never pick one arbitrarily.
             if name != key, let existing = fields[name], names[name] == nil, existing != .null, existing != fields[key] {
                 result[key] = fields[key]
             } else if fields[key] != .null || result[name] == nil { result[name] = fields[key] }
@@ -198,7 +191,6 @@ public enum ToolNameAliases {
 
     public static func authoredAction(_ tool: String) -> String { "authored." + tool }
 
-    /// Authored action decoding must preserve the registered ID's case.
     public static func authoredTool(_ id: String) -> String? {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.lowercased().hasPrefix("authored."), trimmed.count > 9 else { return nil }
@@ -207,7 +199,6 @@ public enum ToolNameAliases {
 
     public static func appAction(_ tool: String) -> String? { foldedTools[tool] }
 
-    /// Policy lookup resolves executor routes without granting folded-tool status.
     public static func appAction(_ tool: String, input: [String: JSONValue]) -> String? {
         let tool = canonical(tool)
         if let id = appAction(tool) { return id }
@@ -218,7 +209,6 @@ public enum ToolNameAliases {
         AppActionBinding.declaredBinding(id)?.folded == true
     }
 
-    /// Home-message and folded app calls must retain the underlying tool identity so send holds, debts and accounting share one owner.
     public static func ranTool(_ name: String, input: [String: JSONValue]) -> String {
         ranCall(name, input: input).tool
     }
@@ -274,12 +264,11 @@ public enum ToolNameAliases {
         return "Use app " + String(decoding: data, as: UTF8.self) + " — {} is your home and every page."
     }
 
-    /// Fold tool names in their own descriptions so discovery agrees with the public call surface.
     private static let proseByText = Mutex<[Data: String]>([:])
 
     public static func foldedProse(_ text: String) -> String {
         proseByText.withLock { proseByText in
-            let key = Data(text.utf8) // Preserve distinct Unicode spellings as well as their meaning.
+            let key = Data(text.utf8)
             if let known = proseByText[key] { return known }
             let out = foldProse(text)
             if proseByText.count >= 4096 { proseByText.removeAll(keepingCapacity: true) }
@@ -304,7 +293,6 @@ public enum ToolNameAliases {
             || key.hasSuffix("_invitation") || foldedTools[key] != nil
     }
 
-    /// Next-call pointers must present folded tools as public app calls without rewriting unrelated result data.
     public static func appCallPointers(_ value: JSONValue) -> JSONValue {
         switch value {
         case .array(let items): return .array(items.map(appCallPointers))
@@ -327,11 +315,9 @@ public enum ToolNameAliases {
         return .object(prose.merging(["tool": .string("app"), "input": .object(call)]) { _, new in new })
     }
 
-    /// Fold only the result's own sentences, never retrieved or saved content.
     public static let foldedProseKeys = ["detail", "message", "note", "hint", "instruction", "error", "reason", "fix",
                                          "content_note", "next_turn_note", "recovery_hint"]
 
-    /// Ordinary words remain prose unless explicitly backticked as tool names.
     private static let foldedNamePattern = try? NSRegularExpression(
         pattern: "(?<![A-Za-z0-9_./])(" + foldedTools.keys.filter { $0.contains("_") || $0.contains(".") }
             .sorted { $0.count > $1.count }.map(NSRegularExpression.escapedPattern).joined(separator: "|")
@@ -345,31 +331,21 @@ public enum ToolNameAliases {
 
 }
 
-/// Result events lack input, so inherit their displayed name from calls in per-name arrival order.
 public final class ShownToolNames: Sendable {
-    private struct State {
-        var pending: [String: [(name: String, seq: Int)]] = [:]
-        var sequence = 0
-    }
-    private let state = Mutex(State())
+    private let pending = Mutex<[String: (name: String, step: String?)]>([:])
 
     public init() {}
 
-    public func use(_ name: String, input: JSONValue) -> (name: String, input: JSONValue, seq: Int) {
+    public func use(_ name: String, input: JSONValue, id: String) -> (name: String, input: JSONValue, step: String?) {
         let call = ToolNameAliases.shown(name, input: input)
-        return state.withLock { state in
-            state.sequence += 1
-            state.pending[name, default: []].append((call.name, state.sequence))
-            return (call.name, call.input, state.sequence)
-        }
+        let step = ToolNameAliases.stepWords(name, input: input)
+        pending.withLock { $0[id] = (call.name, step) }
+        return (call.name, call.input, step)
     }
 
-    public func result(_ name: String) -> (name: String, seq: Int?) {
-        state.withLock { state in
-            guard var queue = state.pending[name], !queue.isEmpty else { return (name, nil) }
-            let shown = queue.removeFirst()
-            state.pending[name] = queue
-            return shown
-        }
+    public func result(_ name: String, id: String) -> String { finish(name, id: id).name }
+
+    public func finish(_ name: String, id: String) -> (name: String, step: String?) {
+        pending.withLock { $0.removeValue(forKey: id) } ?? (name: name, step: nil)
     }
 }

@@ -35,7 +35,6 @@ internal struct FailureReceiptIncident: Sendable {
 
 }
 
-/// Each occurrence keeps its own time. Incident identity joins only the same uninterrupted trailing failure streak.
 public enum LoopFailureReceipts {
     public struct Occurrence: Sendable {
         public let id: String
@@ -58,7 +57,6 @@ public enum LoopFailureReceipts {
         }
     }
 
-    /// No source means no recorded occurrences. Unreadable evidence throws; it is never an empty, clean history.
     @concurrent public static func occurrences(dataRoot: URL) async throws -> [Occurrence] {
         try await ExperienceStore.at(dataRoot).details(.init(kinds: ["loop.failure"])).map { detail in
             guard case .object(let row) = try JSONValue.parse(detail.row),
@@ -94,7 +92,7 @@ public enum LoopFailureReceipts {
 }
 
 
-extension SwiftNativeLoopScheduler {
+extension LoopScheduler {
 
     internal struct LastFailureReceipt: Sendable {
         let id: String
@@ -102,7 +100,6 @@ extension SwiftNativeLoopScheduler {
         let error: String
     }
 
-    /// Offline errors mint no receipt, streak or push; plain timeouts remain failures.
     static func isOfflineError(_ error: String) -> Bool {
         let e = error.lowercased()
         if e.contains("internet connection appears to be offline") { return true }
@@ -122,7 +119,6 @@ extension SwiftNativeLoopScheduler {
         return false
     }
 
-    /// Network weather belongs to the loop's retry cadence, not a finding.
     static func isRetriedNetworkError(_ error: String) -> Bool {
         if isOfflineError(error) { return true }
         let e = error.lowercased()
@@ -148,7 +144,6 @@ extension SwiftNativeLoopScheduler {
             firstAt: now,
             lastAt: now
         )
-        // Coalesce only a matching trailing receipt while this loop is in the same failure streak.
         let coalesceTarget: LastFailureReceipt? = {
             guard (consecutiveFailures[loopId] ?? 0) > 0,
                   let last = lastFailureReceipt,
@@ -163,7 +158,6 @@ extension SwiftNativeLoopScheduler {
             ])
             lastFailureReceipt = LastFailureReceipt(id: id, loopId: loopId, error: boundedError)
         } catch {
-            // An uncertain write invalidates the memo; never coalesce against bytes whose landing is unknown.
             lastFailureReceipt = nil
             FileHandle.standardError.write(Data(
                 "BackgroundLoops: failed to persist \(loopId) failure receipt: \(error)\n".utf8
@@ -189,7 +183,7 @@ extension SwiftNativeLoopScheduler {
         st.lastError = error
         st.lastTickAt = now
         st.tickCount += 1
-        st.lastResult = "failed"
+        st.lastOutcome = .failed(error: error)
         st.nextTickAt = (loops[loopId]?.loop.wake.period).map { now.addingTimeInterval($0) }
         states[loopId] = st
         await recordDurableRun(loopId: loopId, at: now)
@@ -197,14 +191,14 @@ extension SwiftNativeLoopScheduler {
         await recordFailureOutcome(loopId: loopId, error: error)
     }
 
-    /// Skips update live status only; completed work owns durable cadence, completion and recovery evidence.
     func recordResult(
-        loopId: String, result: String, completedWork: Bool = true, startedAt: Date? = nil
+        loopId: String, outcome: LoopTickOutcome, startedAt: Date? = nil
     ) async {
         var st = states[loopId] ?? LoopState(loopId: loopId)
         let now = Date()
-        st.lastResult = result
+        st.lastOutcome = outcome
         st.lastError = nil
+        let completedWork = if case .completed = outcome { true } else { false }
         if completedWork {
             st.lastCompletedAt = now
             persistedLastCompleted[loopId] = now

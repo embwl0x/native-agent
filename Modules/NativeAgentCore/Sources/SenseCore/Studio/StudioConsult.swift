@@ -24,12 +24,9 @@ public enum StudioError: Error, LocalizedError, Sendable, Equatable {
     case unknownJournalEntry(String)
     case amendmentReasonMissing
     case amendmentCorrectionMissing
-    /// Corrections must quote original response text; otherwise they rewrite words the entry never said.
     case amendmentPassageNotFound(String)
-    /// Repeated passages are ambiguous; a longer quotation must identify the correction.
     case amendmentPassageNotUnique(String)
     case amendmentEntryHasNoResponse(String)
-    /// Overlapping corrections would nest strike-throughs and misrepresent both amendments.
     case amendmentPassageOverlaps(passage: String, existingAmendmentID: String, existingPassage: String)
 
     public var errorDescription: String? {
@@ -64,11 +61,11 @@ public enum StudioError: Error, LocalizedError, Sendable, Equatable {
                 judgment).
                 """
         case .unknownOriginKind(let raw):
-            return "studio_journal: unknown origin.kind '\(raw)' (expected wandering | consult | project)."
+            return "studio_journal: unknown origin.kind '\(raw)' (expected \(StudioOriginKind.argumentValues.joined(separator: " | ")))."
         case .unknownStanceKind(let raw):
-            return "studio_journal: unknown stance.kind '\(raw)' (expected open | formed | abstained)."
+            return "studio_journal: unknown stance.kind '\(raw)' (expected \(StudioStance.argumentValues.joined(separator: " | ")))."
         case .unknownRelationKind(let raw):
-            return "studio_journal: unknown relation kind '\(raw)' (expected deepens | contradicts | revises | echoes)."
+            return "studio_journal: unknown relation kind '\(raw)' (expected \(StudioRelationKind.argumentValues.joined(separator: " | ")))."
         case .relationMissingEntryId:
             return "studio_journal: every relation needs an entry_id — the entry it deepens/contradicts/revises/echoes."
         case .unknownJournalEntry(let id):

@@ -83,7 +83,7 @@ extension NativeCognitionRuntime {
               case .string(let model)? = payload["model"] else { return nil }
         let outcome: ProviderPathEvidenceOutcome? = {
             guard case .string(let status)? = object["status"] else {
-                return nil // No recorded outcome can attest a successful provider call.
+                return nil
             }
             switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
             case "ok", "succeeded", "completed": return .succeeded

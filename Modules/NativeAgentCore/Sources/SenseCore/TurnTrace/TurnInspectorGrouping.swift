@@ -21,8 +21,6 @@ public enum TurnInspectorGrouping {
         }
     }
 
-    /// One row per call: a dispatch's begin and end share its receipt id, so the end settles the row the begin opened and the call reads
-    /// once, at its start, with its duration and verdict. A begin with no end yet stays running; an end with no begin is its own row.
     private static func rows(_ group: TurnTraceGroup) -> [InspectorEventRow] {
         var begun: Set<String> = []
         var ends: [String: (offset: Int, event: TurnTraceEvent)] = [:]
@@ -45,8 +43,6 @@ public enum TurnInspectorGrouping {
         return (receipt, phase)
     }
 
-    /// Caller-supplied turn/position ids preserve SwiftUI identity; omitted ids use a UUID. A call's `ended` event supplies its verdict,
-    /// duration and evidence; the row keeps the begin's time.
     public static func makeRow(_ ev: TurnTraceEvent, ended end: TurnTraceEvent? = nil, id: String = UUID().uuidString,
                                measurementError: String? = nil) -> InspectorEventRow {
         let p = ((end ?? ev).payload.objectValue ?? [:])
@@ -103,7 +99,6 @@ public enum TurnInspectorGrouping {
     private static func rowTitle(kind: String, payload p: [String: JSONValue]) throws -> String {
         switch kind {
         case "tool.dispatch":
-            // The step box's words for the same trace event (MacChatTurnLifecycleIntake); the engine's name is the row's detail.
             return ToolActivityPresentation.progress(p["shown"]?.stringValue ?? p["name"]?.stringValue ?? p["tool"]?.stringValue ?? "tool")
         case "file.touch":
             let tool = p["tool"]?.stringValue ?? "file"
@@ -116,17 +111,14 @@ public enum TurnInspectorGrouping {
             let output = tokens.output.map { String($0) } ?? "unavailable"
             return "\(input) in · \(output) out"
         case "assembly.stage":
-            let total = p["systemTotalChars"]?.integerValue.flatMap(Int.init(exactly:)) ?? 0
             let recalled = p["recalledCount"]?.integerValue.flatMap(Int.init(exactly:)) ?? 0
-            return "system \(total) chars · \(recalled) recalled"
+            return Self.systemChars(p) + " · \(recalled) recalled"
         case "context.snapshot":
-            let total = p["systemTotalChars"]?.integerValue.flatMap(Int.init(exactly:)) ?? 0
             let cognitive = p["containsCognitiveSubstrate"]?.boolValue == true
                 ? " · cognitive"
                 : ""
-            return "system \(total) chars\(cognitive)"
+            return Self.systemChars(p) + cognitive
         case "stream.tick":
-            // A tick without a call is movement that is no call: a thought or held text.
             guard let call = p["call"]?.stringValue, let bytes = p["bytes"]?.integerValue else { return "moving" }
             return "writing \(call) · \(bytes) bytes"
         case "thinking.delta":
@@ -138,6 +130,10 @@ public enum TurnInspectorGrouping {
         default:
             return kind
         }
+    }
+
+    private static func systemChars(_ p: [String: JSONValue]) -> String {
+        p["systemTotalChars"]?.integerValue.flatMap(Int.init(exactly:)).map { "system \($0) chars" } ?? "system chars unrecorded"
     }
 
     private static func detailLines(kind: String, payload p: [String: JSONValue]) -> [InspectorEventRow.DetailLine] {
@@ -154,7 +150,11 @@ public enum TurnInspectorGrouping {
         switch kind {
         case "tool.dispatch":
             add("name", "name")
-            add("status", "status")
+            if p["phase"] == .string("end"), p["receipt"]?.objectValue?["resultClass"] == .string("cancelled") {
+                out.append(.init(label: "status", value: "cancelled"))
+            } else {
+                add("status", "status")
+            }
             add("args", "args")
             add("result", "result")
             add("error", "error")
@@ -203,7 +203,6 @@ public enum TurnInspectorGrouping {
         case "llm.call":
             add("model", "model")
             add("purpose", "purpose")
-            // Keys match LLMCallTraceRecorder's bus payload exactly.
             add("cacheRead", "cacheReadInputTokens")
             add("cacheCreation", "cacheCreationInputTokens")
             add("ttftMs", "ttftMs")

@@ -5,7 +5,6 @@ import NativeAgentShared
 // Blueprint: | `ExperienceStore+Circulation.swift` | Cached circulation projections over committed experience and obligations |
 
 extension ExperienceStore {
-    /// A reader joins queued writes before publication; gaps invalidate projections without changing the producing reply.
     public func projection() async throws -> [Experience] {
         await drained()
         return try await committedProjection()
@@ -89,8 +88,6 @@ extension ExperienceStore {
         var experiences: [Experience] = []
         var open: [Experience] = []
         var openByKind: [Experience.Kind: [Experience]] = [:]
-        var openByBornClaim: [String: [Experience]] = [:]
-        var openByBornDomain: [String: [Experience]] = [:]
         var unreadable: [Unreadable] = []
     }
 
@@ -109,8 +106,6 @@ extension ExperienceStore {
             projection: projection,
             open: folded.open,
             openByKind: folded.openByKind,
-            openByBornClaim: folded.openByBornClaim,
-            openByBornDomain: folded.openByBornDomain,
             byID: byID,
             unreadable: folded.unreadable
         )
@@ -121,23 +116,22 @@ extension ExperienceStore {
         var current: Experience?
         var currentID: String?
         var currentOpen = false
-        var currentBornClaims: Set<String> = []
-        var currentBornDomain: String?
+        func reject(_ row: Row, id: String, seq: Int64, cause: any Error) {
+            if !currentOpen, (row["kind"] as String) == Experience.Kind.thought.rawValue {
+                log("Closed thought read failed: %@", cause.localizedDescription)
+            } else {
+                folded.unreadable.append(.init(id: id, at: (row["born_at"] as String?) ?? "", seq: seq, cause: cause))
+            }
+        }
         func finalize() {
             guard let experience = current else { return }
             folded.experiences.append(experience)
             guard currentOpen else { return }
             folded.open.append(experience)
             folded.openByKind[experience.kind, default: []].append(experience)
-            for claim in currentBornClaims {
-                folded.openByBornClaim[claim, default: []].append(experience)
-            }
-            if let domain = currentBornDomain {
-                folded.openByBornDomain[domain, default: []].append(experience)
-            }
         }
         for row in try Row.fetchAll(db, sql: """
-            SELECT experience.id, experience.at AS born_at, experience.open AS is_open, born, updated_at, seq, event
+            SELECT experience.id, experience.kind, experience.at AS born_at, experience.open AS is_open, born, updated_at, seq, event
             FROM experience
             LEFT JOIN event ON event.experience_id = experience.id
             WHERE experience.id IN (
@@ -153,15 +147,10 @@ extension ExperienceStore {
                 currentID = id
                 current = nil
                 currentOpen = (row["is_open"] as Int? ?? 0) != 0
-                currentBornClaims = []
-                currentBornDomain = nil
                 do {
-                    let born = try birth(row)
-                    current = born
-                    currentBornClaims = Set(born.claims.map(\.claim))
-                    currentBornDomain = born.outcome?.domain
+                    current = try birth(row)
                 } catch {
-                    folded.unreadable.append(.init(id: id, at: (row["born_at"] as String?) ?? "", seq: 0, cause: error))
+                    reject(row, id: id, seq: 0, cause: error)
                     continue
                 }
             }
@@ -171,7 +160,7 @@ extension ExperienceStore {
                 current = next
             } catch {
                 current = nil
-                folded.unreadable.append(.init(id: id, at: (row["born_at"] as String?) ?? "", seq: row["seq"], cause: error))
+                reject(row, id: id, seq: row["seq"], cause: error)
             }
         }
         finalize()

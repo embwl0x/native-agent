@@ -1,5 +1,3 @@
-// Project canonical memory into USER.md without replacing its marked human preamble.
-
 import Darwin
 import SenseCore
 import Foundation
@@ -10,9 +8,7 @@ import NativeAgentShared
 // Blueprint: | `UserMDGenerator.swift` | `UserMDGenerator`, `MemoryKindStamp.personKinds`, `UserMDAutogenMarkers.promptByteCap` |
 
 public enum UserMDGeneratorError: Error, CustomStringConvertible, LocalizedError {
-    /// Onboarding must create the identity anchor before regeneration can project it.
     case onboardingIncomplete
-    /// Preserve unreadable documents or damaged preamble markers without overwriting them.
     case damagedExistingDocument(String)
 
     public var failure: ToolFailureError {
@@ -26,7 +22,7 @@ public enum UserMDGeneratorError: Error, CustomStringConvertible, LocalizedError
             return ToolFailureError("Existing USER.md is damaged: \(reason)", effects: .none, owner: "USER.md",
                 nextCall: ToolFailureError.call("app", ["action": .string("persona.read"), "args": .object(["kind": .string("user")])]),
                 code: "user_projection_document_damaged", status: .refused,
-                instruction: "Inspect USER.md; repair its encoding or paired preamble markers while preserving all authored text.")
+                instruction: "Inspect USER.md and repair its encoding or section markers while preserving all authored text.")
         }
     }
 
@@ -34,9 +30,7 @@ public enum UserMDGeneratorError: Error, CustomStringConvertible, LocalizedError
     public var errorDescription: String? { description }
 }
 
-/// USER.md is backed up/exported under the persona PrivacyMap scope, never phone-synced. Onboarding supplies its initial bytes to this commit owner.
 public actor UserMDGenerator {
-    // Share exact section markers with the Context compiler and prompt rendering.
     public static let preambleStartMarker = UserMDAutogenMarkers.preambleStart
     public static let preambleEndMarker = UserMDAutogenMarkers.preambleEnd
     public static let bodyStartMarker = UserMDAutogenMarkers.bodyStart
@@ -63,12 +57,10 @@ public actor UserMDGenerator {
         self.nowProvider = now
     }
 
-    /// The shared completion owner blocks pending completion/reset and requires its sentinel.
     public nonisolated var onboardingHasCompleted: Bool {
         NativeAgentPublicSafety.hasCompletedOnboarding(dataRoot: dataRoot)
     }
 
-    /// A resolved persona root names one document regardless of the requested storage partition.
     public nonisolated func userMDPath(persona: String) -> URL {
         if let personaRoot {
             return personaRoot.appendingPathComponent("USER.md")
@@ -79,7 +71,6 @@ public actor UserMDGenerator {
             .appendingPathComponent("USER.md")
     }
 
-    /// Coalesced requests owe one trailing run rather than a second concurrent write.
     public func requestRegeneration(persona: String = MemoryV2Defaults.personaID) async throws {
         guard !stopped else { throw CancellationError() }
         guard onboardingHasCompleted else {
@@ -95,7 +86,6 @@ public actor UserMDGenerator {
         }
     }
 
-    /// The active document uses the stable runtime persona, independent of display names or mutation sources.
     private func projectionPersona(for requestedPersona: String) -> String {
         guard personaRoot != nil else { return requestedPersona }
         return MemoryV2Defaults.personaID
@@ -115,7 +105,6 @@ public actor UserMDGenerator {
         }
     }
 
-    /// Stop future pokes and join the projection owner through every accepted write.
     public func shutdown() async {
         if let shutdownTask { await shutdownTask.value; return }
         guard !stopped else { return }
@@ -141,24 +130,20 @@ public actor UserMDGenerator {
         let target = userMDPath(persona: projectionPersona)
         let parent = target.deletingLastPathComponent()
 
-        let manifestPath = dataRoot.appendingPathComponent("onboarding/pending-completion.json")
-        // Match onboarding's lock order and hold its manifest lock from the completion check through replacement of the derived document.
+        let manifestPath = dataRoot.appendingPathComponent(NativeAgentPublicSafety.completionIntentPath)
         do {
-            try await SwiftNativePersistenceCore.withFileLock(manifestPath) { [self, storage, nowProvider, target] in
-                guard onboardingHasCompleted else {
+            try await DurableFiles.withFileLock(manifestPath) { [self, storage, nowProvider, target] in
+                guard try NativeAgentPublicSafety.checkedOnboardingCompletion(dataRoot: dataRoot) else {
                     throw UserMDGeneratorError.onboardingIncomplete
                 }
                 try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-                return try await SwiftNativePersistenceCore.withFileLock(target) {
-                    // Read memory under the projection lock; listMemories never acquires the USER lock.
+                return try await DurableFiles.withFileLock(target) {
                     let memories = try await storage.listMemories(
                         persona: projectionPersona, status: "active", limit: nil
                     )
                     let now = nowProvider()
                     let body = Self.renderBody(dataRoot: storage.dataRoot, memories: memories, now: now)
-                    let existing = try Self.loadPreambleForRegeneration(at: target)
-                    let payload = Self.assemble(preamble: existing.preamble, body: body)
-                    try Self.atomicReplaceIfChanged(payload, existingBytes: existing.bytes, at: target)
+                    try Self.replaceGeneratedBody(body, at: target)
                 }
             }
             RepairOwed.settle(dataRoot, operation: "memory.user_projection", evidence: .init(source: "memory", id: projectionPersona))
@@ -171,12 +156,10 @@ public actor UserMDGenerator {
         }
     }
 
-    /// Durable atomic replacement under the caller's target lock; onboarding verifies its exact base bytes.
     package static func atomicReplaceIfChanged(_ payload: String, existingBytes: Data?, at target: URL) throws {
         let bytes = Data(payload.utf8)
-        // Identical bytes must not wake document watchers; compare under the write lock.
         if existingBytes == bytes { return }
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(bytes, to: target)
+        try DurableFiles.writeDataAtomicDurable(bytes, to: target)
     }
 
 
@@ -185,7 +168,8 @@ public actor UserMDGenerator {
         var lines: [String] = []
         let pinned = memories.filter { MemoryStorage.metadataFlag($0.metadata, "pinned") }
         for fact in userFacts(dataRoot: dataRoot, memories: pinned, now: now) {
-            let line = "- \(fact)\n"
+            let singleLine = fact.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).joined(separator: " ")
+            let line = "- \(singleLine)\n"
             guard line.utf8.count <= budget else { continue }
             lines.append(line)
             budget -= line.utf8.count
@@ -198,8 +182,6 @@ public actor UserMDGenerator {
         return memories.lazy.compactMap { m -> String? in
             guard let kind = MemoryRecallScoring.kind(of: m.metadata),
                   Self.userIdentityKinds.contains(kind) else { return nil }
-            // Require eligible lifecycle, unexpired validity, completed admission and durable content. The document is surface-independent; prompt rendering
-            // applies disclosure filtering.
             guard MemoryLifecycle.isRecallEligible(m.lifecycle) else { return nil }
             guard MemoryRecallScoring.hasStarted(validFrom: m.validFrom, at: now) else { return nil }
             guard MemoryRecordDisclosurePolicy.isTemporallyEligible(validTo: m.validTo, at: now) else { return nil }
@@ -217,7 +199,6 @@ public actor UserMDGenerator {
 
     static let userIdentityKinds: Set<String> = MemoryKindStamp.personKinds
 
-    /// Share pin refusals across chat, Mac and phone; only userIdentityKinds enter the pinned core.
     public static func pinFailure(kind: String?) -> ToolFailureError? {
         if userIdentityKinds.contains(kind ?? "") { return nil }
         return ToolFailureError("Pins carry facts about the user; \(kind ?? "a memory with no kind") is excluded.", effects: .none,
@@ -227,44 +208,56 @@ public actor UserMDGenerator {
     }
 
 
-    private static func loadPreambleForRegeneration(at url: URL) throws -> (preamble: String?, bytes: Data?) {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else { return (nil, nil) }
-        let data: Data
+    private static func replaceGeneratedBody(_ body: String, at url: URL) throws {
+        let generated = "\(bodyStartMarker)\n\(body)\(body.hasSuffix("\n") ? "" : "\n")\(bodyEndMarker)"
+        let bytes: Data
         do {
-            data = try Data(contentsOf: url)
+            bytes = try Data(contentsOf: url)
+        } catch let error as CocoaError where error.isFileAbsent {
+            try atomicReplaceIfChanged(generated + "\n", existingBytes: nil, at: url)
+            return
         } catch {
             throw UserMDGeneratorError.damagedExistingDocument("unreadable: \(error)")
         }
-        guard let existing = String(data: data, encoding: .utf8) else {
+        guard var document = String(validating: bytes, as: UTF8.self) else {
             throw UserMDGeneratorError.damagedExistingDocument("not valid UTF-8")
         }
-        let startCount = existing.components(separatedBy: preambleStartMarker).count - 1
-        let endCount = existing.components(separatedBy: preambleEndMarker).count - 1
-        if startCount == 0 && endCount == 0 { return (nil, data) }
-        guard startCount == 1, endCount == 1,
-              let startRange = existing.range(of: preambleStartMarker),
-              let endRange = existing.range(of: preambleEndMarker),
-              startRange.upperBound <= endRange.lowerBound else {
-            throw UserMDGeneratorError.damagedExistingDocument(
-                "preamble markers are missing, duplicated, or out of order"
-            )
+        let layout = try documentLayout(document)
+        if let range = layout.generatedBody {
+            document.replaceSubrange(range, with: generated)
+        } else {
+            if !document.isEmpty && !document.hasSuffix("\n") { document += "\n" }
+            document += generated + "\n"
         }
-        return (String(existing[startRange.upperBound..<endRange.lowerBound]), data)
+        try atomicReplaceIfChanged(document, existingBytes: bytes, at: url)
     }
 
-    static func assemble(preamble: String?, body: String) -> String {
-        var out = ""
-        if let preamble {
-            out += "\(preambleStartMarker)"
-            out += preamble
-            out += "\(preambleEndMarker)\n\n"
+    nonisolated static func documentLayout(_ document: String) throws -> (generatedBody: Range<String.Index>?, authored: Bool) {
+        let lineBreak: (Character) -> Bool = { $0 == "\n" || $0 == "\r\n" }
+        let contents = document.first == "\u{FEFF}" ? document.dropFirst() : document[...]
+        let lines = contents.split(whereSeparator: lineBreak)
+        let body = try section(in: lines, start: bodyStartMarker, end: bodyEndMarker)
+        let preamble = try section(in: lines, start: preambleStartMarker, end: preambleEndMarker)
+        guard let body else { return (nil, true) }
+        if let preamble, body.overlaps(preamble) {
+            throw UserMDGeneratorError.damagedExistingDocument("the preamble overlaps the generated body")
         }
-        out += "\(bodyStartMarker)\n"
-        out += body
-        if !body.hasSuffix("\n") { out += "\n" }
-        out += "\(bodyEndMarker)\n"
-        return out
+        let authored = lines.contains { line in
+            !body.contains(line.startIndex) && line != preambleStartMarker && line != preambleEndMarker
+                && !line.allSatisfy(\.isWhitespace)
+        }
+        return (body, authored)
+    }
+
+    private nonisolated static func section(in lines: [Substring], start: String, end: String) throws -> Range<String.Index>? {
+        let starts = lines.filter { $0 == start }
+        let ends = lines.filter { $0 == end }
+        if starts.isEmpty && ends.isEmpty { return nil }
+        guard starts.count == 1, ends.count == 1, let opening = starts.first, let closing = ends.first,
+              opening.endIndex <= closing.startIndex else {
+            throw UserMDGeneratorError.damagedExistingDocument("section markers are missing, duplicated, or out of order")
+        }
+        return opening.startIndex..<closing.endIndex
     }
 }
 

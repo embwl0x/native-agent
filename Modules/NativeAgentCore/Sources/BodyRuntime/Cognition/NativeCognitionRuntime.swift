@@ -18,7 +18,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         dataRoot.standardizedFileURL == PersistenceCore.defaultDataRoot().standardizedFileURL
     }
     public let now: @Sendable () -> Date
-    /// Use monotonic time for latency so clock corrections cannot change durations; wall time still owns semantic event time.
     let monotonicNowNanoseconds: @Sendable () -> UInt64
     let preferenceDefaults = UserDefaults.standard
     let configurationEnvironment: [String: String]
@@ -28,7 +27,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     public let organismKernel: OrganismKernel
     let somaticSignalBus: SomaticSignalBus
     let providerVitalsSensor = ProviderVitalsSensor()
-    /// Publish after owner mutation so ordinary turns need no runtime, substrate or body actor hop.
     nonisolated let attentionProjection: ResidentAttention
     var bootstrapTask: Task<Void, Never>?
     var bootstrapChoresTask: Task<Void, Never>?
@@ -41,21 +39,16 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     typealias ReplayReflectionMaterial = (epoch: UInt64, causes: [String: CognitiveReflectionCause])
     var replayReflectionMaterial: ReplayReflectionMaterial?
     var approvalLifecycleObservationTask: Task<Void, Never>?
-    /// Routing authority failure closes only provider reflection; a later checked refresh can clear it independently of state restore.
     var providerRoutingFailure: String?
-    /// The slot whose reflection failed, and why. The slot stays spent, so a later request in it repeats the failure and never reads as done.
     var failedReflection: (window: String, error: String)?
     var lastInjectedCapsule: (capsule: CognitiveCapsule, userMessage: String)?
     var organismDebugBodyOverride: OrganismDebugBodyOverride?
-    /// Suppress unchanged injected body lines until change or refresh so a steady mood cannot repeat every turn.
-    /// Inspection remains nonconsuming.
+    var organismDebugOverrideSettled: ScopedWaiter?
     var lastInjectedBodyLine: String?
     var lastInjectedBodyLineAt: Date?
-    /// Coalesce sensory bursts into one dirty-settlement pass; quiet time creates no wake.
     var microcycleTask: Task<Void, Never>?
     var microcycleDirty = false
     var microcycleTelemetry: CognitiveMicrocycleTelemetry
-    /// Use committed dream/REM signals rather than an LLM heartbeat; runReflectionIfDue owns admission and reservation.
     var reflectionEventTask: Task<Void, Never>?
     var studioCanonTask: Task<Void, Never>?
     var horizonRefreshTask: Task<Void, Never>?
@@ -67,23 +60,21 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     func deadlineLogger(_ message: String) {
         FileHandle.standardError.write(Data("[NativeCognitionRuntime] \(message)\n".utf8))
     }
-    /// Arm only at the exact quiet-repair boundary; empty or low-pressure state owns no idle heartbeat.
     var residualDeadline = CoalescingDeadline()
-    /// Use real discrete lifecycle boundaries; analytic affect and node decay require no periodic wake.
     var cognitionDeadline = CoalescingDeadline()
     var maintenanceFailure: String?
-    /// Termination latches before cancellation so wake reanchoring cannot resurrect deadline tasks.
     public internal(set) var isFlushedForTermination = false
     var admissionClosed = false
     var isAdmissionClosed: Bool { admissionClosed || isFlushedForTermination }
     var changeContinuations: [UUID: AsyncStream<NativeCognitionRuntimeChange>.Continuation] = [:]
 
-    /// Rebuild pursuit off-actor from exact-path invalidations so turns score bounded resident candidates without replaying Desk I/O.
     var pursuitCandidates: [DeskItem] = []
     var pursuitCarriedContext: MyQueue.Context?
+    var causalReplays: Set<String> = []
     let pursuitRead = LatestRead()
     var pursuitReadRevision: UInt64?
     var queueFailures = 0
+    var queueUnlanded = 0
     var queueUnsettled: Set<String> = ["causal", "expiry", "clock"]
     var pursuitRefreshInFlight = false
     var pursuitRefreshQueued = false
@@ -97,15 +88,12 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     typealias ContinuityFile = (stamp: SnapshotTailOpLog.FileStamp, digest: String)
     var persistedOrganismFile: ContinuityFile?
     var organismContinuityRestored = false
-    /// Block persistence until restore finishes, including absent or failed/frozen outcomes.
     var organismContinuityReadable = false
     var admissionCloseTask: Task<Void, Never>?
     var sleepTask: Task<NativeCognitionSleepOutcome, Never>?
     var doorHeld = false
     var doorDone = ScopedWaiter()
     var organismRestoreFailedHard = false
-    /// Serialize continuity writes through one drain; sensory acceptance advances desired generation without inline export or I/O.
-    /// Coalesce arrivals to at most one follow-up snapshot per in-flight write.
     var organismPersistenceRequestedGeneration: UInt64 = 0
     var organismPersistenceCompletedGeneration: UInt64 = 0
     var organismPersistenceLatestReason = "bootstrap"
@@ -181,7 +169,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         self.cognitiveStore = store
         let attentionProjection = ResidentAttention()
         self.attentionProjection = attentionProjection
-        // Read the configured name at use time so renames affect the next capsule; absent names leave neutral address to the substrate.
         let root = dataRoot
         let kernel = OrganismKernel(
             configuration: organismConfiguration,
@@ -201,17 +188,14 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
                 attentionProjectionSink: { signals in
                     attentionProjection.replaceSubstrate(signals)
                 },
-                // Resolve traits once per calculation so edits apply consistently on the next read.
                 dynamics: {
                     let traits = try PersonaCompiler.compileProfile(dataRoot: root).traits
                     return .derived(warmth: traits.warmth, humor: traits.humor)
                 },
-                // Use local continuity reads and an already-warm embedder only.
                 dreamThemes: { message, spent in
-                    let memory = SwiftNativeMemoryV2.resolvedOwner(dataRoot: root)
+                    let memory = MemoryStore.resolvedOwner(dataRoot: root)
                     return await NativeCognitionRuntime.dreamThemes(
                         message: message, excluding: spent, dataRoot: root, now: now(),
-                        // Turn preparation cannot load the embedding model.
                         isWarm: {
                             guard let runtime = await memory.embeddingRuntimeSnapshot() else { return false }
                             return runtime.effectiveBackend != ManagedEmbeddingProvider.failClosedBackend
@@ -221,12 +205,11 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
                         embed: { try await memory.embedForDerivedContextWithEpoch($0) },
                         embedQuery: { try await memory.embedQueriesWithEpoch($0) })
                 },
-                // mind.reflect can run during a live turn; use only a warm embedder without its load lock and keep inference failures unavailable.
                 embedTexts: { texts in
-                    guard let batch = try await SwiftNativeMemoryV2.resolvedOwner(dataRoot: root).embedIfWarmWithEpoch(texts) else { return nil }
+                    guard let batch = try await MemoryStore.resolvedOwner(dataRoot: root).embedIfWarmWithEpoch(texts) else { return nil }
                     return CognitiveEmbeddingBatch(epoch: batch.epoch.rawValue, vectors: batch.vectors)
                 },
-                embeddingEpoch: { try await SwiftNativeMemoryV2.resolvedOwner(dataRoot: root).warmEmbeddingEpoch() },
+                embeddingEpoch: { try await MemoryStore.resolvedOwner(dataRoot: root).warmEmbeddingEpoch() },
                 trustedPeers: { peers in
                     guard !peers.isEmpty else { return [] }
                     let trust = PeerTrust.read(peers, dataRoot: root)
@@ -244,7 +227,7 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
                 },
                 decisions: {
                     do {
-                        return CognitiveCueRead(try await SwiftNativeApprovalInbox(root: root)
+                        return CognitiveCueRead(try await ApprovalInbox(root: root)
                             .decisionsForREM())
                     } catch {
                         return CognitiveCueRead([:],
@@ -295,14 +278,12 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
             enriched.metadata[key] = value
         }
         let somaticAccepted = await somaticSignalBus.observe(enriched) != nil
-        // Transport signals move no feeling; appraise only the agent's own work outcome here.
         if somaticAccepted, let dose = CognitiveSomaticSignals.ownOutcomeDose(enriched) {
             await organismKernel.admitHumanCause(agency: dose.agency, confidence: dose.confidence)
         }
         if let completedRunId = inherited.completedRunId {
             finishNonLiveTurn(runId: completedRunId)
         }
-        // Exact replay is inert in both owners; it creates no settlement, invalidation or telemetry.
         guard admission.accepted || somaticAccepted else { return }
         if inherited.event.kind == .userMessageReceived || inherited.event.kind == .assistantTurnCompleted || inherited.event.kind == .providerFailure {
             sourceWakes.horizonDirty = true
@@ -316,7 +297,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         }
         if somaticAccepted { await rescheduleResidualRepairDeadline() }
         publishRuntimeChange(reason: "event:\(inherited.event.kind.rawValue)")
-        // Keep persistence scheduling last and nonsuspending so its drain cannot enter until acceptance returns.
         if somaticAccepted {
             scheduleOrganismContinuityPersistence(
                 reason: "event:\(inherited.event.kind.rawValue)"
@@ -324,7 +304,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         }
     }
 
-    /// Keep payload-free replay deduplication in cognition persistence, never as another memory or action authority.
     func admitMotorConsequenceForResident(_ model: MotorActionReadModel, at: Date) async -> Bool {
         await bootstrap()
         guard let cognitiveStore else {
@@ -339,12 +318,8 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         }
     }
 
-    /// Apply debug overrides after the two-second composite-gauge cache.
-    /// The composite body sample is published through one owner's read order: a read that started before an invalidation never replaces it.
     var cachedBodyRead: (read: OrganismBodyRead, at: Date)?
     let bodyReadOrder = LatestRead()
-    /// Reload canonical successful receipts at bootstrap and replace live call IDs in transient evidence.
-    /// Provider lifecycle beliefs never select routing authority.
     var providerLifecycleEvidenceByCallID: [String: ProviderPathEvidence] = [:]
     static let providerLifecycleExpiry: TimeInterval = 45
     static let maximumProviderLifecycleEvidence = 32
@@ -357,7 +332,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     }
 
     private func clearTransientStateOnce() async -> CognitiveTransientStateClearOutcome {
-        // Clear requires opened state or later restore could overwrite forgetting.
         await bootstrap()
         await enterDoor()
         defer { leaveDoor() }
@@ -375,7 +349,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
             selfFileDeletionError = try await substrate.forgetMind()
             bootstrapFailure = nil
         } catch {
-            // A failed Clear remains dirty so normal microcycle persistence can settle affect and nodes.
             scheduleDirtyMicrocycle(reason: "clear_failed")
             let detail = String(describing: error)
             await substrate.recordReceipt(
@@ -393,7 +366,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         lastInjectedCapsule = nil
         lastInjectedBodyLine = nil
         lastInjectedBodyLineAt = nil
-        // Clear may replace damaged body continuity; a failed write restores its persistence freeze.
         let wasRestoreFrozen = organismRestoreFailedHard
         organismRestoreFailedHard = false
         let bodySaved = await persistOrganismContinuity(reason: "clear transient")
@@ -417,8 +389,8 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         return .cleared
     }
 
-    public func setAblation(_ key: String, enabled: Bool) async {
-        await substrate.setAblation(key, enabled: enabled)
+    public func setAblation(_ key: String, enabled: Bool) async throws {
+        try await substrate.setAblation(key, enabled: enabled)
         publishRuntimeChange(reason: "experiment:ablation")
     }
 
@@ -432,7 +404,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         return concern
     }
 
-    /// ChatTurnSteering owns live-turn windows; internal microcycles do not hold the agent's free time.
     public var liveTurnInFlight: Bool {
         ChatTurnSteering.hasOpenResidentTurn(dataRoot: dataRoot)
     }

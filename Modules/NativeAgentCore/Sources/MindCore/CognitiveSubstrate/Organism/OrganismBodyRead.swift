@@ -4,7 +4,6 @@ import Foundation
 public struct OrganismBodyRead: Sendable, Equatable {
     public var macAwake: Bool?
     public var iPhoneStaleAfter: TimeInterval
-    /// Exact configuration/credential availability. This is not path health: a configured provider can still be stale, failing, or unobserved.
     public var providersAvailable: Bool?
     public var providerPathBelief: ProviderPathEstimate?
     public var peerPresenceBelief: PeerPresenceBelief?

@@ -6,6 +6,6 @@ import MacNerves
 
 public protocol ConnectorActionPlatform: Sendable {
     func spotlight(input: [String: JSONValue], turn: Turn) async throws -> MacControlResult
-    func postMessage(_ note: NativeAgentNotificationDefaults.Note, turn: Turn) async -> [String: JSONValue]
+    func postMessage(_ note: NotificationDefaults.Note, turn: Turn) async -> [String: JSONValue]
     func macAssistantStatusClient() -> any MacAssistantStatusClient
 }

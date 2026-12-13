@@ -97,7 +97,6 @@ enum ResearchHTMLExtraction {
             }
             return result
         }
-        // HTML permits omitted p/li/tr/td closing tags. Close only within their containing scope, so a nested table never closes its outer row.
         func closeOpen(_ names: Set<String>, within boundaries: Set<String>) {
             for index in stack.indices.reversed() {
                 if names.contains(stack[index].tag) { stack.removeSubrange(index...); return }
@@ -115,7 +114,6 @@ enum ResearchHTMLExtraction {
                 let node = Node("text")
                 let decoded = try decode(String(chars[start..<i]))
                 if atHead(), decoded.contains(where: { !$0.isWhitespace }) { closeHead() }
-                // Source wrapping is whitespace, not a paragraph boundary. Keep boundary spaces so adjacent inline elements join naturally.
                 node.text = stack.contains(where: { $0.tag == "pre" }) ? decoded
                     : whitespaceRegex.stringByReplacingMatches(
                         in: decoded, options: [], range: NSRange(decoded.startIndex..., in: decoded), withTemplate: " ")
@@ -129,7 +127,7 @@ enum ResearchHTMLExtraction {
                 }
                 i = min(n, i + 3); continue
             }
-            guard let end = try tagEnd(i + 1) else { break } // incomplete markup in a bounded response
+            guard let end = try tagEnd(i + 1) else { break }
             var p = i + 1
             let closing = p < end && chars[p] == "/"
             if closing { p += 1 }
@@ -287,7 +285,6 @@ enum ResearchHTMLExtraction {
             if hackerNews && node.hasClass("comment") {
                 return newline + (try node.children.flatMap { try render($0, links: links) }) + newline
             }
-            // HN uses a story row followed by its subtext row in a layout table. Emit that pair as one readable item, without vote/profile/hide URLs.
             if hackerNews && ["table", "tbody"].contains(node.tag) {
                 var out: [Run] = [], index = 0
                 while index < node.children.count {

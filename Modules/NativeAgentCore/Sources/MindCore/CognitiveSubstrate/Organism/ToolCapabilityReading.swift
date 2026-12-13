@@ -8,7 +8,7 @@ public enum ToolCapabilityCategory: String, Codable, Sendable, Equatable {
     case unknown
 }
 
-public struct ToolCapabilityReading: Codable, Sendable, Equatable {
+public struct ToolCapabilityReading: Sendable, Equatable {
     public let category: ToolCapabilityCategory
     public let metrics: BodyBeliefMetrics
     public let sourceUnavailable: String?
@@ -54,25 +54,6 @@ public struct ToolCapabilityReading: Codable, Sendable, Equatable {
             liveCapabilityObserved: liveCapabilityObserved,
             metrics: metrics
         ) : .unknown
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case category, metrics, configured, liveCapabilityObserved, sourceUnavailable
-    }
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let metrics = try container.decode(BodyBeliefMetrics.self, forKey: .metrics)
-        let classes = Set(metrics.evidence.map(\.evidenceClass))
-        let sourceUnavailable = try container.decodeIfPresent(String.self, forKey: .sourceUnavailable)
-        self.sourceUnavailable = sourceUnavailable
-        let live = try container.decode(Bool.self, forKey: .liveCapabilityObserved)
-            && classes.contains(.liveToolCapability)
-        let configured = try container.decode(Bool.self, forKey: .configured)
-            && (classes.contains(.toolConfiguration) || live)
-        self.metrics = metrics
-        self.configured = configured
-        self.liveCapabilityObserved = live
-        self.category = sourceUnavailable == nil ? Self.derive(configured: configured, liveCapabilityObserved: live, metrics: metrics) : .unknown
     }
 
     private static func derive(

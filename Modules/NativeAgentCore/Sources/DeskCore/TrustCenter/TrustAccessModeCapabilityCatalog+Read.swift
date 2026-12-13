@@ -21,7 +21,6 @@ extension TrustAccessModeCapabilityCatalog {
         }
     }
 
-    /// Full Mac's effective grants leave the saved restricted-mode settings intact.
     public static func effectiveMacControlPolicy(_ policy: TrustPolicy) -> MacControlPolicyWireSnapshot? {
         guard fullMacGrantIsActive(policy) else { return policy.macControlPolicy }
         let root: [String: JSONValue] = [
@@ -31,18 +30,18 @@ extension TrustAccessModeCapabilityCatalog {
                 .mapValues { JSONValue(fromFoundation: $0) }),
         ]
         let effective = MacControlGate.policyForAdmittedFullMac(.fromTrustPolicyObject(root), admitted: true)
+        typealias Field = MacControlPolicyWireSnapshot.CodingKeys
         return MacControlPolicyWireSnapshot(
             enabled: effective.enabled,
-            applesScriptAllowed: effective.categoryAllowed["applescript_allowed"] == true,
-            jxaAllowed: effective.categoryAllowed["jxa_allowed"] == true,
-            shortcutsAllowed: effective.categoryAllowed["shortcuts_allowed"] == true,
-            accessibilityAllowed: effective.categoryAllowed["accessibility_allowed"] == true,
-            systemControlAllowed: effective.categoryAllowed["system_control_allowed"] == true,
-            fileOpsAllowed: effective.categoryAllowed["file_ops_allowed"] == true,
-            shellAllowed: effective.categoryAllowed["shell_allowed"] == true,
-            notificationsAllowed: effective.categoryAllowed["notifications_allowed"] == true,
-            spotlightAllowed: effective.categoryAllowed["spotlight_allowed"] == true,
-            // PermissionLaw's Full Mac posture admits ordinary category writes. Saved approval metadata is not an effective approval boundary.
+            applesScriptAllowed: effective.categoryAllowed[Field.applesScriptAllowed.rawValue] == true,
+            jxaAllowed: effective.categoryAllowed[Field.jxaAllowed.rawValue] == true,
+            shortcutsAllowed: effective.categoryAllowed[Field.shortcutsAllowed.rawValue] == true,
+            accessibilityAllowed: effective.categoryAllowed[Field.accessibilityAllowed.rawValue] == true,
+            systemControlAllowed: effective.categoryAllowed[Field.systemControlAllowed.rawValue] == true,
+            fileOpsAllowed: effective.categoryAllowed[Field.fileOpsAllowed.rawValue] == true,
+            shellAllowed: effective.categoryAllowed[Field.shellAllowed.rawValue] == true,
+            notificationsAllowed: effective.categoryAllowed[Field.notificationsAllowed.rawValue] == true,
+            spotlightAllowed: effective.categoryAllowed[Field.spotlightAllowed.rawValue] == true,
             approvalRequiredFor: [],
             remoteFromIosAllowed: effective.remoteFromIOSAllowed)
     }
@@ -60,7 +59,7 @@ extension TrustAccessModeCapabilityCatalog {
         ].compactMap { $0.1 ? $0.0 : nil }
     }
 
-    public static func agentAccessMode(from policy: TrustPolicy, fallback: String = "auto") -> String {
+    public static func agentAccessMode(from policy: TrustPolicy) -> String {
         switch posture(policy) {
         case .fullMac: return "full"
         case .readOnly: return "read_only"
@@ -72,7 +71,7 @@ extension TrustAccessModeCapabilityCatalog {
         if macControlPolicyNeedsWorkspace(policy.macControlPolicy) {
             return "workspace"
         }
-        return normalizedMode(fallback)
+        return "auto"
     }
 
     public static func fullMacGrantIsActive(_ policy: TrustPolicy) -> Bool {

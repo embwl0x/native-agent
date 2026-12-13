@@ -1,11 +1,66 @@
 import CoreFoundation
 import Darwin
 import Foundation
+import PersistenceCore
 import Security
 // Blueprint: | `ChromeHostIdentity.swift` | Read browser and relay identity and allowed origins |
 
-/// Both ends require a browser-launched relay for the registered extension.
 public enum ChromeHostIdentity {
+    public enum RelayHandshake {
+        private static let version: Int64 = 1
+
+        private enum Frame: String { case hello, acknowledgment = "hello_ack" }
+
+        public struct Rejection: LocalizedError {
+            let reason: String
+            public var errorDescription: String? { reason }
+        }
+
+        public static func greeting(token: String, parent: ParentEvidence) throws -> Data {
+            var fields: [String: Any] = ["version": version, "type": Frame.hello.rawValue, "token": token]
+            fields.merge(parent.helloFields) { _, value in value }
+            return try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
+        }
+
+        public static func readGreeting(_ data: Data, token: String) throws -> Bool {
+            guard let value = try? JSONValue.parse(data), case .object(let fields) = value else {
+                throw Rejection(reason: "the relay greeting is not a JSON object.")
+            }
+            guard fields["version"] == .int(version), fields["type"] == .string(Frame.hello.rawValue) else {
+                throw Rejection(reason: "the relay greeting has an unsupported protocol version or type.")
+            }
+            guard !token.isEmpty, fields["token"] == .string(token) else {
+                throw Rejection(reason: "the relay greeting does not carry this listener's credential.")
+            }
+            return ParentEvidence.isWellFormed(
+                bundleIdentifier: fields[ParentEvidence.bundleIDField]?.stringValue,
+                processID: fields[ParentEvidence.processIDField]?.strictInt,
+                validatedAt: fields[ParentEvidence.validatedAtField]?.doubleValue
+            )
+        }
+
+        public static func acknowledgment(generation: UInt64) throws -> Data {
+            try JSONSerialization.data(withJSONObject: [
+                "version": version, "type": Frame.acknowledgment.rawValue, "generation": String(generation),
+            ], options: [.sortedKeys])
+        }
+
+        public static func readAcknowledgment(_ data: Data) throws -> String {
+            let value: Any
+            do { value = try JSONSerialization.jsonObject(with: data) }
+            catch { throw Rejection(reason: "the app acknowledgement is not valid JSON: \(error.localizedDescription)") }
+            guard let fields = value as? [String: Any] else {
+                throw Rejection(reason: "the app acknowledgement is not a JSON object.")
+            }
+            guard fields["version"] as? Int == Int(version),
+                  fields["type"] as? String == Frame.acknowledgment.rawValue,
+                  let generation = fields["generation"] as? String, !generation.isEmpty else {
+                throw Rejection(reason: "the app acknowledgement has an invalid version, type or listener generation.")
+            }
+            return generation
+        }
+    }
+
     public static func tokenPath(forSocketPath socketPath: String) -> String {
         URL(fileURLWithPath: socketPath)
             .deletingLastPathComponent()
@@ -13,7 +68,6 @@ public enum ChromeHostIdentity {
             .path
     }
 
-    /// Device and inode identify a file even when another app replaces its path.
     public struct FileIdentity: Equatable, Sendable {
         let device: dev_t
         let inode: ino_t
@@ -26,18 +80,15 @@ public enum ChromeHostIdentity {
         }
     }
 
-    /// Relay admission and manifest allowed_origins must share the same extension identity.
     public static let extensionID = "egdbijiogeeggnmjheomgnnkhmlepfcn"
 
     public static var allowedOrigin: String { "chrome-extension://\(extensionID)/" }
 
-    /// Only listed signing identifiers with their vendor teams are admitted.
     private static let browserSigningTeams: [String: String] = [
         "com.google.Chrome": "EQHXZ8M8AV",
         "com.google.Chrome.beta": "EQHXZ8M8AV",
         "com.google.Chrome.dev": "EQHXZ8M8AV",
         "com.google.Chrome.canary": "EQHXZ8M8AV",
-        // Unsigned Chromium has no trusted vendor identity and is refused.
         "com.microsoft.edgemac": "UBF8T346G9",
         "com.microsoft.edgemac.Beta": "UBF8T346G9",
         "com.microsoft.edgemac.Dev": "UBF8T346G9",
@@ -71,7 +122,6 @@ public enum ChromeHostIdentity {
         return pid_t(info.pbi_ppid)
     }
 
-    /// Validate running code without hashing browser resources; macOS 27 rejects kSecCSBasicValidateOnly for live guests (-67070).
     private static var validationFlags: SecCSFlags { [] }
 
     public struct SigningFailure: Error, LocalizedError, Sendable {
@@ -82,7 +132,6 @@ public enum ChromeHostIdentity {
         }
     }
 
-    /// Preflight and relay checks must preserve the same failed Security API and status.
     public static func checkedBrowserSigningIdentifier(forProcess pid: pid_t) throws -> String {
         func requireSuccess(_ status: OSStatus, _ check: String) throws {
             guard status == errSecSuccess else { throw SigningFailure(check: check, status: status) }
@@ -108,7 +157,6 @@ public enum ChromeHostIdentity {
         return identifier
     }
 
-    /// Kernel process birth stamp prevents a reused PID reviving an old refusal.
     public static func processBirthStamp(_ pid: pid_t) -> UInt64? {
         var info = proc_bsdinfo()
         let expected = Int32(MemoryLayout<proc_bsdinfo>.size)
@@ -117,21 +165,17 @@ public enum ChromeHostIdentity {
         return info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
     }
 
-    /// Chrome may add --parent-window= and a trailing slash; only the registered extension's origin is admitted.
     public static func argumentsCarryAllowedOrigin(_ arguments: [String]) -> Bool {
         let origin = allowedOrigin
         let withoutSlash = String(origin.dropLast())
         return arguments.dropFirst().contains { $0 == origin || $0 == withoutSlash }
     }
 
-    /// Only the authenticated bundled relay may attest its launch-time browser parent.
     public struct ParentEvidence: Sendable {
         public static let bundleIDField = "parent_bundle_id"
         public static let processIDField = "parent_pid"
         public static let validatedAtField = "parent_validated_at"
-        /// Dial follows launch validation immediately; older stamps cannot prove this launch's parent.
         public static let maximumAgeSeconds: TimeInterval = 300
-        /// Tolerance for a clock that moved between the two stamps.
         public static let clockSkewSeconds: TimeInterval = 60
 
         public let bundleIdentifier: String
@@ -152,7 +196,6 @@ public enum ChromeHostIdentity {
             ]
         }
 
-        /// Require an admitted browser, real PID and stamp within the relay's own lifetime so stale or future evidence cannot pass.
         public static func isWellFormed(
             bundleIdentifier: String?,
             processID: Int?,

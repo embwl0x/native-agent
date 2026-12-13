@@ -34,7 +34,6 @@ public enum ChatToolSessionContext {
              "requesterUserId": requesterUserId].compactMapValues { $0 }
         }
 
-        /// Only Mac and iPhone routes draw cards; other routes need prose. Check the route because bridges can use the chat surface.
         public var rendersInlineCards: Bool {
             switch surface.lowercased() {
             case "chat", "app", "ios": true

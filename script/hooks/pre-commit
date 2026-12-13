@@ -33,7 +33,7 @@ done < <(git show :script/identity_pins.tsv 2>/dev/null || cat "$ROOT/script/ide
 
 # The classifier owns primitive recognition. Check a single immutable staged
 # tree (source, policy, classifier and inventory), including deletions/moves.
-if [[ -n "$(git diff --cached --name-only -- '*.swift' 'script/timer_inventory.tsv' 'docs/ARCHITECTURE_BLUEPRINT.md' 'script/hooks/pre-commit')" ]]; then
+if [[ -n "$(git diff --cached --name-only -- '*.swift' 'script/timer_inventory.tsv' 'docs/ARCHITECTURE_BLUEPRINT.md' 'script/hooks/pre-commit' 'script/check_shape.sh')" ]]; then
   snapshot="$(mktemp -d "${TMPDIR:-/tmp}/nativeagent-staged.XXXXXX")"
   trap 'rm -rf "$snapshot"' EXIT
   staged_tree="$(git write-tree)"
@@ -41,6 +41,14 @@ if [[ -n "$(git diff --cached --name-only -- '*.swift' 'script/timer_inventory.t
   echo "[pre-commit] timer ownership in staged tree $staged_tree"
   swift "$snapshot/script/check_timer_inventory.swift" --repo "$snapshot" || {
     echo "[pre-commit] BLOCKED: staged timer source, policy and script/timer_inventory.tsv must agree (see check output)." >&2
+    exit 1
+  }
+  swift "$snapshot/script/generate_architecture_blueprint.swift" --check --repo "$snapshot" || {
+    echo "[pre-commit] BLOCKED: a staged source file and its docs/ARCHITECTURE_BLUEPRINT.md row disagree (see check output)." >&2
+    exit 1
+  }
+  "$ROOT/script/check_shape.sh" --staged || {
+    echo "[pre-commit] BLOCKED: staged Swift breaks the agent-ready shape (see check output)." >&2
     exit 1
   }
 fi

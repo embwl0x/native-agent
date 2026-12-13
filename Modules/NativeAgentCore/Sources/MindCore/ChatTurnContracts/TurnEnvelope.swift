@@ -1,28 +1,18 @@
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-import MacNerves
 // Blueprint: | `TurnEnvelope.swift` | Turn provenance, transport-bound delivery and persisted attribution |
 
-/// Carry only transport-verified identity on the explicit turn; unverifiable identifiers stay nil and fail closed.
-/// Persist `deliveryRoute` for delayed completions; publish a `ConversationAnchor` for direct user conversations.
-/// Session IDs are opaque storage keys and prove no identity. Only the current envelope grants authority; history grants none.
-/// Remoteness may be added for unknown surfaces but never removed from a known-remote surface.
 public struct TurnEnvelope: Sendable, Equatable {
-    /// Delayed replies require this half of the envelope to survive on the durable message row.
     public typealias DeliveryRoute = ChatToolSessionContext.ReplyRoute
 
-    public let surface: String
-    public let agent: String?
-    public let verifiedChatId: String?
-    public let verifiedUserId: String?
-    /// Nil means the transport has no verification scheme; false means verification did not succeed.
-    public let commandSignatureVerified: Bool?
-    public let deliveryRoute: DeliveryRoute?
-    /// Unknown surfaces may add remoteness; known-remote surfaces cannot subtract it.
-    public let declaredRemote: Bool?
-    /// Request-time AX evidence, process-local and never restored from history.
-    public let macContinuation: MacWorkContinuation?
+    public private(set) var surface: String
+    public private(set) var agent: String?
+    public private(set) var verifiedChatId: String?
+    public private(set) var verifiedUserId: String?
+    public private(set) var commandSignatureVerified: Bool?
+    public private(set) var deliveryRoute: DeliveryRoute?
+    public private(set) var declaredRemote: Bool?
     public let workIdentity: String?
     public var answerExperienceID: String?
 
@@ -34,7 +24,6 @@ public struct TurnEnvelope: Sendable, Equatable {
         commandSignatureVerified: Bool? = nil,
         deliveryRoute: DeliveryRoute? = nil,
         declaredRemote: Bool? = nil,
-        macContinuation: MacWorkContinuation? = nil,
         workIdentity: String? = nil,
         answerExperienceID: String? = nil
     ) {
@@ -45,7 +34,6 @@ public struct TurnEnvelope: Sendable, Equatable {
         self.commandSignatureVerified = commandSignatureVerified
         self.deliveryRoute = deliveryRoute
         self.declaredRemote = declaredRemote
-        self.macContinuation = macContinuation
         self.workIdentity = workIdentity
         self.answerExperienceID = answerExperienceID
     }
@@ -54,33 +42,51 @@ public struct TurnEnvelope: Sendable, Equatable {
         TurnEnvelope(surface: surface, agent: "self", declaredRemote: false, workIdentity: workIdentity)
     }
 
-    /// The user's own act on this Mac. UI owners use this constructor;
-    /// native agent work uses `native` and never impersonates the user.
     public static func personOnMac(_ workIdentity: String, surface: String = "chat") -> TurnEnvelope {
         TurnEnvelope(surface: surface, declaredRemote: false, workIdentity: workIdentity)
     }
 
-    public func withMacContinuation(_ continuation: MacWorkContinuation) -> TurnEnvelope {
-        TurnEnvelope(surface: surface, agent: agent, verifiedChatId: verifiedChatId,
-            verifiedUserId: verifiedUserId, commandSignatureVerified: commandSignatureVerified,
-            deliveryRoute: deliveryRoute, declaredRemote: declaredRemote, macContinuation: continuation, workIdentity: workIdentity,
-            answerExperienceID: answerExperienceID)
+    public func withDeliveryRoute(_ route: DeliveryRoute?) -> TurnEnvelope {
+        replacing(deliveryRoute: .some(route))
     }
 
-    public func withDeliveryRoute(_ route: DeliveryRoute?) -> TurnEnvelope {
-        TurnEnvelope(surface: surface, agent: agent, verifiedChatId: verifiedChatId,
-            verifiedUserId: verifiedUserId, commandSignatureVerified: commandSignatureVerified,
-            deliveryRoute: route, declaredRemote: declaredRemote, macContinuation: macContinuation,
-            workIdentity: workIdentity, answerExperienceID: answerExperienceID)
+    package func replacing(
+        surface: String? = nil,
+        agent: String?? = nil,
+        verifiedChatId: String?? = nil,
+        verifiedUserId: String?? = nil,
+        commandSignatureVerified: Bool?? = nil,
+        deliveryRoute: DeliveryRoute?? = nil,
+        declaredRemote: Bool?? = nil
+    ) -> TurnEnvelope {
+        var copy = self
+        if let surface { copy.surface = surface }
+        if let agent { copy.agent = agent }
+        if let verifiedChatId { copy.verifiedChatId = verifiedChatId.trimmedNonEmpty }
+        if let verifiedUserId { copy.verifiedUserId = verifiedUserId.trimmedNonEmpty }
+        if let commandSignatureVerified { copy.commandSignatureVerified = commandSignatureVerified }
+        if let deliveryRoute { copy.deliveryRoute = deliveryRoute }
+        if let declaredRemote { copy.declaredRemote = declaredRemote }
+        return copy
     }
 
     public var replyRoute: DeliveryRoute {
         deliveryRoute ?? DeliveryRoute(surface: surface)
     }
 
-    /// Persist provenance without a trust verdict: each turn's gate must decide authority afresh.
     public func persistedMetadata() -> JSONValue {
-        var object: [String: JSONValue] = ["surface": .string(surface)]
+        .object(persistedFields(approvalOrigin: false))
+    }
+
+    package func persistedApprovalOrigin(sessionID: String?) -> JSONValue {
+        var fields = persistedFields(approvalOrigin: true)
+        fields["sessionId"] = sessionID.trimmedNonEmpty.map(JSONValue.string)
+        return .object(fields)
+    }
+
+    private func persistedFields(approvalOrigin: Bool) -> [String: JSONValue] {
+        let recordedSurface: JSONValue = approvalOrigin ? (replyRoute.surface.trimmedNonEmpty.map(JSONValue.string) ?? .null) : .string(surface)
+        var object = ["surface": recordedSurface]
         func put(_ key: String, _ value: String?) {
             guard let value, !value.isEmpty else { return }
             object[key] = .string(value)
@@ -88,56 +94,64 @@ public struct TurnEnvelope: Sendable, Equatable {
         put("agent", agent.trimmedNonEmpty)
         if let declaredRemote { object["declaredRemote"] = .bool(declaredRemote) }
         put("workIdentity", workIdentity)
-        put("answerExperienceID", answerExperienceID)
+        put("answerExperienceID", approvalOrigin ? answerExperienceID.trimmedNonEmpty : answerExperienceID)
         put("chatId", verifiedChatId)
         put("userId", verifiedUserId)
-        if let door = deliveryRoute?.surface.trimmedNonEmpty, door != surface, door == "caller-result" { object["routeSurface"] = .string(door) }
+        if !approvalOrigin, let door = deliveryRoute?.surface.trimmedNonEmpty, door != surface {
+            object["routeSurface"] = .string(door)
+        }
         put("requesterUserId", deliveryRoute?.requesterUserId.trimmedNonEmpty)
         put("destinationId", deliveryRoute?.destinationId.trimmedNonEmpty)
         put("threadId", deliveryRoute?.threadId.trimmedNonEmpty)
         put("sourceKey", deliveryRoute?.sourceKey.trimmedNonEmpty)
         put("replyTo", deliveryRoute?.replyTo.trimmedNonEmpty)
         put("correlationId", deliveryRoute?.correlationId.trimmedNonEmpty)
-        return .object(object)
+        return object
     }
 
-    /// Restored envelopes label provenance only; they never authorize tool calls.
     public static func fromPersistedMetadata(_ value: JSONValue?) -> TurnEnvelope? {
         guard case .object(let object)? = value else { return nil }
+        return decodePersistedFields(object)
+    }
+
+    package static func fromPersistedApprovalOrigin(_ object: [String: JSONValue], surface: String) -> TurnEnvelope? {
+        decodePersistedFields(object, approvalSurface: surface)
+    }
+
+    private static func decodePersistedFields(_ object: [String: JSONValue], approvalSurface: String? = nil) -> TurnEnvelope? {
         func read(_ key: String) -> String? {
             guard case .string(let string)? = object[key] else { return nil }
             return string.trimmedNonEmpty
         }
-        guard let surface = read("surface") else { return nil }
+        guard let surface = approvalSurface ?? read("surface") else { return nil }
         let declaredRemote: Bool?
         switch object["declaredRemote"] {
         case .bool(let value)?: declaredRemote = value
         case nil: declaredRemote = nil
+        case .null? where approvalSurface != nil: declaredRemote = nil
         default: return nil
         }
         let route = ChatToolSessionContext.ReplyRoute(
-            surface: read("routeSurface") ?? surface,
+            surface: read(approvalSurface == nil ? "routeSurface" : "surface") ?? surface,
             destinationId: read("destinationId"),
             threadId: read("threadId"),
             sourceKey: read("sourceKey"),
             replyTo: read("replyTo"),
             correlationId: read("correlationId"),
-            requesterUserId: read("requesterUserId") ?? read("userId")
+            requesterUserId: read("requesterUserId") ?? (approvalSurface == nil ? read("userId") : nil)
         )
         return TurnEnvelope(
             surface: surface,
             agent: read("agent"),
             verifiedChatId: read("chatId"),
             verifiedUserId: read("userId"),
-            deliveryRoute: route,
+            deliveryRoute: approvalSurface == nil || route.stringFields.count > 1 ? route : nil,
             declaredRemote: declaredRemote,
             workIdentity: read("workIdentity"),
             answerExperienceID: read("answerExperienceID")
         )
     }
 
-    /// Only the explicit ingress envelope supplies identity. Missing provenance is unbound,
-    /// never authenticated or local merely because a caller supplied a surface spelling.
     public static func current(turn: Turn?, surface: String) -> TurnEnvelope {
         if let bound = turn?.envelope {
             return bound

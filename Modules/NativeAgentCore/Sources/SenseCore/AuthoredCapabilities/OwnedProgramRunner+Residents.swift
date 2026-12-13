@@ -103,7 +103,6 @@ extension OwnedProgramRunner {
         }
     }
     final class Residents: Sendable {
-        /// Resident holdings must outlive helpers dropped by failed runs.
         private struct Slot {
             let program: OwnedProgram
             var process: OwnedProgramProcess?
@@ -134,7 +133,6 @@ extension OwnedProgramRunner {
             let held = HeldHandle(token)
             observer.withLock { $0 = held }
         }
-        /// Under the pool lock, remove admission before starting retained teardown.
         private func retire(_ key: String, in pool: inout State) {
             guard let slot = pool.slots[key] else { return }
             if let end = slot.stop() {
@@ -154,7 +152,6 @@ extension OwnedProgramRunner {
             try Task.checkCancellation()
             let key = store.root.appendingPathComponent(program.id).path
             while let flight = try AbilityStore.withLock({ () throws -> Task<Void, Never>? in
-                // Revalidate after teardown awaits so stale callers cannot retire or replace their successors.
                 try selected(store, program)
                 return try state.withLock { pool in
                     guard !pool.closed else { throw CancellationError() }
@@ -225,7 +222,6 @@ extension OwnedProgramRunner {
             for flight in flights { await flight.value }
         }
         func take(_ store: AbilityStore, program: OwnedProgram, create: () throws -> OwnedProgramProcess) throws -> OwnedProgramProcess {
-            // Selection and lease publication share the mutation lock in store/pool order.
             try AbilityStore.withLock {
                 try selected(store, program)
                 return try state.withLock { pool in
@@ -249,7 +245,6 @@ extension OwnedProgramRunner {
                 }
             }
         }
-        /// Resume takes the resident slot's exclusive lease so live calls cannot overlap its holdings.
         func lease(_ store: AbilityStore, program: OwnedProgram) throws -> String {
             try AbilityStore.withLock {
                 try selected(store, program)
@@ -272,7 +267,6 @@ extension OwnedProgramRunner {
                 guard pool.slots[key]?.process === process else { return }
                 pool.slots[key]?.busy = false
                 if keep { return }
-                // A failed run drops its helper and context without releasing resident holdings.
                 process.stop(); pool.slots[key]?.process = nil
                 if pool.slots[key]?.held == nil { pool.slots.removeValue(forKey: key) }
             }
@@ -291,7 +285,6 @@ extension OwnedProgramRunner {
         deinit { if let release { release(process) } else { process.stop() } }
     }
     public func hold() throws -> Held { Held(try Self.helpers.pristine(self)) }
-    /// Attempt admission once without capacity waits so callers can end accepted turns even if helper resources never become available.
     public func holdTurn(_ program: OwnedProgram) throws -> Held {
         try Task.checkCancellation()
         guard program.kind == .turn, program.isResident else {
@@ -305,13 +298,11 @@ extension OwnedProgramRunner {
                 remedy: failure.remedy)
         }
     }
-    /// Keep holdings for the selected resident lifetime, ending only with selection changes or app quit, never with a completed or failed run.
     public static func holding<Held: AnyObject & Sendable>(_ program: OwnedProgram, dataRoot: URL, make: () -> Held,
                                                            end: @escaping @Sendable (Held) async -> Void) async throws -> Held {
         try await residents.holding(AbilityStore(dataRoot: dataRoot), program: program, make: make, end: end)
     }
     public static func endResidents() async { helpers.end(); await residents.end() }
-    /// Wait only for release, cancellation or the supplied deadline; wake is not proof of vacancy, so revalidate admission afterward.
     public static func waitedForSlot(_ id: String, dataRoot: URL, deadline: ContinuousClock.Instant?) async -> Bool {
         await residents.waitIfTurnedAway(AbilityStore(dataRoot: dataRoot).root.appendingPathComponent(id).path, deadline: deadline)
     }

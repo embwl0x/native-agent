@@ -63,7 +63,6 @@ package enum AgentWorkspaceArrivals {
             if let preview { result["preview"] = preview.value }
             if let from { result["from"] = .string(String(from.prefix(120))) }
             if let status { result["recorded_status"] = .string(String(status.prefix(80))) }
-            // `untrusted_remote_data` says these words are the peer's data, true of every peer; whether the user trusts the peer is its own fact.
             if let peer {
                 result["untrusted_remote_data"] = .bool(true); result["source_peer"] = .string(peer)
                 result["trusted"] = .bool(trust.ownerTrusts(peer))

@@ -39,11 +39,10 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
     let dataRoot: URL
     private let healthEvents = ContextHealthEvents()
     var coordinator: ContextPreparation? { didSet { healthEvents.signal() } }
-    var memoryRuntime: SwiftNativeMemoryV2?
+    var memoryRuntime: MemoryStore?
     private let memoryPressureObserver: DispatchContextMemoryPressureObserver?
     private var residentWorkObservationTask: Task<Void, Never>?
     enum LifecycleOperation { case start, stop, reload }
-    /// Reserve before suspension: identical transitions join, others follow; reload owns teardown/replacement, and awaiting lends the caller's priority.
     var lifecycle: (
         id: UUID, operation: LifecycleOperation,
         configuration: Result<NativeContextFlowConfiguration, NativeContextFlowStartupError>?, task: Task<Void, Never>
@@ -55,10 +54,8 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
     static let maximumConcurrentSemanticQueries = 8
     static let retiredSemanticQueryCause = "memory search stopped before the query embedded"
     var semanticQueryTickets: [String: ContextQueryEmbeddingTicket] = [:]
-    /// Stop ends ticket waits immediately; prediction bodies retain their slots until exit.
     var semanticQueryTasks: [UUID: Task<Void, Never>] = [:]
     var semanticQueryEpoch: UInt64 = 0
-    private var startupFailedClosed = false
     private var startupFailure: String?
     private let memoryProvenanceIndex: MemoryAtomRecordIndex
 
@@ -100,7 +97,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
     }
 
     private func performStartup(configuration: Result<NativeContextFlowConfiguration, NativeContextFlowStartupError>) async {
-        startupFailedClosed = false
         startupFailure = nil
         do {
             let configuration = try configuration.get()
@@ -108,7 +104,7 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
                 nativeLog("[context-flow] disabled until onboarding or explicit enablement")
                 return
             }
-            let memory = SwiftNativeMemoryV2.resolvedOwner(dataRoot: dataRoot)
+            let memory = MemoryStore.resolvedOwner(dataRoot: dataRoot)
             guard try await memory.embeddingEpoch() != nil else {
                 throw MemoryV2Error.storageUnavailable
             }
@@ -136,7 +132,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
             self.coordinator = coordinator
             await startResidentWorkObservationIfNeeded()
             if usesLiveAppBody {
-                // Context Flow subscribes without owning the app-lifetime pin sink.
                 await ContextFlowInvalidationRelay.shared.set(coordinator)
             }
             installMemoryPressureSource()
@@ -150,12 +145,10 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
             )
         } catch {
             if usesLiveAppBody {
-                // Keep the app-lifetime pin sink installed after a failed startup.
                 await ContextFlowInvalidationRelay.shared.set(nil)
             }
             coordinator = nil
             memoryRuntime = nil
-            startupFailedClosed = true
             startupFailure = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
             await memoryPressureObserver?.stop()
             residentWorkObservationTask?.cancel()
@@ -181,7 +174,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
         semanticQueryTickets.removeAll()
         semanticQueryCache.removeAll()
         semanticQueryCacheOrder.removeAll()
-        // Close coordinator admission while a compilation-blocked pressure source drains.
         async let pressureStop: Void? = memoryPressureObserver?.stop()
         if usesLiveAppBody {
             await ContextFlowInvalidationRelay.shared.set(nil)
@@ -190,7 +182,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
         _ = await pressureStop
         await picker?.value
         await observation?.value
-        // Ticket failure ends its wait; retain the body's slot and memory owner until exit.
         for query in queries { await query.value }
         personaPickerReconcile = nil
         residentWorkObservationTask = nil
@@ -214,7 +205,11 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
 
     public func modeStatus() async -> NativeContextFlowModeStatus {
         do {
-            return NativeContextFlowModeStatus(effectiveMode: try await contextFlowMode(), unavailableReason: nil)
+            let mode = try await contextFlowMode()
+            let unavailableReason = mode == .active && (coordinator == nil || lifecycle != nil)
+                ? startupFailure ?? "Context Flow is not ready."
+                : nil
+            return NativeContextFlowModeStatus(effectiveMode: mode, unavailableReason: unavailableReason)
         } catch {
             return NativeContextFlowModeStatus(effectiveMode: nil, unavailableReason: error.localizedDescription)
         }
@@ -248,7 +243,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
             repeat {
                 revision = personaPickerRequestRevision
                 await reconcilePersonaPickerIfNeeded(epoch: epoch)
-                // Only a new picker/turn request repeats the pass; build failure never does.
             } while epoch == semanticQueryEpoch && !Task.isCancelled
                 && revision != personaPickerRequestRevision
             if personaPickerReconcile?.id == id { personaPickerReconcile = nil }
@@ -259,7 +253,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
 
     private func reconcilePersonaPickerIfNeeded(epoch: UInt64) async {
         guard epoch == semanticQueryEpoch, !Task.isCancelled, let coordinator else { return }
-        // Only the published kernel acknowledges selection; sampled preferences can lose ABA changes.
         let lease = try? await coordinator.acquireSnapshot()
         let chatKernels = lease?.snapshot.requiredDocumentMirrors.compactMap {
             $0.kernel(for: ContextSurfaceVariant(rawValue: ContextSurface.chat.rawValue))
@@ -269,7 +262,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
         lease?.release()
         guard epoch == semanticQueryEpoch, self.coordinator === coordinator,
               !Task.isCancelled else { return }
-        // Missing publication is not an acknowledged default/nil selection.
         guard !selectionPublished else { return }
         _ = await coordinator.reconcileSourceChanges([DerivedSourceChange(
             namespace: "persona-picker",
@@ -277,7 +269,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
             operation: .reconcile,
             reason: "chat_persona_picker_changed"
         )])
-        // Failure keeps the old receipt; the next turn or picker edge retries.
     }
 
     public func health() async -> ContextFlowCoordinatorHealth? {
@@ -292,14 +283,12 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
         if let coordinator {
             return .health(await coordinator.health())
         }
-        if startupFailedClosed { return .unavailable }
+        if startupFailure != nil { return .unavailable }
         return configuration.mode == .off ? .off : .unavailable
     }
 
-    /// One root's lifecycle, source, feedback, publication, pressure and lease edges survive coordinator replacement.
     public nonisolated func healthChanges() -> AsyncStream<Void> { healthEvents.changes() }
 
-    /// During a lifecycle transition, report the configured mode without waiting.
     public func contextFlowMode() async throws -> ContextFlowMode {
         let configuration = try resolvedConfiguration().get()
         if lifecycle == nil, let coordinator { return await coordinator.mode }
@@ -320,7 +309,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
     public func prepareContextTurn(_ request: ContextTurnRequest, turn: Turn) async throws -> ContextPreparedTurn {
         _ = try resolvedConfiguration().get()
         await start()
-        // The user's selection is applied by the build; the turn never waits on it, and an unpublished selection is the persona receipt below.
         requestPersonaPickerReconcile()
         guard let coordinator else {
             if let startupFailure { throw NativeContextFlowStartupError(detail: startupFailure) }
@@ -351,7 +339,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
     ) {
         let resolution = NativeContextMemoryProvenance.attach(to: prepared)
         if resolution.unresolvedMemoryAtomCount > 0 {
-            // Missing locator identity leaves use unattributed; log counts without payloads.
             nativeLog(
                 "[context-flow] memory provenance MISS: resolved %d of %d packet memory atoms, index size %d",
                 resolution.resolvedMemoryAtomCount,
@@ -383,7 +370,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
         _ = try? await coordinator.applyMemoryPressure(pressure)
     }
 
-    /// Value-only classification runs on the memory-pressure queue, outside actor isolation.
     nonisolated static func memoryPressureLevel(
         hasCritical: Bool,
         hasWarning: Bool
@@ -393,7 +379,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
         return .normal
     }
 
-    /// Arm before projection replay; re-arm every edge before reconciliation to preserve writes.
     private func startResidentWorkObservationIfNeeded() async {
         guard residentWorkObservationTask == nil else { return }
         let epoch = semanticQueryEpoch
@@ -415,7 +400,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
             observation.cancel()
             guard changed, epoch == semanticQueryEpoch, !Task.isCancelled else { return }
 
-            // Re-arm before projection I/O suspends so related canonical writes stay buffered.
             observation = makeResidentWorkObservation()
             await observation.waitUntilArmed()
             guard epoch == semanticQueryEpoch, !Task.isCancelled, let coordinator else { return }

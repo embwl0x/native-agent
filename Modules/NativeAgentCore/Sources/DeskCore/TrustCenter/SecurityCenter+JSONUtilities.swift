@@ -1,0 +1,56 @@
+import Foundation
+import PersistenceCore
+// Blueprint: | `SecurityCenter+JSONUtilities.swift` | Resolved workspace containment shares execution spelling. |
+
+extension SecurityCenter {
+    static func bool(_ value: JSONValue?, default fallback: Bool) -> Bool {
+        if case .double = value { return fallback }
+        return ConnectorInputValue.bool(value, default: fallback)
+    }
+
+    package static func trustedWorkspaceRoots(
+        filePolicy: [String: JSONValue],
+        dataRoot: URL = defaultDataRoot()
+    ) -> [URL] {
+        var roots = TrustCenterDefaultWorkspaceRoots.defaultRoots(dataRoot: dataRoot)
+
+        if case .array(let values)? = filePolicy["workspaceRoots"] {
+            for value in values {
+                guard case .string(let raw) = value else { continue }
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let home = FileManager.default.homeDirectoryForCurrentUser
+                var expanded = trimmed
+                if trimmed == "~" { expanded = home.path }
+                else if trimmed.hasPrefix("~/") { expanded = home.appendingPathComponent(String(trimmed.dropFirst(2))).path }
+                roots.append(URL(fileURLWithPath: expanded))
+            }
+        }
+        return normalizedUniqueRoots(roots)
+    }
+
+    static func normalizedUniqueRoots(_ roots: [URL]) -> [URL] {
+        var seen: Set<Data> = []
+        var out: [URL] = []
+        for root in roots {
+            let normalized = root.standardizedFileURL.resolvingSymlinksInPath()
+            guard seen.insert(Data(normalized.path.utf8)).inserted else { continue }
+            out.append(normalized)
+        }
+        return out
+    }
+
+    public static func isInsideTrustedWorkspace(
+        _ file: URL, policy: [String: JSONValue], dataRoot: URL
+    ) -> Bool {
+        trustedWorkspaceRoots(filePolicy: JSONValue.objectOrEmpty(policy["filePolicy"]), dataRoot: dataRoot)
+            .contains { isSelfOrAncestor(root: $0, of: file) }
+    }
+
+    package static func isSelfOrAncestor(root: URL, of candidate: URL) -> Bool {
+        let rootPath = NativeAgentWorkspaceRoot.canonicalFileURL(root).path
+        let candidatePath = NativeAgentWorkspaceRoot.canonicalFileURL(candidate).path
+        return NativeAgentWorkspaceRoot.relativePath(candidatePath, under: rootPath) != nil
+    }
+
+}

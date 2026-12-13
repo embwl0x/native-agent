@@ -1,0 +1,46 @@
+import Foundation
+import MindCore
+import NativeAgentCore
+import NativeAgentShared
+import PersistenceCore
+import SenseCore
+import MacNerves
+// Blueprint: | `AttentionRouter+Policy.swift` | The user's door rules: paired phone, originating thread, Mac while the user is there; quiet hours |
+
+extension AttentionRouter {
+    public static func doors(_ reach: Reach) -> [Door] {
+        switch reach {
+        case .inbox:
+            return []
+        case .person(let origin):
+            return Door.person(thread: origin.flatMap(thread))
+        case .pinned(let delivery, let origin):
+            switch delivery {
+            case .phone: return [.phone]
+            case .mac: return [.mac]
+            case .telegram, .conversation: return [origin.flatMap(thread)].compactMap { $0 }
+            }
+        }
+    }
+
+    static func thread(_ origin: AttentionOrigin) -> Door? {
+        guard origin.canReturnToConversation, let place = origin.destinationId else { return nil }
+        switch origin.surface {
+        case .telegram: return .telegram(chat: place, thread: origin.threadId)
+        case .slack: return .slack(channel: place, thread: origin.threadId)
+        case .chat, .ios: return nil
+        }
+    }
+
+    public static func atMac() -> Bool { MacPersonInput.presence()?.here == true }
+
+    public static func quietHoursEnd(at date: Date, dataRoot: URL) throws -> Date? {
+        guard let window = try TurnQuietHoursWindow.checkedRead(dataRoot: dataRoot),
+              window.contains(hour: Calendar.current.component(.hour, from: date)) else { return nil }
+        guard let end = window.end(after: date) else {
+            throw ToolFailureError("The quiet-hours end could not be resolved. Repair the system calendar before releasing held notifications.",
+                effects: .none, owner: "system calendar", code: "quiet_hours_end_unavailable", recovery: .repair)
+        }
+        return end
+    }
+}

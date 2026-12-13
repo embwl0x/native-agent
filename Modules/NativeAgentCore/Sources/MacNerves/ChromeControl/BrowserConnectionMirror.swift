@@ -3,7 +3,6 @@ import Synchronization
 
 // Blueprint: | `BrowserConnectionMirror.swift` | `BrowserConnectionMirror`; Synchronous home reads; nil is unobserved. |
 
-/// Home reads the runtime's last publication without tool dispatch; nil means unobserved.
 public enum BrowserConnectionMirror {
     private static let value = Mutex<Bool?>(nil)
 

@@ -13,10 +13,7 @@ extension MaintenanceBackgroundWork {
         freshMeasurement: Bool = false
     ) -> some LoopRunner {
         let config = DoctorReadout.readAutoDoctorConfig(dataRoot: dataRoot)
-        let configuredInterval = config.intervalSeconds
-            .map(TimeInterval.init)
-            .flatMap { $0.isFinite && $0 >= 3600 ? $0 : nil }
-        let interval = intervalSeconds ?? configuredInterval ?? (7 * 24 * 60 * 60)
+        let interval = intervalSeconds ?? TimeInterval(config.intervalSeconds ?? AutoDoctorConfig.defaultIntervalSeconds)
         let checks = makeDoctorChecks(root: dataRoot, freshMeasurement: freshMeasurement)
         return DoctorAutoRunLoop(
             interval: interval,
@@ -27,7 +24,6 @@ extension MaintenanceBackgroundWork {
     }
 
     public func fileDoctorAsk(dataRoot: URL, rows: [CheckResult]) async -> Bool {
-        // No measurements cannot prove the previous condition cleared.
         guard !rows.isEmpty else { nativeLog("[Doctor] ask clearance unavailable: no checks measured"); return false }
         do {
             let previous = try await ForPerson.at(dataRoot).matters().first { $0.face?.from == "doctor_ask" }
@@ -40,7 +36,7 @@ extension MaintenanceBackgroundWork {
                     return false
                 }
             }
-            let requested = rows.filter(DoctorSafeRepairPolicy.isUserAsk).sorted { $0.id < $1.id }
+            let requested = rows.filter { $0.repairExperience == nil && DoctorSafeRepairPolicy.isUserAsk($0) }.sorted { $0.id < $1.id }
             let asks: [JSONValue] = try requested.map { row in
                 guard let action = row.human_action, !action.isEmpty else { throw JSONRow.Malformed.field("human_action") }
                 return .object(["title": .string(row.title), "action": .string(action)])

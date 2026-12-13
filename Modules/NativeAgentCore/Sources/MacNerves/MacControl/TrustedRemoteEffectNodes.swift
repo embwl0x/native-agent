@@ -39,6 +39,14 @@ public struct TrustedRemoteEffectReceipt: Codable, Identifiable, Hashable, Senda
     public let timedOut: Bool
     public let cancelled: Bool
     public let hostKeyFingerprint: String
+    public let channelErrors: [String]?
+
+    public var verdict: ChatToolOutcome.ExactResultClass {
+        if cancelled { return .cancelled }
+        if timedOut { return .timeout }
+        if channelErrors?.isEmpty == false { return .unknown }
+        return exitCode == 0 ? .succeeded : .failed
+    }
 }
 
 public enum TrustedRemoteEffectError: Error, LocalizedError, Equatable, Sendable {
@@ -114,6 +122,7 @@ public final class TrustedRemoteEffectNodeStore: Sendable {
         let started = Date()
         let result: ProcessRunResult
         let cancelled: Bool
+        let channelErrors: [String]?
         do {
             result = try await Self.runSSH(
                 node: node,
@@ -121,9 +130,15 @@ public final class TrustedRemoteEffectNodeStore: Sendable {
                 timeoutSeconds: max(1, min(timeoutSeconds, 300))
             )
             cancelled = false
+            channelErrors = nil
         } catch let stopped as ProcessRunCancellation {
             result = stopped.result
             cancelled = true
+            channelErrors = stopped.channels.isEmpty ? nil : stopped.channels
+        } catch let incomplete as ProcessRunIOFailure {
+            result = incomplete.result
+            cancelled = false
+            channelErrors = incomplete.channels
         }
         let stderr = result.stderr + (result.timedOut
             ? (result.stderr.isEmpty ? "Timed out." : "\nTimed out.") : "")
@@ -142,7 +157,8 @@ public final class TrustedRemoteEffectNodeStore: Sendable {
             stderrTruncated: result.stderrTruncated || stderr.utf8.count > 32_768,
             timedOut: result.timedOut,
             cancelled: cancelled,
-            hostKeyFingerprint: node.hostKeyFingerprint ?? "invalid"
+            hostKeyFingerprint: node.hostKeyFingerprint ?? "invalid",
+            channelErrors: channelErrors
         ) }
     }
 

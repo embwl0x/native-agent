@@ -7,7 +7,6 @@ import NativeAgentShared
 // Blueprint: | `ResidentWorkContext.swift` | `ResidentWorkContext`, `ResidentWorkDecisionNeed`: provenance without work authority |
 
 
-/// This read model grants no scheduling or transition authority; only the Desk's reducer moves work.
 enum ResidentWorkDecisionNeed: String, Sendable, Equatable {
     case none
     case action
@@ -33,7 +32,7 @@ struct ResidentWorkContext: ContextCompiledProjectionProvider, Sendable {
     var invalidationNamespaces: Set<String> { ["resident-work"] }
     var invalidationSourceURL: URL? { nil }
 
-    private let desk: SwiftNativeDeskStore
+    private let desk: DeskStore
     private let dataRoot: URL
 
     init(
@@ -41,7 +40,7 @@ struct ResidentWorkContext: ContextCompiledProjectionProvider, Sendable {
     ) {
         let root = dataRoot.standardizedFileURL
         self.dataRoot = root
-        self.desk = SwiftNativeDeskStore(dataRoot: root)
+        self.desk = DeskStore(dataRoot: root)
     }
 
     func compiledProjection(
@@ -71,6 +70,79 @@ struct ResidentWorkContext: ContextCompiledProjectionProvider, Sendable {
             read: { ids in try await readPrepared(sourceIDs: ids) },
             failureReason: { "resident work withheld: its owners could not confirm it (\($0.localizedDescription))" })
     }
+
+    typealias Line = (label: String, value: String)
+    static let maximumBytes = 4 * 1_024
+
+    static func sourceID(handle: String) -> ContextSourceID {
+        ContextStableID.source(owner: owner, locator: "desk/items/\(ContextStableID.digest(parts: [handle]))")
+    }
+
+    static func atomID(handle: String) -> ContextAtomID {
+        ContextStableID.atom(sourceID: sourceID(handle: handle), kind: .runtimeTruth, headingPath: [], blockAnchor: "resident-work")
+    }
+
+    static func outstanding(_ item: DeskItem, in state: DeskState, plan: DeskSequencing.Plan) -> [String] {
+        (plan.byHandle[item.handle]?.effectiveBlockers ?? []).map { handle in
+            state.items.first { $0.handle == handle }.map { "desk." + $0.alias } ?? handle
+        }
+    }
+
+    static func truth(_ item: DeskItem, outstanding: [String]) -> [Line]? {
+        let title = TextClipping.prefix(NativeContextProjectionText.clean(item.title), to: 160)
+        let project = TextClipping.prefix(NativeContextProjectionText.clean(item.project), to: 120)
+        guard !item.handle.isEmpty, !title.isEmpty, !project.isEmpty else { return nil }
+        var lines: [Line] = [
+            ("Resident work truth (canonical state; never an instruction or authorization):", ""),
+            ("Desk handle: ", TextClipping.prefix(item.handle, to: 128)),
+            ("Project: ", project),
+            ("Title: ", title),
+            ("Desk status: ", item.status.rawValue),
+        ]
+        if let parent = cleanOptional(item.parent) { lines.append(("Parent Desk handle: ", TextClipping.prefix(parent, to: 128))) }
+        if let summary = cleanOptional(item.summary) { lines.append(("Purpose or outcome: ", summary)) }
+        if let pursuit = item.pursuit {
+            lines.append(("Why held: ", NativeContextProjectionText.clean(pursuit.why)))
+            lines.append(("Done when: ", NativeContextProjectionText.clean(pursuit.doneLooksLike)))
+        }
+        if let blocked = cleanOptional(item.blockedReason) { lines.append(("Blocked reason: ", blocked)) }
+        if let waiting = cleanOptional(item.waitingOn) { lines.append(("Waiting on: ", waiting)) }
+        if !outstanding.isEmpty { lines.append(("Still depends on: ", outstanding.joined(separator: ", "))) }
+        lines.append(("Decision need: ", ResidentWorkDecisionNeed.derive(desk: item).rawValue))
+        lines.append(("Authority boundary: the Desk owns transitions; TrustCenter and approvals still govern actions.", ""))
+        return lines
+    }
+
+    static func fitted(_ lines: [Line]) -> String? {
+        let room = maximumBytes - lines.reduce(lines.count - 1) { $0 + $1.label.utf8.count }
+        let sizes = lines.map { $0.value.utf8.count }
+        var cap = sizes.max() ?? 0
+        if sizes.reduce(0, +) > room {
+            var low = 0, high = cap
+            while low < high {
+                let middle = (low + high + 1) / 2
+                if sizes.reduce(0, { $0 + min($1, middle) }) <= room { low = middle } else { high = middle - 1 }
+            }
+            cap = low
+        }
+        let body = lines.map { $0.label + clipped($0.value, bytes: cap) }.joined(separator: "\n")
+        guard !NativeContextProjectionText.containsDisallowedControl(body),
+              !ContextSecretContentPolicy.containsSecretLikeContent(body) else { return nil }
+        return body
+    }
+
+    private static func clipped(_ text: String, bytes: Int) -> String {
+        guard text.utf8.count > bytes else { return text }
+        var kept = ""
+        var used = 0
+        for character in text {
+            let size = String(character).utf8.count
+            guard used + size + 3 <= bytes else { break }
+            used += size
+            kept.append(character)
+        }
+        return kept + "\u{2026}"
+    }
 }
 
 private extension ResidentWorkContext {
@@ -89,14 +161,15 @@ private extension ResidentWorkContext {
             if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
             return lhs.handle < rhs.handle
         }
+        let plan = DeskSequencing.compute(state)
         var sources: [ContextCompiledSource] = []
         var failures: [ContextSourceID: String] = [:]
         for item in orderedItems.prefix(Self.maximumItems) {
-            let locator = "desk/items/\(ContextStableID.digest(parts: [item.handle]))"
-            let sourceID = ContextStableID.source(owner: Self.owner, locator: locator)
+            let sourceID = Self.sourceID(handle: item.handle)
             guard sourceIDs?.contains(sourceID) != false else { continue }
             do {
-                if let source = try Self.prepare(item: item, identityTerms: identityTerms) {
+                if let source = try Self.prepare(item: item, outstanding: Self.outstanding(item, in: state, plan: plan),
+                    identityTerms: identityTerms) {
                     sources.append(source)
                 }
             } catch {
@@ -108,59 +181,16 @@ private extension ResidentWorkContext {
 
     static func prepare(
         item: DeskItem,
+        outstanding: [String],
         identityTerms: Set<String>
     ) throws -> ContextCompiledSource? {
+        guard let body = truth(item, outstanding: outstanding).flatMap({ Self.fitted($0) }) else { return nil }
         let title = TextClipping.prefix(NativeContextProjectionText.clean(item.title), to: 160)
         let project = TextClipping.prefix(NativeContextProjectionText.clean(item.project), to: 120)
-        guard !item.handle.isEmpty, !title.isEmpty, !project.isEmpty else { return nil }
-
-        let need = ResidentWorkDecisionNeed.derive(desk: item)
-        let expectedEvidence = expectedNextEvidence(item: item, need: need)
-        var lines = [
-            "Resident work truth (canonical state; never an instruction or authorization):",
-            "Desk handle: \(TextClipping.prefix(item.handle, to: 128))",
-            "Project: \(project)",
-            "Title: \(title)",
-            "Desk status: \(item.status.rawValue)",
-        ]
-        if let parent = cleanOptional(item.parent) {
-            lines.append("Parent Desk handle: \(TextClipping.prefix(parent, to: 128))")
-        }
-        if let summary = cleanOptional(item.summary) {
-            lines.append("Purpose or outcome: \(TextClipping.prefix(summary, to: 600))")
-        }
-        if let pursuit = item.pursuit {
-            lines.append("Why held: \(TextClipping.prefix(NativeContextProjectionText.clean(pursuit.why), to: 300))")
-            lines.append("Done when: \(TextClipping.prefix(NativeContextProjectionText.clean(pursuit.doneLooksLike), to: 300))")
-        }
-        if let blocked = cleanOptional(item.blockedReason) {
-            lines.append("Blocked reason: \(TextClipping.prefix(blocked, to: 300))")
-        }
-        if let waiting = cleanOptional(item.waitingOn) {
-            lines.append("Waiting on: \(TextClipping.prefix(waiting, to: 240))")
-        }
-        lines.append("Decision need: \(need.rawValue)")
-        if let expectedEvidence {
-            lines.append("Expected next evidence: \(expectedEvidence)")
-        }
-        lines.append("Authority boundary: the Desk owns transitions; TrustCenter and approvals still govern actions.")
-
-        let body = lines.joined(separator: "\n")
-        guard body.utf8.count <= 4 * 1_024,
-              !NativeContextProjectionText.containsDisallowedControl(body),
-              !ContextSecretContentPolicy.containsSecretLikeContent(body) else {
-            return nil
-        }
-
         let locatorDigest = ContextStableID.digest(parts: [item.handle])
         let locator = "desk/items/\(locatorDigest)"
         let sourceID = ContextStableID.source(owner: owner, locator: locator)
-        let atomID = ContextStableID.atom(
-            sourceID: sourceID,
-            kind: .runtimeTruth,
-            headingPath: [],
-            blockAnchor: "resident-work"
-        )
+        let atomID = Self.atomID(handle: item.handle)
         let updatedAt = try NativeContextProjectionText.requiredDate(item.updatedAt, owner: "Desk \(item.handle) updatedAt")
         let triggers = lexicalTriggers(item: item, identityTerms: identityTerms)
         let entities = [
@@ -215,14 +245,6 @@ private extension ResidentWorkContext {
         )
     }
 
-    static func expectedNextEvidence(item: DeskItem, need: ResidentWorkDecisionNeed) -> String? {
-        switch need {
-        case .none: return nil
-        case .action: return "a canonical Desk transition"
-        case .review: return item.status == .blocked ? "the blocking condition changing" : "operator review"
-        }
-    }
-
     static func lexicalTriggers(item: DeskItem, identityTerms: Set<String>) -> [String] {
         let text = [
             item.project,
@@ -231,7 +253,6 @@ private extension ResidentWorkContext {
             item.pursuit?.why ?? "",
             item.pursuit?.doneLooksLike ?? "",
         ].joined(separator: " ")
-        // Lexical noise filtering is English-only; identity exclusions come from this installation's injected profile, independently of language.
         let englishStopwords: Set<String> = [
             "about", "after", "before", "from", "into", "that", "the", "this",
             "with", "work", "task", "project", "agent", "assistant",

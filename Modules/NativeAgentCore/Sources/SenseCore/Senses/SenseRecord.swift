@@ -22,11 +22,8 @@ public enum SenseOrigin: String, Codable, Sendable {
     }
 }
 
-/// Sandbox declarations must never expose secrets, credentials, Trust, approvals or persona.
 public struct SenseReach: Codable, Sendable, Hashable {
-    /// Ordinary source files arrive through the provider; declared paths grant only additional read-only reach.
     public var readPaths: [String]
-    /// Empty hosts grants no network reach.
     public var hosts: [String]
     public var apps: [String]?
 
@@ -45,7 +42,6 @@ public struct SenseRecord: Codable, Sendable, Hashable {
     public var mode: SenseMode
     public var origin: SenseOrigin
     public var reach: SenseReach
-    /// Retain entry names for bundle modules and portable exports; native senses have none.
     public var entry: String?
     public var candidateDigest: String?
     public var disabledBy: String?
@@ -56,10 +52,8 @@ public struct SenseRecord: Codable, Sendable, Hashable {
     public var uses: Int
     public var corrections: Int
     public var growthCostUSD: Double?
-    /// Retain the triggering complaint so growth can be delivered durably.
     public var grownBecause: String?
 
-    /// Shared verbs require a successful local read of this exact version; an act cannot establish that proof.
     public var verbsEnabled: Bool { status == .on && (origin != .shared || uses > 0) }
 
     public init(id: String, corner: SenseCorner, version: Int = 1, status: SenseStatus = .on,

@@ -17,7 +17,7 @@ public struct BrowserActionRoutes: Sendable {
     ) async {
         guard dataRoot.standardizedFileURL
                 == PersistenceCore.defaultDataRoot().standardizedFileURL,
-              let model = try? await SwiftNativeBrowserClient.defaultClient(dataRoot: dataRoot)
+              let model = try? await BrowserClient.defaultClient(dataRoot: dataRoot)
                 .motorActionReadModel(actionId: runID) else { return }
         await effects.observeMotorAction(model)
     }
@@ -51,7 +51,7 @@ public struct BrowserActionRoutes: Sendable {
     }
 
     public func cancelBrowserRun(id: String?, dataRoot: URL) async throws -> BrowserRun {
-        let browser = SwiftNativeBrowserClient.defaultClient(dataRoot: dataRoot)
+        let browser = BrowserClient.defaultClient(dataRoot: dataRoot)
         do {
             let result = try await browser.executeBrowserOperation(.cancel(id: id))
             guard let envelope = result.run else {
@@ -59,8 +59,7 @@ public struct BrowserActionRoutes: Sendable {
                     NSLocalizedDescriptionKey: "Browser cancel body was not handled by the Swift browser writer."
                 ])
             }
-            if envelope.objectValue?["status"]?.stringValue == "canceled",
-               let runID = envelope.objectValue?["id"]?.stringValue {
+            if result.didTransition, let runID = envelope.objectValue?["id"]?.stringValue {
                 await effects.cancelNavigation(runID: runID)
             }
             return try BrowserRun(row: envelope)
@@ -88,7 +87,7 @@ public struct BrowserActionRoutes: Sendable {
             "url": .string(parsed.url.absoluteString),
             "captureSource": .bool(captureSource),
         ]
-        let browser = SwiftNativeBrowserClient.defaultClient(dataRoot: dataRoot)
+        let browser = BrowserClient.defaultClient(dataRoot: dataRoot)
         let start = BrowserOperationStart(
             id: runID,
             url: parsed.url.absoluteString,
@@ -97,10 +96,9 @@ public struct BrowserActionRoutes: Sendable {
             approvalId: approvalId,
             captureSource: captureSource,
             captureScreenshot: captureScreenshot,
-        // Match the window controller's 30-second timeout so persisted recovery uses the effect's deadline.
             deadlineSeconds: 30
         )
-        let requestDigest = SwiftNativeBrowserClient.browserRequestDigest(for: start)
+        let requestDigest = BrowserClient.browserRequestDigest(for: start)
         let claim = try await browser.executeBrowserOperation(.start(start))
         guard claim.didTransition else {
             guard let existing = claim.run else { throw BrowserOperationStoreError.runNotFound }
@@ -114,7 +112,6 @@ public struct BrowserActionRoutes: Sendable {
         let captureTask = navigation.task
         var capture: BrowserVisibleCapture?
         do {
-            // Retain produced material before checking Stop; cancellation cannot discard settlement output.
             capture = try await withTaskCancellationHandler {
                 try await captureTask.value
             } onCancel: { captureTask.cancel() }
@@ -129,12 +126,13 @@ public struct BrowserActionRoutes: Sendable {
                 sourceReceipt["outcomeKind"] = .string("outcome_unknown")
             }
         }
-        let outcome = await settle { [capture, status, sourceReceipt] () -> Result<JSONValue, Error> in
+        let committed = try await settle { [capture, status, sourceReceipt] () async throws -> JSONValue in
             var status = status
             var sourceReceipt = sourceReceipt
             var screenshotReceipt: JSONValue = .null
             let opened = capture != nil
             if let result = capture {
+                let landed = URL(string: result.nav.url) ?? parsed.url
                 sourceReceipt["ipcUrl"] = .string(result.nav.url)
                 sourceReceipt["ipcTitle"] = .string(result.nav.title)
                 if let code = result.nav.httpStatus { sourceReceipt["httpStatus"] = .int(Int64(code)) }
@@ -144,7 +142,7 @@ public struct BrowserActionRoutes: Sendable {
                 }
                 if captureSource, let text = result.text {
                     do {
-                        let saved = try await persistBrowserTextCapture(id: runID, url: parsed.url,
+                        let saved = try await persistBrowserTextCapture(id: runID, url: landed,
                             text: text, links: result.links, dataRoot: dataRoot)
                         sourceReceipt.merge(saved) { _, new in new }
                     } catch {
@@ -155,7 +153,7 @@ public struct BrowserActionRoutes: Sendable {
                 if captureScreenshot, let png = result.screenshot {
                     do {
                         screenshotReceipt = .object(try await persistBrowserScreenshotCapture(
-                            id: runID, url: parsed.url, png: png, dataRoot: dataRoot,
+                            id: runID, url: landed, png: png, dataRoot: dataRoot,
                             imageSink: imageSink, showToModel: false))
                     } catch {
                         sourceReceipt["screenshotPersistenceError"] = .string(error.localizedDescription)
@@ -178,13 +176,12 @@ public struct BrowserActionRoutes: Sendable {
                 }
                 await effects.finishNavigation(runID: runID, token: navigation.token)
                 await observeBrowserMotorAction(runID: runID, dataRoot: dataRoot)
-                return .success(committed)
+                return committed
             } catch {
                 await effects.finishNavigation(runID: runID, token: navigation.token)
-                return .failure(error)
+                throw error
             }
         }
-        let committed = try outcome.get()
         if committed.objectValue?["status"] == .string("succeeded"), !Task.isCancelled,
            let capture, capture.text != nil {
             retainRead?(capture)
@@ -201,8 +198,6 @@ public struct BrowserActionRoutes: Sendable {
         return committed
     }
 
-    /// Own the window and cancellation before suspending or persisting the start. Recheck canonical state and page identity before input so cancellation or
-    /// replacement cannot receive it.
     @MainActor
     public func executePageEffect(
         _ name: String, detail: [String: JSONValue], dataRoot: URL = PersistenceCore.defaultDataRoot(),
@@ -217,7 +212,7 @@ public struct BrowserActionRoutes: Sendable {
         let token = BrowserActiveRunRegistry.shared.register(runID: runID) { latch.cancel() }
         defer { BrowserActiveRunRegistry.shared.unregister(runID: runID, token: token) }
         let start = BrowserOperationStart(id: runID, url: parsed.url.absoluteString, domain: parsed.domain, initialState: .running)
-        let browser = SwiftNativeBrowserClient.defaultClient(dataRoot: dataRoot)
+        let browser = BrowserClient.defaultClient(dataRoot: dataRoot)
         let claim = try await browser.executeBrowserOperation(.start(start))
         guard claim.didTransition else {
             guard let run = claim.run else { throw BrowserOperationStoreError.runNotFound }
@@ -229,10 +224,7 @@ public struct BrowserActionRoutes: Sendable {
         var dispatched = false
         var effectCompleted = false
         let task = Task { @MainActor in
-            // Every throw after the claim, including the owner read, must reach this task's settlement.
-            let phase = try await browser.motorActionReadModel(actionId: runID)?.phase
-            if phase == .cancelled { throw CancellationError() }
-            guard phase == .running else { throw BrowserOperationStoreError.invalidTransition }
+            try await browser.requireRunningForDispatch(id: runID)
             guard effects.currentURL() == page else {
                 throw NSError(domain: "NativeAgentBrowser", code: 409, userInfo: [
                     NSLocalizedDescriptionKey: "The page changed before the \(name) could land; nothing was sent to it."
@@ -257,18 +249,15 @@ public struct BrowserActionRoutes: Sendable {
         }
         if state == .canceled, dispatched, !effectCompleted { receipt["outcomeKind"] = .string("outcome_unknown") }
         let completion = BrowserOperationCompletion(
-            id: runID, requestDigest: SwiftNativeBrowserClient.browserRequestDigest(for: start),
+            id: runID, requestDigest: BrowserClient.browserRequestDigest(for: start),
             state: state, opened: false, sourceReceipt: .object(receipt))
-        let settled = await settle { () -> Result<JSONValue, Error> in
-            do {
-                guard let committed = try await browser.executeBrowserOperation(.complete(completion)).run else {
-                    throw BrowserOperationStoreError.runNotFound
-                }
-                await observeBrowserMotorAction(runID: runID, dataRoot: dataRoot)
-                return .success(committed)
-            } catch { return .failure(error) }
+        return try await settle {
+            guard let committed = try await browser.executeBrowserOperation(.complete(completion)).run else {
+                throw BrowserOperationStoreError.runNotFound
+            }
+            await observeBrowserMotorAction(runID: runID, dataRoot: dataRoot)
+            return committed
         }
-        return try settled.get()
     }
 
     public struct ValidBrowserURL: Sendable {
@@ -332,16 +321,21 @@ public struct BrowserActionRoutes: Sendable {
             captureSource: captureSource,
             captureScreenshot: captureScreenshot,
             dataRoot: dataRoot,
-            // Durable approval reconciliation has no active model continuation.
             imageSink: nil, retainRead: nil
         )
     }
 
-    public func finishRejectedBrowserRun(from approval: ApprovalRecord, status: String, dataRoot: URL) async throws -> JSONValue {
+    public func finishRejectedBrowserRun(from approval: ApprovalRecord, dataRoot: URL) async throws -> JSONValue {
+        let terminal: BrowserOperationTerminalState
+        switch approval.approvalDecision {
+        case .denied: terminal = .denied
+        case .canceled: terminal = .canceled
+        case .approved, nil: throw BrowserError.badRequest("Browser rejection requires a denied or canceled approval.")
+        }
         let request = try Self.browserApprovalPayload(approval)
         let parsed = request.url
         let runID = request.runID
-        let browser = SwiftNativeBrowserClient.defaultClient(dataRoot: dataRoot)
+        let browser = BrowserClient.defaultClient(dataRoot: dataRoot)
         let start = BrowserOperationStart(
             id: runID,
             url: parsed.url.absoluteString,
@@ -349,20 +343,16 @@ public struct BrowserActionRoutes: Sendable {
             initialState: .waitingApproval,
             approvalId: approval.id
         )
-        let digest = SwiftNativeBrowserClient.browserRequestDigest(for: start)
+        let digest = BrowserClient.browserRequestDigest(for: start)
         _ = try await browser.executeBrowserOperation(.start(start))
-        let terminal: BrowserOperationTerminalState = status == "denied" ? .denied : .canceled
-        let settled = await settle { () -> Result<BrowserOperationCommandResult, Error> in
-            do {
-                return .success(try await browser.executeBrowserOperation(.complete(.init(
-                    id: runID, requestDigest: digest, state: terminal, opened: false,
-                    sourceReceipt: .object([
-                        "url": .string(parsed.url.absoluteString), "decision": .string(status),
-                    ])
-                ))))
-            } catch { return .failure(error) }
+        let result = try await settle {
+            try await browser.executeBrowserOperation(.complete(.init(
+                id: runID, requestDigest: digest, state: terminal, opened: false,
+                sourceReceipt: .object([
+                    "url": .string(parsed.url.absoluteString), "decision": .string(terminal.rawValue),
+                ])
+            )))
         }
-        let result = try settled.get()
         guard let committed = result.run else {
             throw NSError(domain: "NativeAgentBrowser", code: 500, userInfo: [
                 NSLocalizedDescriptionKey: "Browser rejection returned no canonical run"
@@ -380,12 +370,8 @@ public struct BrowserActionRoutes: Sendable {
         captureScreenshot: Bool,
         dataRoot: URL = PersistenceCore.defaultDataRoot()
     ) async throws -> BrowserVisibleCapture {
-        // The installed hook may miss an earlier canonical cancel; inspect it before acting.
         try Task.checkCancellation()
-        let model = try await SwiftNativeBrowserClient.defaultClient(dataRoot: dataRoot)
-            .motorActionReadModel(actionId: runID)
-        if model?.phase == .cancelled { throw CancellationError() }
-        guard model?.phase == .running else { throw BrowserOperationStoreError.invalidTransition }
+        try await BrowserClient.defaultClient(dataRoot: dataRoot).requireRunningForDispatch(id: runID)
         try Task.checkCancellation()
         try effects.acquireBrowser(runID: runID)
         defer { effects.releaseBrowser(runID: runID) }
@@ -495,7 +481,7 @@ public struct BrowserActionRoutes: Sendable {
         links: [BrowserLink]?,
         dataRoot: URL = PersistenceCore.defaultDataRoot()
     ) async throws -> [String: JSONValue] {
-        let browser = SwiftNativeBrowserClient.defaultClient(dataRoot: dataRoot)
+        let browser = BrowserClient.defaultClient(dataRoot: dataRoot)
         var artifacts: [BrowserCaptureCache.Kind: Data] = [.text: Data(text.utf8)]
         if let links { artifacts[.links] = try JSONEncoder().encode(links) }
         let paths = try await BrowserCaptureCache.shared.store(
@@ -522,7 +508,7 @@ public struct BrowserActionRoutes: Sendable {
         links: [BrowserLink],
         dataRoot: URL = PersistenceCore.defaultDataRoot()
     ) async throws -> [String: JSONValue] {
-        let browser = SwiftNativeBrowserClient.defaultClient(dataRoot: dataRoot)
+        let browser = BrowserClient.defaultClient(dataRoot: dataRoot)
         let data = try JSONEncoder().encode(links)
         let paths = try await BrowserCaptureCache.shared.store(
             id: id, artifacts: [.links: data], browserRoot: browser.sourcesDir.deletingLastPathComponent())
@@ -544,11 +530,10 @@ public struct BrowserActionRoutes: Sendable {
         imageSink: LocalToolImage.Sink?,
         showToModel: Bool = true
     ) async throws -> [String: JSONValue] {
-        let browser = SwiftNativeBrowserClient.defaultClient(dataRoot: dataRoot)
+        let browser = BrowserClient.defaultClient(dataRoot: dataRoot)
         let paths = try await BrowserCaptureCache.shared.store(
             id: id, artifacts: [.screenshot: png], browserRoot: browser.screenshotsDir.deletingLastPathComponent())
         guard let path = paths[.screenshot] else { throw CocoaError(.fileWriteUnknown) }
-        // No turn image sink means shown is false; the full-size PNG remains at pngPath.
         var receipt: [String: JSONValue] = [
             "url": .string(url.absoluteString),
             "pngPath": .string(path.path),

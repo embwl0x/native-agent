@@ -23,7 +23,7 @@ public struct SearXNGAutodetectResult: Sendable, Equatable {
             return .failed("SearXNG detection returned no usable URL.")
         }
         do {
-            let normalized = try SwiftNativeResearchClient.normalizedSearXNGBaseURL(baseURL)
+            let normalized = try ResearchClient.normalizedSearXNGBaseURL(baseURL)
             return .found(normalized, gaps: gaps)
         } catch {
             return .failed("SearXNG detection returned an invalid URL: \(error.localizedDescription)")
@@ -32,7 +32,7 @@ public struct SearXNGAutodetectResult: Sendable, Equatable {
 
     public let found: Bool
     public let baseURL: String?
-    public let source: String?     // "common-port" | "docker" | nil when none
+    public let source: String?
     public let error: String?
     public let gaps: [String]
 

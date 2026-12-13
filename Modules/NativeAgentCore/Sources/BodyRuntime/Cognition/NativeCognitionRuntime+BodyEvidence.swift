@@ -49,7 +49,7 @@ extension NativeCognitionRuntime {
         let toolCapabilityReading = await makeToolCapabilityReading(dataRoot: dataRoot, now: now)
         let approvalPathReading = makeApprovalPathReading(dataRoot: dataRoot, now: now)
 
-        let providersAvailable = SwiftNativeProviderRouting(dataRoot: dataRoot).hasUsableCredentials()
+        let providersAvailable = ProviderRouter(dataRoot: dataRoot).hasUsableCredentials()
         return OrganismBodyRead(
             macAwake: true,
             iPhoneStaleAfter: staleAfter,
@@ -156,7 +156,6 @@ extension NativeCognitionRuntime {
             return NotificationDeliveryBelief(generatedAt: now, transportConfigured: false,
                 sourceUnavailable: "Phone notification target inventory is unavailable.")
         }
-        // The kernel owns keyless publication and signed receipt evidence; optional APNS diagnostics cannot establish delivery.
         var evidence: [BodyEvidenceReference] = []
         var deviceReceived = false
         var deviceFailed = false
@@ -181,7 +180,6 @@ extension NativeCognitionRuntime {
             generatedAt: now,
             transportConfigured: configured == true,
             deviceReceived: deviceReceived,
-            // Without canonical display/read receipts, process receipt or APNS acceptance cannot prove either.
             displayed: false,
             userSeen: false,
             transportFailed: deviceFailed,
@@ -196,10 +194,9 @@ extension NativeCognitionRuntime {
     ) async -> MemoryIntegrityReading {
         let path = dataRoot.appendingPathComponent("memory/memory.sqlite")
         var readable = false
-        // Health reads cannot create a missing store; read existing SQLite through MemoryV2's canonical owner.
         if FileManager.default.isReadableFile(atPath: path.path) {
             do {
-                let store = try await SwiftNativeMemoryV2.resolvedStorage(dataRoot: dataRoot)
+                let store = try await MemoryStore.resolvedStorage(dataRoot: dataRoot)
                 _ = try await store.statusCounts()
                 readable = true
             } catch {
@@ -222,10 +219,13 @@ extension NativeCognitionRuntime {
         dataRoot: URL,
         now: Date
     ) -> DreamIntegrityReading {
+        let source = FileBackedDreamDiary.cutoffSource
         let latest: Date?
-        do { latest = try ConversationHistory.dreamConsolidationMark(dataRoot: dataRoot); bodySourceRead("dream_diary/.dream_state.json", dataRoot: dataRoot) }
-        catch {
-            _ = bodySourceFailure(error, source: "dream_diary/.dream_state.json", dataRoot: dataRoot)
+        do {
+            latest = try FileBackedDreamDiary(dataRoot: dataRoot).readCutoff()?.lastDreamedAt
+            bodySourceRead(source, dataRoot: dataRoot)
+        } catch {
+            _ = bodySourceFailure(error, source: source, dataRoot: dataRoot)
             return DreamIntegrityReading(generatedAt: now, storeAvailable: false, completionEvidence: [])
         }
         let evidence: [BodyEvidenceReference] = latest.map {
@@ -299,7 +299,7 @@ extension NativeCognitionRuntime {
         dataRoot: URL,
         now: Date
     ) -> ApprovalPathReading {
-        let inbox = SwiftNativeApprovalInbox(root: dataRoot)
+        let inbox = ApprovalInbox(root: dataRoot)
         let path = inbox.approvalsPath
         let directory = path.deletingLastPathComponent()
         let fm = FileManager.default
@@ -310,7 +310,6 @@ extension NativeCognitionRuntime {
                 writable = fm.isWritableFile(atPath: directory.path)
                     && (!fm.fileExists(atPath: path.path) || fm.isWritableFile(atPath: path.path))
             } else {
-                // A missing approval directory cannot demonstrate a write path.
                 writable = nil
             }
         } catch {
@@ -328,7 +327,6 @@ extension NativeCognitionRuntime {
         )
     }
 
-    /// Only the live body senses host heat; other roots use nominal evidence. Resource pressure never gates quiet repair.
     func resourcePressureSample() async -> (reading: ResourcePressureReading?, fixedAt: Date) {
         let sensesHost = usesLiveAppBody
         let sample: (pressure: OrganismResourcePressure, observedAt: Date)?
@@ -386,7 +384,7 @@ extension NativeCognitionRuntime {
 
     func checkedPhoneNotificationConfiguration() async -> Bool? {
         do {
-            let reachable = try await SwiftNativeAPNSSender().deliverableTargetCount(dataRoot: dataRoot) > 0
+            let reachable = try await APNSSender().deliverableTargetCount(dataRoot: dataRoot) > 0
             Self.bodySourceRead("phone notification targets", dataRoot: dataRoot)
             return reachable
         }

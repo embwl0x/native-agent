@@ -7,10 +7,6 @@ import PersistenceCore
 public actor PartFaces {
     public typealias Call = @Sendable (_ id: String, _ input: JSONValue, _ version: String) async -> PartCallResult<PartFace>
     public typealias Run = @Sendable (_ call: PartFace.Call, _ tap: Tap) async throws -> FaceActOutcome
-    /// A tap on a row: the page and row, the action's id, the user's door (`mac`, `phone`, `telegram`), and who that door verified: the
-    /// paired phone, or Telegram's sender (`device`) in its chat (`chat`). `decided` is true when the stem composed the row that ran (a
-    /// lever, a key lever, any row of a page that is not the agent's own), so the tap is the user's decision of that call; a row the agent
-    /// drew on its own page is the agent's call, and the tap only asks for it.
     public struct Tap: Sendable, Equatable {
         public let page: String
         public let row: String
@@ -42,24 +38,26 @@ public actor PartFaces {
     public func releaseRenderer(_ renderer: UUID) async {
         inverses = inverses.filter { $0.key.renderer != renderer }
         publication.yield(.releaseRenderer(renderer))
+        unview(viewers.filter { $0.value.renderer == renderer }.map(\.key))
         await flush()
     }
 
-    /// Window readers hold delivery, while every door keeps reading the actor's admitted snapshots.
     public func observe(page: String, reader: UUID, renderer: UUID, titleOnly: Bool = false) async {
-        publication.yield(.observe(page, snapshots[page], reader, renderer, titleOnly))
+        publication.yield(.observe(page, snapshots[page] ?? reads[page]?.transient, reader, renderer, titleOnly))
+        if !titleOnly { view(page, reader: reader, renderer: renderer) }
         await flush()
     }
 
     public func release(reader: UUID) async {
         publication.yield(.release(reader))
+        unview([reader])
         await flush()
     }
+    var viewers: [UUID: (renderer: UUID, pages: Set<String>)] = [:]
+    var sight: (@Sendable (String) async -> Void)?
+    var fed: (@Sendable (String, JSONValue) async throws -> JSONValue)?
     public typealias Read = @Sendable () async throws -> (face: PartFace, epoch: UInt64)
     private var natives: [String: Read] = [:]
-    /// What the owner of a page the agent draws reads: the facts the page's part is given (its `keys` bind the face's rows), the record position
-    /// they were read at, the user's levers the owner composes (the page's `levers`, and `keyLevers`: rows keyed like the face's, whose
-    /// actions ride every face row with that id), and whether something is owed. Neither kind of lever is among the facts.
     public struct Packet: Sendable {
         public let facts: JSONValue
         public let epoch: UInt64
@@ -76,12 +74,9 @@ public actor PartFaces {
     public typealias PacketRead = @Sendable () async throws -> Packet
     private(set) var packets: [String: (part: String, read: PacketRead)] = [:]
     private var own: [String: PartFaceCatalog.Claim] { catalog?.claims ?? [:] }
-    /// The pages the stem registered (its lever pages and the pages its owners' packets key): their rows' calls are the stem's. A page of the
-    /// agent's own is never one, whenever its claim changes.
     private(set) var stemPages: Set<String> = []
     private let ownPagesRead = LatestRead()
     private var ownEpochs: [String: UInt64] = [:]
-    /// Only the engine's pages hold the agent's own pages; other projection owners never read them.
     private var holdsOwnPages = false
     public private(set) var snapshots: [String: PartFaceSnapshot] = [:]
     private let dataRoot: URL
@@ -92,8 +87,6 @@ public actor PartFaces {
         var transient: PartFaceSnapshot?
     }
     var reads: [String: PageRead] = [:]
-    /// The input each page's ready face was drawn from: a face is a pure reading of its input, so the same selected version over the same
-    /// input reuses it whatever epoch carried it, and different input always draws again.
     private var drawnFrom: [String: JSONValue] = [:]
     struct Source: Sendable {
         let part: String; let epoch: UInt64; let input: JSONValue; let unavailable: String?; let owed: Bool
@@ -109,8 +102,6 @@ public actor PartFaces {
         }
     }
     private(set) var sources: [String: Source] = [:]
-    /// A reading drawn from a source epoch older than the page's publication: its caller keeps it as its own coherent reading, and it leaves
-    /// the gate without publishing, so publication never moves back and no newer read still in flight is retired by it. It is never content.
     private struct Superseded: Error { let reading: PartFaceSnapshot }
     private var observers: [NotificationCenter.ObservationToken] = []
     private var keyringObservation: Task<Void, Never>?
@@ -136,6 +127,7 @@ public actor PartFaces {
         self.publication = publication
         publishing = Task.detached {
             var readers: [UUID: (renderer: UUID, slots: Set<FaceKey>)] = [:]
+            var transients: Set<FaceKey> = []
             for await value in values {
                 switch value {
                 case .snapshot(let id, let snapshot):
@@ -147,8 +139,8 @@ public actor PartFaces {
                     }
                     NotificationCenter.default.post(PageFacePublished(page: id), subject: id as NSString)
                 case .transient(let id, let snapshot):
-                    if let snapshot { await feed?.post(snapshot, at: key(id)) }
-                    else { await feed?.remove(key(id)) }
+                    if let snapshot { transients.insert(key(id)); await feed?.post(snapshot, at: key(id)) }
+                    else { transients.remove(key(id)); await feed?.remove(key(id)) }
                 case .observe(let id, let snapshot, let reader, let renderer, let titleOnly):
                     let slot: FaceKey = titleOnly ? .pageTitle(id) : key(id)
                     readers[reader, default: (renderer: renderer, slots: [])].slots.insert(slot)
@@ -162,7 +154,8 @@ public actor PartFaces {
                         return $0.value.renderer == identity
                     }
                     for reader in released.keys { readers.removeValue(forKey: reader) }
-                    for slot in Set(released.values.flatMap(\.slots)) where !readers.values.contains(where: { $0.slots.contains(slot) }) {
+                    for slot in Set(released.values.flatMap(\.slots))
+                    where !readers.values.contains(where: { $0.slots.contains(slot) }) && !transients.contains(slot) {
                         if let feed { await feed.remove(slot) }
                     }
                 case .catalog(let catalog):
@@ -174,7 +167,6 @@ public actor PartFaces {
         }
     }
 
-    /// Register before the first source read; no actor-isolated resources are installed by the nonisolated initializer.
     private func observe() {
         guard !stopped, observers.isEmpty else { return }
         let changes = StoreChangeBus.shared.changes()
@@ -247,10 +239,6 @@ public actor PartFaces {
         let read = PageRead(); reads[id] = read; return read.gate
     }
 
-    /// Frozen packet changes advance the source epoch; missing packets stay explicit. Each read returns its result; LatestRead alone publishes.
-    /// Cancelled reads preserve the last snapshot and never enter the version/epoch cache. `id` is the part that draws it; `page` the key it
-    /// is published under (the part's id when omitted). A `bound` face keeps only rows its input's keys allow, and the user's levers
-    /// (`levers`, `keyLevers`) stand beside it whatever it draws or fails to draw.
     @discardableResult
     public func sourceChanged(id part: String, page: String? = nil, epoch: UInt64, input: JSONValue, unavailable: String? = nil,
         owed: Bool = false, levers: [PartFace.Section]? = nil, keyLevers: [PartFace.Section]? = nil, bound: Bool = false) async -> PartFaceSnapshot {
@@ -270,7 +258,6 @@ public actor PartFaces {
         }
     }
 
-    /// The caller's admission spans the source read and this projection; only its accepted publication may replace the retained source.
     private func projectSource(_ source: Source, page id: String) async throws -> PartFaceSnapshot {
         if Task.isCancelled || stopped { throw PartCallError(code: "cancelled", message: "The projection owner was stopped.") }
         let root = dataRoot, run = call, cached = snapshots[id], previousInput = drawnFrom[id]
@@ -317,8 +304,6 @@ public actor PartFaces {
         return snapshot
     }
 
-    /// An unchanged page keeps its snapshot, so every door (the phone's included) sees unchanged bytes and nothing moves. A part's ready face
-    /// records the input it was drawn from.
     private func publish(_ snapshot: PartFaceSnapshot, page id: String, source: Source? = nil) {
         guard !stopped, !Task.isCancelled else { return }
         if let source { sources[id] = source }
@@ -344,16 +329,17 @@ public actor PartFaces {
         stemPages.insert(id)
     }
 
-    /// A source owner pushes its finished packets; opening this page only reads the last posted snapshot.
     public func register(page id: String) {
         stemPages.insert(id)
     }
 
-    public func publishTransient(page id: String, subject: String, face: PartFace, levers: [PartFace.Section]) {
+    public func publishTransient(page id: String, subject: String, version: String? = nil, face: PartFace,
+                                 levers: [PartFace.Section], presentingTurn: String? = nil, leaving: Bool = false, glass: GlassLook? = nil) {
         guard !stopped, !Task.isCancelled else { return }
         gate(id).write {
-            let snapshot = PartFaceSnapshot(part: subject, version: nil, sourceEpoch: 0,
-                status: .ready, face: face, error: nil, owed: false, levers: levers, pageRevision: UUID().uuidString)
+            let snapshot = PartFaceSnapshot(part: subject, version: version, sourceEpoch: 0, status: .ready, face: face, error: nil,
+                owed: false, levers: levers, pageRevision: UUID().uuidString, presentingTurn: presentingTurn, leaving: leaving ? true : nil,
+                glass: glass)
             reads[id]?.transient = snapshot
             publication.yield(.transient(id, snapshot))
         }
@@ -374,13 +360,27 @@ public actor PartFaces {
         return nil
     }
 
+    public func project(page id: String, packet: Packet) async throws -> PartFaceSnapshot {
+        guard let reader = packets[id] else {
+            throw PartCallError(code: "page_unavailable", message: "The page has no registered packet owner.")
+        }
+        do { return try await projectSource(Self.source(packet, part: reader.part), page: id) }
+        catch let superseded as Superseded { return superseded.reading }
+    }
+
+    private static func source(_ packet: Packet, part: String) -> Source {
+        Source(part: part, epoch: packet.epoch, input: packet.facts, unavailable: nil, owed: packet.owed,
+            levers: packet.levers.isEmpty ? nil : packet.levers, keyLevers: packet.keyLevers.isEmpty ? nil : packet.keyLevers,
+            bound: true, readingSources: packet.readingSources)
+    }
+
     @discardableResult
     public func refresh(page id: String) async -> PartFaceSnapshot? {
         if let demand = itemDemands[id] {
             let owner = currentSnapshot(demand.page) ?? demand.snapshot
             do {
                 return try await readPresentation(page: demand.page, item: demand.item, request: demand.request,
-                                                  stampRevision: demand.parentRevision != nil)
+                                                  stampRevision: demand.parentRevision != nil, refreshing: true)
             } catch is CancellationError {
                 return .init(part: owner.part, version: owner.version, sourceEpoch: owner.sourceEpoch, status: .failed, face: nil,
                              error: .init(code: "cancelled", message: "The page read was cancelled."), owed: owner.owed)
@@ -392,7 +392,9 @@ public actor PartFaces {
         }
         observe()
         let failure: PartCallError?
-        if let inventoryFailure = ownPageFailure, own[id] != nil || !stemPages.contains(id) { failure = inventoryFailure }
+        if let inventoryFailure = ownPageFailure, own[id] != nil || !stemPages.contains(id) && reads[id]?.transient == nil {
+            failure = inventoryFailure
+        }
         else if case .failure(let claimFailure)? = own[id] { failure = claimFailure }
         else { failure = nil }
         if let failure {
@@ -412,14 +414,11 @@ public actor PartFaces {
                 do { packet = try await Self.readOffMain(reader.read) }
                 catch is CancellationError { throw CancellationError() }
                 catch {
-                    // A packet that could not be read publishes its cause in its original admission, never an empty page.
                     let failed = PartFaceSnapshot(part: reader.part, version: nil, sourceEpoch: floor, status: .failed, face: nil,
                         error: (error as? PartCallError) ?? .init(code: "read_failed", message: error.localizedDescription), owed: owed)
                     return (failed, nil)
                 }
-                let source = Source(part: reader.part, epoch: packet.epoch, input: packet.facts, unavailable: nil, owed: packet.owed,
-                    levers: packet.levers.isEmpty ? nil : packet.levers, keyLevers: packet.keyLevers.isEmpty ? nil : packet.keyLevers,
-                    bound: true, readingSources: packet.readingSources)
+                let source = Self.source(packet, part: reader.part)
                 return (try await projectSource(source, page: id), source)
             }, publish: { snapshot, source in
                 self.publish(snapshot, page: id, source: source)
@@ -508,7 +507,9 @@ public actor PartFaces {
                 packets[page] = (part, { [weak self] in
                     guard let self else { throw PartCallError(code: "cancelled", message: "The projection owner was stopped.") }
                     let epoch = try await self.nextOwnEpoch(page)
-                    return try await Self.notebookPacket(dataRoot: root, part: part, epoch: epoch)
+                    let packet = try await Self.notebookPacket(dataRoot: root, part: part, epoch: epoch)
+                    guard let fed = await self.fed else { return packet }
+                    return Packet(facts: try await fed(page, packet.facts), epoch: packet.epoch)
                 })
             }
             if claimed[page] == nil, !stemPages.contains(page) { publishRemoval(page) }
@@ -534,8 +535,6 @@ public actor PartFaces {
         }
     }
 
-    /// Every registered reader (native, packet and notebook) enters on the concurrent executor; readers copy observable values in short main hops.
-    /// Cancellation remains in the caller's task.
     @concurrent nonisolated static func readOffMain<Value: Sendable>(_ read: @Sendable () async throws -> Value) async throws -> Value {
         try await read()
     }
@@ -580,8 +579,6 @@ public actor PartFaces {
     var demandRead: DemandRead?
     var documentProjection: Call?
 
-    /// A document behind a row (a tool's schema, an ability's code, a guidance text) is never in the face: the row opens
-    /// `page:<page>/<item>`, and every door reads the document on demand from the page's owner.
     public typealias Body = @MainActor @Sendable (_ item: String) async throws -> String
     var bodies: [String: Body] = [:]
     var bodyClaims: [String: @Sendable (String) async throws -> Bool] = [:]
@@ -599,8 +596,6 @@ public actor PartFaces {
         let parentRevision: String?
         let snapshot: PartFaceSnapshot
     }
-    /// Request-scoped answers belong to held demands, outside the top-level pages exported to the phone.
-    /// The scope includes the request id: a second door reading the same page/item cannot replace the first answer.
     var itemDemands: [String: ItemDemand] = [:]
 
 
@@ -619,7 +614,6 @@ public actor PartFaces {
         if let task { await settle { await task.value } }
     }
 
-    /// Retire publication and cancel synchronously before native quit waits; the owner must await the returned settlement drain.
     public func stop() -> Task<Void, Never> {
         inverses.removeAll()
         itemDemands.removeAll()
@@ -644,7 +638,6 @@ public actor PartFaces {
         }
     }
 
-    /// An explicit owner removal clears the drawn value; an unfinished read never means removal.
     private func publishRemoval(_ id: String) {
         inverses = inverses.filter { $0.key.page != id }
         guard !stopped else { return }
@@ -656,7 +649,6 @@ public actor PartFaces {
         await stop().value
     }
 
-    /// Finish handing admitted values to the feed before a capture asks it to draw.
     public func flush() async {
         let admitted = await withCheckedContinuation { continuation in
             if case .terminated = publication.yield(.flush(continuation)) { continuation.resume(returning: false) }

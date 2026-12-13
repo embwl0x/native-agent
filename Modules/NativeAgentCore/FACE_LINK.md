@@ -1,6 +1,6 @@
 # Body face boundary
 
-`NativeAgentEngine.faceActs` is the root's `FaceActHandler`. `EngineFaceActs`
+`NativeAgentEngine.faceActs` is the root's `FaceActHandler`. `FaceActRouter`
 dispatches Core commands to their owners. `BodyChatCommands` supplies the Mac
 turn port without a window model. Decisions and readbacks use owner results;
 the dispatcher never reads a `FaceSlot`.
@@ -20,18 +20,25 @@ unobserve and disconnect cancel and join that reader. Generic settings reads
 do not substitute for the per-session routing/context presentation.
 
 Conversation selection reuses the transcript owner's current rows unless an
-import changed them. The platform retains one store watcher per visited session
-for the connection, so closing a press reader does not leave its cached rows
-unwatched. Observation and reader opening also reuse current rows; the opening
-viewport reaches the press before Inbox and attachment projection. Disconnect
-cancels and joins the store watchers independently of mounted readers.
+import changed them. The platform holds one store watcher per conversation
+while a reader shows it or it is active (the anchor conversation or one with a
+running turn). A reader's release, a turn's settling, the anchor's move and
+disconnect re-run that rule: the watchers and press caches of every
+conversation that is neither read nor active end, and the next reader of an
+unwatched conversation reads its rows before opening. Observation and reader
+opening of a watched conversation reuse current rows; the opening viewport
+reaches the press before Inbox and attachment projection. Complete-history
+demand is held per reader at the transcript owner and released with the
+reader, on disconnect and at an offscreen capture's end. Disconnect cancels
+and joins the store watchers independently of mounted readers.
 
 The connection owner creates a sink with `engine.face.attachSink()`, then passes
 its epoch and correlated call closure to `attachRenderer(sink:call:)`.
-`frameApplied` must name that sink. `detachRenderer()` detaches the feed first,
-cancels and joins presentation subscriptions, and reports release failures. It
-does not stop a turn. The connection owns cancellation of pending `FaceCall`
-requests; the engine holds only the typed call closure.
+`frameApplied` must name that sink. Close cancels and joins pending registration
+before releasing the renderer for that epoch. `detachRenderer(sink:)` detaches the
+matching feed first, cancels and joins presentation subscriptions, and reports
+release failures. It does not stop a turn. The connection owns cancellation of
+pending `FaceCall` requests; the engine holds only the typed call closure.
 
 Failed acts, including applied-frame validation, return their correlated failure
 without closing the link. Act cancellation stops execution; its terminal reply
@@ -56,9 +63,9 @@ order in the main scene task. Each active failure has its own dismissible inline
 explanation; closing that scene cancels the held command and releases queued
 requests silently. The command owner and its feedback sit outside preference
 availability, so an invalid root setting cannot prevent its Use default command
-or hide its failure. Preference writes and Settings navigation require the
-committed reply, including any independent publication failure. Other receipt
-consumers retain committed effects separately from publication.
+or hide its failure. Preference writes require the committed reply, including
+any independent publication failure. Other receipt consumers retain committed
+effects separately from publication.
 Connector credential and Anthropic setup-token acts return a committed reply
 with a redacted publication failure if their post-save refresh fails. Protected
 entry uses the commit to clear the submitted fields whose revisions still match.
@@ -68,7 +75,9 @@ an existing scene handles them without taking focus. Each scene task captures
 its own request before scheduling and consumes only that id.
 The tour uses Advanced locally while its overlay exists; it neither writes nor
 restores the person's saved view mode on teardown. Settings… (⌘,) and Settings
-links use the checked Settings navigation command to open Control's Settings tab.
+links request navigation with any explicit tab carried through delivery. Simple
+opens Control's Settings tab. A checked Agent mode at delivery queues a separate
+Advanced preference write with its own committed reply and failure feedback.
 
 Native composer model, thinking, Fast, Trust and hand-back requests run in arrival
 order in their visible conversation's view task. Leaving the conversation or its
@@ -93,7 +102,8 @@ There is no timeout, polling or automatic replay.
 `EngineFaceProjection` supplies layout, graph, dream diary/entry, mood,
 individual run detail, contacts and helpers. `DiagnosticsPacket.swift` assembles
 the Diagnostics page's recent-runs list. The projection copies owner state on
-the owner's actor and assembles Shared values off main. Graph neighborhoods have
+the owner's actor and assembles Shared values off main. A failed cognition restore
+publishes mood as unavailable with no warmth value. Graph neighborhoods have
 entity-keyed slots derived from the canonical graph snapshot; whole-graph updates
 cannot replace a detail slot. Missing entities and failed storage stay explicit.
 Inspector Live and Replay observations hold readers on the engine's existing
@@ -130,16 +140,19 @@ Its native levers carry the turn and run IDs and the revision the Mac drew.
 `PartFaces.actOutcome` checks the revision and drawn call before the owner
 admits **Withdraw unstarted steps** or **Stop**. The resident dispatch owner
 checkpoints withdrawal and leaves running calls to finish. Stop uses the
-existing cancellation path for that run, including helper runs.
+shared `ChatCancelFlag` owner for that run, including helper runs.
 When the turn ends, settlement removes its feed value. A held Mac renderer
-can still read the same turn's final steps from `TurnFace`, including steps that
-arrive for the first time in its ending. A withdrawn proposal or never-run
+(Shotgun's step face) can still read the same turn's final steps from `TurnFace`,
+including steps that arrive for the first time in its ending; the chat's turn
+line keeps a submitted request whose reply is pending or unresolved, with its
+**Check**, until it settles or is dismissed. A withdrawn proposal or never-run
 withdrawal receipt reads “Withdrawn before start · no effect.” Proposal IDs
 enter row identities as fixed-size digests. An ended call closes its displayed
 start, and a stopped call with a confirmed effect reads “Effect recorded.”
 In a reading that follows updates, a live row whose terminal evidence is
 unavailable becomes unconfirmed. **Check** reads the exact withdrawal
-checkpoint or run-tagged Stop marker. The reader can dismiss an unresolved
+checkpoint or the shared owner's durable Stop record for that run. A legacy marker
+that names the run or is empty for the entire session also confirms coverage. The reader can dismiss an unresolved
 reply after the turn ends. Transient slots use the existing FaceLink page key
 and value types, outside the paired-phone snapshot inventory.
 Waiting and unavailable states are explicit. `EngineFaceMindProjection` holds
@@ -161,9 +174,9 @@ source has its own visible row and cannot become disclosed context.
 The disclosure control also opens that source's missing/unavailable explanation.
 Streaming trace writes do not reread the receipt. Source-watch failure publishes
 Inspector health immediately, independently of a pending evidence read.
-Onboarding's `start` act supplies its finished overview alongside the durable
+Onboarding's `start` act supplies its finished overview alongside the typed
 disposition. The wizard needs no presentation subscription or observation-triggered
-setup reconciliation. The identity editor reads that same finished disposition;
+setup reconciliation. The identity editor reads the disposition's profile state;
 opening its sheet starts no onboarding observation or setup reconciliation.
 The Inspector uses the existing cutoff/day keys; there is
 no separate query demand or query control.
@@ -181,18 +194,28 @@ compare-and-set tool; note and park commands use the face's own presentation.
 Failed tool outcomes keep note drafts open and cannot become committed changes.
 Click and Return carry the rendered row's command snapshot, so a feed update
 cannot retarget an already displayed Close.
+Plain-text copy on the Mac checks whether the clipboard accepted the write.
+Rejected writes surface in the command result or the view that offered Copy.
 Run detail reads the complete canonical ledger; the history
 list's 200-row limit cannot prove a requested run absent. Run contents pass
-through the credential redactor before entering `RunFace`.
+through the credential redactor before entering `RunFace`. The face derives
+its run status from that record and carries the read state separately.
 
 Checked command results retain their scope:
 
 - Layout folding returns the writer's result. An identical fold makes no disk
-  write; an invalid block or write failure returns its cause.
-- Stop cancels through the Mac turn owner and replies after that owner's marker
-  write completes or fails. A saved Stop request is not a terminal turn claim.
+  write. An invalid block or write failure returns its cause. Attach, capture, fold and
+  observation read the layout owner's snapshot through the same ordered feed read.
+  Publication settles a committed fold even if the request is cancelled.
+- Stop submits the displayed run to `ChatCancelFlag` and replies after the durable
+  Stop write succeeds or fails. The receipt confirms the request. Turn settlement
+  supplies the terminal evidence.
 - Retry returns refusal or its exact admitted identity and observed phase;
   missing terminal evidence remains unknown.
+- Send carries the bubble presentation option and the message id the window
+  drew the user's bubble under at Enter; the body pins a well-formed UUID as the
+  turn's user row id and mints one otherwise. Provider choice goes through the
+  checked chat-choice write, and continuation through the reply's retry action.
 - Memory search returns its own `LatestRead` result, independently of later
   searches. A short query returns no performed search, not an empty result set.
 - Shared conversation-anchor failure accompanies the accepted conversation in
@@ -204,25 +227,39 @@ Checked command results retain their scope:
 face process's window. `BodyFaceTranscripts`, `BodyFaceVoice` and `BodyFaceServices`
 supply transcript readers, speech/capture, resource grants, contacts, graph
 sweeps, image regeneration through Desk's gated tool router and selected Desk operations.
+Attachment intake carries the attachment in `payload`. Older intake requests
+still require a valid transfer UUID and a string or absent session.
+The shared-folder picker captures write consent in the resource it returns under
+`grant`. Older replies still require their top-level consent to match the
+resource grant.
 Search and Agent-room projections use their canonical owners. The Chat note
 sheet sends the Inbox row's drawn call and `expectedPageRevision` in `pageAct`.
 The Inbox transaction uses reverse calls for its navigation and draft effects.
 `prepareChatDraft` awaits creation when
 there is no selected conversation and returns an applied composer edit; existing
 text refuses the edit and all attachments are retained. Desk reply drafts use
-that same renderer operation. Refusal, conflict and cancellation leave the Inbox
-read marker to its transaction, which writes it only after presentation succeeds.
+that same renderer operation. Each mounted Desk editor registers with the
+presentation owner and releases only its own registration. Refusal, conflict
+and cancellation leave the Inbox read marker to its transaction, which writes
+it only after presentation succeeds.
 The duplicate body-window presenter is absent. Generic quiet commands bind scene, detached conversations,
 composer reads and edit receipts to the originating connection. Their shared
 session fences consume that window's selection without changing the body's
 selection. Model and session writes keep their existing canonical owners.
+At send, before the body answers, the session composer clears text matching the
+submitted revision and edit time and removes the submitted attachments by ID; a
+refused send puts both back. Receipts without an edit time leave draft text in place.
 Work pane closure checks carry the caller's turn rather than the selected
 conversation's turn. Copied pane visibility lives in that window's UI defaults;
 show/hide receipts read it without changing the body's visibility preference.
 Connector folder grants are checked before the workspace transaction; setup
 cards retain the copied conversation. Sparkle's body updater sends its user-driver
 events to the requesting face, whose native driver returns operation-bound
-actions. A disconnected window cannot retarget that interaction.
+actions. The face checks connection and presentation ownership after suspended
+bundle lookup or payload decoding. Disconnect invalidates pending presentation.
+Mac readers resolve bookmarks through `ResourceGrant`. Attachment Open and Drag
+surface the same grant or recorded attachment-read failure. A failed drag returns
+the error to a drop destination that requests `public.file-url`.
 The Settings data-limits action opens the reference at the renderer bundle's
 resource root. A missing reference or refused macOS open returns its own failure.
 
@@ -239,17 +276,23 @@ classifier as body input. They capture the delivered driver generation at that t
 `MacAttentionSessionStore`. Changed authority and unavailable observation refuse.
 These controls do not emit pointer input or change Trust.
 The visible Shotgun panel holds its own Mac-control observation independently of
-the main Chat page; hiding it releases that reader.
+the main Chat page; hiding it releases that reader. Step-aside calls wait for
+any in-flight fade and protection acknowledgement, including calls without a
+driver identity. A known turn reuses its settled outcome while the turn is held.
+An attachment-only draft enables Shotgun Send while idle. During a running reply
+the same primary button still stops the reply, and Return can submit the draft.
 
-Transcript dimensions and visible paragraph membership are separate events.
-`resizeTranscriptReader` is sent when width or scale changes and the viewport
-height is finite and positive. A viewport receipt updates paragraph priority and
-is deferred during live resize. Both stay on the reader's ordered command chain.
+A width change never reaches the body: the press renders at the room column
+and the window fits each user bubble to its own width. `resizeTranscriptReader`
+is sent only when the text scale changes and the viewport height is finite and
+positive; its geometry carries the laid-out viewport ids the press restyles
+first. It stays on the reader's ordered command chain.
 Link records name reader, script and base identities, and the settings frame's
 mounted composer identities, without words or provider credentials.
 
 Offscreen native captures prepare page, graph, dream, cognition and Inspector
 values through their canonical readers before flushing the connection's frame.
+A named Desk item or `board` uses a capture-owned reading from Desk's packet owner.
 Capture does not depend on a mounted view starting observations. Diagnostic run
 navigation validates and redacts the canonical ledger record before exposing its
 native detail destination. Work pane capture carries the selected pane and
@@ -261,6 +304,9 @@ exit. Installed comparison remains required.
 `BodyFacePalette` holds connection-owned search observations. The canonical
 inventory, conversation ranks, transcript index and saved-result readers supply
 finished rows with typed navigation targets and individual source failures.
+A message hit's conversation target names its message, kept when a title or
+preview match ranks the same conversation; opening it selects the conversation
+and lands on the passage of that message holding the search words.
 Unreadable transcripts keep their causes instead of becoming empty documents.
 Settings navigation reads helper and connected-agent identities off main, then
 uses the same row factories as the settings registry. The copied renderer holds
@@ -269,11 +315,17 @@ release before admission; Return waits for its typed query and a click retains
 the target drawn with its row. Generic copied observation lifetimes also join
 release, including when admission fails or the view closes during setup.
 Chat, detached conversations, Shotgun, context receipts and dictation use that
-same mounted lifetime. Changing session joins release before another admission;
-offscreen drawing starts no observation. The composer waits for a chosen
+same mounted lifetime. Cancelling a dictation finish wait leaves the capture and
+other finish callers active. Both composers keep Discard available during recognition.
+Changing session joins release before another admission. Offscreen drawing starts
+no observation. The composer waits for a chosen
 conversation before observing its provider presentation. Failed startup selection
 draws its cause and an explicit reopen control. Active admission or release
 failures draw in their mounted view; a departing view's cancellation stays silent.
+Once dictation has a final transcript, the body joins its reader and settles
+the finish reply with the transcript and any captured audio. The window keeps
+waiting for that terminal reply if the caller cancels after dispatch.
+A superseded dictation start that succeeds is discarded by its own operation ID.
 The body registers conversation observation before starting its transcript read.
 The held reader publishes a failed initial read through the conversation slot
 and keeps observing the canonical source for an explicit reread.
@@ -317,10 +369,12 @@ Transcript geometry carries the laid-out viewport ids through subsequent press
 updates. The body checks each applied script receipt; a first-visible reply
 additionally names its reader, conversation, message and turn. Only an actual
 draw in a visible active face reports it, and the body correlates its current
-reply with the single-claim turn-render registry. Reader admission is reserved
-before store reads and cannot outlive cancelled setup. Inbox publications update
-attachment cards independently of streamed text; secure entry mounts only
-after the window-protection receipt.
+reply with the single-claim turn-render registry. Reader release follows any
+captured first-visible receipt and the reader admission and script
+acknowledgement it needs. Reader admission is reserved before store reads and
+cannot outlive cancelled setup. Inbox publications update attachment cards
+independently of streamed text; secure entry mounts only after the
+window-protection receipt.
 Protected card answers remain held by the mounted entry view through their checked
 reply or caller cancellation. Active failures draw dismissible feedback there, with
 submitted secrets and credentials redacted. Explicit Cancel retains the admission
@@ -363,7 +417,8 @@ barrier, draw in the face and save through the body's artifact owner off main.
 Scene reports supply the copied selection and mounted composer; Inspector
 reports feed Doctor's connection-bound health owner. Native notification
 responses retain the originating renderer and use the canonical engine action
-owner.
+owner. When a banner's page route is selected, the attached and unattached
+paths resolve it through `FaceDestination`, including Memory suggestions.
 
 Quiet composer/session presentation and connector hosts use the originating
 connection. The face links

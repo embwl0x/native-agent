@@ -8,7 +8,6 @@ public struct DeskNote: Sendable, Equatable {
     public var ts: String
     public var text: String
     public var author: String?
-    /// Typed release identity belongs only to system-release notes.
     public var releaseCondition: String?
     public var carriedOccurrence: String?
 
@@ -46,7 +45,6 @@ public struct DeskNote: Sendable, Equatable {
 }
 
 
-/// Friction alone cannot justify a pursuit.
 public enum DossierSource: Sendable, Equatable {
     case care(id: String)
     case dreamDigest(id: String)
@@ -75,7 +73,6 @@ public enum DossierSource: Sendable, Equatable {
             let clean = dates.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             guard clean.count == dates.count else { return "felt_salience: an entry is empty" }
             guard clean.allSatisfy({ DeskClock.isParseableDate($0) }) else { return "felt_salience: an entry is not a parseable date (yyyy-MM-dd)" }
-            // Normalize calendar days so timestamp variants cannot inflate recurrence evidence.
             return Set(clean.compactMap { DeskClock.normalizedDay($0) }).count >= 2 ? nil : "felt_salience: needs ≥2 distinct calendar days"
         case .chatObservation(let noteIds, let distinctDays):
             guard noteIds.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
@@ -114,7 +111,6 @@ public enum DossierSource: Sendable, Equatable {
         }
     }
 
-    /// Preserve complete citation evidence so decoding cannot weaken the admission gate.
     public static func fromJSON(_ value: JSONValue) -> DossierSource? {
         guard case .object(let obj) = value, let token = obj["source"]?.stringValue else { return nil }
         let citation: DossierSource

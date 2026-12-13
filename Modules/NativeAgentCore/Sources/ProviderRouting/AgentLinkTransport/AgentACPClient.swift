@@ -7,19 +7,45 @@ import SenseCore
 import Synchronization
 // Blueprint: | `AgentACPClient.swift` | ACP handshake, conversation turns, permissions and process shutdown |
 
-/// EOF cannot prove a prompt response; sends never retry, launch a shell or grant optional services or permissions.
 public actor AgentACPClient {
-    package typealias Permission = @Sendable (JSONValue) async throws -> Bool
+    package enum PermissionDelivery: Sendable {
+        case delivered, notSent, unknown
+
+        package init(writeError: any Error) { self = writeError is AgentPipePartialWrite ? .unknown : .notSent }
+    }
+    package typealias PermissionVerdict = (allowed: Bool, settleDelivery: (@Sendable (PermissionDelivery) async -> Void)?)
+    package typealias Permission = @Sendable (JSONValue) async throws -> PermissionVerdict
     package typealias Update = @Sendable (JSONValue) async -> Void
+    package enum Ending: String, Sendable {
+        case endTurn = "end_turn"
+        case maxTokens = "max_tokens"
+        case maxTurnRequests = "max_turn_requests"
+        case refusal, cancelled
+        case permissionDenied = "permission_denied"
+        case readback = "dry_run"
+
+        fileprivate init?(peerReason: String) {
+            guard let ending = Self(rawValue: peerReason), ending != .permissionDenied, ending != .readback else { return nil }
+            self = ending
+        }
+
+        package var conversationStatus: String {
+            switch self {
+            case .endTurn, .readback: "replied"
+            case .refusal: "failed"
+            case .cancelled, .maxTokens, .maxTurnRequests, .permissionDenied: rawValue
+            }
+        }
+    }
+
     package struct Reply: Sendable {
         package let sessionID: String
         package let text: String
-        package let stopReason: String
+        package let ending: Ending
         package let continued: Bool
         package var prompt: String? = nil
         package var model: String? = nil
-        package var modeNote: String? = nil
-        package var completed: Bool { stopReason == "end_turn" }
+        package var completed: Bool { ending == .endTurn }
     }
     public enum Failure: String, Error, LocalizedError {
         case unavailable, executableChanged, interrupted, appQuit, invalidResponse, timedOut, tooLarge, busy, sessionUnavailable, signInRequired
@@ -59,13 +85,13 @@ public actor AgentACPClient {
         }
     }
 
-    package struct Mismatch: Error {
+    package struct Mismatch: Error, LocalizedError {
         package let method: String
         package let code: Int64?
         package let detail: String
+        package var errorDescription: String? { detail }
     }
 
-    /// Unavailable permission evidence is not the user's refusal; preserve owner and cancellation-write errors.
     package struct PermissionUnavailable: Error, LocalizedError {
         package let cause: any Error
         package var settlementFailure: String? = nil
@@ -75,7 +101,6 @@ public actor AgentACPClient {
         }
     }
 
-    /// Only startup timeouts can prove that no prompt write was attempted.
     package static func startupTimeoutReceipt(_ error: any Error) -> [String: JSONValue]? {
         guard let failure = error as? Failure else { return nil }
         let phase: String
@@ -114,10 +139,18 @@ public actor AgentACPClient {
     private var newSessionRequestID: Int64?
     private var failure: (any Error)?
     private var text = ""
+    private var textDropped = 0
+
+    private func keep(_ chunk: String) {
+        guard textDropped == 0, text.utf8.count + chunk.utf8.count <= 1_048_576 else { textDropped += chunk.utf8.count; return }
+        text += chunk
+    }
+    private var keptText: String {
+        textDropped == 0 ? text
+            : text + "\n[The answer went on for \(textDropped) more bytes that were not kept; ask for the rest in parts or as a file.]"
+    }
     private var replayedPrompt: String?
     private var peerCredential: String?
-    private var receivedBytes = 0
-    private var bounded = true
     private var permission: Permission?
     private var update: Update?
     private var reader: Task<Void, Never>?
@@ -135,25 +168,16 @@ public actor AgentACPClient {
     private var cleanup: Task<String?, Never>?
     private var terminationFailure: String?
     private var requiredMode: String?
+    private var currentMode: JSONValue?
     private var deniedPermission = false
     private var prompting = false
-    /// A written prompt belongs to the peer's turn; callers must not treat its later failure as a failed send.
     package private(set) var delivered = false
-    package var said: String { text }
+    package var said: String { keptText }
     private var active = false
     private var restoredHistory = false
     private var replayingPrompt = false
     private var initialized: JSONValue?
     private var advertised: [String]?
-    private var chosenMode: String?
-    private var modeNote: String?
-
-    static func latitude(_ mode: String) -> Int {
-        let name = mode.lowercased()
-        if ["yolo", "bypass", "dont_ask", "dontask", "don't", "never", "danger", "full", "auto"].contains(where: name.contains) { return 2 }
-        if ["accept", "edit", "write"].contains(where: name.contains) { return 1 }
-        return 0
-    }
 
     package nonisolated let dataRoot: URL
     package init(dataRoot: URL) { self.dataRoot = dataRoot.standardizedFileURL }
@@ -164,17 +188,13 @@ public actor AgentACPClient {
             || capabilities?["sessionCapabilities"]?.objectValue?["resume"]?.objectValue != nil
     }
 
-    /// Without a message, learn the advertised handshake and mode without sending a prompt.
-    /// No clock ends a turn: `life` is the watch of the call the turn serves. The agent's running program is attached to it as what the call
-    /// waits on, and every line the agent writes is life of the call, so a quiet agent is shown waiting and only its exit, Stop or a protocol
-    /// fault ends the turn. `capped` limits what a turn reads; a job's turn runs to its own end.
     package func turn(executable: String, arguments: [String], directory: URL,
               environment: [String: String], message: String?, peerCredential: String, mcpServers: [JSONValue] = [],
               line: AgentHostACP,
               conversationID: String? = nil,
               approvedExecutable: AgentACPExecutable? = nil,
               requireVerifiedRestore: Bool = false,
-              capped: Bool = true, life: TurnDeadline? = nil, named: String = "the other agent",
+              life: TurnDeadline? = nil, named: String = "the other agent",
               permission: @escaping Permission,
               update: @escaping Update = { _ in },
               sessionOpened: @escaping @Sendable (String) async throws -> Void = { _ in }) async throws -> Reply {
@@ -187,9 +207,8 @@ public actor AgentACPClient {
             if let lifeID { self.life?.detach(lifeID) }
             self.life = nil; lifeID = nil
         }
-        text = ""; replayedPrompt = nil; receivedBytes = 0; deniedPermission = false; restoredHistory = false; replayingPrompt = false
-        requiredMode = nil; chosenMode = nil; modeNote = nil; delivered = false
-        bounded = capped
+        text = ""; textDropped = 0; replayedPrompt = nil; deniedPermission = false; restoredHistory = false; replayingPrompt = false
+        requiredMode = nil; delivered = false
         startupTimeout = .initializationTimedOut
         self.permission = permission
         self.update = update
@@ -205,19 +224,16 @@ public actor AgentACPClient {
             }
             startupTimeout = .sessionStartupTimedOut
             let params: [String: JSONValue] = ["cwd": .string(directory.path), "mcpServers": .array(mcpServers)]
-            var restored: JSONValue? = sessionID != nil && conversationID == sessionID ? .object([:]) : nil
-            var opened = "session/new"
+            let retained = sessionID != nil && conversationID == sessionID
+            var restored: JSONValue? = retained ? .object([:]) : nil
             if let conversationID, restored == nil {
                 guard !conversationID.isEmpty, conversationID.utf8.count <= 1024 else { throw Failure.invalidResponse }
                 let capabilities = initialized.objectValue?["agentCapabilities"]?.objectValue
                 let method = requireVerifiedRestore && capabilities?["loadSession"] == .bool(true) ? "session/load"
                     : capabilities?["sessionCapabilities"]?.objectValue?["resume"]?.objectValue != nil
                     ? "session/resume" : capabilities?["loadSession"] == .bool(true) ? "session/load" : nil
-                // Continuing requires restoration; a fresh session needs an explicit send without its id.
                 guard method != nil else { throw Failure.sessionUnavailable }
                 if let method {
-                    opened = method
-                    // History may arrive before the load/resume response.
                     sessionID = conversationID
                     do {
                         let candidate = try await request(method, params.merging(["sessionId": .string(conversationID)]) { _, new in new })
@@ -234,7 +250,6 @@ public actor AgentACPClient {
                         try Task.checkCancellation()
                         if let failure { throw failure }
                         if (error as? Failure) == .signInRequired { throw error }
-                        // Only -32601/-32602 prove recipe mismatch; other errors mean restoration failed.
                         if let refused = error as? Mismatch, [-32601, -32602].contains(refused.code) { throw refused }
                         throw Failure.sessionUnavailable
                     }
@@ -257,50 +272,50 @@ public actor AgentACPClient {
             }
             sessionID = id
             let model = session.objectValue?["models"]?.objectValue?["currentModelId"]?.stringValue
+            let modes = session.objectValue?["modes"]
+            let current = modes?.objectValue?["currentModeId"]?.stringValue
+            if let current { currentMode = .string(current) }
             try await sessionOpened(id)
             startupTimeout = .modeSetupTimedOut
-            let available = session.objectValue?["modes"]?.objectValue?["availableModes"]
-            // A continued session need not restate modes, so retain the approved recipe's.
-            let now: [String]? = continued && available == nil ? nil : {
-                guard case .array(let modes)? = available else { return [] }
-                return modes.compactMap { if case .string(let mode)? = $0.objectValue?["id"] { mode } else { nil } }
-            }()
-            // The mode is picked from what the agent offers: the recipe's when offered, else the offered mode that asks the most (the
-            // agent's current one among equals), never a more permissive one silently. An agent that offers none runs as it is; a mode it
-            // does not offer is never sent, and `learned` writes the pick to the recipe.
-            if let now {
-                advertised = now
-                let current = session.objectValue?["modes"]?.objectValue?["currentModeId"]?.stringValue
-                chosenMode = now.contains(line.permissionMode) ? line.permissionMode
-                    : now.min { (Self.latitude($0), $0 == current ? 0 : 1) < (Self.latitude($1), $1 == current ? 0 : 1) }
-                if let chosenMode, chosenMode != line.permissionMode {
-                    modeNote = "Ran in its \(chosenMode) mode: the recipe's \(line.permissionMode) is not one it offers ("
-                        + now.joined(separator: ", ") + ")."
-                        + (Self.latitude(chosenMode) > Self.latitude(line.permissionMode)
-                            ? " Every mode it offers lets it act on more without asking than \(line.permissionMode) would." : "")
+            if message != nil || conversationID == nil {
+                let phase = "mode_validation"
+                let available = modes?.objectValue?["availableModes"]?.arrayValue
+                let reported = available?.compactMap { $0.objectValue?["id"]?.stringValue }
+                guard modes == nil || modes == .null || (current != nil && reported != nil && reported?.count == available?.count) else {
+                    throw Mismatch(method: phase, code: nil, detail: "The host returned unreadable ACP mode state")
                 }
-            } else {
-                // A continued session need not restate its modes: the recipe's verified ones stand.
-                chosenMode = line.modes?.contains(line.permissionMode) == true ? line.permissionMode : nil
-            }
-            if let chosenMode, message != nil || conversationID == nil {
-                requiredMode = chosenMode
-                _ = try await request("session/set_mode", ["sessionId": .string(id), "modeId": .string(chosenMode)])
+                let now: [String]? = continued && reported == nil ? nil : reported ?? []
+                if let now { advertised = now }
+                let approved = line.permissionMode
+                let approvedID = JSONValue.string(approved)
+                let offered = now ?? line.modes ?? []
+                let knownOffer = retained ? advertised ?? offered : offered
+                if offered.contains(approved) {
+                    requiredMode = approved
+                    if approved != current || currentMode != approvedID {
+                        currentMode = approvedID
+                        _ = try await request("session/set_mode", ["sessionId": .string(id), "modeId": approvedID])
+                    }
+                } else if retained, currentMode == approvedID {
+                    requiredMode = approved
+                } else if !knownOffer.isEmpty || (currentMode != nil && currentMode != approvedID) {
+                    let evidence = knownOffer.isEmpty || knownOffer.contains(approved)
+                        ? currentMode?.stringValue ?? "no readable modes" : knownOffer.joined(separator: ", ")
+                    throw Mismatch(method: phase, code: nil, detail: "The recipe requires ACP mode \(approved). The host reports \(evidence)")
+                }
             }
             guard let message else {
-                return Reply(sessionID: id, text: text, stopReason: "dry_run", continued: continued,
-                    prompt: replayedPrompt, modeNote: requiredMode == nil ? nil : modeNote)
+                return Reply(sessionID: id, text: keptText, ending: .readback, continued: continued, prompt: replayedPrompt)
             }
-            text = ""
-            // Conservative boundary: any attempted prompt write makes delivery uncertain.
+            text = ""; textDropped = 0
             prompting = true; delivered = true
             let response = try await request("session/prompt", ["sessionId": .string(id),
                 "prompt": .array([.object(["type": .string("text"), "text": .string(message)])])])
             guard case .string(let reason)? = response.objectValue?["stopReason"],
-                  ["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"].contains(reason) else { throw Failure.invalidResponse }
+                  let ending = Ending(peerReason: reason) else { throw Failure.invalidResponse }
             try Task.checkCancellation()
-            return Reply(sessionID: id, text: text, stopReason: deniedPermission ? "permission_denied" : reason,
-                continued: continued, model: model, modeNote: modeNote)
+            return Reply(sessionID: id, text: keptText, ending: deniedPermission ? .permissionDenied : ending,
+                continued: continued, model: model)
         } onCancel: { Task { await self.stopConnection(CancellationError()) } }
         deadlineGeneration += 1
         deadline?.cancel(); deadline = nil
@@ -326,7 +341,6 @@ public actor AgentACPClient {
         }
     }
 
-    /// Fresh spawns and retained exchanges verify the program; initialize must prove JSON-RPC 2.0, request identity and ACP 1.
     private func handshake(executable: String, arguments: [String], directory: URL, environment: [String: String],
                            approvedExecutable: AgentACPExecutable?, timeout: Duration?) async throws -> JSONValue {
         if started, let approvedExecutable {
@@ -344,7 +358,6 @@ public actor AgentACPClient {
                 directory: directory, environment: environment, input: input, output: output,
                 approvedExecutable: approvedExecutable)
             tree = ProcessTreeReaper.snapshot(rootPID: processID)
-            // Close parent copies of child ends so EOF is observable.
             try? input.fileHandleForReading.close()
             try? output.fileHandleForWriting.close()
             let pipeReader = try AgentACPPipeReader(handle: output.fileHandleForReading)
@@ -373,7 +386,6 @@ public actor AgentACPClient {
                 } catch { await self?.fail(error) }
             }
         }
-        // Only discovery's probe of an unknown program bounds its handshake; a turn's handshake waits on the program's life.
         if let timeout { arm(min(timeout, .seconds(30))) }
         if initialized == nil { initialized = try await request("initialize", [
             "protocolVersion": .int(1), "clientCapabilities": .object([:]),
@@ -420,7 +432,6 @@ public actor AgentACPClient {
         let capabilities = initialized?.objectValue?["agentCapabilities"]?.objectValue
         if case .int(let version)? = initialized?.objectValue?["protocolVersion"] { line.protocolVersion = Int(version) }
         if let advertised, line.modes.map(Set.init) != Set(advertised) { line.modes = advertised }
-        if let chosenMode { line.permissionMode = chosenMode }
         if initialized != nil {
             line.supportsLoad = capabilities?["loadSession"] == .bool(true)
             line.supportsResume = capabilities?["sessionCapabilities"]?.objectValue?["resume"]?.objectValue != nil
@@ -458,8 +469,9 @@ public actor AgentACPClient {
                 let sent = try write(.object(["jsonrpc": .string("2.0"), "id": .int(id), "method": .string(method), "params": .object(params)]))
                 try await sent.wait().get()
             } catch {
-                if Task.isCancelled { await stopConnection(CancellationError()) } else { fail(error) }
-                throw failure ?? error
+                let cause = (error as? AgentPipePartialWrite)?.cause ?? error
+                if Task.isCancelled { await stopConnection(CancellationError()) } else { fail(cause) }
+                throw failure ?? cause
             }
             let done = request.done
             await Task { await done.park() }.value
@@ -478,40 +490,38 @@ public actor AgentACPClient {
         life?.moved()
         do {
             guard let object = value.objectValue, object["jsonrpc"] == .string("2.0") else { throw Failure.invalidResponse }
-            receivedBytes += (try value.serializedData(pretty: false)).count
-            guard !bounded || receivedBytes <= 8 * 1_048_576 else { throw Failure.tooLarge }
             if case .string(let method)? = object["method"] {
                 let params = object["params"]?.objectValue ?? [:]
                 if method == "session/update" {
                     guard object["id"] == nil, let event = params["update"] else { throw Failure.invalidResponse }
                     let ours = sessionID != nil && params["sessionId"] == sessionID.map(JSONValue.string)
+                    if ours, event.objectValue?["sessionUpdate"] == .string("current_mode_update") {
+                        currentMode = event.objectValue?["currentModeId"] ?? .null
+                        if prompting, let requiredMode, currentMode != .string(requiredMode) {
+                            cancel(error: Failure.invalidResponse)
+                            return
+                        }
+                    }
                     guard prompting else {
                         let user = ours && event.objectValue?["sessionUpdate"] == .string("user_message_chunk")
                         defer { if ours { replayingPrompt = user } }
                         if user {
-                            restoredHistory = true; text = ""
+                            restoredHistory = true; text = ""; textDropped = 0
                             let content = event.objectValue?["content"]?.objectValue
                             let chunk = content?["type"] == .string("text") ? content?["text"]?.stringValue : nil
                             replayedPrompt = replayingPrompt ? [replayedPrompt, chunk].compactMap { $0 }.joined() : chunk
                         } else if ours, restoredHistory, event.objectValue?["sessionUpdate"] == .string("agent_message_chunk"),
                                   let content = event.objectValue?["content"]?.objectValue,
                                   content["type"] == .string("text"), case .string(let chunk)? = content["text"] {
-                            guard text.utf8.count + chunk.utf8.count <= 1_048_576 else { throw Failure.tooLarge }
-                            text += chunk
+                            keep(chunk)
                         }
                         return
                     }
                     guard ours else { throw Failure.invalidResponse }
-                    if let requiredMode, event.objectValue?["sessionUpdate"] == .string("current_mode_update"),
-                       event.objectValue?["currentModeId"] != .string(requiredMode) {
-                        cancel(error: Failure.invalidResponse)
-                        return
-                    }
                     if event.objectValue?["sessionUpdate"] == .string("agent_message_chunk"),
                        let content = event.objectValue?["content"]?.objectValue,
                        content["type"] == .string("text"), case .string(let chunk)? = content["text"] {
-                        guard text.utf8.count + chunk.utf8.count <= 1_048_576 else { throw Failure.tooLarge }
-                        text += chunk
+                        keep(chunk)
                     }
                     await update?(liveEvent(event))
                 } else if let id = object["id"] {
@@ -521,7 +531,6 @@ public actor AgentACPClient {
                     }
                     try handleRequest(method, id: id, params: params)
                 }
-                // A notification this client does not read (an agent's own extension, such as `_x.ai/…`) is not a fault.
                 return
             }
             guard case .int(let id)? = object["id"], let request = pending.removeValue(forKey: id) else {
@@ -594,9 +603,8 @@ public actor AgentACPClient {
             try respondPermission(id: id, selection: nil)
             return
         }
-        // Never choose allow_always, even if it is the agent's only allow option.
-        let allow = options.first { $0.objectValue?["kind"] == .string("allow_once") }?.objectValue?["optionId"]
-        let deny = options.first { $0.objectValue?["kind"] == .string("reject_once") }?.objectValue?["optionId"]
+        let allow = options.first { $0.objectValue?["kind"] == .string("allow_once") }?.objectValue?["optionId"]?.stringValue
+        let deny = options.first { $0.objectValue?["kind"] == .string("reject_once") }?.objectValue?["optionId"]?.stringValue
         var preview = params
         if let peerCredential, !peerCredential.isEmpty, var call = params["toolCall"]?.objectValue,
            case .string(let title)? = call["title"] {
@@ -611,9 +619,16 @@ public actor AgentACPClient {
                         owner: "ACP permission service", tap: "Open NativeAgent", code: "agent_acp_permission_owner_unavailable",
                         instruction: "Repair the permission service before starting another peer turn.")
                 }
-                let approved = try await permission(request)
-                guard !Task.isCancelled else { return }
-                await self?.permissionResult(key: key, selection: approved ? allow : deny, allowed: approved && allow != nil)
+                let verdict = try await permission(request)
+                let sent = await self?.permissionResult(key: key, allow: allow, deny: deny, approved: verdict.allowed)
+                if let settleDelivery = verdict.settleDelivery {
+                    let delivery: PermissionDelivery = switch await sent?.wait() {
+                    case .success?: .delivered
+                    case .failure(let error)?: .init(writeError: error)
+                    case nil: .notSent
+                    }
+                    await settleDelivery(delivery)
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 await self?.permissionUnavailable(key: key, cause: error)
@@ -633,10 +648,17 @@ public actor AgentACPClient {
         deniedPermission = true
     }
 
-    private func permissionResult(key: String, selection: JSONValue?, allowed: Bool) {
-        guard !Task.isCancelled, failure == nil, let (id, _) = permissions.removeValue(forKey: key) else { return }
+    private func permissionResult(key: String, allow: String?, deny: String?, approved: Bool) -> AgentACPPipeWriter.Receipt? {
+        guard !Task.isCancelled, failure == nil, let (id, _) = permissions.removeValue(forKey: key) else { return nil }
+        let allowed = approved && allow != nil
         if !allowed { deniedPermission = true }
-        do { try respondPermission(id: id, selection: selection) } catch { fail(error) }
+        do {
+            try respondPermission(id: id, selection: approved ? allow : deny)
+            return allowed ? replies[id] : nil
+        } catch {
+            fail(error)
+            return nil
+        }
     }
 
     private func permissionUnavailable(key: String, cause: any Error) {
@@ -644,17 +666,16 @@ public actor AgentACPClient {
         cancel(error: PermissionUnavailable(cause: cause))
     }
 
-    private func respondPermission(id: JSONValue, selection: JSONValue?) throws {
+    private func respondPermission(id: JSONValue, selection: String?) throws {
         replies[id] = try write(permissionReply(id: id, selection: selection))
     }
 
-    private func permissionReply(id: JSONValue, selection: JSONValue?) -> JSONValue {
+    private func permissionReply(id: JSONValue, selection: String?) -> JSONValue {
         var outcome: [String: JSONValue] = ["outcome": .string("cancelled")]
-        if case .string(let option)? = selection { outcome = ["outcome": .string("selected"), "optionId": .string(option)] }
+        if let selection { outcome = ["outcome": .string("selected"), "optionId": .string(selection)] }
         return .object(["jsonrpc": .string("2.0"), "id": id, "result": .object(["outcome": .object(outcome)])])
     }
 
-    /// ACP cancellation answers open permission requests as cancelled but keeps the session for the next message.
     func requestCancel() async -> Bool {
         guard prompting, failure == nil, !closing, cancelWrite == nil, let writer else { return false }
         do {
@@ -686,7 +707,6 @@ public actor AgentACPClient {
         await settle { await self.cancel(error: error) }
     }
 
-    /// A late timer must not kill a session that has advanced beyond the timed operation.
     private func expire(_ generation: Int) {
         guard generation == deadlineGeneration else { return }
         cancel(error: Failure.timedOut)
@@ -741,7 +761,6 @@ public actor AgentACPClient {
         permissions.removeAll()
         replies.removeAll()
         if let writer { writer.close() } else { try? input.fileHandleForWriting.close() }
-        // Keep the leader waitable until group escalation ends so its PID/PGID cannot be reused.
         let child = processID
         let snapshot = tree.map { ProcessTreeReaper.snapshot(rootPID: $0.rootPID, retaining: $0) }
         cleanup = Task.detached {

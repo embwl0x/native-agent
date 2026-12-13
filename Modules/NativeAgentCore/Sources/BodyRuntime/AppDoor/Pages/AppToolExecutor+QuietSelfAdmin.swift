@@ -1,0 +1,588 @@
+import MindCore
+import MacNerves
+import DeskCore
+import Foundation
+import NativeAgentCore
+import NativeAgentShared
+import PersistenceCore
+import ProviderRouting
+// Blueprint: | `AppToolExecutor+QuietSelfAdmin.swift` | `AppToolExecutor`, `performMacSelfAppRoute`, `behind`, `quietPosture`, `freshQuietPosture`; posture |
+
+extension AppToolExecutor {
+    public static func performMacSelfAppRoute(
+        _ result: JSONValue,
+        run: ([String: JSONValue]) async -> JSONValue
+    ) async -> JSONValue {
+        guard case .object(let payload) = result,
+              case .object(let detail) = payload["detail"],
+              detail["status"] == .string("in_process_route"),
+              detail["execute_in_process"] == .bool(true),
+              case .object(let next) = detail["next_action"],
+              next["tool"] == .string("app"),
+              case .object(let input) = next["input"] else { return result }
+        var outcome = await run(input)
+        if input["action"] == nil, case .object(var failure) = outcome,
+           failure["reason"] == .string("app_window_unavailable"),
+           case .string(let behindApp)? = detail["behind_app"] {
+            let next: JSONValue = .object(["tool": .string("app"), "input": .object([
+                "action": .string("mac.look"), "args": .object(["app": .string(behindApp)]),
+            ])])
+            failure["next_call"] = next
+            failure["remedy"] = .object([
+                "kind": .string("correct_route"),
+                "instruction": .string("No window is connected to this process right now. "
+                    + "Make next_call to read \(behindApp), the app behind me."),
+                "next_call": next,
+            ])
+            outcome = .object(failure)
+        }
+        if input["action"] == nil, case .object(let navigation)? = detail["navigation"], navigation["ok"] == .bool(true) {
+            var response = payload
+            response["ok"] = .bool(true)
+            response["in_process_observation"] = outcome
+            var observationDetail = detail
+            observationDetail.removeValue(forKey: "next_action")
+            observationDetail.removeValue(forKey: "execute_in_process")
+            response["detail"] = .object(observationDetail)
+            return .object(response)
+        }
+        guard case .object(var response) = outcome else { return outcome }
+        response["ok"] = .bool(response["status"] == .string("ok"))
+        if case .string(let behind)? = detail["behind"] { response["behind"] = .string(behind) }
+        if case .string(let behindApp)? = detail["behind_app"] { response["behind_app"] = .string(behindApp) }
+        return .object(response)
+    }
+
+
+    public struct QuietPosture: Sendable {
+        public let name: String
+        let changesAllowed: Bool
+    }
+
+    public static let fullMacModeName = "Full Mac"
+
+    public static func quietPosture(_ policy: [String: JSONValue]) -> QuietPosture {
+        switch PermissionLaw.posture(policy) {
+        case .fullMac: return QuietPosture(name: fullMacModeName, changesAllowed: true)
+        case .readOnly: return QuietPosture(name: "Safe", changesAllowed: false)
+        case .work:
+            let outside: JSONValue? = if case .object(let file)? = policy["filePolicy"] { file["outsideWorkspaceDefault"] } else { nil }
+            return QuietPosture(name: outside == .string("ask") ? "Builder" : "Work mode", changesAllowed: true)
+        }
+    }
+
+    public static func freshQuietPosture(
+        dataRoot: URL = PersistenceCore.defaultDataRoot()
+    ) async -> QuietPosture? {
+        guard let policy = try? await TrustCenter(dataRoot: dataRoot)
+            .loadTrustPolicyChecked() else { return nil }
+        return quietPosture(policy)
+    }
+
+    public static func lockedPolicyIsFullMac(_ policy: [String: JSONValue]) -> Bool {
+        PermissionLaw.posture(policy) == .fullMac
+    }
+
+    static func unreadablePostureFailure(extra: [String: JSONValue] = [:]) -> JSONValue {
+        failure(
+            "trust_mode_unreadable",
+            "The saved Trust policy does not say which mode this Mac is in, so nothing is changed. "
+            + "The user can set the mode in Trust.",
+            extra: extra
+        )
+    }
+
+    static func readOnlyFailure(_ posture: QuietPosture) -> JSONValue {
+        failure(
+            "trust_mode_read_only",
+            "\(posture.name) is the posture that changes nothing at all, and only the user lifts it. "
+            + "Ask them to choose Work mode or above in Trust.",
+            extra: ["trust_mode": .string(posture.name)]
+        )
+    }
+
+    public static func failure(_ reason: String, _ detail: String, extra: [String: JSONValue] = [:]) -> JSONValue {
+        var body: [String: JSONValue] = [
+            "status": .string("failed"),
+            "reason": .string(reason),
+            "detail": .string(detail),
+        ]
+        body.merge(extra) { own, _ in own }
+        return ChatToolOutcome.refusedBeforeRunning(.object(body))
+    }
+
+    public static func unattachedFailure() -> JSONValue {
+        doorRefusal(
+            "app_window_unavailable",
+            "No window is connected to this process right now, so this window-dependent request cannot run.",
+            remedy: "correct_route",
+            "Open NativeAgent's window and repeat this call. To read another app, call app {action:\"mac.look\",args:{app:\"<app name>\"}}."
+        )
+    }
+
+    public static func unknownPageFailure(_ raw: String, pages: [String]) -> JSONValue {
+        doorRefusal("unknown_page", "No page is called that.", remedy: "select_page",
+            "Choose a listed page id.",
+            extra: ["requested": .string(raw), "pages": .array(pages.map { .string($0) })])
+    }
+
+
+    static func reachesUser(surface: String, fullMac: Bool, dataRoot: URL, turn: Turn) async throws -> Bool {
+        if fullMac { return true }
+        let envelope = TurnEnvelope.current(turn: turn, surface: surface)
+        let door = envelope.surface.lowercased()
+        var user = turn.origin == nil && envelope.agent == nil
+            && MyQueue.Door(rawValue: door) != nil
+        if user, ["telegram", "slack"].contains(door) {
+            user = try await SecurityCenter(dataRoot: dataRoot).remoteSenderIsAllowlisted(.currentTurn(
+                turn: turn, surface: surface))
+        }
+        return user
+    }
+
+    @MainActor
+    func runChatSessionAction(
+        verb: String, input: [String: JSONValue], surface: String, host: any QuietToolHost, turn: Turn
+    ) async -> JSONValue {
+        guard let posture = await Self.freshQuietPosture(
+            dataRoot: host.dataRootOverride ?? PersistenceCore.defaultDataRoot()
+        ) else { return Self.unreadablePostureFailure() }
+        guard posture.changesAllowed else { return Self.readOnlyFailure(posture) }
+        let reachesUser: Bool
+        do { reachesUser = try await Self.reachesUser(surface: surface, fullMac: posture.name == Self.fullMacModeName,
+                                               dataRoot: host.dataRootOverride ?? PersistenceCore.defaultDataRoot(), turn: turn) }
+        catch { return ChatToolOutcome.failure(error: error, tool: "chat_session", effects: ToolFailureError.Effects.none) }
+        let answer = await host.runChatSession(verb: verb, input: input, reachesUser: reachesUser, turn: turn)
+        guard case .object(var body) = answer else {
+            return Self.failure("handler_result_missing", "The conversation handler returned no structured result; its effects are unknown.",
+                extra: ["effects": .string("unknown"), "verb": .string(verb), "remedy": .object(["kind": .string("inspect"),
+                    "instruction": .string("Read the conversation's current state before another change."),
+                    "next_call": .object(["tool": .string("app"), "input": .object(["page": .string("chat"), "item": input["session_id"] ?? .string("")])])])])
+        }
+        body["verb"] = .string(verb)
+        body["trust_mode"] = .string(posture.name)
+        body["surface"] = .string(surface)
+        body["decided_by"] = .string("agent")
+        return .object(body)
+    }
+
+
+    public static func pageReadResult(page: String, fields: [String: JSONValue]) -> JSONValue {
+        var fields = fields
+        let content = fields["content"]?.arrayValue ?? []
+        let settings = fields["settings"]?.arrayValue ?? []
+        let conversation = fields["conversation"]?.objectValue
+        let reads = content + settings + [fields["item"], fields["conversation"],
+                                                  conversation?["session_history"], conversation?["live"]].compactMap { $0 }
+        if fields["status"] == .string("ok"), reads.contains(where: { part in
+            guard case .object(let row) = part, row["card"] == nil else { return false }
+            let reply = ToolResult(part)
+            return reply.carriesFailureEvidence || reply.status == "partial"
+                || (row["unavailable"] != nil && row["unavailable"] != .null)
+        }) { fields["status"] = .string("partial") }
+        return .object(fields.merging([
+            "page": .string(page),
+            "page_read": .bool(true),
+            "page_shown_by_this_call": .bool(false),
+        ]) { _, receipt in receipt })
+    }
+
+    static let compactSettingsAfter = 8
+
+    @MainActor
+    func pageSettingRows(page: QuietToolPage, host: any QuietToolHost, turn: Turn, only item: String? = nil) async throws -> [JSONValue] {
+        var rows: [JSONValue] = []
+        var given: [(choices: JSONValue, id: String)] = []
+        let wanted = item?.lowercased()
+        let settings = try SettingsActions.settings(forPage: page.id, host: host)
+        let compact = wanted == nil && settings.count > Self.compactSettingsAfter
+        for setting in settings where wanted == nil || setting.id.lowercased() == wanted {
+            do {
+                if case .object(let listed) = try await setting.catalogRow(host: { self.quietHost() },
+                    dataRoot: host.dataRootOverride ?? PersistenceCore.defaultDataRoot(), turn: turn) {
+                    let kept = compact ? ["id", "choices", "owner_only"] + (setting.mindOwned ? ["note"] : [])
+                        : ["id", "label", "type", "choices", "note", "writable", "owner_only"]
+                    var row = listed.filter { kept.contains($0.key) }
+                    if compact, setting.ownerOnly || listed["writable"] == .bool(false) { row["writable"] = listed["writable"] }
+                    let choices = row["choices"]
+                    if let choices, let first = given.first(where: { $0.choices == choices }) {
+                        row["choices"] = nil
+                        row["choices_same_as"] = .string(first.id)
+                    }
+                    if setting.readsAnotherDevice {
+                        row["read_with"] = .object(["action": .string("setting.get"),
+                            "args": .object(["setting": .string(setting.id)])])
+                    } else {
+                        row["value"] = try await setting.read(host)
+                    }
+                    rows.append(.object(row))
+                    if let choices, row["choices"] != nil { given.append((choices, setting.id)) }
+                }
+            } catch {
+                rows.append(.object(["id": .string(setting.id), "unavailable": Self.settingReadFailure(error, setting: setting)]))
+            }
+        }
+        return rows
+    }
+
+    @MainActor
+    func runAppPageRead(input: [String: JSONValue], turn: Turn) async -> JSONValue {
+        let requested = JSONValue.trimmedStringOrEmpty(input["page"])
+        if requested.lowercased() == "context" { return await presentation.contextReceiptRead(input: input) }
+        if requested.lowercased() == "agent_view" { return await presentation.agentViewRead(input: input) }
+        let current = requested.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "current"
+        let lookup = current ? (page: presentation.currentPage, pages: [], failure: nil) : await presentation.page(named: requested)
+        if let failure = lookup.failure {
+            return ChatToolOutcome.failure(error: failure, tool: "app", effects: ToolFailureError.Effects.none)
+        }
+        guard let page = lookup.page else {
+            if current {
+                return Self.doorRefusal("app_window_unavailable", "No app window is showing a page right now.",
+                    remedy: "select_page", "Read the page index and name a page instead of current.", next: [:])
+            }
+            return Self.unknownPageFailure(requested, pages: lookup.pages.map(\.id))
+        }
+        guard let appModel = quietHost() else { return Self.unattachedFailure() }
+
+        let content = await appModel.pageRead(page, turn: turn)
+        let posture = await Self.freshQuietPosture()
+        let settingRows: [JSONValue]
+        do { settingRows = try await pageSettingRows(page: page, host: appModel, turn: turn) }
+        catch { return ChatToolOutcome.failure(error: error, tool: "app", effects: ToolFailureError.Effects.none) }
+
+        var fields: [String: JSONValue] = [
+            "status": .string("ok"),
+            "title": .string(page.title),
+            "about": .string(page.summary),
+            "settings": .array(settingRows),
+            "content": .array(content),
+            "trust_mode": .string(posture?.name ?? "unreadable"),
+            "changes_allowed": .bool(posture?.changesAllowed ?? false),
+        ]
+        if settingRows.count > Self.compactSettingsAfter {
+            fields["settings_read"] = .string("""
+                Each setting is listed by what a change needs; app {page:"\(page.id)", item:"<setting id>"} reads its label, type and note.
+                """)
+        }
+        return Self.pageReadResult(page: page.id, fields: fields)
+    }
+
+
+    private struct GatedSetting {
+        let setting: QuietSetting
+        let host: any QuietToolHost
+        let posture: QuietPosture?
+        let value: JSONValue
+        let request: String?
+        let restoresPrevious: Bool
+        let decided: Bool
+        let write: @MainActor @Sendable (any SettingsHost, JSONValue, QuietSettingWrite) async throws -> Void
+    }
+
+    @MainActor
+    private func settingGate(input: [String: JSONValue], turn: Turn, execution: AppActionExecution) async -> Result<GatedSetting, GateRefusal> {
+        func refuse(_ answer: JSONValue) -> Result<GatedSetting, GateRefusal> { .failure(GateRefusal(answer: answer)) }
+        let requestedPage = JSONValue.trimmedStringOrEmpty(input["page"])
+        let requestedSetting = JSONValue.trimmedStringOrEmpty(input["setting"])
+        guard !requestedSetting.isEmpty else {
+            return refuse(Self.failure("missing_setting", "Name the setting. Its page read (app {page}) has the names."))
+        }
+        guard let appModel = quietHost() else { return refuse(Self.unattachedFailure()) }
+
+        let checked: QuietSetting?
+        do { checked = try await SettingsActions.setting(id: requestedSetting, host: quietHost()) }
+        catch { return refuse(Self.settingReadFailure(error, requestedSetting: requestedSetting)) }
+        guard let setting = checked else {
+            let known: [QuietSetting]
+            do {
+                known = try requestedPage.isEmpty
+                    ? SettingsActions.all(host: quietHost())
+                    : SettingsActions.settings(forPage: await presentation.page(named: requestedPage).page?.id ?? "", host: quietHost())
+            } catch { return refuse(ChatToolOutcome.failure(error: error, tool: "app", effects: ToolFailureError.Effects.none)) }
+            return refuse(Self.failure(
+                "unknown_setting",
+                "No setting is called that. Read its page first for the names (app {page}) rather than guessing one.",
+                extra: [
+                    "requested": .string(requestedSetting),
+                    "known": .array(known.map { .string($0.id) }),
+                ]
+            ))
+        }
+        if !requestedPage.isEmpty,
+           let page = await presentation.page(named: requestedPage).page, page.id != setting.page {
+            return refuse(Self.failure(
+                "wrong_page",
+                "That setting lives on a different page.",
+                extra: ["setting": .string(setting.id), "page": .string(setting.page)]
+            ))
+        }
+
+        let currentValue: JSONValue
+        do { currentValue = try await setting.readBeforeWrite(appModel, repairing: execution.undoReceipt == nil) ?? .null }
+        catch { return refuse(Self.settingReadFailure(error, setting: setting)) }
+
+        let decided = SettingsActions.personDecided(input.filter { !$0.key.hasPrefix("__") }, turn: turn)
+
+        var request: String?
+        var restoresPrevious = false
+        if case .object(let receipt) = execution.undoReceipt {
+            guard receipt["setting"] == .string(setting.id), receipt["old_value"] == input["value"],
+                  receipt["new_value"] == currentValue else {
+                return refuse(Self.failure("stale_setting", "The setting changed after that receipt. Read its page again. Nothing was written."))
+            }
+            request = JSONValue.trimmedStringOrEmpty(receipt["user_request"])
+            restoresPrevious = true
+        } else if !setting.mindOwned, !decided,
+                  await Self.freshQuietPosture()?.name != Self.fullMacModeName {
+            let quoted = JSONValue.trimmedStringOrEmpty(input["because"] ?? input["__because"])
+            let value = input["value"] ?? .null
+            if let asked = await turn.personsAsk?() {
+                request = asked
+            } else if quoted.split(whereSeparator: \.isWhitespace).count >= 3,
+               let restores = await turn.settingRequestEvidence?(setting.id, value, currentValue, quoted) {
+                request = quoted
+                restoresPrevious = restores
+            } else {
+                let theirs: Bool
+                if setting.ownerOnly { theirs = true }
+                else if case .users? = await setting.check?(appModel, value, turn) { theirs = true }
+                else { theirs = false }
+                guard theirs else {
+                    return refuse(Self.failure("setting_not_requested",
+                        "No one asked to change \(setting.id); quote the request about it in because. Nothing changed.",
+                        extra: ["setting": .string(setting.id), "effects": .string("none"), "changed": .bool(false)]))
+                }
+            }
+        }
+
+        var posture: QuietPosture?
+        if !setting.mindOwned {
+            posture = await Self.freshQuietPosture()
+            if posture == nil, !decided {
+                return refuse(Self.unreadablePostureFailure(extra: [
+                    "setting": .string(setting.id),
+                    "page": .string(setting.page),
+                    "requested_value": input["value"] ?? .null,
+                    "current_value": currentValue,
+                ]))
+            }
+        }
+        if let posture, !posture.changesAllowed, !decided {
+            return refuse(Self.failure(
+                "trust_mode_read_only",
+                "\(posture.name) is the posture that changes nothing at all — it is the user's "
+                + "standing choice to be read from and not written to, and only they lift it.",
+                extra: [
+                    "trust_mode": .string(posture.name),
+                    "setting": .string(setting.id),
+                    "page": .string(setting.page),
+                    "requested_value": input["value"] ?? .null,
+                    "current_value": currentValue,
+                ]
+            ))
+        }
+        guard let write = setting.write else {
+            return refuse(Self.failure(
+                "not_writable",
+                "That one is shown, not set.",
+                extra: ["setting": .string(setting.id), "page": .string(setting.page)]
+            ))
+        }
+        guard let requestedValue = input["value"], requestedValue != .null else {
+            return refuse(Self.failure(
+                "missing_value", "Pass the new value.",
+                extra: ["setting": .string(setting.id), "type": .string(setting.kind.rawValue)]
+            ))
+        }
+        if setting.ownerOnly, !decided,
+           let refused = await SettingsActions.usersCall("Changing \(setting.label) to \(requestedValue.scalarText ?? "that")", setting.page,
+               setting: setting.id, value: requestedValue, dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot(), turn: turn) {
+            return refuse(await Self.settingWriteFailure(refused, setting, requestedValue, host: appModel,
+                detail: ["effects": .string("none"), "current_value": currentValue]))
+        }
+        if setting.id.hasPrefix("providers."), setting.id != "providers.routing_repair" {
+            do {
+                _ = try await ProviderRouter(dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot()).checkedRoutingSnapshot()
+            } catch {
+                return refuse(await Self.settingWriteFailure(error, setting, requestedValue, host: appModel, detail: ["effects": .string("none")]))
+            }
+        }
+        return .success(GatedSetting(setting: setting, host: appModel, posture: posture, value: requestedValue, request: request,
+            restoresPrevious: restoresPrevious, decided: decided, write: write))
+    }
+
+    @MainActor
+    func settingRefusal(input: [String: JSONValue], turn: Turn, execution: AppActionExecution) async -> JSONValue? {
+        switch await settingGate(input: input, turn: turn, execution: execution) {
+        case .failure(let refusal): return refusal.answer
+        case .success(let gated):
+            guard let refused = await gated.setting.check?(gated.host, gated.value, turn) else { return nil }
+            return await Self.settingWriteFailure(refused, gated.setting, gated.value, host: gated.host, detail: ["effects": .string("none")])
+        }
+    }
+
+    @MainActor
+    private static func settingReadFailure(_ error: Error, setting: QuietSetting? = nil, requestedSetting: String? = nil) -> JSONValue {
+        var extra: [String: JSONValue] = ["effects": .string("none")]
+        if let setting {
+            extra["setting"] = .string(setting.id)
+            extra["page"] = .string(setting.page)
+        } else if let requestedSetting {
+            extra["setting"] = .string(requestedSetting)
+        }
+        if let failure = error as? ToolFailureError {
+            extra["argument_path"] = failure.argumentPath.map(JSONValue.string)
+            extra["accepted"] = failure.accepted.map(JSONValue.string)
+            extra["remedy"] = failure.remedy()
+        }
+        return failure("read_unavailable", error.localizedDescription, extra: extra)
+    }
+
+    @MainActor
+    private static func settingWriteFailure(
+        _ error: Error, _ setting: QuietSetting, _ requestedValue: JSONValue, host: any QuietToolHost,
+        detail: [String: JSONValue] = [:]
+    ) async -> JSONValue {
+        var extra: [String: JSONValue] = [
+            "setting": .string(setting.id),
+            "page": .string(setting.page),
+            "label": .string(setting.label),
+            "requested_value": requestedValue,
+        ]
+        do { extra["current_value"] = try await setting.read(host) }
+        catch { extra["readback_failure"] = settingReadFailure(error, setting: setting) }
+        switch error {
+        case QuietSettingError.badValue, QuietSettingError.users: break
+        default: extra["effects"] = .string("unknown")
+        }
+        for (key, value) in detail { extra[key] = value }
+        if let failure = error as? ToolFailureError {
+            extra["effects"] = .string(failure.effects.rawValue)
+            extra["argument_path"] = failure.argumentPath.map(JSONValue.string)
+            extra["accepted"] = failure.accepted.map(JSONValue.string)
+            extra["remedy"] = failure.remedy()
+        }
+        if case QuietSettingError.users = error {
+            var ask = extra
+            ask["status"] = .string("needs_person"); ask["reason"] = .string("owners_call"); ask["effects"] = .string("none")
+            ask["detail"] = .string(error.localizedDescription)
+            return .object(ask)
+        }
+        return failure("write_refused", error.localizedDescription, extra: extra)
+    }
+
+    @MainActor
+    func runAppSettingGet(input: [String: JSONValue], turn: Turn) async -> JSONValue {
+        let requested = JSONValue.trimmedStringOrEmpty(input["setting"])
+        guard !requested.isEmpty else {
+            return Self.failure("missing_setting", "Name the setting. Its page read (app {page}) has the names.")
+        }
+        guard let appModel = quietHost() else { return Self.unattachedFailure() }
+        do {
+        guard let setting = try await SettingsActions.setting(id: requested, host: appModel) else {
+            return Self.failure("unknown_setting",
+                "No setting is called that. Read its page first for the names (app {page}) rather than guessing one.",
+                extra: ["requested": .string(requested), "known": .array(try SettingsActions.all(host: appModel).map { .string($0.id) })])
+        }
+        do {
+            var reply: [String: JSONValue] = ["status": .string("ok"), "effects": .string("none"), "read_only": .bool(true),
+                            "setting": .string(setting.id), "page": .string(setting.page), "label": .string(setting.label),
+                            "kind": .string(setting.kind.rawValue), "value": try await setting.read(appModel)]
+            if setting.kind == .boolean { reply["accepted_values"] = .array([.bool(false), .bool(true)]) }
+            let posture = setting.mindOwned ? nil
+                : await Self.freshQuietPosture(dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot())
+            if case .object(let catalog) = try await setting.catalogRow(host: { self.quietHost() },
+                dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot(), turn: turn) {
+                for key in ["choices", "note", "writable", "owner_only", "refusal"] {
+                    reply[key] = catalog[key]
+                }
+            }
+            if !setting.mindOwned, let posture {
+                if !posture.changesAllowed {
+                    reply["writable"] = .bool(false)
+                    reply["refusal"] = .string("\(posture.name) permits reads only. The user changes this in Trust.")
+                }
+            } else if !setting.mindOwned {
+                reply["writable"] = .bool(false)
+                reply["refusal"] = .string("The saved Trust policy is unreadable; no setting change is authorized.")
+            }
+            return .object(reply)
+        } catch { return Self.settingReadFailure(error, setting: setting) }
+        } catch { return Self.settingReadFailure(error, requestedSetting: requested) }
+    }
+
+    @MainActor
+    func runAppSettingSet(input: [String: JSONValue], surface: String, turn: Turn, execution: AppActionExecution) async -> JSONValue {
+        let gated: GatedSetting
+        switch await settingGate(input: input, turn: turn, execution: execution) {
+        case .failure(let refusal): return refusal.answer
+        case .success(let ready): gated = ready
+        }
+        let (setting, appModel, posture, requestedValue, write) = (gated.setting, gated.host, gated.posture, gated.value, gated.write)
+
+        let before: JSONValue?
+        do { before = try await setting.readBeforeWrite(appModel, repairing: execution.undoReceipt == nil) }
+        catch { return Self.settingReadFailure(error, setting: setting) }
+        let writeDetail = QuietWriteDetail()
+        var keptAside: String?
+        do {
+            if case .object(let receipt) = execution.undoReceipt,
+               receipt["new_value"] != (try await setting.read(appModel)) {
+                throw QuietSettingError.unavailable("The setting changed after that receipt. Read its page again. Nothing was written.")
+            }
+            if before == nil, setting.defaultsKey != nil {
+                if let refused = await setting.check?(appModel, requestedValue, turn) { throw refused }
+                keptAside = try await setting.keepDamagedAside(appModel, replacement: requestedValue)
+            }
+            try await write(appModel, requestedValue, QuietSettingWrite(turn: turn, detail: writeDetail))
+        } catch {
+            let touched = writeDetail.take()
+            return await Self.settingWriteFailure(error, setting, requestedValue, host: appModel, detail: touched)
+        }
+        let detail = writeDetail.take()
+        let after: JSONValue
+        do { after = try await setting.read(appModel) }
+        catch {
+            return await Self.settingWriteFailure(error, setting, requestedValue, host: appModel,
+                detail: detail.merging(["effects": .string("unknown")]) { _, new in new })
+        }
+        if let keptAside {
+            let wanted = try? await setting.normalized(requestedValue, host: appModel)
+            guard UserDefaults.standard.object(forKey: keptAside) != nil, wanted == after else {
+                return Self.failure("repair_unverified",
+                    "\(setting.label) was written, but the repair did not verify: the kept-aside copy or the saved value does not read back as asked.",
+                    extra: ["setting": .string(setting.id), "page": .string(setting.page), "requested_value": requestedValue,
+                            "current_value": after, "kept_aside": .string(keptAside), "effects": .string("occurred")])
+            }
+        }
+
+        var receipt: [String: JSONValue] = [
+            "status": .string("ok"),
+            "changed": .bool(before != after),
+            "page": .string(setting.page),
+            "setting": .string(setting.id),
+            "label": .string(setting.label),
+            "new_value": after,
+            "surface": .string(surface),
+            "note": .string(
+                "Set through the same in-process action the page's own control takes, so the page shows it now. "
+                + "Nothing was brought forward and no click was synthesized."),
+        ]
+        receipt["old_value"] = before
+        if before == nil {
+            receipt["undo_unavailable"] = .string("The old setting was unreadable."
+                + (keptAside.map { " It is kept aside as \($0)." } ?? ""))
+        }
+        if let posture { receipt["trust_mode"] = .string(posture.name) }
+        for (key, value) in detail { receipt[key] = value }
+        if let request = gated.request {
+            receipt["user_request"] = .string(request)
+            receipt["decided_by"] = .string("agent")
+        }
+        if gated.decided {
+            receipt["decided_by"] = .string("person")
+            receipt["undo_unavailable"] = .string("The user decided this change; changing it back is theirs to decide.")
+        }
+        return .object(receipt)
+    }
+}

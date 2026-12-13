@@ -7,9 +7,7 @@ import os
 // Blueprint: | `ChatSessionRetention+ArchiveHistory.swift` | Checked archive restoration under index → transcript locks |
 
 extension ChatSessionRetention {
-    /// An append that never finished is cut off before the next one, so it never becomes a damaged interior row.
     package static func dropUnfinishedArchiveAppend(at index: URL) throws {
-        // Only a missing index is a fresh one; any other read failure refuses the append, never lets a torn tail become an interior row.
         let bytes: Data
         do { bytes = try Data(contentsOf: index) } catch CocoaError.fileReadNoSuchFile { return }
         guard let last = bytes.last, last != 10 else { return }
@@ -27,7 +25,6 @@ extension ChatSessionRetention {
         catch CocoaError.fileReadNoSuchFile { return [] }
         let directory = dataRoot.appendingPathComponent("chat/archive/messages", isDirectory: true)
             .resolvingSymlinksInPath().standardizedFileURL
-        // A final row without its newline is an append that never finished: not a row. Interior damage still refuses the read.
         let committed = bytes.last == 10 ? bytes : bytes[..<(bytes.lastIndex(of: 10).map { $0 + 1 } ?? bytes.startIndex)]
         return try committed.split(separator: 10).map { line in
             guard case .object(let row) = try JSONValue.parse(Data(line)),
@@ -45,15 +42,29 @@ extension ChatSessionRetention {
         }
     }
 
-    public static func archivedTranscripts(dataRoot: URL) throws -> [String: [URL]] {
-        var files: [String: [URL]] = [:]
+    package struct ArchiveTranscriptCatalog {
+        package fileprivate(set) var files: [String: [URL]] = [:]
+        package fileprivate(set) var sessionIDs: Set<String> = []
+        package fileprivate(set) var unavailableSessionIDs: Set<String> = []
+    }
+
+    package static func archiveTranscriptCatalog(dataRoot: URL) throws -> ArchiveTranscriptCatalog {
+        var catalog = ArchiveTranscriptCatalog()
         for row in try archiveIndexRows(dataRoot: dataRoot).reversed() {
-            guard case .string(let id)? = row["id"],
-                  case .string(let relative)? = row["messagesArchivePath"] else { continue }
+            guard case .string(let id)? = row["id"] else { continue }
+            catalog.sessionIDs.insert(id)
+            guard case .string(let relative)? = row["messagesArchivePath"] else {
+                if row["messageCount"] != .int(0) { catalog.unavailableSessionIDs.insert(id) }
+                continue
+            }
             let file = dataRoot.appendingPathComponent(relative).standardizedFileURL
-            if !files[id, default: []].contains(file) { files[id, default: []].append(file) }
+            if !catalog.files[id, default: []].contains(file) { catalog.files[id, default: []].append(file) }
         }
-        return files
+        return catalog
+    }
+
+    public static func archivedTranscripts(dataRoot: URL) throws -> [String: [URL]] {
+        try archiveTranscriptCatalog(dataRoot: dataRoot).files
     }
 
     public static func transcriptFiles(
@@ -74,7 +85,6 @@ extension ChatSessionRetention {
             let files = try FileManager.default.contentsOfDirectory(
                 at: messages, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]
             ).filter { $0.pathExtension == "jsonl" && $0.lastPathComponent.hasPrefix(prefix) }
-            // The listing already read each file's modification date: no second stat per file, never one per comparison.
             let dated: [(url: URL, at: Date)] = files.map {
                 ($0, (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? transcriptModifiedDate($0) ?? .distantPast)
             }
@@ -87,8 +97,6 @@ extension ChatSessionRetention {
         return hot.map { ($0.deletingPathExtension().lastPathComponent, $0) } + cold
     }
 
-    /// Restore the newest archived row and copy its bytes into the hot tier, retaining the archive. Nil means no archive row. Known history with unavailable
-    /// bytes throws. Caller holds the sessions lock before the transcript lock.
     @concurrent public static func restoreArchivedRow(
         sessionId: String,
         dataRoot: URL
@@ -98,7 +106,6 @@ extension ChatSessionRetention {
         }
         let chat = dataRoot.appendingPathComponent("chat", isDirectory: true)
         guard var row = try archiveIndexRows(dataRoot: dataRoot).last(where: { $0["id"] == .string(sessionId) }) else { return nil }
-        // A conversation archived as verified empty (zero messages, no transcript file) has nothing to recover: it restores empty.
         let relative: String?
         if case .string(let path)? = row["messagesArchivePath"] { relative = path }
         else if row["messageCount"] == .int(0) { relative = nil }
@@ -117,13 +124,11 @@ extension ChatSessionRetention {
         let messagesPath = chat
             .appendingPathComponent("messages", isDirectory: true)
             .appendingPathComponent("\(safeSessionId).jsonl")
-        try await SwiftNativePersistenceCore.withFileLock(messagesPath) {
+        try await DurableFiles.withFileLock(messagesPath) {
             let hot: Data
             do { hot = try Data(contentsOf: messagesPath) }
             catch CocoaError.fileReadNoSuchFile { hot = Data() }
-            // The atomic copy may have succeeded before the caller's index commit failed. Its exact prefix also survives later appends.
             if !archivedBytes.isEmpty, hot.starts(with: archivedBytes) { return }
-            // Two rows are joined by one LF: an archive that ends without its final newline never fuses with the next row.
             let joint: Data = !archivedBytes.isEmpty && !hot.isEmpty && archivedBytes.last != 10 ? Data([10]) : Data()
             try ContactThread.replace(archivedBytes + joint + hot, to: messagesPath)
         }

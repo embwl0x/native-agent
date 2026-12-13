@@ -31,12 +31,12 @@ design intent. [The documentation guide](README.md) routes readers to current de
 **One brain, many doors.** `NativeAgent.app` owns the Swift runtime in-process.
 The Mac and remote conversation surfaces use the shared core:
 
-- [BodyRuntime/EngineRuntime/NativeAgentEngine.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/EngineRuntime/NativeAgentEngine.swift)
+- [BodyRuntime/Engine/NativeAgentEngine.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/Engine/NativeAgentEngine.swift)
   composes chat clients, tool chains and runtime services from one data root
   and the app's platform ports.
 - [ChatTurnRuntime](../Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/)
   owns turn orchestration.
-- [AppActions.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/AppToolRuntime/AppActions.swift)
+- [AppActions.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Catalog/AppActions.swift)
   defines the actions exposed through `app`.
 - [TrustCenter](../Modules/NativeAgentCore/Sources/DeskCore/TrustCenter/) owns policy;
   SecurityCenter checks each dispatch. The app supplies platform effects.
@@ -62,8 +62,9 @@ Under Full Mac, the agent acts autonomously on admitted surfaces without routine
 approval cards. Explicit blocks and security checks still apply; macOS grants
 remain separate. **A shell command that starts with a macOS privacy permission reset asks the user.**
 
-Peer cards offer **Just this** for one call or **For this task**, which can
-elevate the card's peers on the same live, unjoined Ask. [Trust](ONE_DOOR.md#authority-and-receipts) describes the gate.
+Peer cards offer **Just this** for one call or **For this task**, which
+elevates the card's peers for that task, through its checkpoint resume and the receipt
+turn after the card, and never past it. [Trust](ONE_DOOR.md#authority-and-receipts) describes the gate.
 Agents enabled in Trust → Connected agents carry the user's authority on
 authenticated turns; ordinary Trust and domain checks still apply.
 

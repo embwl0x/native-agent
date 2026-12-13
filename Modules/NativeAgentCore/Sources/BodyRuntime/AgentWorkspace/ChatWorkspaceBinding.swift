@@ -38,7 +38,6 @@ package enum ChatWorkspaceBinding {
 
     struct Conversations: Sendable {
         let turn: Turn?
-        /// Dot's presence is read live from its transport, which announces its own changes.
         var healthNotifications: [Notification.Name] { [ChatGPTDotIPCTransport.DidChange.name] }
         func records(dataRoot: URL, locked: Bool) throws -> [AgentConversationRecord] {
             let store = AgentConversationStore(dataRoot: dataRoot)
@@ -59,7 +58,6 @@ package enum ChatWorkspaceBinding {
             guard let turn else {
                 throw ToolFailureError("Opening a conversation requires the originating turn.", effects: .none)
             }
-            // Consume only shown messages under their owner's stamp.
             return await HumanConversationReader.open(turn: turn, sessionID: sessionID, limit: limit, dataRoot: dataRoot)
         }
         func shown(answers: [String: String], peer: String, scope: String, dataRoot: URL) throws {
@@ -69,7 +67,6 @@ package enum ChatWorkspaceBinding {
                 throw AgentConversationStore.Failure(message: "Contact \(peer) is unavailable; reopen its room from the current contacts.")
             }
             guard contact.transport == .grokBot else { return }
-            // A hand-over belongs to the requesting chat even when viewed elsewhere.
             for (answer, words) in answers {
                 guard try store.kept(answer, peer: id)?.conversationID == scope else { continue }
                 try store.shown(answer, peer: id, by: "the room") { $0 == words }
@@ -92,8 +89,8 @@ package enum ChatWorkspaceBinding {
         }
         func builtAbilities(dataRoot: URL, now: Date) async throws -> String {
             async let senses = FileSenseRegistry(dataRoot: dataRoot).all()
-            let tools = try await SwiftNativeToolRegistry(root: dataRoot).listTools()
-            let callable = Set(try SwiftToolDispatcher.authoredTools(records: tools).map { $0.schema.name })
+            let tools = try await ToolRegistry(root: dataRoot).listTools()
+            let callable = Set(try ToolDispatcher.authoredTools(records: tools).map { $0.schema.name })
             let since = now.addingTimeInterval(-7 * 86_400)
             var names: [(name: String, changed: Date, builtIn: Bool)] = []
             for part in tools where callable.contains(part.id) {
@@ -128,17 +125,16 @@ package enum ChatWorkspaceBinding {
         }
 
         func modelVisibleCatalogToolNames(_ names: Set<String>) -> Set<String> {
-            SwiftToolDispatcher.modelVisibleCatalogToolNames(names)
+            ToolDispatcher.modelVisibleCatalogToolNames(names)
         }
         func appAction(_ tool: String) -> String? { ToolNameAliases.appAction(tool) }
         func macIntegrationAccess(_ name: String) -> MacIntegrationAccess? {
-            // Readiness only shapes which buttons a room shows; an unreadable catalog shows the button and the run's own switch gate refuses.
-            do { return try SwiftToolDispatcher.integrationGate(tool: name, input: [:], turn: nil,
+            do { return try ToolDispatcher.integrationGate(tool: name, input: [:], turn: nil,
                 parts: NativeAgentEngine.forRoot(dataRoot).partBinding) } catch { return nil }
         }
-        func withWebScheme(_ value: String) -> String { SwiftToolDispatcher.withWebScheme(value) }
+        func withWebScheme(_ value: String) -> String { ToolDispatcher.withWebScheme(value) }
         func readTrust(_ sources: [String], dataRoot: URL) -> PeerDataTaint.TrustRead { PeerTrust.read(sources, dataRoot: dataRoot) }
-        func builderSourceRepoRoot(dataRoot: URL) -> URL? { SwiftToolDispatcher.builderSourceRepoRoot(dataRoot: dataRoot) }
+        func builderSourceRepoRoot(dataRoot: URL) -> URL? { ToolDispatcher.builderSourceRepoRoot(dataRoot: dataRoot) }
         var listedPeerState: String { AgentPeerContactState.listed.rawValue }
     }
 }

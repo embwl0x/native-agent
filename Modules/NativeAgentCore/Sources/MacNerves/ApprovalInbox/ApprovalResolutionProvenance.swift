@@ -5,7 +5,6 @@ import PersistenceCore
 import SenseCore
 // Blueprint: | `ApprovalResolutionProvenance.swift` | Verified approval decision origin and checked provenance coding |
 
-/// Distinct remote origins let the inbox bind transport authority under its decision-write lock; labels cannot confer it.
 public enum ApprovalResolutionProvenance: Sendable, Equatable {
     case local(decidedBy: String)
     case telegram(chatID: String, userID: String)
@@ -122,9 +121,6 @@ public enum ApprovalResolutionProvenance: Sendable, Equatable {
 }
 
 extension ApprovalResolutionProvenance {
-    /// Who decided, read from the user's own act at the door the user tapped: the Mac, the paired phone its router verified, or Telegram's
-    /// verified sender in its chat. Nil when that door verified no one (a phone tap with no device, a Telegram tap with no sender or chat)
-    /// or the act was no tap: nothing is invented, so no approval is answered.
     public init?(personAct: PersonAct) {
         func named(_ value: String?) -> String? { value.flatMap { $0.isEmpty ? nil : $0 } }
         switch personAct.door {

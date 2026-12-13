@@ -24,7 +24,6 @@ extension NativeCognitionRuntime {
         }
         await startPursuitObservationIfNeeded()
         await refreshConfiguration()
-        // Restore and interrupted-fold recovery exclude folds, Clear and Reset until opening completes.
         await enterDoor()
         do {
             if let cognitiveStoreOpeningFailure {
@@ -61,7 +60,6 @@ extension NativeCognitionRuntime {
         await substrate.observe(wakeEvent)
         await somaticSignalBus.observe(wakeEvent)
         scheduleDirtyMicrocycle(reason: "app_wake_reconciliation")
-        // Readers join restored bootstrap state; independent launch chores must not block turns.
         guard !isAdmissionClosed else { return }
         bootstrapChoresTask = Task { await self.bootstrapChores() }
     }
@@ -82,7 +80,6 @@ extension NativeCognitionRuntime {
         await liveOwedMomentsAtWake()
     }
 
-    /// All sleep callers join one settlement through settle so cancellation cannot abandon it; the result records what landed.
     public func sleep() async -> NativeCognitionSleepOutcome {
         if let sleepTask { return await sleepTask.value }
         isFlushedForTermination = true
@@ -172,7 +169,6 @@ extension NativeCognitionRuntime {
             return NativeCognitionSleepOutcome(substrate: "not opened: nothing of the agent's was written",
                                                body: "not opened: nothing of the agent's was written", unlivedMoments: nil)
         }
-        // Record appSleep once after folds; failed restores stay write-blocked while independently restored parts still save.
         var substrateResult = "saved"
         if bootstrapFailure == nil {
             await substrate.observe(sleepEvent)
@@ -191,7 +187,6 @@ extension NativeCognitionRuntime {
         }
         await somaticSignalBus.observe(sleepEvent)
         let bodySaved = await persistOrganismContinuity(reason: "app termination")
-        // Snapshot provider vitals after lifecycle settlement so the final event cannot be omitted.
         await persistProviderVitalsSnapshot()
         let unlived = try? await cognitiveStore?.unlivedMomentCount()
         let outcome = NativeCognitionSleepOutcome(

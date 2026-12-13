@@ -5,7 +5,6 @@ import Synchronization
 // Blueprint: | `SenseNativePages.swift` | Bounded projection over native sense pages and rows |
 
 public enum SenseNativePages {
-    /// Keep structural paths private in captured material; agent addresses carry only readable fragments.
     public static func chromeAddress(host: String, url: String, fragment: String? = nil) -> String {
         guard let parts = URLComponents(string: url) else { return "site:" + host.lowercased() }
         let base = "site:" + host.lowercased() + (parts.percentEncodedPath.isEmpty ? "/" : parts.percentEncodedPath)
@@ -19,7 +18,6 @@ public enum SenseNativePages {
     }
     private static let chromePlaces = Mutex(ChromePlaces())
 
-    /// Bind reading positions to the served conversation and tab so recycled elements cannot delete them.
     public static func chromeContinuation(_ page: [String: JSONValue], cursor: JSONValue, scope: String, alias: String? = nil) -> String? {
         guard case .object(let fields) = cursor, case .string(let url)? = page["url"],
               let host = URL(string: url)?.host, case .int(let tab)? = page["tabId"], tab >= 0,
@@ -56,7 +54,6 @@ public enum SenseNativePages {
         let canonical = chromeAddress(host: host, url: url,
             fragment: "tab-\(tab)-document-\(document)-frame-document-\(frameDocument)-\(layer)-" + fragment)
             + "?read=more" + (position.isEmpty ? "" : "&" + position.joined(separator: "&"))
-        // Bind redirects by captured tab and page position because grown views may retain the requested URL spelling.
         if let alias {
             guard alias.hasPrefix("site:" + host.lowercased() + "/"),
                   alias.split(separator: "#", maxSplits: 1).last == canonical.split(separator: "#", maxSplits: 1).last else { return nil }
@@ -151,7 +148,6 @@ public enum SenseNativePages {
         return result
     }
 
-    /// Page text and things with one frozen cursor so neither budget can lose or repeat a control.
     private static func screenWindow(_ page: NativePage, arguments: [String: JSONValue]) throws -> NativePage {
         let bytes = Array(page.text.utf8)
         let offset: Int = if case .int(let n)? = arguments["__sense_text_offset"] { Int(exactly: n) ?? -1 } else { 0 }
@@ -183,7 +179,6 @@ public enum SenseNativePages {
         while end < bytes.count, bytes[end] & 0xc0 == 0x80 { end -= 1 }
         let pending = positions.filter { $0.start >= offset }
         if pending.count > 80 { end = min(end, max(offset, pending[80].line)) }
-        // Prefer whole lines but permit progress through paragraphs longer than the page budget.
         if end < bytes.count, let newline = bytes[offset..<end].lastIndex(of: 10), newline > offset {
             end = newline + 1
         }
@@ -208,15 +203,12 @@ public enum SenseNativePages {
                 result.folded.insert(servedSection + " (continued)", at: 0)
             }
             if result.folded.isEmpty { result.folded = ["Page content continued"] }
-            // Only frozen identity and reading position belong to continuation args; session, transport and display metadata do not.
             var next: [String: JSONValue] = [:]
             guard case .object(let identity) = try JSONValue.parse(Data(page.address.utf8)),
                   case .string(let frame)? = identity["__sense_screen_frame"] else {
                 throw SenseFailure(code: "bad_output", message: "The native screen snapshot has no continuation identity.")
             }
             next["__sense_screen_frame"] = .string(frame)
-            // The app this frame was read from, not a second frontmost lookup that may have moved since (loginwindow).
-            // The page is that app's too, so its Or line names it.
             if case .string(let read)? = identity["app"] { next["app"] = .string(read); result.corner = .app(bundleID: read) }
             else if case .app(let bundle) = page.corner { next["app"] = .string(bundle) }
             next["__sense_text_offset"] = .int(Int64(end))

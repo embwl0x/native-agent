@@ -4,10 +4,6 @@ import PersistenceCore
 
 // Blueprint: | `ApprovalWords.swift` | `ApprovalWords.call`: a tool call in the user's words, the act and what it does, for the card that asks them |
 
-/// A card says what will happen in words, never the call's envelope: the act is an `app` action's own label (or the tool's title), and what
-/// it does is that act with its arguments read plainly, the ones that decide a yes (where, to whom, what runs) first. Every argument shows,
-/// each bounded on its own so a long one never hides another. Internal (`__`) and secret-named fields stay out; every value is redacted
-/// whole before it is bounded, so no cut secret survives.
 public enum ApprovalWords {
     public static func act(tool: String, input: JSONValue?) -> String {
         let fields = input?.objectValue ?? [:]
@@ -41,7 +37,6 @@ public enum ApprovalWords {
         return (named, what.isEmpty ? named : named + ": " + what)
     }
 
-    /// Fields that decide whether the user says yes are named first; order is the display preference, not an allowlist.
     private static let deciding = ["path", "file_path", "paths", "directory", "to", "recipient", "recipients", "chat_id", "channel",
                                    "command", "cmd", "script", "url", "endpoint", "value", "name", "title", "subject"]
 

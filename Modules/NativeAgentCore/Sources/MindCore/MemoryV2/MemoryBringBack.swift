@@ -6,17 +6,14 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `MemoryBringBack.swift` | `MemoryBringBack`: an old store's memories come back through the agent's own write, each rooted in its recorded provenance |
 
-/// An old memory store is a source the agent reads, never its store. Its rows are read from a temporary copy that this reader alone opens
-/// read-only, and each one not already brought back lands through `SwiftNativeMemoryV2.store`, the write every kept memory takes, with the
-/// root its recorded provenance names. Chats, diary, proposals and graph stay behind; the graph grows from the memories by its own ingest.
 public enum MemoryBringBack {
     public static let source = "memories.bring_back"
-    /// A brought-back memory names its original id here; a duplicate fold keeps it in that memory's `duplicate_occurrences`.
     public static let originKey = "brought_back_from"
     public static let defaultName = "Agent"
     static let correctionLinkKeys = ["corrected_by", "superseded_by"]
     static let carriedKeys = ["kind", "tags", "importance", "confidence", "pinned", "privacy", "permittedSurfaces",
-                              "correction_subject", MemoryStorage.explicitValidityKey] + correctionLinkKeys
+                              "correction_subject", "context_topics", MemoryDueDateStamp.dueAtKey, MemoryDueDateStamp.dueSourceKey,
+                              MemoryStorage.explicitValidityKey] + correctionLinkKeys
 
     public struct Memory: Sendable {
         public let id: String
@@ -35,11 +32,8 @@ public enum MemoryBringBack {
         public let archived: Int
         public let deleted: Int
         public let alreadyHere: Int
-        /// Active rows the old store kept out of recall (corrected, contradicted, graduated): they land archived, never live again.
         public let outOfRecall: Int
         public let memories: [Memory]
-        /// Each archive principal a memory here still names: today's identity of the same agent, and for a teller's name, the archive
-        /// contact's name its told roots take.
         public let renames: [String: (to: String, teller: String?)]
         public let toRename: Int
 
@@ -86,12 +80,10 @@ public enum MemoryBringBack {
         let pastSelf = label(name: names?.agent, last: rows.compactMap { $0.created.flatMap(MemoryRecallScoring.parseTimestamp) }.max())
         let kept = rows.filter { $0.status == "active" || $0.status == "archived" }
         var renames: [String: (to: String, teller: String?)] = [:]
-        // Every kept row's principals are read, those already here too: a memory brought back before still names the archive's identities.
         let memories = kept.compactMap { old -> Memory? in
             let (telling, recorded) = origin(old, person: person, label: pastSelf, teller: { translate($0)?.name })
             let through = recorded.map { principal in
                 guard let now = translate(principal), now.principal != principal else { return principal }
-                // A peer id keeps its roots' tellers (the agent's own noticed or remembered roots among them); a teller's name tells by its contact.
                 renames[principal] = (now.principal, principal.lowercased().hasPrefix("peer:") ? nil : now.name)
                 return now.principal
             }
@@ -127,9 +119,6 @@ public enum MemoryBringBack {
         }
     }
 
-    /// Today's identity of an archive principal, and the archive contact's name. `peer:<id>` is that archive contact; any other agent principal
-    /// (a teller: `relays` reads first, so never the user) is the one archive contact whose name or a handle is the teller or one of its words.
-    /// Its today's contact has the same endpoint, else the same name. Nil when either is not exactly one: an agent unknown today stays as recorded.
     private static func translated(_ principal: String, archive: [Contact], today: [Contact]) -> (principal: String, name: String)? {
         guard !MemoryDataProvenance.material.contains(principal) else { return nil }
         let found: [Contact]
@@ -149,7 +138,6 @@ public enum MemoryBringBack {
         return ("peer:" + new.id, old.name)
     }
 
-    /// The store file, in a fresh temporary copy: a zip unzips there; a folder or store file has its store, write-ahead log and profile copied.
     static func copied(_ from: URL, to copy: URL) throws -> URL {
         let files = FileManager.default
         var folder: ObjCBool = false
@@ -210,7 +198,6 @@ public enum MemoryBringBack {
         let tags: [JSONValue]
     }
 
-    /// The old store's memories, read through this reader's own read-only connection; the store owner's decoder never meets them.
     static func read(_ store: URL) throws -> [Old] {
         var configuration = Configuration()
         configuration.readonly = true
@@ -218,7 +205,6 @@ public enum MemoryBringBack {
         defer { try? queue.close() }
         return try queue.read { db in
             try Row.fetchAll(db, sql: "SELECT * FROM memories").compactMap { row -> Old? in
-                // Text, or nil: a missing column, NULL or a value of another type never traps.
                 func text(_ column: String) -> String? {
                     guard row.hasColumn(column) else { return nil }
                     return String.fromDatabaseValue(row[column] as DatabaseValue)
@@ -276,22 +262,16 @@ public enum MemoryBringBack {
     }
 
 
-    /// Told by someone, or known some way by a name it recorded: that how, by that name, from when it was first known. Stated with no name:
-    /// remembered, by the archive's past self, from when it was written. Nothing recorded: kept from when it was written. A row already rooted
-    /// reads by its first-known root the same way. Through holds every principal the row recorded. A teller who is an archive contact
-    /// (`teller` names it) tells by that contact's name.
     static func origin(_ old: Old, person: String?, label: String, teller: (String) -> String?) -> (MemoryRoot.Telling, [String]) {
         let written = past(old.created.flatMap(MemoryRecallScoring.parseTimestamp))
         guard let fields = old.metadata else { return (MemoryRoot.Telling(how: .kept, since: written), [MemoryDataProvenance.unreadableRoots]) }
         func named(_ how: MemoryRoot.How, _ by: String?, _ at: Date?) -> MemoryRoot.Telling {
             if how == .kept { return .init(how: .kept, since: written) }
-            // The user's words, relayed by someone ("<person> via <relay>"), are the user's telling.
             let by = by.map { relays($0, person: person) ? person ?? $0 : (how == .told ? teller($0) : nil) ?? $0 }
             if let by = by.flatMap(MemoryRoot.validName) { return .init(how: how, by: by, since: at ?? written) }
             return .init(how: .remembered, by: label, since: written)
         }
         if fields[MemoryRoot.key] != nil {
-            // A row that records roots is read by them; roots it cannot read are an unresolved boundary, never a clean kept.
             guard case .held(let roots) = MemoryRoot.reading(.object(fields)), let first = MemoryRoot.firstKnown(roots) else {
                 return (MemoryRoot.Telling(how: .kept, since: written), [MemoryDataProvenance.unreadableRoots])
             }
@@ -317,11 +297,8 @@ public enum MemoryBringBack {
             || (teller.hasSuffix(suffix) && !teller.dropLast(suffix.count).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
-    /// A time not after now; a later one is no time the agent knew it.
     static func past(_ date: Date?) -> Date? { date.flatMap { $0 <= Date() ? $0 : nil } }
 
-    /// Every principal a row recorded, read as the fold read them: damaged evidence is an unresolved boundary, never a clean attestation, and a
-    /// teller who is not the user, in a told row naming no peer, is the boundary itself.
     static func principals(_ fields: [String: JSONValue], person: String?) -> [String] {
         var through: [String] = []
         for key in ["peer_sources", "peer_data_sources", "untrusted_sources"] {
@@ -353,36 +330,28 @@ public enum MemoryBringBack {
     }
 
 
-    /// Each memory through `store`, with its archive status in that same write. One memory's refusal never stops the rest.
-    /// The write embeds each memory (or owes its vector to the store's fill) and pokes the graph hook; an owner whose store carries no graph
-    /// hook (any root but the app's own) has its graph reconciled once after. Then one note tells the agent.
-    @concurrent public static func run(_ prepared: Prepared, into dataRoot: URL, owner: SwiftNativeMemoryV2) async -> Outcome {
-        // A warm model embeds each write as it lands instead of owing every vector.
+    @concurrent public static func run(_ prepared: Prepared, into dataRoot: URL, owner: MemoryStore) async -> Outcome {
         try? await owner.warmUpEmbedder()
         var brought = 0, archived = 0, renamed = 0
         var imported: [String: String] = [:]
         var refused: [String] = []
         var graph = ""
-        // Memories already here take today's identity of each archive principal they name; who steered is renamed, never dropped.
         for (from, rename) in prepared.renames.sorted(by: { $0.key < $1.key }) {
             do { renamed += try await owner.renamePrincipal(from, to: rename.to, teller: rename.teller) } catch {
                 refused.append("renaming \(from): \(error.localizedDescription)")
             }
         }
         for memory in prepared.memories {
-            // What happened is recorded as it was, at its own date; whether a teller's word counts is trust's, read when the memory is used.
             let telling = memory.telling
             let context = memory.through.isEmpty
                 ? MemoryWriteContext(turn: nil, senseReads: nil, telling: telling, lifecycle: memory.lifecycle)
                 : MemoryWriteContext(material: memory.through, telling: telling, lifecycle: memory.lifecycle)
             do {
-                // Archive ids are not current ids. No link lands until its target has actually been imported.
                 var metadata = memory.metadata
                 if case .object(var fields) = metadata {
                     for key in correctionLinkKeys { fields.removeValue(forKey: key) }
                     metadata = .object(fields)
                 }
-                // An archived memory keeps its own row, never folding into a live one it repeats.
                 let saved = try await owner.store(content: memory.content, source: source, metadata: metadata,
                                                   id: memory.archived ? UUID().uuidString : nil,
                                                   status: memory.archived ? "archived" : "active", context: context)
@@ -412,7 +381,7 @@ public enum MemoryBringBack {
                 refused.append("\(memory.id) correction links: \(error.localizedDescription)")
             }
         }
-        if brought > 0, !SwiftNativeMemoryV2.usesDefaultDataRoot(dataRoot) {
+        if brought > 0, !MemoryStore.usesDefaultDataRoot(dataRoot) {
             do { try await owner.reconcileKnowledgeGraphProjection() } catch {
                 graph = " The graph did not reconcile from them: \(error.localizedDescription)"
             }

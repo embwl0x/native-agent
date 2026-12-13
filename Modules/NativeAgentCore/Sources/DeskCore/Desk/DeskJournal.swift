@@ -1,27 +1,26 @@
 import NativeAgentShared
 import Darwin
 import Foundation
+import OSLog
 import PersistenceCore
 import NativeAgentCore
 import Synchronization
 // Blueprint: | `DeskJournal.swift` | Locked multi-op `commitUnlocked`, ordered stamps, feed integrity and compaction |
-extension SwiftNativeDeskStore {
-    /// Replace the caller's timestamp with the journal's commit stamp and return the stamped operation.
+extension DeskStore {
     @discardableResult
     public func append(_ op: DeskOp) async throws -> DeskOp {
-        try await SwiftNativePersistenceCore.withFileLock(opsPath) {
+        try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
             let state = Self.compact(base: feed.base, feed.ops)
-            return try await commitUnlocked([op], feed: feed) { stamped in
+            return try await commitUnlocked([op], feed: feed, validateStamped: { stamped in
                 try Self.validateHierarchyTransition(stamped, in: state)
                 try Self.validatePursuitInvariants(stamped, in: state, viaGenericPath: true)
-            }.ops[0]
+            }).ops[0]
         }
     }
-    /// Validate and stamp under the lock; explicit todo starts another life’s stopped work fresh.
     @discardableResult
     func appendValidated(_ op: DeskOp) async throws -> DeskOp {
-        try await SwiftNativePersistenceCore.withFileLock(opsPath) {
+        try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
             let state = Self.compact(base: feed.base, feed.ops)
             guard let item = state.items.first(where: { $0.handle == op.handle }) else {
@@ -58,15 +57,15 @@ extension SwiftNativeDeskStore {
             return try await commitUnlocked(ops, feed: feed).ops[index]
         }
     }
-    /// The caller holds the ops flock and validates domain transitions before writing.
-    /// Return the stamped ops even if compaction moves them out of the tail.
     @discardableResult
     func commitUnlocked(
         _ ops: [DeskOp],
         feed: DeskFeed,
         atomicBatch: Bool = false,
+        replacingTail: Data? = nil,
+        didAppend: @Sendable () -> Void = {},
         validateStamped: @Sendable (DeskOp) throws -> Void = { _ in }
-    ) async throws -> (state: DeskState, feed: DeskFeed, ops: [DeskOp]) {
+    ) async throws -> (state: DeskState, ops: [DeskOp]) {
         precondition(!ops.isEmpty)
         var floor = feed.maxCommittedTs
         let stamped = ops.map { op in
@@ -75,68 +74,72 @@ extension SwiftNativeDeskStore {
             floor = stamped.ts
             return stamped
         }
-        let supportedTriggers: Set<String> = ["state_change", "blocked", "done", "explicit"]
         for op in stamped {
             try validateStamped(op)
             switch op.body {
             case let .setNotify(policy), let .openPursuit(_, _, _, _, _, policy):
-                for trigger in policy.on {
-                    let normalized = trigger.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    if !normalized.isEmpty, !supportedTriggers.contains(normalized) {
-                        throw DeskError.notifyTriggerUnsupported(trigger)
-                    }
+                if let trigger = NotifyPolicy.unsupportedTrigger(in: policy.on) {
+                    throw DeskError.notifyTriggerUnsupported(trigger)
                 }
             default:
                 break
             }
         }
         try DeskOp.requireComplete(stamped)
-        try await appendOpsUnlocked(stamped, atomicBatch: atomicBatch, fileOpCount: feed.fileOpCount)
+        try await appendOpsUnlocked(stamped, atomicBatch: atomicBatch, fileOpCount: feed.fileOpCount, replacingTail: replacingTail)
+        didAppend()
         changeBus.emit(StoreChange(store: .desk, path: opsPath))
-        // Carry physical row accounting forward because every retained row passed admission.
         var next = DeskFeed(
             base: feed.base, ops: feed.ops + stamped,
             fileOpCount: feed.fileOpCount, integrity: feed.integrity
         )
         next.noteAppendedRows(stamped.count)
-        let state = Self.compact(base: next.base, next.ops)
-        if let newBase = try await compactIfNeededUnlocked(state: state, feed: next) {
-            next = DeskFeed(base: newBase, ops: [], fileOpCount: 0, integrity: .clean)
+        let reduction = Reduction(base: next.base, next.ops)
+        let retentionDay = reduction.retentionDay
+        let state = reduction.state(retainingWorkOn: retentionDay)
+        if replacingTail == nil {
+            do {
+                try await compactIfNeededUnlocked(state: state, retentionDay: retentionDay, feed: next)
+            } catch {
+                Logger(subsystem: "NativeAgent", category: "DeskJournal").error(
+                    "Desk append committed. Compaction did not finish at \(opsPath.path, privacy: .private): \(error.localizedDescription, privacy: .private)"
+                )
+            }
         }
-        return (state, next, stamped)
+        return (state, stamped)
     }
-    private func appendOpsUnlocked(_ ops: [DeskOp], atomicBatch: Bool, fileOpCount: Int) async throws {
-        // Reject projections read before or during the awaited write, even if it throws.
+    private func appendOpsUnlocked(_ ops: [DeskOp], atomicBatch: Bool, fileOpCount: Int, replacingTail: Data?) async throws {
         Self.truthRevision.withLock { $0 += 1 }
         defer { Self.truthRevision.withLock { $0 += 1 } }
         let rows = ops.map { $0.toJSON() }
-        guard atomicBatch else { return try await SwiftNativePersistenceCore.appendJSONLDurable(rows, to: opsPath) }
+        guard atomicBatch || replacingTail != nil else { return try await DurableFiles.appendJSONLDurable(rows, to: opsPath) }
         var tail: Data
-        do { tail = try Data(contentsOf: opsPath) }
-        catch CocoaError.fileReadNoSuchFile where fileOpCount == 0 { tail = Data() }
+        if let replacingTail {
+            tail = replacingTail
+        } else {
+            do { tail = try Data(contentsOf: opsPath) }
+            catch CocoaError.fileReadNoSuchFile where fileOpCount == 0 { tail = Data() }
+        }
         if let last = tail.last, last != 0x0A { tail.append(0x0A) }
-        tail.append(try SwiftNativePersistenceCore.serializeJSONL(rows))
+        tail.append(try DurableFiles.serializeJSONL(rows))
         try Task.checkCancellation()
-        do { try SwiftNativePersistenceCore.writeDataAtomicDurable(tail, to: opsPath) }
+        do { try DurableFiles.writeDataAtomicDurable(tail, to: opsPath) }
         catch {
             changeBus.emit(StoreChange(store: .desk, path: opsPath))
             throw error
         }
     }
-    /// Require the complete retained feed before alias allocation, finding lookup, mutation or compaction.
     func readOpsWithIntegrityUnlocked() async throws -> (ops: [DeskOp], integrity: SnapshotTailOpLog.OpLogIntegrity) {
-        let (raw, report) = try await SwiftNativePersistenceCore.readJSONLReporting(opsPath)
-        guard report.malformedLineCount == 0, !report.trailingPartialLine else {
+        let (raw, report): ([JSONValue], JSONLReadReport)
+        do { (raw, report) = try await DurableFiles.readJSONLReporting(opsPath) }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw DeskError.journalUnavailable(path: opsPath.path, reason: error.localizedDescription) }
+        let ops = raw.compactMap(DeskOp.fromJSON)
+        let damaged = report.malformedLineCount + raw.count - ops.count
+        guard damaged == 0, !report.trailingPartialLine else {
+            let rows = damaged == 1 ? "1 damaged line" : "\(damaged) damaged lines"
             throw DeskError.journalUnavailable(path: opsPath.path,
-                reason: "\(report.malformedLineCount) malformed lines; partial tail: \(report.trailingPartialLine)")
-        }
-        var ops: [DeskOp] = []
-        for (index, row) in raw.enumerated() {
-            guard let op = DeskOp.fromJSON(row) else {
-                throw DeskError.journalUnavailable(path: opsPath.path,
-                    reason: "record \(index + 1) (\(row.objectValue?["op"]?.stringValue ?? "missing op")) does not decode")
-            }
-            ops.append(op)
+                reason: "\(rows); partial tail: \(report.trailingPartialLine)")
         }
         let integrity = SnapshotTailOpLog.OpLogIntegrity(
             malformedLineCount: report.malformedLineCount,
@@ -158,68 +161,37 @@ extension SwiftNativeDeskStore {
             integrity: integrity
         )
     }
-    /// Diagnostics retain undecodable-row evidence while functional reads and mutations stay unavailable.
     public func opLogIntegrity() async throws -> SnapshotTailOpLog.OpLogIntegrity {
-        let (rows, report) = try await SwiftNativePersistenceCore.readJSONLReporting(opsPath)
+        let (rows, report) = try await DurableFiles.readJSONLReporting(opsPath)
         return SnapshotTailOpLog.OpLogIntegrity(
             malformedLineCount: report.malformedLineCount,
             undecodableRowCount: rows.reduce(0) { $0 + (DeskOp.fromJSON($1) == nil ? 1 : 0) },
             trailingPartialLine: report.trailingPartialLine,
             physicalRowCount: report.physicalLineCount)
     }
-    /// Read ops before the base so a compaction race cannot pair an old base with a truncated tail.
-    /// Prefix-drop prevents duplicate replay after a crash between base write and truncation.
-    /// An existing malformed base must fail because tail-only replay would lose compacted items.
     func readFeedUnlocked() async throws -> DeskFeed {
         let (ops, integrity) = try await readOpsWithIntegrityUnlocked()
         try Self.validateAliasDomain(base: nil, ops: ops)
-        let fileOpCount = ops.count
-        guard FileManager.default.fileExists(atPath: basePath.path) else {
-            return DeskFeed(base: nil, ops: ops, fileOpCount: fileOpCount, integrity: integrity)
-        }
-        // Keep retryable byte-read failures distinct from decoded corruption.
-        guard let baseData = try? Data(contentsOf: basePath) else {
-            throw DeskError.compactionBaseUnreadable(path: basePath.path)
-        }
-        guard let raw = try? JSONValue.parse(baseData), raw != .null,
-              let base = DeskCompactionBase.fromJSON(raw) else {
+        let base = try readBaseUnlocked()
+        return Self.feed(base: base, ops: ops, integrity: integrity)
+    }
+    func readBaseUnlocked() throws -> DeskCompactionBase? {
+        let data: Data
+        do { data = try Data(contentsOf: basePath) }
+        catch CocoaError.fileReadNoSuchFile { return nil }
+        catch { throw DeskError.compactionBaseUnreadable(path: basePath.path) }
+        guard let raw = try? JSONValue.parse(data), let base = DeskCompactionBase.fromJSON(raw) else {
             throw DeskError.compactionBaseCorrupt(path: basePath.path)
         }
-        try Self.validateAliasDomain(base: base, ops: [])
-        // An absent compacted-op ID leaves the tail intact to avoid dropping unseen work.
-        let tail = SnapshotTailOpLog.dropCompactedPrefix(
-            ops, lastCompactedOpId: base.lastCompactedOpId, id: { $0.opId }
-        )
-        return DeskFeed(base: base, ops: tail, fileOpCount: fileOpCount, integrity: integrity)
-    }
-    /// With the ops flock held, write the base atomically before truncation.
-    /// Replay prefix-drop makes a crash between them safe against loss and duplicate application.
-    private func compactIfNeededUnlocked(
-        state: DeskState,
-        feed: DeskFeed
-    ) async throws -> DeskCompactionBase? {
-        guard feed.compactionRowCount >= opsCompactionThreshold else { return nil }
-        guard let lastOpId = feed.ops.last?.opId, !lastOpId.isEmpty else { return nil }
-        let liveHandles = Set(state.items.map(\.handle))
-        // Keep alias high-water for live parents and top level so aliases are never reused.
-        let aliasHighWater = Self.foldAliasHighWater(seed: feed.base?.aliasHighWater ?? [:], ops: feed.ops)
-            .filter { $0.key.isEmpty || liveHandles.contains($0.key) }
-        // Only live items can be reopened, so other repair targets need no retained entry.
-        let lastNonTerminal = Self.foldLastNonTerminal(seed: feed.base?.lastNonTerminal ?? [:], ops: feed.ops)
-            .filter { liveHandles.contains($0.key) }
-        let base = DeskCompactionBase(
-            state: state,
-            aliasHighWater: aliasHighWater,
-            lastNonTerminal: lastNonTerminal,
-            lastCompactedOpId: lastOpId,
-            compactedAt: DeskClock.nowISO(),
-            compactedOpCount: feed.fileOpCount
-        )
-        try await SnapshotTailOpLog.commitCompaction(
-            baseJSON: base.toJSON(), tailRows: [],
-            basePath: basePath, opsPath: opsPath
-        )
+        do { try Self.validateAliasDomain(base: base, ops: []) }
+        catch { throw DeskError.compactionBaseCorrupt(path: basePath.path) }
         return base
+    }
+    static func feed(
+        base: DeskCompactionBase?, ops: [DeskOp], integrity: SnapshotTailOpLog.OpLogIntegrity = .clean
+    ) -> DeskFeed {
+        let tail = base.map { SnapshotTailOpLog.dropCompactedPrefix(ops, lastCompactedOpId: $0.lastCompactedOpId, id: \.opId) } ?? ops
+        return DeskFeed(base: base, ops: tail, fileOpCount: ops.count, integrity: integrity)
     }
     static func foldAliasHighWater(seed: [String: Int], ops: [DeskOp]) -> [String: Int] {
         var highWater = seed

@@ -3,8 +3,8 @@
 public struct NativeReflectionRouteStatus: Sendable, Equatable {
     public let model: String
     public let providerReady: Bool
-    public let modelKnown: Bool?
+    public let modelAdmitted: Bool
     public let detail: String
 
-    public var isReady: Bool { providerReady && modelKnown != false }
+    public var isReady: Bool { providerReady && modelAdmitted }
 }

@@ -55,7 +55,12 @@ Use `script/sparkle_keygen.sh` to create signing material for a new update
 channel. Preserve the key for an existing channel. The release derives the
 public key and stamps `SUPublicEDKey`; `script/generate_appcast.sh` checks
 the signing key against the app. In the installed app, `UpdateController`
-owns Sparkle state and connects to the Face for presentation.
+owns Sparkle state and connects to the Face for presentation. An update notice
+keeps the offered build (`sparkle:version`) with its display version and
+compares it with the installed `CFBundleVersion`, so a newer build under the
+same marketing version is still offered. Download and extraction progress reach
+the Face coalesced between transitions; every transition and user decision is
+delivered in order.
 
 ## Device sync
 

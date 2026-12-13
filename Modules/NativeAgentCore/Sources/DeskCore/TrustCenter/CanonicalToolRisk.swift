@@ -1,6 +1,5 @@
 // Blueprint: | `CanonicalToolRisk.swift` | Order and decode advisory tool risks |
 
-/// Risk metadata is advisory and never substitutes for effect-time authorization.
 public enum CanonicalToolRisk: String, Sendable, Codable, Comparable {
     case low
     case medium

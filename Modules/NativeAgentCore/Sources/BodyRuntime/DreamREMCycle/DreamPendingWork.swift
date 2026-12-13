@@ -1,29 +1,32 @@
 import Foundation
 import PersistenceCore
 import MindCore
-// Blueprint: | `DreamPendingWork.swift` | Encode durable pending work and advance its journal checkpoints |
+// Blueprint: | `DreamPendingWork.swift` | Journal checkpoints for diary publication and dream effect settlement |
 
-/// Write progress before diary publication or effects; checkpoints cannot rewrite immutable diary evidence.
 struct DreamPendingWork: Codable, Sendable {
     static let identityPrefix = "<!-- dream-id "
+    static let lessonReceiptKind = "dream.lessons"
+    static let lessonReceiptIDKey = "receiptId"
+    static let completionStep = "dreamCompleted"
+    static let completionDisabledReason = "body disabled"
+    private static let publicationStep = "publication"
     let id: UUID
-    let mindEpoch: UInt64?
+    var mindEpoch: UInt64?
     let date: String
     let trigger: DreamTrigger
     let force: Bool
     let sessionsProcessed: Int
     let sourcePeerIds: [String]?
     var lessons: [DreamLesson]
+    var lessonReceipt: LessonReceipt?
     var reflection: [String: CognitiveReflectionCause]?
     var care: Care?
     var affect: Double?
     var studioEntries: [String]
-    /// Retain exact diary write and cutoff until both land to close the two-file crash window.
     var publication: Publication?
     var reflectionReceipt: CognitiveReflectionReceipt?
     var reflectionAcknowledgment: UUID?
     var completion: Completion?
-    /// Terminal entries require effect proof or an explicitly disabled owner; pending inputs remain work rather than saved errors.
     var completedSteps: [String: String]?
     var notes: [String: String]?
 
@@ -31,6 +34,42 @@ struct DreamPendingWork: Codable, Sendable {
         let occurredAt: Date
         let feltSummary: String?
         let droppedOptionalItems: Int?
+    }
+
+    struct LessonReceipt: Codable, Sendable {
+        let id: UUID
+        let offered: Int
+        var saved = 0
+    }
+
+    mutating func finishLesson(at index: Int, saved: Bool, epoch: UInt64) {
+        if mindEpoch == nil { mindEpoch = epoch }
+        if lessonReceipt == nil { lessonReceipt = LessonReceipt(id: UUID(), offered: lessons.count) }
+        if saved { lessonReceipt?.saved += 1 }
+        lessons.remove(at: index)
+        if lessons.isEmpty { finish("lessons") }
+    }
+
+    func checkLessonReceipt() throws {
+        guard let receipt = lessonReceipt else { return }
+        guard mindEpoch != nil else { throw PersistenceCoreError.ioFailure("retained dream lesson receipt has no mind epoch") }
+        guard receipt.offered > 0, receipt.offered >= lessons.count,
+              receipt.saved >= 0, receipt.saved <= receipt.offered - lessons.count else {
+            throw PersistenceCoreError.ioFailure("retained dream lesson receipt counts differ from lesson progress")
+        }
+    }
+
+    var lessonReceiptPayload: JSONValue? {
+        guard lessons.isEmpty, let receipt = lessonReceipt else { return nil }
+        return .object([
+            "date": .string(date), "dreamId": .string(id.uuidString), Self.lessonReceiptIDKey: .string(receipt.id.uuidString),
+            "offered": .int(Int64(receipt.offered)), "saved": .int(Int64(receipt.saved)), "failed": .int(Int64(receipt.offered - receipt.saved))
+        ])
+    }
+
+    mutating func acknowledgeLessonReceipt() {
+        lessonReceipt = nil
+        finish(Self.lessonReceiptKind)
     }
 
     mutating func finish(_ step: String, result: String = "done") {
@@ -51,22 +90,43 @@ struct DreamPendingWork: Codable, Sendable {
         var materialThrough: Date? = nil
     }
 
+    var isPublished: Bool {
+        publication == nil && completedSteps?[Self.publicationStep] == "done"
+    }
+
+    mutating func finishPublication() {
+        publication = nil
+        finish(Self.publicationStep)
+    }
+
+    var pendingCompletion: Completion? {
+        completedSteps?[Self.completionStep] == nil ? completion : nil
+    }
+
+    var settledCompletion: Completion? {
+        let result = completedSteps?[Self.completionStep]
+        guard isPublished, result == "done" || result == "skipped: " + Self.completionDisabledReason else { return nil }
+        return completion
+    }
+
     var isSettled: Bool {
         publication == nil && lessons.isEmpty && reflection == nil && reflectionReceipt == nil && reflectionAcknowledgment == nil
-            && care == nil && affect == nil && studioEntries.isEmpty && (completion == nil || completedSteps?["dreamCompleted"] != nil)
+            && lessonReceipt == nil && care == nil && affect == nil && studioEntries.isEmpty
+            && pendingCompletion == nil
     }
 
     mutating func discardAfterClear() {
         publication = nil
         lessons = []
+        lessonReceipt = nil
         reflection = nil
         reflectionReceipt = nil
         reflectionAcknowledgment = nil
         care = nil
         affect = nil
         studioEntries = []
-        if completion != nil, completedSteps?["dreamCompleted"] == nil {
-            finish("dreamCompleted", result: "skipped: mind cleared")
+        if pendingCompletion != nil {
+            finish(Self.completionStep, result: "skipped: mind cleared")
         }
         notes = nil
         finish("clear", result: "discarded")
@@ -83,7 +143,7 @@ struct DreamPendingWork: Codable, Sendable {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(encoder.encode(self),
+        try DurableFiles.writeDataAtomicDurable(encoder.encode(self),
             to: directory.appendingPathComponent(id.uuidString + ".json"))
     }
 

@@ -2,7 +2,6 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `SenseScreenThings.swift` | Exact window selections, related-action bindings and in-turn mac.act verbs |
 
-/// Keep exact window handles; re-observe supplemental AX targets through the native resolver before acting.
 public enum SenseScreenThings {
     public static let accessibilityReadLine = "raw view · accessibility · Read directly from the app's accessibility tree."
     public static func isNativeScreenPage(_ page: NativePage) -> Bool {
@@ -11,7 +10,6 @@ public enum SenseScreenThings {
         return JSONValue.objectOrEmpty(value)["__sense_screen_frame"]?.nonemptyString != nil
     }
 
-    /// Use exact selection handles so the page need state its frame only once; other addresses remain whole.
     public static func printed(_ address: String) -> String {
         guard address.hasPrefix("{"), case .object(let fields)? = try? JSONValue.parse(Data(address.utf8)),
               fields["frame_id"]?.nonemptyString != nil, let handle = fields["handle"]?.nonemptyString else { return address }
@@ -48,13 +46,11 @@ public enum SenseScreenThings {
             let address = try JSONValue.object(["app": .string(bundleID), "frame_id": .string(frame), "handle": .string(handle)]).serialize(pretty: false)
             let detail = [node["value"]?.nonemptyString, node["state"]?.nonemptyString, node["enabled"] == .bool(false) ? "disabled" : nil]
                 .compactMap { $0 }.joined(separator: "; ")
-            // A look affordance is pressable, but supplies no evidence of editability.
             return NativeThing(name: name, kind: kind, address: address, detail: detail.isEmpty ? nil : detail,
                 verbs: node["enabled"] == .bool(false) ? [] : verbs(role: role, actions: ["AXPress"], settable: []))
         }
     }
 
-    /// Advertise verbs from actual capabilities, never role alone: pressing requires AXPress or a frame click, while typing/focus requires settable state.
     public static func verbs(role: String, actions: [String], settable: [String]) -> [String] {
         var verbs = actions.contains("AXPress") ? ["press"] : []
         if editableRoles.contains(role) {

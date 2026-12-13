@@ -11,9 +11,7 @@ public struct ChromeTabTaken: NotificationCenter.AsyncMessage {
 
     public let tabID: Int64
     public let reason: String
-    /// The host alone: a URL's path and query can carry page-authored text and secrets.
     public let host: String?
-    /// The event's own instant. Chrome reuses tab ids and the extension restarts its sequences across restarts.
     public let at: String
 
     init?(tabID: Int64, released row: [String: JSONValue]) {
@@ -31,12 +29,9 @@ extension ChromeControlRuntime {
         package typealias Subject = ChromeControlRuntime
     }
 
-    private func refreshGroupTabs() async {
-        guard let channel = readyChannel else { return }
-        guard let rows = await channel.tabs(), readyChannel === channel else { return }
+    private func refreshGroupTabs() {
+        guard let rows = readyChannel?.tabs() else { return }
         groupTabs = rows
-        // Only an accepted channel's inventory can retire a remembered tab.
-        // A disconnected or replaced channel says nothing about ownership.
         for id in Set(rememberedTabIDs.values) where rows[id] == nil { forgetTab(id) }
     }
 
@@ -46,7 +41,7 @@ extension ChromeControlRuntime {
         rememberedTabIDs[session] = id
         do {
             try FileManager.default.createDirectory(at: conversationTabsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try SwiftNativePersistenceCore.writeDataAtomicDurable(try JSONEncoder().encode(rememberedTabIDs), to: conversationTabsURL)
+            try DurableFiles.writeDataAtomicDurable(try JSONEncoder().encode(rememberedTabIDs), to: conversationTabsURL)
             conversationTabsStorageError = nil
         } catch { conversationTabsStorageError = "Chrome conversation tab IDs could not be saved: \(error.localizedDescription)" }
     }
@@ -68,7 +63,7 @@ extension ChromeControlRuntime {
     }
 
     public func conversationTabStatus(_ verifiedSessionID: String?) async -> [String: JSONValue] {
-        await refreshGroupTabs()
+        refreshGroupTabs()
         let current = verifiedSessionID.flatMap { rememberedTabIDs[$0] }.flatMap { groupTabs[$0]?.tabID }
         let tabs = groupTabs.keys.sorted().compactMap { id -> JSONValue? in
             guard let tab = groupTabs[id] else { return nil }
@@ -96,7 +91,7 @@ extension ChromeControlRuntime {
             }
         }
         defer { if let session { busyConversations.remove(session) } }
-        await refreshGroupTabs()
+        refreshGroupTabs()
         var resolved = payload
         let newTab = effect == .navigate && payload["newTab"] == .bool(true)
         if newTab, payload["tabId"] != nil || ["back", "forward"].contains(payload["url"]?.stringValue ?? "") {
@@ -115,14 +110,6 @@ extension ChromeControlRuntime {
         }
         if resolved["expectedUserSequence"] == nil, let current,
             resolved["tabId"] == .int(current.tabID) { resolved["expectedUserSequence"] = current.userSequence }
-        if effect == .snapshot, let current, resolved["tabId"] == .int(current.tabID) {
-            // Scope/scroller describe the place. Limits belong to this call;
-            // an earlier default must not hold a new reader to an old cut.
-            for (key, value) in current.readingView where resolved[key] == nil && !["maxNodes", "maxTextChars"].contains(key) {
-                if key == "readCursor", resolved["find"] != nil { continue }
-                resolved[key] = value
-            }
-        }
         let reply: (response: JSONValue, channel: ChromeControlChannel)
         do {
             reply = try await performOnChannel(effect, payload: resolved, turn: turn, context: context)
@@ -136,7 +123,7 @@ extension ChromeControlRuntime {
             if case .object(let error)? = result["error"], error["code"] == .string("tab_not_owned"),
                case .int(let id)? = resolved["tabId"] { forgetTab(id) }
             if effect == .closeTab, result["tabClosed"] == .bool(true), case .int(let id)? = resolved["tabId"] { forgetTab(id) }
-            await refreshGroupTabs()
+            refreshGroupTabs()
             if channel === respondingChannel, !(effect == .closeTab && result["tabClosed"] == .bool(true)),
                effect != .navigate || result["outcome"] == .string("succeeded"),
                case .int(let id)? = result["tabId"], groupTabs[id] != nil {

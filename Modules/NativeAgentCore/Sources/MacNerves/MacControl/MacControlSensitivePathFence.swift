@@ -14,8 +14,6 @@ import UserNotifications
 // Blueprint: | `MacControlSensitivePathFence.swift` | `MacControlSensitivePathFence`: Protect data, OS/store mutation and parent paths without widening read fences |
 
 
-/// Foundation lacks O_NOFOLLOW semantics here, so a symlink swap between fencing and FileManager remains a TOCTOU risk. Callers re-resolve and re-fence
-/// immediately before syscalls to shrink, but not close, that window; Trust policy is separate.
 public enum MacControlSensitivePathFence {
     static let mcpServerConfig = "mcp/servers.json"
     static let jevCredential = ["jev", "credential.json"]
@@ -25,7 +23,6 @@ public enum MacControlSensitivePathFence {
     static let memoryVault = ["memory", "vault"]
     static let remoteIdentities = ["nextgen", "remote"]
 
-    /// Scope protected files to the app data root rather than global basenames.
     public static let bannedDataRootFiles: [String] = [
         "config.json",
         "trust_policy.json",
@@ -52,6 +49,8 @@ public enum MacControlSensitivePathFence {
         InstallPaths.current.bridgeConfigRelativePath + "/claude-bridge",
         ".ssh",
         ".gnupg",
+        ".aws",
+        ".codex/auth.json",
         "Library/Keychains",
         "Library/Accounts",
         "Library/Application Support/AddressBook",
@@ -92,7 +91,6 @@ public enum MacControlSensitivePathFence {
         jevCredential,
     ]
 
-    /// Full Mac grants user-space access, never mutation of OS files, launch services or app bundles.
     public static let protectedSystemMutationPrefixes: [String] = [
         "/System",
         "/bin",
@@ -119,7 +117,7 @@ public enum MacControlSensitivePathFence {
     }
 
     public static func credentialRoots(dataRoot: URL) -> [URL] {
-        SenseSandboxProfile.credentialRoots + [SwiftNativeManifestSigner(dataRoot: dataRoot).keyPath]
+        SenseSandboxProfile.credentialRoots + [ManifestSigner(dataRoot: dataRoot).keyPath]
             + ["providers", "codex_home", "codex_child_home"].map { dataRoot.appendingPathComponent($0, isDirectory: true) }
     }
 
@@ -135,20 +133,17 @@ public enum MacControlSensitivePathFence {
         return checkSingle(path: expanded)
     }
 
-    /// Moving or trashing a parent also mutates every protected path beneath it.
     public static func mutationReason(forPath rawPath: String) -> String? {
         if let reason = reason(forPath: rawPath) { return reason }
         let expanded = (rawPath as NSString).expandingTildeInPath
         return checkSingle(path: expanded, includingProtectedDescendants: true)
     }
 
-    /// Copy sources keep the OS floor; writes also preserve dedicated store ownership.
     public static func protectedSystemMutationReason(forPath rawPath: String, write: Bool = true) -> String? {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return "protected_system_path_denied: empty path" }
         let expanded = (trimmed as NSString).expandingTildeInPath
         let path = normalizedPath(expanded)
-        // Both raw file routes leave these bytes to their dedicated owners.
         let ownedStores = ["mac_control", "her_screen", "activity_watch", "experiences",
                            "mac_control_audit.jsonl", "mac_control_audit.jsonl.lock"]
         let roots = [swiftDataRootPath, NSHomeDirectory() + "/Library/Application Support/NativeAgent"]
@@ -197,7 +192,6 @@ public enum MacControlSensitivePathFence {
             }
             let root = normalizedPath(rootRaw)
             if let relative = NativeAgentWorkspaceRoot.relativePath(target, under: root), !relative.isEmpty {
-                // Backup payloads contain another data root and must preserve the same protected paths.
                 if let payload = relative.range(of: "^backups/[^/]+/data/", options: .regularExpression),
                    let reason = checkSingle(path: root + "/" + relative[payload.upperBound...], includingProtectedDescendants: includingProtectedDescendants) {
                     return reason

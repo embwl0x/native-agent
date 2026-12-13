@@ -170,7 +170,6 @@ public struct ContextExpander: Sendable {
         if let failure = ContextSelector.commonEligibilityFailure(
             for: atom, generationID: generationID, source: source, need: need, now: Date()
         ) { throw failure.expansionError }
-        // Admission follows the offered representation, not the full body's length: a short summary can omit a body below the render threshold.
         let omittedInPacket = offeredSelectedItems.contains { item in
                 item.pointer == pointer
                     && item.isExpandable(thresholdChars: need.packetAtomExpandThresholdChars)

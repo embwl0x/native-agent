@@ -2,8 +2,6 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `BodyReport.swift` | Process-life report log and bounded tail read |
 
-/// The record of the app's lives. A crash cannot write the trace, so each process writes its own boundaries to one append-only file: a launch
-/// line opens a life, and it ends in an exit line (it quit), a fatal signal line, or nothing at all (killed outright, force quit, power loss).
 public enum BodyReport {
     public static func crashBreadcrumbs(_ dataRoot: URL) -> URL { dataRoot.appendingPathComponent("logs/crash-breadcrumbs.log") }
     public static let launchMark = "NativeAgent launched "
@@ -41,7 +39,6 @@ public enum BodyReport {
                 lives[lives.count - 1].endedAt = at.isEmpty ? nil : at
             }
         }
-        // Only the newest launch can be this process; an older line naming the same pid is an earlier process given a reused pid.
         if let runningIndex, runningIndex == lives.count - 1, lives[runningIndex].ended == nil { lives[runningIndex].ended = "running now" }
         return lives.suffix(count).reversed().map { life -> JSONValue in
             .object(["started_at": .string(life.started),

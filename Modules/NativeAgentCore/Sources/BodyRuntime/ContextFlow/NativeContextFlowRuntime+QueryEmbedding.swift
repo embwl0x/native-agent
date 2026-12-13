@@ -46,7 +46,6 @@ extension NativeContextFlowRuntime {
             return ContextQueryEmbeddingTicket(unavailable: runtime.lastLoadError
                 ?? "the memory-search model is not loaded", repairRequired: !runtime.modelLoadable)
         }
-        // Backend inspection suspends; stop/reload must prevent admission against a drained runtime.
         guard epoch == semanticQueryEpoch, lifecycle == nil, self.coordinator === coordinator,
               !Task.isCancelled else {
             return ContextQueryEmbeddingTicket(unavailable: Self.retiredSemanticQueryCause, repairRequired: false)
@@ -62,7 +61,7 @@ extension NativeContextFlowRuntime {
             }
         } catch {
             return ContextQueryEmbeddingTicket(
-                unavailable: "Saved identity is unreadable: \(error.localizedDescription). Repair memory/profile.json before name-aware recall.")
+                unavailable: "Saved identity is unreadable: \(error.localizedDescription). \(PersonaCompiler.profileRepairInstruction)")
         }
         func namedReading(_ words: String) -> String? {
             guard let incoming, let names else { return nil }
@@ -76,7 +75,6 @@ extension NativeContextFlowRuntime {
             return ContextQueryEmbeddingTicket(unavailable: "The follow-up's own words exceed the semantic reader's 8 KB bound.", repairRequired: false)
         }
         let ownTexts = own.map { [$0] + (namedReading($0).map { [$0] } ?? []) } ?? []
-        // Use the snapshot's vector-space identity without rereading backend/mode files.
         guard let embeddingEpoch = runtime.embeddingEpoch else {
             return ContextQueryEmbeddingTicket(unavailable: "the memory-search model named no vector space")
         }
@@ -100,7 +98,6 @@ extension NativeContextFlowRuntime {
         }
         if let pending = semanticQueryTickets[key] { return pending }
 
-        // Bounded admission reports unavailable; it never substitutes lexical recall.
         guard semanticQueryTasks.count < Self.maximumConcurrentSemanticQueries else {
             return ContextQueryEmbeddingTicket(unavailable: "\(Self.maximumConcurrentSemanticQueries) query embeddings are already in flight",
                 repairRequired: false)

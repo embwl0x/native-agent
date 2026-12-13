@@ -32,10 +32,8 @@ public struct StablePromptKernelKey: Hashable, Comparable, Sendable {
     }
 }
 
-/// Pre-rendered stable prompt bytes. Dynamic turn, runtime, and organism state must remain outside this value.
 public struct StablePromptKernel: Sendable, Equatable {
     public let key: StablePromptKernelKey
-    /// Selection captured by the builder of this published kernel, not the preference observed after asynchronous compilation. Nil means default.
     public let requestedPersonaOverride: String?
     public let renderedPrompt: String
     public let surfaceGuidance: String

@@ -4,22 +4,24 @@ import SenseCore
 import Foundation
 // Blueprint: | `DeskModels.swift` | Shared Desk enum vocabulary and JSON scalar interpretation |
 
-// Stable handles identify items; monotonic per-parent aliases never renumber when siblings close.
 
 
 public enum CadenceMode: String, Sendable, CaseIterable, Equatable {
     case manual, on_ask, tick, event, daily, weekly, blocked_watch
+
+    package static let names = allCases.map(\.rawValue)
 }
 
 public enum NotifyLevel: String, Sendable, CaseIterable, Equatable {
     case quiet, digest, direct, urgent
+
+    package static let names = allCases.map(\.rawValue)
 }
 
 public enum ArchiveFinalStatus: String, Sendable, CaseIterable, Equatable {
     case done, canceled, superseded
 }
 
-/// Only dossier- and cap-gated openPursuit creates agent origin; omitted origin means owner.
 public enum DeskOrigin: String, Sendable, CaseIterable, Equatable {
     case owner, agent, system
 
@@ -32,7 +34,6 @@ func jsonInt(_ obj: [String: JSONValue], _ key: String) -> Int? {
     return nil
 }
 
-/// Omitted collections are empty; present collections must decode completely so no stored member is lost.
 func deskStoredCollection<T>(_ value: JSONValue?, decode: (JSONValue) -> T?) -> [T]? {
     guard let value else { return [] }
     guard case .array(let rows) = value else { return nil }

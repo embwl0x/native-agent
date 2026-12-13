@@ -3,7 +3,6 @@ import Foundation
 
 // Blueprint: | `NativeContextMemoryProvenance.swift` | `NativeContextMemoryProvenance.attach`: advisory lookup on the exact lease |
 
-/// Provenance is advisory: keep the packet identity-free and never invent a record identity for an index miss.
 struct NativeContextMemoryProvenanceResolution: Sendable, Equatable {
     let requestedMemoryAtomCount: Int
     let resolvedMemoryAtomCount: Int
@@ -14,7 +13,6 @@ struct NativeContextMemoryProvenanceResolution: Sendable, Equatable {
 }
 
 enum NativeContextMemoryProvenance {
-    /// Attach to the exact prepared-turn lease; rewrapping could release its live generation early.
     static func attach(
         to prepared: ContextPreparedTurn
     ) -> NativeContextMemoryProvenanceResolution {
@@ -27,8 +25,8 @@ enum NativeContextMemoryProvenance {
                 return nil
             }
         }
-        // The why receipt includes all scored candidates; only selected records count as use.
-        let requested = Set(memoryAtomIDs + packet.receipt.candidateScores.map(\.atomID) + packet.associationPointers.map(\.atomID))
+        let requested = Set(memoryAtomIDs + packet.receipt.candidateScores.map(\.atomID) + packet.associationPointers.map(\.atomID)
+            + packet.receipt.withheldAgreements.keys)
         let records = Dictionary(prepared.generation.sources.compactMap { source -> (ContextSourceID, String)? in
             guard source.descriptor.owner == MemoryContext.owner,
                   let recordID = MemoryContext.recordID(inLocator: source.descriptor.canonicalLocator) else { return nil }

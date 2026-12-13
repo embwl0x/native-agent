@@ -3,15 +3,89 @@ import Foundation
 import Synchronization
 import Darwin
 import PersistenceCore
-// Blueprint: | `FileBackedDreamDiary.swift` | Publish and read checked file-backed diary entries |
+// Blueprint: | `FileBackedDreamDiary.swift` | Publish and read checked diary entries and advance their shared cutoff record |
 
 public struct FileBackedDreamDiary: Sendable {
+    static let cutoffSource = "dream_diary/.dream_state.json"
+    let cutoffPath: URL
     private let diaryDir: URL
-    // Do not store non-Sendable FileManager; use its default inline for read-only filesystem operations.
     private var fm: FileManager { .default }
 
     public init(dataRoot: URL) {
         self.diaryDir = dataRoot.appendingPathComponent("dream_diary", isDirectory: true)
+        self.cutoffPath = dataRoot.appendingPathComponent(Self.cutoffSource)
+    }
+
+    func readCutoff() throws -> (lastDreamedAt: Date, materialThrough: Date?)? {
+        let data: Data
+        do { data = try Data(contentsOf: cutoffPath) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+        let fields: [String: JSONValue]?
+        do { fields = try JSONValue.parse(data).objectValue }
+        catch { throw PersistenceCoreError.ioFailure("Dream cutoff could not decode \(cutoffPath.path): \(error)") }
+        let material = fields?["materialThrough"]
+        let materialThrough = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(material?.stringValue)
+        guard let lastDreamedAt = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(fields?["lastDreamedAt"]?.stringValue),
+              material == nil || materialThrough != nil else {
+            throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: cutoffPath.path])
+        }
+        return (lastDreamedAt, materialThrough)
+    }
+
+    func publish(_ publication: DreamPendingWork.Publication, date: String, identity: String) throws {
+        let path = diaryDir.appendingPathComponent("\(date).md")
+        let current: Data?
+        do { current = try Data(contentsOf: path) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { current = nil }
+        let activeHasIdentity: Bool
+        if let current {
+            guard let text = String(data: current, encoding: .utf8) else { throw CocoaError(.fileReadCorruptFile) }
+            activeHasIdentity = text.components(separatedBy: "\n").contains(identity)
+        } else {
+            activeHasIdentity = false
+        }
+        let alreadyPublished = try activeHasIdentity || archivedEntryContains(identity, date: date)
+        guard alreadyPublished || current == publication.previousDiary else {
+            throw PersistenceCoreError.ioFailure("dream diary changed before its captured publication landed; preserved for repair: \(path.path)")
+        }
+        try advanceCutoff(to: publication.consumedThrough, materialThrough: publication.materialThrough) {
+            guard !alreadyPublished else { return }
+            try DurableFiles.writeDataAtomicDurable(publication.entry, to: path)
+        }
+    }
+
+    private func archivedEntryContains(_ identity: String, date: String) throws -> Bool {
+        guard let year = try archiveYear(for: date) else { return false }
+        let root = diaryDir.standardizedFileURL.resolvingSymlinksInPath().path
+        var readFailure: (any Error)?
+        for name in try fm.contentsOfDirectory(atPath: year.path) where name.hasSuffix(".md") {
+            guard Self.day(from: (name as NSString).deletingPathExtension) == date else { continue }
+            let path = year.appendingPathComponent(name)
+            do {
+                let resolved = path.standardizedFileURL.resolvingSymlinksInPath().path
+                guard let tail = NativeAgentWorkspaceRoot.relativePath(resolved, under: root), !tail.isEmpty,
+                      try entryPathExists(path, kind: mode_t(S_IFREG)) else {
+                    throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: path.path])
+                }
+                let text = try String(contentsOf: path, encoding: .utf8)
+                if text.components(separatedBy: "\n").contains(identity) { return true }
+            } catch {
+                readFailure = readFailure ?? error
+            }
+        }
+        if let readFailure { throw readFailure }
+        return false
+    }
+
+    private func advanceCutoff(to date: Date, materialThrough: Date?, publishing publishEntry: () throws -> Void) throws {
+        let saved = try readCutoff()
+        let mark = saved.map { max($0.lastDreamedAt, date) } ?? date
+        var fields: [String: JSONValue] = ["lastDreamedAt": .string(NativeTimestampFormat.fractionalZulu(mark))]
+        if let material = [saved?.materialThrough, materialThrough].compactMap({ $0 }).max() {
+            fields["materialThrough"] = .string(NativeTimestampFormat.fractionalZulu(material))
+        }
+        try publishEntry()
+        try DurableFiles.writeDataAtomicDurable(JSONValue.object(fields).serializedData(pretty: false), to: cutoffPath)
     }
 
     public enum Location: Sendable { case active, includingArchives }
@@ -28,12 +102,10 @@ public struct FileBackedDreamDiary: Sendable {
         let day = String(stem.prefix(10))
         guard day.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil else { return nil }
         if stem == day { return day }
-        // Include collision copies retained by the archive writer under day-plus-UUID names.
         guard stem.dropFirst(10).first == "_", UUID(uuidString: String(stem.dropFirst(11))) != nil else { return nil }
         return day
     }
 
-    /// Discovery cannot choose active/history coverage for callers; use local calendar days for window bounds.
     public func discover(
         in location: Location, matching filenames: Filenames,
         since: Date? = nil
@@ -50,7 +122,6 @@ public struct FileBackedDreamDiary: Sendable {
         }
     }
 
-    /// Include empty and absent traversal directories so later diary membership changes can reach the watcher.
     public func observationPaths() throws -> [URL] {
         var failure: (any Error)?
         let discovery = diaryFiles(in: .includingArchives, matching: .markdown) { _, error in
@@ -91,7 +162,6 @@ public struct FileBackedDreamDiary: Sendable {
         var found: [DiaryFile] = []
         var storage = "readable"
         var directories: [URL] = []
-        // An unreadable existing directory is failure; only an absent directory is an empty diary.
         func names(in directory: URL) -> [String] {
             directories.append(directory)
             do { return try fm.contentsOfDirectory(atPath: directory.path) } catch {
@@ -229,6 +299,31 @@ public struct FileBackedDreamDiary: Sendable {
         case entry(DreamEntry, archived: Bool)
     }
 
+    private func entryPathExists(_ url: URL, kind: mode_t) throws -> Bool {
+        var info = stat()
+        let path = url.path
+        if unsafe lstat(path, &info) != 0 {
+            let code = errno
+            if code == ENOENT { return false }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: path])
+        }
+        if info.st_mode & mode_t(S_IFMT) == mode_t(S_IFLNK), unsafe stat(path, &info) != 0 {
+            let code = errno
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: path])
+        }
+        guard info.st_mode & mode_t(S_IFMT) == kind else {
+            throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: path])
+        }
+        return true
+    }
+
+    private func archiveYear(for date: String) throws -> URL? {
+        let archive = diaryDir.appendingPathComponent("archive", isDirectory: true)
+        guard try entryPathExists(archive, kind: mode_t(S_IFDIR)) else { return nil }
+        let year = archive.appendingPathComponent(String(date.prefix(4)), isDirectory: true)
+        return try entryPathExists(year, kind: mode_t(S_IFDIR)) ? year : nil
+    }
+
     public func getEntryResult(_ dateKey: String) throws -> ByDateResult {
         func storage() -> String {
             diaryFiles(in: .active, matching: .markdown) { _, _ in }.storage
@@ -242,16 +337,16 @@ public struct FileBackedDreamDiary: Sendable {
             return .badPath(storage: storage())
         }
         var url = diaryDir.appendingPathComponent("\(trimmed).md")
+        guard try entryPathExists(diaryDir, kind: mode_t(S_IFDIR)) else { return .notFound(storage: "missing") }
+        let activeExists = try entryPathExists(url, kind: mode_t(S_IFREG))
         let resolvedDir = diaryDir.standardizedFileURL.resolvingSymlinksInPath().path
         let resolvedFile = url.standardizedFileURL.resolvingSymlinksInPath().path
         guard let tail = NativeAgentWorkspaceRoot.relativePath(resolvedFile, under: resolvedDir), !tail.isEmpty else { return .badPath(storage: storage()) }
 
-        // Archived entries use the same validated stem and containment rules as active entries.
-        if !fm.fileExists(atPath: url.path) {
-            let archived = diaryDir.appendingPathComponent("archive", isDirectory: true)
-                .appendingPathComponent(String(trimmed.prefix(4)), isDirectory: true)
-                .appendingPathComponent("\(trimmed).md")
-            guard fm.fileExists(atPath: archived.path) else { return .notFound(storage: storage()) }
+        if !activeExists {
+            guard let year = try archiveYear(for: trimmed) else { return .notFound(storage: "present") }
+            let archived = year.appendingPathComponent("\(trimmed).md")
+            guard try entryPathExists(archived, kind: mode_t(S_IFREG)) else { return .notFound(storage: "present") }
             guard let tail = NativeAgentWorkspaceRoot.relativePath(
                 archived.standardizedFileURL.resolvingSymlinksInPath().path,
                 under: resolvedDir

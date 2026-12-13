@@ -8,7 +8,6 @@ extension AbilityStore {
         public typealias Subject = NSString
         public let part: String
     }
-    /// Notebook mutations share the deletion lock; backup includes notebooks except news/ledger, while export/sharing/sync exclude them.
     package static let notebookValueBytes = 262_144
     private static let notebookTotalBytes = 2_097_152
     private static let notebookMaxKeys = 256
@@ -228,9 +227,8 @@ extension AbilityStore {
                 .object(["key": .string(before.key), "before": before.row, "after": try listRow(before.key) ?? .null,
                          "bytes": .int(Int64(data.count - before.bytes))])
             } else { nil }
-            do { try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: notebook) }
+            do { try DurableFiles.writeDataAtomicDurable(data, to: notebook) }
             catch {
-                // The durable write can fail after rename.
                 writeUncertain()
                 throw error
             }

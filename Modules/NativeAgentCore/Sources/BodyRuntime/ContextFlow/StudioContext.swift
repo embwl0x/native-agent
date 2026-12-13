@@ -10,16 +10,13 @@ import SenseCore
 struct StudioContext: ContextCompiledProjectionProvider, Sendable {
     static let owner = "nativeagent.studio"
     static let schemaVersion = "studio-context-projection-v2"
-    /// Journal appends invalidate this namespace so a new entry is reachable on the next turn.
     static let invalidationNamespace = "studio"
     static let maximumPointers = 96
     static var canonSourceID: ContextSourceID { ContextStableID.source(owner: owner, locator: "studio/canon") }
     static var shelfSourceID: ContextSourceID { ContextStableID.source(owner: owner, locator: "studio/working_shelf") }
     static let maximumEntriesPerWork = 3
-    /// All pointers share neutral confidence to avoid scoring judgments.
     static let pointerConfidence = 0.5
 
-    /// Personal-surface disclosure keeps aesthetic life private by default and off Slack.
     static let surfaces: Set<ContextSurface> = Set(
         MemoryRecordDisclosurePolicy.localPrivateSurfaces.map(ContextSurface.init(rawValue:))
     )
@@ -29,11 +26,11 @@ struct StudioContext: ContextCompiledProjectionProvider, Sendable {
     let invalidationSourceURL: URL?
     private let canonURL: URL
 
-    private let store: SwiftNativeStudioStore
+    private let store: StudioStore
     private let shelf: StudioWorkingShelf
 
     init(dataRoot: URL = PersistenceCore.defaultDataRoot()) {
-        self.store = SwiftNativeStudioStore(dataRoot: dataRoot)
+        self.store = StudioStore(dataRoot: dataRoot)
         self.shelf = StudioWorkingShelf(dataRoot: dataRoot)
         self.invalidationSourceURL = store.journalPath.standardizedFileURL
         self.canonURL = dataRoot.appendingPathComponent("studio/canon/canon.jsonl").standardizedFileURL
@@ -43,7 +40,7 @@ struct StudioContext: ContextCompiledProjectionProvider, Sendable {
         guard change.semantic, invalidationNamespaces.contains(change.namespace) else { return false }
         guard let locator = change.canonicalLocator else { return true }
         let url = URL(fileURLWithPath: locator).standardizedFileURL
-        return url == invalidationSourceURL || url == canonURL
+        return url == invalidationSourceURL || url == canonURL || url == shelf.path.standardizedFileURL
     }
 
     func compiledProjection(
@@ -103,7 +100,6 @@ struct StudioContext: ContextCompiledProjectionProvider, Sendable {
 }
 
 extension StudioContext {
-    /// A separate bounded atom preserves exact titles and journal pointers independently of journal availability.
     static func prepareShelfPointer(_ slots: [StudioWorkingShelf.Slot]) -> ContextCompiledSource? {
         guard !slots.isEmpty else { return nil }
         let line = "Working shelf: " + slots.map(\.title).joined(separator: "; ") + "; open with app studio.shelf"
@@ -126,7 +122,6 @@ extension StudioContext {
         return ContextCompiledSource(descriptor: descriptor, sourceHash: sourceHash, atoms: [atom])
     }
 
-    /// Group entries by work so maximumAtomsPerSource prevents one revisited work consuming the studio budget.
     static func prepare(
         _ entries: [StudioJournalEntry], sourceIDs: Set<ContextSourceID>? = nil
     ) -> (sources: [ContextCompiledSource], failures: [ContextSourceID: String]) {
@@ -143,7 +138,6 @@ extension StudioContext {
         var failures: [ContextSourceID: String] = [:]
         for key in grouped.keys.sorted() {
             guard remaining > 0, let all = grouped[key], !all.isEmpty else { continue }
-            // Newest first: reach the entry that revised the judgment before the one it revised.
             let ordered = Array(
                 all.sorted { lhs, rhs in
                     if lhs.recordedAt != rhs.recordedAt { return lhs.recordedAt > rhs.recordedAt }
@@ -232,7 +226,6 @@ extension StudioContext {
         )
     }
 
-    /// Keep judgments in the journal; canon pointers must lead back to the original entries.
     static func canonBody(_ member: StudioCanonMember) -> String {
         let title = TextClipping.prefix(NativeContextProjectionText.clean(member.workTitle), to: 120)
         guard !title.isEmpty else { return "" }
@@ -256,7 +249,6 @@ extension StudioContext {
         [fold(work.title), fold(work.creator ?? "")].joined(separator: "\u{1f}")
     }
 
-    /// Omit the response so a pointer cannot pre-empt the judgment.
     static func body(_ entry: StudioJournalEntry) -> String {
         let title = TextClipping.prefix(NativeContextProjectionText.clean(entry.work.title), to: 120)
         guard !title.isEmpty else { return "" }
@@ -268,11 +260,9 @@ extension StudioContext {
             head += " (" + TextClipping.prefix(medium, to: 48) + ")"
         }
         var parts = [head, "journal \(entry.id)", "stance \(entry.stance.kind.rawValue)"]
-        // Mark withdrawn claims on the pointer so corrections are visible before the entry is pulled.
         if let latest = entry.amendments.last {
             parts.append("corrected \(latest.amendedOn)")
         }
-        // Refs stay text; context projection cannot open a path or fetch a URL.
         if let ref = entry.artifactRefs.first.map(NativeContextProjectionText.clean), !ref.isEmpty {
             parts.append("ref \(TextClipping.prefix(ref, to: 120))")
         }
@@ -333,7 +323,6 @@ extension StudioContext {
         return result
     }
 
-    /// Only selection-key tokens may trigger recall; judgment words could pull unrelated works.
     static func triggers(_ work: StudioWork) -> [String] {
         let text = [work.title, work.creator ?? "", work.medium ?? ""].joined(separator: " ")
         return NativeContextProjectionText.triggers(text)

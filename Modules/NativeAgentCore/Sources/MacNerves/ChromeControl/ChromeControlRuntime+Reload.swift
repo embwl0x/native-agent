@@ -8,13 +8,31 @@ import NativeAgentShared
 // Blueprint: | `ChromeControlRuntime+Reload.swift` | Accept Chrome reload only on a tab-ready reconnect with matching shipped identity, browser PID and birth stamp |
 
 extension ChromeControlRuntime {
-    /// Compare exactly the two code values status prints; shipped-version policy is separate.
+    private static let unconfirmedReloadRemedy = JSONValue.object([
+        "kind": .string("inspect"),
+        "next_call": .object(["tool": .string("app"), "input": .object(["action": .string("chrome.status")])]),
+        "instruction": .string("Check the accepted Chrome version before relying on the reload."),
+    ])
+
+    static func settleRestoredReload(_ facts: inout ChromeConnectionFacts) -> Bool {
+        guard case .object(var receipt)? = facts.extensionReload,
+              let status = receipt["status"]?.stringValue,
+              ExtensionReloadAttempt.isPending(status) else { return false }
+        let settledAt = Date()
+        receipt["status"] = .string("unconfirmed")
+        receipt["completed_at"] = dateJSON(settledAt)
+        receipt["reason"] = .string("NativeAgent restarted before it could verify the Chrome extension reload. Its effect is unknown.")
+        receipt["remedy"] = unconfirmedReloadRemedy
+        facts.extensionReload = .object(receipt)
+        facts.extensionReloadAt = settledAt
+        return true
+    }
+
     var acceptedExtensionMatchesFolder: Bool? {
         guard channel != nil, let running = facts.extensionCode, let folder = extensionFiles?.code else { return nil }
         return running == folder
     }
 
-    /// Setup and reload must additionally prove the shipped version on a tab-ready connection.
     var acceptedExtensionMatchesShipped: Bool? {
         guard readyChannel != nil, let files = extensionFiles, let version = facts.extensionVersion,
               let matchesFolder = acceptedExtensionMatchesFolder else { return nil }
@@ -38,8 +56,10 @@ extension ChromeControlRuntime {
         var afterCode: String?
         var completedAt: Date?
         var reason: String?
+        var interruptionRemedy: JSONValue?
         var attempts: Int?
-        var pending: Bool { phase == "sending" || phase == "awaiting_reconnect" }
+        var pending: Bool { Self.isPending(phase) }
+        static func isPending(_ phase: String) -> Bool { phase == "sending" || phase == "awaiting_reconnect" }
         var receipt: JSONValue { .object([
             "id": .string(id), "action": .string("chrome.reload_extension"),
             "source": .string(source.rawValue),
@@ -59,11 +79,8 @@ extension ChromeControlRuntime {
         ]) }
         private var remedy: JSONValue {
             guard completedAt != nil, phase != "succeeded" else { return .null }
-            if phase == "unconfirmed" {
-                return .object(["kind": .string("inspect"), "next_call": .object(["tool": .string("app"),
-                    "input": .object(["action": .string("chrome.status")])]),
-                    "instruction": .string("Check the accepted Chrome version before relying on the reload.")])
-            }
+            if let interruptionRemedy { return interruptionRemedy }
+            if phase == "unconfirmed" { return ChromeControlRuntime.unconfirmedReloadRemedy }
             return Repair.remedy(owner: "Chrome / extension reload", nextCall: .object(["tool": .string("app"),
                 "input": .object(["action": .string("chrome.reload_extension")])]), tap: nil)
         }
@@ -91,14 +108,12 @@ extension ChromeControlRuntime {
                     "raw view · accepted Chrome extension greeting and registered folder code digest; previous reload attempts are last-seen history."),
             ])
         }
-        // A stored successful reload is history, not proof of current code.
         if case .object(let receipt)? = latest,
            receipt["status"] != .string("succeeded"), receipt["status"] != .string("matched") { return .object(receipt) }
         return .null
     }
 
     func readExtensionFiles(fresh: Bool = false, context: MacOperationContext) {
-        // Content follows file events; permission-only changes need an access check.
         let access = Dictionary(uniqueKeysWithValues: extensionFilePaths.map {
             ($0, FileManager.default.isReadableFile(atPath: $0.path))
         })
@@ -130,7 +145,6 @@ extension ChromeControlRuntime {
                 await self?.extensionFilesChanged(events, context: context)
             }
         }
-        // The initial edge after FileChangeEvents arms closes the read-before-watch gap.
     }
 
     private func extensionFilesChanged(_ events: FileChangeEvents, context: MacOperationContext) async {
@@ -140,7 +154,6 @@ extension ChromeControlRuntime {
         await reloadIfNeeded( context: context)
     }
 
-    /// Explicit retry remains available; only an accepted attach completes reload.
     public func reloadExtension(source: ReloadSource = .manual, turn: Turn, context: MacOperationContext) async throws -> JSONValue {
         try await authorizeEffect(origin: turn.chromeOrigin, turn: turn)
         let joinedID = extensionReload.flatMap { $0.pending ? $0.id : nil }
@@ -205,7 +218,8 @@ extension ChromeControlRuntime {
             reason: "Extension reload failed: \(reason). Call chrome.reload_extension to try explicitly; no automatic retry.")
     }
 
-    func finishExtensionReload(phase: String, after: String? = nil, afterCode: String? = nil, folderCode: String? = nil, reason: String? = nil) {
+    func finishExtensionReload(phase: String, after: String? = nil, afterCode: String? = nil, folderCode: String? = nil,
+                               reason: String? = nil, interruptionRemedy: JSONValue? = nil) {
         guard var attempt = extensionReload, attempt.pending else { return }
         reconnectDeadline?.cancel()
         reconnectDeadline = nil
@@ -214,6 +228,7 @@ extension ChromeControlRuntime {
         attempt.afterCode = afterCode
         attempt.diskCode = folderCode
         attempt.reason = reason
+        attempt.interruptionRemedy = interruptionRemedy
         attempt.completedAt = Date()
         extensionReload = attempt
         facts.extensionReload = attempt.receipt
@@ -243,7 +258,6 @@ extension ChromeControlRuntime {
                 effects: .none, owner: "Chrome / registered extension and browser identity",
                 nextCall: ToolFailureError.call("app", ["action": .string("chrome.setup")]))
         }
-        // Reload reads Chrome's registered folder, which must hold the shipped version.
         guard files.diskVersion == files.shippedVersion else {
             throw ToolFailureError("""
                 Chrome's extension folder (\(files.path)) holds \(files.diskVersion), not the shipped \(files.shippedVersion). Load the current copy.
@@ -259,7 +273,6 @@ extension ChromeControlRuntime {
         let pair = files.shippedVersion + "/" + before
         let insertedPair = automaticReloadPairs.insert(pair).inserted
         let generation = listenerGeneration
-        // Reload drops the connection; one request deadline bounds the wait for its reconnect.
         defer {
             if generation == listenerGeneration, extensionReload?.id == id, extensionReload?.phase == "awaiting_reconnect" {
                 reconnectDeadline?.cancel()
@@ -300,7 +313,6 @@ extension ChromeControlRuntime {
             guard generation == listenerGeneration else { return }
             if extensionReload?.id == id {
                 if case ChromeControlRuntimeError.outcomeUnknown = error, extensionReload?.pending == true {
-                    // Lost acknowledgement/cancellation preserves the dispatched reload until reconnect/termination.
                     extensionReload?.phase = "awaiting_reconnect"
                     extensionReload?.reason = """
                         Reload dispatch is unconfirmed: \(error.localizedDescription). Awaiting an accepted reconnect; the extension can retry a retained \

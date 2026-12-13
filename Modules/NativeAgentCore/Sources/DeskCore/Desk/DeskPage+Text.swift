@@ -2,6 +2,7 @@ import NativeAgentShared
 import Foundation
 import NativeAgentCore
 import PersistenceCore
+import SenseCore
 // Blueprint: | `DeskPage+Text.swift` | `DeskPage`: compact board and exact-record text, sequencing segments and duration presentation |
 
 
@@ -28,7 +29,7 @@ public enum DeskPage {
             let kids = plan.children[item.handle] ?? []
             let listKids = kids.count >= 2 || (kids.count == 1 && childHighlight(item, plan: plan) == nil)
             if listKids {
-                for kid in kids.sorted(by: { SwiftNativeDeskStore.aliasSeq($0.alias) < SwiftNativeDeskStore.aliasSeq($1.alias) }) {
+                for kid in kids.sorted(by: { DeskStore.aliasSeq($0.alias) < DeskStore.aliasSeq($1.alias) }) {
                     var kidSegs = ["  \(kid.alias) \(kid.status == .watch ? kid.status.rawValue : statusToken(kid, plan: plan)) \(kid.title)"]
                     kidSegs.append(contentsOf: sequencingSegments(kid, in: state, plan: plan, includeRollup: false))
                     lines.append(kidSegs.joined(separator: " · "))
@@ -87,7 +88,6 @@ public enum DeskPage {
     }
 
 
-    /// Cap recent closed rows across both done and canceled work because each has zero live signal.
     public static func cappedTopLevel(_ children: [String?: [DeskItem]]) -> [DeskItem] {
         let top = children[nil] ?? []
         let open = top.filter { !$0.status.isTerminal }
@@ -101,7 +101,7 @@ public enum DeskPage {
     }
 
     public static func lastActive(_ item: DeskItem, in children: [String?: [DeskItem]]) -> String {
-        SwiftNativeDeskStore.descendants(of: item.handle, in: children).map(\.updatedAt).max()
+        DeskStore.descendants(of: item.handle, in: children).map(\.updatedAt).max()
             .map { max($0, item.updatedAt) } ?? item.updatedAt
     }
 
@@ -145,7 +145,7 @@ public enum DeskPage {
 
     static func childHighlight(_ item: DeskItem, plan: DeskSequencing.Plan) -> String? {
         let kids = (plan.children[item.handle] ?? []).filter { plan.byHandle[$0.handle]?.isReady ?? true }
-            .sorted { SwiftNativeDeskStore.aliasSeq($0.alias) < SwiftNativeDeskStore.aliasSeq($1.alias) }
+            .sorted { DeskStore.aliasSeq($0.alias) < DeskStore.aliasSeq($1.alias) }
         if let nowChild = kids.first(where: { $0.status == .now }) {
             return "now \(nowChild.title)"
         }
@@ -173,7 +173,6 @@ public enum DeskPage {
     }
 
 
-    /// Round to the nearest unit so ISO drift cannot tip a boundary down by a millisecond.
     static func humanDuration(_ seconds: TimeInterval) -> String {
         let s = max(0, seconds)
         if s < 3600 { return String(format: "%.0f", (s / 60).rounded()) + "m" }
@@ -204,7 +203,7 @@ public extension DeskPage {
         in state: DeskState,
         noteCap: Int = 30,
         dataRoot: URL, peerName: (String) -> String?
-    ) -> String {
+    ) throws -> String {
         var lines: [String] = []
         func alias(_ handle: String) -> String {
             state.items.first { $0.handle == handle }?.alias ?? handle
@@ -228,11 +227,28 @@ public extension DeskPage {
         lines.append("  opened \(item.openedAt) · updated \(item.updatedAt)"
             + (item.closedAt.map { " · closed \($0)" } ?? ""))
 
-        // Reverse edges reveal who waits on this item, which its own dependencies cannot show.
         if !item.blockedOn.isEmpty {
             lines.append("  depends on:")
             for handle in item.blockedOn {
-                lines.append("    \(alias(handle)) \(statusOf(handle)) \(titleOf(handle))")
+                if handle.hasPrefix("exp:") {
+                    try Task.checkCancellation()
+                    let id = String(handle.dropFirst(4))
+                    let condition: String
+                    do {
+                        if let experience = try ExperienceStore.at(dataRoot).recordedExperience(id) {
+                            condition = experience.isOpen ? "open" : "settled"
+                        } else {
+                            condition = "unresolved"
+                        }
+                    } catch let stopped as CancellationError {
+                        throw stopped
+                    } catch {
+                        condition = "unavailable"
+                    }
+                    lines.append("    \(handle) condition \(condition)")
+                } else {
+                    lines.append("    \(alias(handle)) \(statusOf(handle)) \(titleOf(handle))")
+                }
             }
         }
         let dependents = state.items.filter { $0.blockedOn.contains(item.handle) }
@@ -243,7 +259,7 @@ public extension DeskPage {
             }
         }
         let kids = state.children(of: item.handle)
-            .sorted { SwiftNativeDeskStore.aliasSeq($0.alias) < SwiftNativeDeskStore.aliasSeq($1.alias) }
+            .sorted { DeskStore.aliasSeq($0.alias) < DeskStore.aliasSeq($1.alias) }
         if !kids.isEmpty {
             lines.append("  parts:")
             for kid in kids {
@@ -271,7 +287,6 @@ public extension DeskPage {
         return lines.joined(separator: "\n")
     }
 
-    /// Render identity first so stale cached labels cannot hide the actual destination.
     static func refLine(_ ref: DeskRef) -> String {
         switch ref.kind {
         case let .file(path, line, label):
@@ -297,7 +312,9 @@ public extension DeskPage {
         case let .note(text):
             return "note \(text)"
         case let .step(step):
-            return "queued \(step.when)" + (step.card.map { " \($0)" } ?? "") + ": \(step.words)"
+            return (step.causalWait.map { "waits for " + $0.trigger.words } ?? "queued \(step.when)" + (step.card.map { " \($0)" } ?? ""))
+                + (step.words.isEmpty ? "" : ": \(step.words)")
+                + (step.statusIsUnreadable ? " · saved step status unreadable" : "")
                 + (step.actionText.map { " · habit \($0)" } ?? "")
                 + (step.source.map { " · inferred from \"\($0)\"" } ?? "")
                 + (step.peers + step.elevated).map { " · from \($0)'s turn" }.joined()

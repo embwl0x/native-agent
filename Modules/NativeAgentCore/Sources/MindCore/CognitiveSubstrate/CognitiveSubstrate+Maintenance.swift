@@ -26,7 +26,6 @@ extension CognitiveSubstrate {
     @discardableResult
     public func runMicrocycleChecked(reason: String) async throws -> CognitiveWorkspaceSnapshot? {
         await waitForMaintenanceTransition()
-        // Hand commit exclusion directly to waiters so dirty follow-ups cannot be dropped or interleaved with maintenance.
         if maintenanceCommitInFlight {
             let done = ScopedWaiter()
             microcycleWaiters.append(done)
@@ -45,15 +44,11 @@ extension CognitiveSubstrate {
         let settledAt = dependencies.now()
         let settledNodes = field.snapshot(at: settledAt, configuration: configuration)
         let workspace = workspaceSnapshot(at: settledAt, settledNodes: settledNodes)
-        // This cycle has consumed the dirty state represented by `workspace`. Clear before any awaiting persistence work: a concurrent event will set it again
-        // and must survive this cycle's completion.
         dirtySince = nil
         publishAttentionProjection(at: workspace.generatedAt)
         var flushedPresentation = false
         do {
             if configuration.persistenceEnabled {
-                // Resident sensory admission defers its per-event affect and node writes here. Affect, consumed residue, nodes, pruning and the receipt settle
-                // in one canonical SQLite transaction.
                 var artifacts = affectCheckpoint()
                 if capsulePresentationDirty {
                     capsulePresentationDirty = false
@@ -66,8 +61,9 @@ extension CognitiveSubstrate {
                         payload: capsulePresentationArtifactPayload(at: workspace.generatedAt)
                     ))
                 }
+                let epoch = mindEpoch
                 try await persistMaintenanceTransition(
-                    epoch: mindEpoch, nodes: settledNodes,
+                    epoch: epoch, nodes: settledNodes,
                     artifacts: artifacts,
                     receipts: [CognitiveReceiptWrite(
                         kind: "microcycle",
@@ -80,8 +76,7 @@ extension CognitiveSubstrate {
                     )],
                     at: workspace.generatedAt
                 )
-                if flushedPresentation {
-                    // This transaction durably saved the same cadence ledger as a direct flush; settle its existing stage too.
+                if flushedPresentation, epoch == mindEpoch {
                     await notingPersistence("capsule_presentation") { }
                 }
             }
@@ -104,7 +99,6 @@ extension CognitiveSubstrate {
     @discardableResult
     public func runMaintenanceChecked(reason: String, satisfyWait: Bool = false) async throws -> MaintenanceRun {
         guard configuration.enabled else { return .disabled }
-        // Maintenance and microcycles exclude each other across their commits.
         guard !maintenanceRunInFlight, !maintenanceCommitInFlight else { return .busy }
         let now = dependencies.now()
         guard satisfyWait || currentMaintenanceOpportunity(at: now).isDue else { return .notDue }
@@ -118,7 +112,6 @@ extension CognitiveSubstrate {
         let previousPatternNudgeDay = resolutionPatternNudgeDay
         let initialDirtyRevision = dirtyRevision
 
-        // One checkpoint operation materializes the same full affect projection that live reads use (base decay + quiet calming + warm-presence floor).
         _ = decayAffectInMemory(to: now)
 
         var artifacts = affectCheckpoint()
@@ -149,8 +142,6 @@ extension CognitiveSubstrate {
                 at: now
             )
         } catch {
-            // The SQLite transaction has already rolled back. Revert the bounded in-memory transition only when no reentrant live event changed that family
-            // while the store actor was committing.
             if dirtyRevision == initialDirtyRevision {
                 field = previousField
                 affect = previousAffect
@@ -211,13 +202,11 @@ extension CognitiveSubstrate {
         let previousTick = lastEmotionalConsolidationAt
         let counts = field.consolidateEmotionalArousal(at: now)
         lastEmotionalConsolidationAt = now
-        // Resolution patterns share disposition caps and day-scale decay; growth admits new evidence, with at most one nudge per path/kind/day.
         var artifacts: [CognitiveArtifactWrite] = []
         let dayKey = Self.resolutionPatternDayKey(at: now)
         if let hit = resolutionPatternHit(at: now, newerThan: previousTick),
            resolutionPatternNudgeDay[hit.claimKey] != dayKey {
             integrateDispositionInMemory(tone: hit.tone, at: now, source: "resolution_pattern")
-            // Claim the day and drop every stale (prior-day) claim so the map stays a handful of entries at most.
             resolutionPatternNudgeDay[hit.claimKey] = dayKey
             resolutionPatternNudgeDay = resolutionPatternNudgeDay.filter { $0.value == dayKey }
             artifacts.append(CognitiveArtifactWrite(
@@ -225,7 +214,7 @@ extension CognitiveSubstrate {
                 id: stableArtifactID("disposition"),
                 status: "current",
                 score: (disposition.valence + 1) / 2,
-                payload: dispositionArtifactPayload(at: now)
+                payload: dispositionArtifactPayload()
             ))
         }
         artifacts.append(CognitiveArtifactWrite(
@@ -249,7 +238,6 @@ extension CognitiveSubstrate {
         )]
         var timelineEvents: [CognitiveDevelopmentalTimelineEvent] = []
         if counts.reinforced > 0 || counts.calmed > 0 {
-            // Per-run dates keep equal consolidation summaries from colliding in timeline identity.
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.timeZone = .current

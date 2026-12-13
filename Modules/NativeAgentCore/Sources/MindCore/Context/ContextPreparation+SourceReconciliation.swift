@@ -36,8 +36,6 @@ extension ContextPreparation {
         _ = await reconcileSourceChanges(changes)
     }
 
-    /// Request-scoped completion for callers that fence a foreground choice on publication. Health is not a completion receipt: cancellation keeps health
-    /// unchanged, and another request may publish while this one fails.
     public func reconcileSourceChanges(_ changes: [DerivedSourceChange]) async -> Bool {
         guard !reconciliationClosed, mode != .off, !changes.isEmpty, !Task.isCancelled else { return false }
         let lifecycleID = self.lifecycleID
@@ -51,11 +49,8 @@ extension ContextPreparation {
         let registrationChanges = semanticChanges.filter {
             !projectionNamespaces.contains($0.namespace)
         }
-        // An unrelated candidate database must not refresh discovery, acquire a publication request ID, or supersede pending live-owner demand.
         guard !registrationChanges.isEmpty || !invalidatedProjectionIDs.isEmpty else { return true }
 
-        // Projection-owned invalidations do not reread every other compiled source. A Desk edge must not rescan/embed MemoryV2, and a memory write
-        // must not replay Desk. Both remain background rebuilds.
         if registrationChanges.isEmpty, !invalidatedProjectionIDs.isEmpty {
             return await reconcile(
                 registrations: [],
@@ -85,8 +80,6 @@ extension ContextPreparation {
         }
         let completed: Bool
         if requiresFullReconciliation {
-            // Discovery already refreshed this request's complete registry. Reusing that snapshot avoids a second persona/catalog read pass while still
-            // rebuilding every compiled projection on a full edge.
             completed = await reconcile(
                 registrations: all,
                 reason: "direct_invalidation",
@@ -195,7 +188,6 @@ extension ContextPreparation {
             await done.park()
         }
         guard !reconciliationClosed, requestID == nextReconciliationRequestID, !Task.isCancelled else { return false }
-        // A push's compiler may already have answered this flight's demand.
         if pendingRegistrations.isEmpty, pendingProjectionReconciliationRequestIDs.isEmpty {
             return activeStoredGeneration != nil
         }
@@ -219,7 +211,6 @@ extension ContextPreparation {
             finishCompile()
         } catch is CancellationError {
             finishCompile()
-            // Cancellation leaves demand pending for the next owner edge.
             return false
         } catch {
             finishCompile()
@@ -229,7 +220,6 @@ extension ContextPreparation {
         return await commit(candidate)
     }
 
-    /// `stopWhenSuperseded`: a newer request has taken over this batch's demand and its commit would be refused, so stop between sources.
     private func checkCandidateAdmission(_ requestID: UInt64, enabled: Bool) throws {
         if enabled, reconciliationClosed || Task.isCancelled || requestID != nextReconciliationRequestID {
             throw CancellationError()
@@ -242,7 +232,6 @@ extension ContextPreparation {
         stopWhenSuperseded: Bool = false
     ) async throws -> ReconciliationCandidate {
         try checkCandidateAdmission(batch.requestID, enabled: stopWhenSuperseded)
-        // A failed arena publication can leave SQLite ahead of the resident body.
         let durableGeneration = try await store.activeGeneration()
         try checkCandidateAdmission(batch.requestID, enabled: stopWhenSuperseded)
         let active: ContextStoredGeneration?
@@ -260,18 +249,13 @@ extension ContextPreparation {
         let authoritativeSources = await registry.authoritativeSourceIDsByOwner()
         try checkCandidateAdmission(batch.requestID, enabled: stopWhenSuperseded)
         var changedSources: [ContextSourceID: ContextCompiledSource] = [:]
-        // Discovery can remove a registration before this loop sees it. Retire only sources whose owner explicitly supplied a complete inventory, including
-        // empty inventories after restart.
         var removedSourceIDs = Set<ContextSourceID>()
         for (owner, currentIDs) in authoritativeSources {
             removedSourceIDs.formUnion(previousBySource.ids(owner: owner).filter { !currentIDs.contains($0) })
         }
         var successfulSources: [ContextSourceID: ContextCompiledSource] = [:]
 
-        // Registered persona files feed the required-document mirror, never derived atoms.
 
-        // SQLite may have advanced before a mirror/arena failure retained the live generation. Rebuild projection metadata against that durable baseline before
-        // a selective retry can accept it.
         let projectionIdentifiers = active?.generation.id != activeStoredGeneration?.generation.id
             ? Set(compiledProjectionProviders.map(\.projectionIdentifier))
             : batch.compiledProjectionIdentifiers
@@ -320,7 +304,6 @@ extension ContextPreparation {
 
         do {
             var candidate = candidate
-            // Compilation suspends outside the publication gate. An earlier publisher may have replaced its baseline while this diff waited.
             if try await store.activeGeneration()?.id != candidate.baselineGenerationID {
                 var compileFailures: [ContextSourceID: String] = [:]
                 candidate = try await makeCandidate(for: candidate.batch, compileFailures: &compileFailures)
@@ -408,7 +391,6 @@ extension ContextPreparation {
             await pruneStoreIfDue()
             return !Task.isCancelled
         } catch is CancellationError {
-            // A cancelled caller must not mint an orange health incident or a persistent degradation. Pending demand remains retryable.
             return false
         } catch {
             recordReconciliationFailure(error)
@@ -429,7 +411,6 @@ extension ContextPreparation {
         catch { return .failure(error) }
     }
 
-    /// Make `stored` the generation turns read: its mirrors, arena snapshot and projection identities publish together or not at all.
     func activate(_ stored: ContextStoredGeneration, requestID: UInt64,
                   readFailures: [SourceReadOwner: [ContextSourceID: String]]? = nil, patch: GenerationPatch? = nil,
                   refreshGraph: Bool = true, checkedGraph: Result<ContextAssociationGraph, any Error>? = nil) async throws {
@@ -525,9 +506,7 @@ extension ContextPreparation {
 
     private func recordReconciliationFailure(_ error: any Error) {
         lastError = String(describing: error)
-        // Failed discovery/health demand supersedes any older publisher too. Reuse the admission owner's existing request identity; no second clock.
         nextReconciliationRequestID &+= 1
-        // Leave failed demand pending. A later external reconciliation will coalesce and retry it without scheduling an immediate retry loop.
     }
 
     func refreshWatchedDirectories() async {
@@ -538,7 +517,6 @@ extension ContextPreparation {
         await monitor?.setDirectories(directories)
     }
 
-    /// Discovery failure retains the active generation and cannot acknowledge a picker change.
     private func refreshDiscoveredSources() async -> Bool {
         let lifecycleID = self.lifecycleID
         guard isCurrent(lifecycleID) else { return false }

@@ -5,12 +5,9 @@ import NativeAgentCore
 
 public struct ActivityPolicy: Sendable, Codable, Equatable {
     public var captureEnabled: Bool
-    /// Title redaction catches shaped secrets, not all private content; title capture defaults off.
     public var captureTitles: Bool
-    /// Browser titles need separate opt-in because AX cannot reliably identify private browsing.
     public var browserTitlesEnabled: Bool
     public var appNameOnlyMode: Bool
-    /// Local capture does not imply consent to send activity history to a model.
     public var allowModelAccess: Bool
     public var excludedBundleIDs: Set<String>
     public var retentionDays: Int
@@ -36,10 +33,9 @@ public struct ActivityPolicy: Sendable, Codable, Equatable {
 
     public static let defaultRetentionDays = 30
 
-    /// Resolve the host identity at runtime so every build excludes itself.
     public static var alwaysExcludedBundleIDs: Set<String> {
         var ids: Set<String> = [
-            "com.apple.loginwindow",             // a lock signal, never a span
+            "com.apple.loginwindow",
             ActivityPolicy.selfProcessBundleID,
         ]
         if let host = Bundle.main.bundleIdentifier, !host.isEmpty {
@@ -51,11 +47,8 @@ public struct ActivityPolicy: Sendable, Codable, Equatable {
         return ids
     }
 
-    /// Refused identities use this always-excluded sentinel to close the prior
-    /// span without opening another or reading AX content.
     public static let selfProcessBundleID = "nativeagent.activity-watch.self"
 
-    /// Use bundle ids: app names can be spoofed to bypass the browser-title gate.
     public static let browserBundleIDs = MacChromiumAccessibility.chromiumBrowserBundles.union([
         "com.apple.Safari",
         "com.apple.SafariTechnologyPreview",
@@ -63,37 +56,23 @@ public struct ActivityPolicy: Sendable, Codable, Equatable {
         "org.mozilla.firefoxdeveloperedition",
     ])
 
-    /// Credential, health and finance defaults exclude the whole app: no title,
-    /// app name or row. Title redaction alone cannot protect private content.
-    public static let defaultExcludedBundleIDs: Set<String> = [
-        "com.1password.1password",
-        "com.agilebits.onepassword7",
-        "com.agilebits.onepassword-osx",
-        "com.apple.keychainaccess",
-        "com.apple.Passwords",
-        "com.bitwarden.desktop",
-        "com.lastpass.LastPass",
-        "com.lastpass.lastpassmacdesktop",
-        "com.dashlane.Dashlane",
-        "in.sinew.Enpass-Desktop",
-        "org.keepassxc.keepassxc",
-        "com.apple.systempreferences", // Account panes contain private content.
+    public static let defaultExcludedBundleIDs = MacAXQuery.credentialAppBundleIDs.union([
+        "com.apple.systempreferences",
         "com.apple.Health",
-        "com.apple.MobileSMS", // Two-factor codes arrive here.
+        "com.apple.MobileSMS",
         "com.apple.stocks",
         "com.apple.Wallet",
         "com.intuit.identity.mint",
         "com.quicken.Quicken",
         "com.ynab.YNAB",
         "com.coinbase.Coinbase",
-    ]
+    ])
 
 
     public var effectiveExcludedBundleIDs: Set<String> {
         excludedBundleIDs.union(ActivityPolicy.alwaysExcludedBundleIDs)
     }
 
-    /// Gate before AX: even a discarded read exposes excluded content.
     public func isExcluded(bundleID: String) -> Bool {
         effectiveExcludedBundleIDs.contains(bundleID)
     }

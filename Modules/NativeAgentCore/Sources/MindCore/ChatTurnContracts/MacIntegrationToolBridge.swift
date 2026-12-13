@@ -23,7 +23,6 @@ public protocol MacIntegrationToolBridge: Sendable {
 
     func calendarCreateEvent(input: [String: JSONValue]) async throws -> JSONValue
     func calendarModifyEvent(input: [String: JSONValue]) async throws -> JSONValue
-    /// Exact occurrence and title/start preconditions prevent deleting a different event.
     func calendarDeleteEvent(input: [String: JSONValue]) async throws -> JSONValue
     func remindersCreate(input: [String: JSONValue]) async throws -> JSONValue
     func remindersListRename(input: [String: JSONValue]) async throws -> JSONValue
@@ -33,7 +32,6 @@ public protocol MacIntegrationToolBridge: Sendable {
 
     func contactsDelete(input: [String: JSONValue]) async throws -> JSONValue
 
-    // Scheduled reads have no read axis; listing them requires write permission.
     func schedulerListJobs(input: [String: JSONValue]) async throws -> JSONValue
     func schedulerCreateJob(input: [String: JSONValue]) async throws -> JSONValue
     func schedulerCancelJob(input: [String: JSONValue]) async throws -> JSONValue

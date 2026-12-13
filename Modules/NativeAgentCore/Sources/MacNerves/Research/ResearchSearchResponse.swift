@@ -23,7 +23,16 @@ public struct ResearchSearchResponse: Sendable, Equatable {
     }
 
     public var hasContent: Bool { !results.isEmpty || !answers.isEmpty || !infoboxes.isEmpty }
-    public var enginesFailed: Bool { !hasContent && !unresponsiveEngines.isEmpty }
+
+    enum Verdict {
+        case answered, empty, enginesFailed, incomplete
+    }
+
+    var verdict: Verdict {
+        if !hasContent && !unresponsiveEngines.isEmpty { return .enginesFailed }
+        if results.isEmpty && !gaps.isEmpty { return .incomplete }
+        return hasContent ? .answered : .empty
+    }
 
     init(data: Data) throws {
         let parsed: JSONValue
@@ -54,7 +63,7 @@ public struct ResearchSearchResponse: Sendable, Equatable {
                       !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw ResearchClientError.malformedResponse("SearXNG results[\(index)].url must be an absolute URL")
                 }
-                let source: String?
+                var source: String?
                 switch entry["engines"] {
                 case .array(let engines)?:
                     let names = try engines.enumerated().map { engineIndex, engine -> String in
@@ -67,11 +76,11 @@ public struct ResearchSearchResponse: Sendable, Equatable {
                 case nil: source = nil
                 default: throw ResearchClientError.malformedResponse("SearXNG results[\(index)].engines must be an array when present")
                 }
-                // engine is separate current evidence, never a substitute for engines.
                 if let engine = entry["engine"] {
-                    guard case .string = engine else {
+                    guard case .string(let name) = engine else {
                         throw ResearchClientError.malformedResponse("SearXNG results[\(index)].engine must be a string when present")
                     }
+                    if source == nil && !name.isEmpty { source = name }
                 }
                 let date: String?
                 do { date = try optionalString("publishedDate") }
@@ -81,7 +90,6 @@ public struct ResearchSearchResponse: Sendable, Equatable {
                 gaps.append(error.localizedDescription)
             }
         }
-        // Every usable result, taken in turn across the engines so one engine cannot lead the page; each keeps its own order.
         var lanes: [(engine: String, rows: [ResearchSearchResult])] = []
         for row in rows {
             let engine = row.source?.split(separator: ",").first.map(String.init) ?? ""
@@ -110,28 +118,55 @@ public struct ResearchSearchResponse: Sendable, Equatable {
             }
             failures.append(name + ": " + reason)
         }
-        // Answers arrive as plain strings or as {answer, url}; panels as {infobox, content, urls}. Each keeps a bounded summary.
-        var answers: [String] = []
-        if case .array(let values)? = payload["answers"] {
-            for value in values {
-                switch value {
-                case .string(let text) where !text.isEmpty: answers.append(text)
-                case .object(let fields): if case .string(let text)? = fields["answer"], !text.isEmpty { answers.append(text) }
-                default: break
-                }
+        func supplementalValues(_ key: String) -> [JSONValue] {
+            guard let field = payload[key] else { return [] }
+            guard case .array(let values) = field else {
+                gaps.append("SearXNG \(key) must be an array when present")
+                return []
             }
+            return values
+        }
+        var answers: [String] = []
+        for (index, value) in supplementalValues("answers").enumerated() {
+            try Task.checkCancellation()
+            let answer: String? = switch value {
+            case .string(let text): text
+            case .object(let fields): fields["answer"]?.stringValue
+            default: nil
+            }
+            guard let answer, !answer.isEmpty else {
+                gaps.append("SearXNG answers[\(index)] must contain answer text")
+                continue
+            }
+            answers.append(answer)
         }
         var infoboxes: [JSONValue] = []
-        if case .array(let values)? = payload["infoboxes"] {
-            for case .object(let box) in values {
-                guard case .string(let title)? = box["infobox"], !title.isEmpty else { continue }
-                var panel: [String: JSONValue] = ["title": .string(title)]
-                if case .string(let content)? = box["content"], !content.isEmpty { panel["summary"] = .string(String(content.prefix(800))) }
-                if case .array(let urls)? = box["urls"], case .object(let first)? = urls.first, case .string(let url)? = first["url"] {
-                    panel["url"] = .string(url)
-                }
-                infoboxes.append(.object(panel))
+        for (index, value) in supplementalValues("infoboxes").enumerated() {
+            try Task.checkCancellation()
+            guard case .object(let box) = value, case .string(let title)? = box["infobox"], !title.isEmpty else {
+                gaps.append("SearXNG infoboxes[\(index)] must contain a title")
+                continue
             }
+            var panel: [String: JSONValue] = ["title": .string(title)]
+            switch box["content"] {
+            case .string(let summary)? where !summary.isEmpty: panel["summary"] = .string(String(summary.prefix(800)))
+            case nil, .string?: break
+            default: gaps.append("SearXNG infoboxes[\(index)].content must be a string")
+            }
+            switch box["urls"] {
+            case .array(let urls)?:
+                for (urlIndex, item) in urls.enumerated() {
+                    try Task.checkCancellation()
+                    guard let url = item.objectValue?["url"]?.stringValue else {
+                        gaps.append("SearXNG infoboxes[\(index)].urls[\(urlIndex)] must contain a URL string")
+                        continue
+                    }
+                    if panel["url"] == nil { panel["url"] = .string(url) }
+                }
+            case nil: break
+            default: gaps.append("SearXNG infoboxes[\(index)].urls must be an array")
+            }
+            infoboxes.append(.object(panel))
         }
         func hints(_ key: String) -> [String] {
             guard case .array(let values)? = payload[key] else { return [] }

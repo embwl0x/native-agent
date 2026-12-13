@@ -18,7 +18,6 @@ extension NativeCognitionRuntime {
         }
     }
 
-    /// Persist only at termination, never on the observation path.
     func persistProviderVitalsSnapshot() async {
         await providerVitalsSensor.persistSnapshot(dataRoot: dataRoot)
     }

@@ -36,9 +36,7 @@ extension BrowserActionRoutes {
         """
     }
 
-    // JSON-encode interpolated values so selector or text metacharacters cannot inject JavaScript.
     private static func jsStringLiteral(_ s: String) throws -> String {
-        // Foundation requires fragmentsAllowed for scalar strings or raises an Objective-C exception before Swift can catch it.
         let data = try JSONSerialization.data(withJSONObject: s, options: [.fragmentsAllowed])
         return String(decoding: data, as: UTF8.self)
     }
@@ -56,7 +54,6 @@ extension BrowserActionRoutes {
         }
     }
 
-    /// Keep the script's bounded explanation: WebKit hides it in localizedDescription; transport failures stay distinct.
     public static func fillFailure(_ error: Error) -> Error {
         let failure = error as NSError
         guard failure.domain == WKError.errorDomain,
@@ -66,7 +63,6 @@ extension BrowserActionRoutes {
         return BrowserError.fillFailed(String(message.prefix(1024)))
     }
 
-    /// Immediate DOM readback cannot prove framework persistence or prevent later page updates.
     public static func fillScript(selector: String, text: String) throws -> String {
         let jsSel = try jsStringLiteral(selector)
         let jsText = try jsStringLiteral(text)
@@ -111,7 +107,8 @@ extension BrowserActionRoutes {
                       '').trim();
             """, ready: "typeof value === 'string' && value.trim().length > 0"))
         try Task.checkCancellation()
-        return result as? String ?? ""
+        guard let text = result as? String else { throw BrowserError.invalidDOMRead("text") }
+        return text
     }
 
     @MainActor public static func readLinks(runDOMRead: @MainActor (String) async throws -> Any?) async throws -> [BrowserLink] {
@@ -123,11 +120,8 @@ extension BrowserActionRoutes {
         """, ready: "value.length > 0")
         let raw = try await runDOMRead(js)
         try Task.checkCancellation()
-        return try raw.map(decodeBrowserLinks) ?? []
-    }
-
-    private static func decodeBrowserLinks(_ raw: Any) throws -> [BrowserLink] {
-        let data = try JSONSerialization.data(withJSONObject: raw)
+        guard let links = raw as? [Any], JSONSerialization.isValidJSONObject(links) else { throw BrowserError.invalidDOMRead("links") }
+        let data = try JSONSerialization.data(withJSONObject: links)
         return try JSONDecoder().decode([BrowserLink].self, from: data)
     }
 
@@ -139,6 +133,7 @@ public enum BrowserError: LocalizedError {
     case screenshotFailed
     case badRequest(String)
     case fillFailed(String)
+    case invalidDOMRead(String)
     case busy
     case timeout
     case outcomeUnknown
@@ -151,6 +146,7 @@ public enum BrowserError: LocalizedError {
         case .screenshotFailed: return "Failed to capture screenshot"
         case .badRequest(let msg): return "Bad request: \(msg)"
         case .fillFailed(let detail): return "Browser fill failed: \(detail)"
+        case .invalidDOMRead(let kind): return "Browser page did not return a valid \(kind) result."
         case .busy: return "Browser is busy with another navigation — try again shortly"
         case .timeout: return """
             Browser operation exceeded its native deadline; its outcome is unknown. The page was retired; open it explicitly before \

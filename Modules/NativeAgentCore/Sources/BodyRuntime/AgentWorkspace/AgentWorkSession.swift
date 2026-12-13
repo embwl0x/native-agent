@@ -5,8 +5,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `AgentWorkSession.swift` | Select and project the agent's work conversations |
 
-/// A chat another agent opened with the agent over the bridge. Only the first user row's bridge metadata qualifies a session, never its title; it joins a
-/// contact's window only when exactly one contact or built-in id matches.
 struct AgentWorkSession {
     let sessionID: String, sender: String, topic: String, latest: String, updatedAt: String
     var createdAt = "", summary = ""
@@ -29,8 +27,6 @@ struct AgentWorkSession {
               actions: [.init(label: "Open work session", action: .open(location))])
     }
 
-    /// The sender of the session's first user row when the bridge wrote it: built-in lanes by their persisted origin agent, contacts by their verified envelope
-    /// user id. Titles and message labels are display only.
     private static func bridgeSender(sessionID: String, dataRoot: URL) throws -> (sender: String, topic: String)? {
         guard NativeAgentChatSessionID.normalizedPathComponent(sessionID) != nil else { return nil }
         let url = dataRoot.appendingPathComponent("chat/messages/\(sessionID).jsonl")
@@ -38,7 +34,6 @@ struct AgentWorkSession {
         do { handle = try FileHandle(forReadingFrom: url) }
         catch let error as CocoaError where error.isFileAbsent { return nil }
         defer { try? handle.close() }
-        // Cap first-user-row discovery at 512 KiB to bound transcript reads.
         let cap = 512 * 1024
         var head = Data(), lineStart = 0, atEnd = false
         while true {

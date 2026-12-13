@@ -7,7 +7,6 @@ import PersistenceCore
 
 public enum LocalPIMCalendarAccess { case read, write }
 
-/// Each action owns its EventKit store; join off-actor occurrence reads before main-actor mutations.
 @MainActor
 final class LocalPIMStore {
     private let store = EKEventStore()
@@ -48,26 +47,31 @@ final class LocalPIMStore {
     }
 
     func occurrence(of event: EKEvent, expectedStart: Date?) async throws -> EKEvent? {
-        guard event.hasRecurrenceRules || event.isDetached else { return event }
-        guard let expectedStart else { return nil }
+        let needsOccurrenceLookup = event.hasRecurrenceRules || event.isDetached
+        guard let expectedStart else { return needsOccurrenceLookup ? nil : event }
+        guard needsOccurrenceLookup else {
+            return Self.startMatches(event.startDate, expectedStart) ? event : nil
+        }
         try Task.checkCancellation()
-        // Keep the occurrence on the store that will save/remove it; this action awaits the read before using either.
         let calendar: EKCalendar = event.calendar
         let read = Task.detached(priority: .userInitiated) { [store, id = event.eventIdentifier] () throws -> EKEvent? in
             try Task.checkCancellation()
-            // Calendar rows carry starts at whole-second precision.
             let predicate = store.predicateForEvents(withStart: expectedStart.addingTimeInterval(-1),
                 end: expectedStart.addingTimeInterval(1), calendars: [calendar])
             return store.events(matching: predicate).first { occurrence in
-                guard let start = occurrence.startDate else { return false }
-                return occurrence.eventIdentifier == id && abs(start.timeIntervalSince(expectedStart)) < 1
+                occurrence.eventIdentifier == id && Self.startMatches(occurrence.startDate, expectedStart)
             }
         }
         return try await withTaskCancellationHandler {
-            let occurrence = try await settle { await read.result }.get()
+            let occurrence = try await settle { try await read.value }
             try Task.checkCancellation()
             return occurrence
         } onCancel: { read.cancel() }
+    }
+
+    nonisolated static func startMatches(_ start: Date?, _ expectedStart: Date) -> Bool {
+        guard let start else { return false }
+        return abs(start.timeIntervalSince(expectedStart)) < 1
     }
 
     func reminder(withIdentifier id: String) -> EKReminder? {
@@ -110,7 +114,6 @@ final class LocalPIMStore {
         store.fetchReminders(matching: predicate, completion: Self.reminderCompletion(completion))
     }
 
-    // Create Apple's block outside actor isolation: hopping inside it cannot repair an actor-inferred callback entry.
     nonisolated private static func reminderCompletion(
         _ completion: @escaping @Sendable ([EKReminder]?) -> Void
     ) -> ([EKReminder]?) -> Void {

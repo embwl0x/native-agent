@@ -21,7 +21,7 @@ final class PlugIO {
     }
 
     func receive() throws -> [String: Any]? {
-        guard let prefix = try read(10, allowEOF: true) else { return nil }
+        guard let prefix = try read(PlugFrame.prefixWidth, allowEOF: true) else { return nil }
         let (flags, head, size) = try PlugFrame.lengths(prefix as Data)
         guard let header = try read(head),
               case .object(let fields) = try JSONValue.parse(header as Data) else {

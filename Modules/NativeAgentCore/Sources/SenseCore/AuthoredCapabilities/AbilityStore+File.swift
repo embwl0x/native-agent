@@ -23,7 +23,6 @@ extension AbilityStore {
             return Self(path: value)
         }
     }
-    /// Wake delivery selects declared source names and optional target parts; peer-word payloads retain their agent provenance.
     public struct Signalled: NotificationCenter.AsyncMessage {
         public typealias Subject = NSString
         public let root: String
@@ -41,7 +40,6 @@ extension AbilityStore {
         person.here, network.down, network.up, chrome.tab_taken, table.changed, make.changed, body.changed, \(bodyJointSignals.joined(separator: ", "))
         """
     public static let answerClasses = ["read", "write", "send", "destructive"]
-    /// Header shapes live with the normalizer and are shared by both authoring doors.
     public static let partArgumentSchemas: [String: JSONValue] = {
         let strings: JSONValue = .object(["type": .string("array"), "items": .object(["type": .string("string"), "minLength": .int(1)])])
         return [
@@ -81,7 +79,6 @@ extension AbilityStore {
             "description": .string("The verb's JSON Schema; type object. No argument is named verb.")])]),
         "required": .array(["description", "class", "args"].map(JSONValue.string)), "additionalProperties": .bool(false)])
 
-    /// A part that answers verbs takes `{verb, ...args}`; each verb's own args are checked at the door against its declared schema.
     public static func answeredInputSchema(_ answers: JSONValue?) -> JSONValue? {
         guard case .object(let verbs)? = answers, !verbs.isEmpty else { return nil }
         return .object(["type": .string("object"), "properties": .object(["verb": .object(["type": .string("string"),
@@ -168,7 +165,6 @@ extension AbilityStore {
             }
         }
         header["face"] = .object(face)
-        // An empty answers is no answers, so a header without verbs keeps its shape.
         if case .object(let verbs) = try checkedAnswers(header["answers"] ?? .object([:]), face: face), !verbs.isEmpty {
             header["answers"] = .object(verbs)
         } else { header.removeValue(forKey: "answers") }
@@ -176,7 +172,6 @@ extension AbilityStore {
         header["resident"] = header["resident"] ?? .bool(false)
         return header
     }
-    /// A verb answered here is the part's door: one declaration per verb, never beside face.action, its args an object schema without `verb`.
     static func checkedAnswers(_ value: JSONValue, face: [String: JSONValue]) throws -> JSONValue {
         guard case .object(let verbs) = value else {
             throw headerFailure("answers", accepted: "an object of verb id → {description, class, args, irreversible?, screen?, summary?}")
@@ -220,7 +215,6 @@ extension AbilityStore {
             code: code ?? "invalid_header_" + field.replacingOccurrences(of: ".", with: "_"), status: .refused,
             instruction: "Correct \(field) in this call or retained header to match accepted.", recovery: .correctArguments)
     }
-    /// Paginate with explicit continuation; each page must let two versions fit one tool result without a second cut.
     public static let sourcePageCharacters = 18_000
     public static func sourcePage(_ code: String, version: String, offset: Int, next: (Int) -> JSONValue) -> JSONValue {
         let from = min(max(0, offset), code.count)
@@ -282,7 +276,6 @@ extension AbilityStore {
             let manifest = metadata["candidate"]?.objectValue?["manifest"]?.objectValue ?? [:]
             var row = metadata["record"]?.objectValue ?? manifest["record"]?.objectValue ?? manifest
             row["id"] = .string(id); row["kind"] = .string(kind.rawValue)
-            // A sense keeps its SenseRecord version; other parts use the header's.
             if kind != .sense { row["version"] = metadata["version"] }
             if kind == .turn { row["status"] = .string("installed") }
             else if metadata["record"]?.objectValue == nil { row["status"] = .string("draft") }
@@ -309,7 +302,6 @@ extension AbilityStore {
             guard kind == .part && status == "active" || kind == .sense && status == "on" else { return [] }
             return (metadata["wake"]?.arrayValue ?? []).compactMap(\.stringValue)
         }
-        /// The checked decoded file carries its digest; changing its body refreshes it. Derived data does not change source-field equality.
         public static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.id == rhs.id && lhs.kind == rhs.kind && lhs.metadata == rhs.metadata
                 && lhs.body == rhs.body && lhs.pathExtension == rhs.pathExtension

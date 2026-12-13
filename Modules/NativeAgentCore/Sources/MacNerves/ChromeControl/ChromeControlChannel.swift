@@ -61,7 +61,6 @@ private final class ChromeSocketHandle: Sendable {
     }
 }
 
-/// Once a write starts, cancellation cannot establish whether Chrome applied it.
 private final class ChromeRequestDispatch: Sendable {
     private let state = Mutex((cancelled: false, started: false))
 
@@ -79,7 +78,6 @@ private final class ChromeRequestDispatch: Sendable {
     }
 }
 
-/// Blocking socket calls run on a dedicated queue, outside the concurrency pool.
 func offPool<T: Sendable>(_ queue: DispatchQueue, _ work: @escaping @Sendable () -> T) async -> T {
     await withCheckedContinuation { continuation in
         queue.async { continuation.resume(returning: work()) }
@@ -113,14 +111,14 @@ actor ChromeControlChannel {
             guard started, expectedAction.mayChangeExternalState else { return error }
             return ChromeControlRuntimeError.outcomeUnknown(
                 action: expectedAction.rawValue,
-                reason: error.localizedDescription
+                reason: error.localizedDescription,
+                remedy: (error as? ChromeControlRuntimeError)?.pauseRemedy
             )
         }
     }
 
     private let socket: ChromeSocketHandle
     private let framer = NativeMessagingFramer()
-    /// Serial writes preserve frame order without blocking actor cancellation.
     private nonisolated let writeQueue = DispatchQueue(
         label: "com.nativeagent.chromecontrol.write"
     )
@@ -130,9 +128,20 @@ actor ChromeControlChannel {
     private var driverTask: Task<Void, Never>?
     private var actionDriver: MacDriverBinding?
     private var pending: [String: Pending] = [:]
+    private struct TabInventory: Sendable {
+        var rows: [Int64: ChromeConversationTab]
+        var closed = false
+    }
+    private nonisolated let tabInventory: Mutex<TabInventory>
     private var ownTabs: [Int64: ChromeConversationTab] {
-        didSet {
-            if ownTabs.keys != oldValue.keys { NotificationCenter.default.post(ChromeControlRuntime.BodyTabsChanged()) }
+        get { tabInventory.withLock { $0.rows } }
+        set {
+            let changed = tabInventory.withLock { inventory in
+                let changed = inventory.rows.keys != newValue.keys
+                inventory.rows = newValue
+                return changed
+            }
+            if changed { NotificationCenter.default.post(ChromeControlRuntime.BodyTabsChanged()) }
         }
     }
     private var pageSnapshots: [Int64: JSONValue] = [:]
@@ -146,7 +155,7 @@ actor ChromeControlChannel {
         let continuation: AsyncThrowingStream<JSONValue, Error>.Continuation
     }
     private var pageObservers: [UUID: PageObserver] = [:]
-    private var closed = false
+    private var closed: Bool { tabInventory.withLock { $0.closed } }
     private let onDisconnect: @Sendable () -> Void
 
     init(descriptor: Int32, previousTabs: [Int64: ChromeConversationTab] = [:],
@@ -156,7 +165,7 @@ actor ChromeControlChannel {
          onActiveTabChanged: @escaping @Sendable (JSONValue) async -> Void = { _ in },
          onDisconnect: @escaping @Sendable () -> Void = {}) {
         socket = ChromeSocketHandle(descriptor: descriptor)
-        ownTabs = previousTabs
+        tabInventory = Mutex(TabInventory(rows: previousTabs))
         self.onReloadFailure = onReloadFailure
         self.onCaptureFailure = onCaptureFailure
         self.onTabReleased = onTabReleased
@@ -195,7 +204,6 @@ actor ChromeControlChannel {
     }
 
     func request(action: ChromeControlEffect, payload: [String: JSONValue], context: MacOperationContext) async throws -> JSONValue {
-        // Tab ownership yields only to explicit takeover, so the user's input does not release it.
         if action.requiresDriver, context.driver?.allowsBackgroundEmission(context: context) != true {
             return Self.driverTakeoverResult(action: action, payload: payload, dispatched: false, context: context)
         }
@@ -240,19 +248,15 @@ actor ChromeControlChannel {
             enqueueWrite(data, dispatch: dispatch, driver: action.requiresDriver ? context.driver : nil, context: context) { [weak self] error in
                 Task { await self?.failWrite(id: id, error: error) }
             }
-            // A dispatched effect must settle even when its caller is cancelled.
             let done = response.done
             await Task { await done.park(budget: .init()) }.value
             return try response.result!.get()
         } onCancel: {
-            // Invalidate synchronously before the socket queue can outrun actor cancellation.
             dispatch.cancel()
             Task { await self.cancelRequest(id, context: context) }
         }
     }
 
-    /// What a call waiting on Chrome waits on: the extension at the other end of this connection. Alive while the connection is open,
-    /// however slow the extension is (shown as waiting; Stop ends it); dead once the connection has closed.
     nonisolated var life: CallLife {
         CallLife(what: "Chrome's NativeAgent extension") { [weak self] in
             guard let self, await !self.closed, self.socket.isOpen else { return .dead("Chrome's extension connection has closed") }
@@ -263,8 +267,13 @@ actor ChromeControlChannel {
     func shutdown(error: Error = ChromeControlRuntimeError.disabled) {
         endPageObservers(error: error)
         guard !closed else { return }
-        closed = true
-        ownTabs.removeAll()
+        let hadTabs = tabInventory.withLock { inventory in
+            let hadTabs = !inventory.rows.isEmpty
+            inventory.closed = true
+            inventory.rows.removeAll()
+            return hadTabs
+        }
+        if hadTabs { NotificationCenter.default.post(ChromeControlRuntime.BodyTabsChanged()) }
         closeSocket()
         readTask?.cancel(); readTask = nil
         driverTask?.cancel(); driverTask = nil
@@ -278,7 +287,7 @@ actor ChromeControlChannel {
         for (id, row) in yielded {
             if row.dispatch.cancel() {
                 cancelAction(id, context: context)
-                continue // Receive merges the settled evidence into the yield.
+                continue
             }
             pending.removeValue(forKey: id)
             row.timeout?.cancel()
@@ -300,10 +309,11 @@ actor ChromeControlChannel {
         ]) { _, new in new })])
     }
 
-    func tabs() -> [Int64: ChromeConversationTab]? { closed ? nil : ownTabs }
+    nonisolated func tabs() -> [Int64: ChromeConversationTab]? {
+        tabInventory.withLock { $0.closed ? nil : $0.rows }
+    }
 
     func existingPageAddress(host: String, tabID: Int64?) throws -> [String: JSONValue] {
-        // Current ownership supplies addressing; the ensuing read proves document readability.
         let matches = ownTabs.compactMap { id, tab -> (Int64, JSONValue)? in
             guard tabID == nil || tabID == id,
                   let url = tab.url,
@@ -344,7 +354,6 @@ actor ChromeControlChannel {
 
     private func invalidatePageSnapshot(tabID: Int64) {
         pageSnapshots.removeValue(forKey: tabID)
-        // Return the read but fence publication after ordered document or inventory invalidation.
         for id in Array(pending.keys) where pending[id]?.tabID == tabID {
             pending[id]?.mayPublishPage = false
         }
@@ -386,7 +395,6 @@ actor ChromeControlChannel {
               case .bool(let ok)? = object["ok"],
               (ok && object["result"] != nil && object["error"] == nil)
                 || (!ok && object["result"] == nil && object["error"] != nil) else {
-            // A response id alone cannot bind an effect; close on replay or mismatch to avoid settling another action.
             connectionEnded(error: ChromeControlRuntimeError.invalidResponse)
             return
         }
@@ -495,9 +503,6 @@ actor ChromeControlChannel {
         if event == "page.invalidated" {
             invalidatePageSnapshot(tabID: tabID)
         } else if event == "page.frame_invalidated" {
-            // The cached aggregate predates an inner document, but the live
-            // capture retains coherent sibling evidence and removes that
-            // frame's stale routes. Do not fence its pending reply as a new page.
             pageSnapshots.removeValue(forKey: tabID)
         } else if event == "tab.yielded" || event == "tab.closed" {
             let reason: String = if case .string(let value)? = payload["reason"] { value }
@@ -514,13 +519,12 @@ actor ChromeControlChannel {
             }
             let error = ChromeControlRuntimeError.extensionRejected(code: "tab_not_owned", message: message)
             endPageObservers(tabID: tabID, error: error)
-            // Closing already yields ownership as tab_closed; its confirmation must not release it twice.
             if event == "tab.yielded" { await onTabReleased(released) }
             let interrupted = pending.filter { $0.value.tabID == tabID && $0.value.expectedAction != .closeTab }
             for (id, row) in interrupted {
                 if row.dispatch.cancel() {
                     cancelAction(id, context: context)
-                    continue // Retain any partial page reply through settlement.
+                    continue
                 }
                 pending.removeValue(forKey: id); row.timeout?.cancel()
                 complete(row.response, .failure(row.unconfirmedFailure(error)))
@@ -547,7 +551,6 @@ actor ChromeControlChannel {
         }
     }
 
-    /// Write errors affect only pending rows; timeout or cancellation may already have settled the request.
     private nonisolated func enqueueWrite(
         _ data: Data,
         dispatch: ChromeRequestDispatch? = nil,
@@ -560,7 +563,6 @@ actor ChromeControlChannel {
                 onFailure(ChromeControlRuntimeError.conversationContext(MacAttentionSessionStore.driverRefusal(context: context)))
                 return
             }
-            // Take the descriptor on the queue so teardown cannot redirect a frame to a reused descriptor.
             guard let handle = socket.writeFileHandle() else {
                 onFailure(ChromeControlRuntimeError.disconnected)
                 return
@@ -584,7 +586,6 @@ actor ChromeControlChannel {
     private func failWrite(id: String, error: Error) {
         guard let row = pending.removeValue(forKey: id) else { return }
         row.timeout?.cancel()
-        // A failed write may have reached the relay; preserve uncertainty rather than invite a blind retry.
         complete(row.response, .failure(row.unconfirmedFailure(error)))
     }
 
@@ -609,7 +610,6 @@ actor ChromeControlChannel {
         let started = row.dispatch.cancel()
         if started {
             cancelAction(id, context: context)
-            // Reads can end here; navigation preserves uncertainty. Other dispatched effects retain their own settlement.
             if row.expectedAction.mayChangeExternalState && row.expectedAction != .navigate { return }
         }
         pending.removeValue(forKey: id)
@@ -636,7 +636,6 @@ actor ChromeControlChannel {
 struct ChromeConversationTab: Sendable {
     let tabID: Int64
     let userSequence: JSONValue
-    let readingView: [String: JSONValue]
     let title: String?
     let url: String?
     let audible: JSONValue
@@ -662,9 +661,5 @@ struct ChromeConversationTab: Sendable {
         url = result["url"]?.stringValue ?? prior?.url
         audible = result["audible"] ?? prior?.audible ?? .null
         mutedInfo = result["mutedInfo"] ?? prior?.mutedInfo ?? .null
-        if case .object(let view)? = result["readingView"] { readingView = view }
-        else if case .object(let view)? = result["reading"] {
-            readingView = view.filter { ["scope", "maxNodes", "maxTextChars"].contains($0.key) }
-        } else { readingView = prior?.readingView ?? ["scope": .string("page")] }
     }
 }

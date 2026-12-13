@@ -9,19 +9,18 @@ import PersistenceCore
 public enum Attention {
     public static let stream = Happening.stream
     public static let streamTitle = "Thoughts"
-    /// The record's detail source for what attention noticed: `attention.weigh`, `attention.ignite`, `attention.restore`, `attention.wake`,
-    /// and `attention.night`: subject "night" holds admission; subject "sleep" holds part accounting, whose `through` is the next `since`.
     public static let detailSource = "attention"
     public static let weighKind = "attention.weigh", igniteKind = "attention.ignite", restoreKind = "attention.restore",
         wakeKind = "attention.wake", nightKind = "attention.night"
     public static let batchKind = "attention.batch", batchEndKind = "attention.batch.terminal"
+    static let batchClaimKind = "attention.batch.claim"
+    static let batchVerdictKind = "attention.batch.verdict"
     public static let horizon = ExperienceStore.detailHorizon
     public static let thoughtRecordLimit = 4_096
     private static let intake = Mutex<(any AttentionIntake)?>(nil)
     private static let pendingPosts = WorkDrain()
     private static let log = ModuleLog(category: "Attention")
 
-    /// The mind takes happenings while it runs; with none installed they stay recorded and owed for the next mind to open on.
     public static func install(_ taker: (any AttentionIntake)?) { intake.withLock { $0 = taker } }
     static var installed: (any AttentionIntake)? { intake.withLock { $0 } }
 
@@ -36,9 +35,17 @@ public enum Attention {
         await pendingPosts.drain()
     }
 
-    /// Confirm the committed return and reoffer it while it is owed, including after a failed readback.
     public static func postChecked(_ happening: Happening, dataRoot: URL) async throws {
-        try await commit(happening, dataRoot: dataRoot, checked: true)
+        try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
+            pendingPosts.launch {
+                do {
+                    try await commit(happening, dataRoot: dataRoot, checked: true)
+                    completion.resume()
+                } catch {
+                    completion.resume(throwing: error)
+                }
+            }
+        }
     }
 
     package static func postMoment(_ happening: Happening, dataRoot: URL) async throws {
@@ -64,7 +71,7 @@ public enum Attention {
         do {
             let inserted: Bool
             if let causal {
-                inserted = try await store.beginCausalMoment(born, prefix: "happening:" + causal.prefix, result: causal.result,
+                inserted = try await store.beginCausalMoment(born, oncePrefix: causal.prefix, result: causal.result,
                                                              baseline: causal.baseline)
             } else {
                 inserted = try await store.begin(born, durable: durable)
@@ -114,24 +121,23 @@ public enum Attention {
         try await ExperienceStore.at(dataRoot).open(kind: .happening).filter { $0.happening?.owed == true }
     }
 
-    public static func settle(_ happenings: [Experience], by evidence: Experience.Ref, dataRoot: URL) async {
-        for experience in happenings {
-            guard let destination = experience.happening?.destination, experience.owes[destination] != nil else { continue }
-            await ExperienceStore.record(dataRoot, experience.id) { store in
-                try await store.append([.obligation(key: destination, phase: .accepted, evidence: evidence)], to: experience.id)
-            }.value
-        }
+    public static func accept(_ happenings: [Experience], by evidence: Experience.Ref, dataRoot: URL) async throws {
+        try await ExperienceStore.at(dataRoot).finishAttention(happenings.map(\.id), by: evidence)
     }
 
-    /// The acceptance of a whole return, before admission or model work. Its members and words never change.
     public struct Batch: Codable, Sendable, Equatable {
         public let route: String
         public let deliveryID: String
         public let members: [String]
         public let digest: String
+        package let context: Data?
 
         public init(route: String, deliveryID: String, members: [String], digest: String) {
-            self.route = route; self.deliveryID = deliveryID; self.members = members; self.digest = digest
+            self.init(route: route, deliveryID: deliveryID, members: members, digest: digest, context: nil)
+        }
+
+        package init(route: String, deliveryID: String, members: [String], digest: String, context: Data?) {
+            self.route = route; self.deliveryID = deliveryID; self.members = members; self.digest = digest; self.context = context
         }
     }
 
@@ -146,44 +152,46 @@ public enum Attention {
         }
     }
 
-    /// The saved row wins a repeated acceptance. A once-key collision cannot substitute newly offered members.
     @concurrent public static func accept(_ batch: Batch, dataRoot: URL) async throws -> Batch {
-        try await note(batchKind, subject: batch.route, row: JSONEncoder().encode(batch), once: batch.deliveryID, dataRoot: dataRoot)
-        guard let saved = try await batches(on: batch.route, dataRoot: dataRoot).first(where: { $0.batch.deliveryID == batch.deliveryID }) else {
-            throw RecordError.missingHappening(batch.deliveryID)
-        }
-        return saved.batch
+        try await ExperienceStore.at(dataRoot).acceptAttentionBatch(batch)
     }
 
-    /// Open batches are recovered as themselves, including members whose older per-member acceptance already landed.
-    @concurrent public static func batches(on route: String, dataRoot: URL) async throws -> [(batch: Batch, end: BatchEnd?)] {
-        let rows = try await ExperienceStore.at(dataRoot).details(.init(sources: [detailSource], subjects: [route],
-            kinds: [batchKind, batchEndKind]))
-        var batches: [Batch] = []
-        var ends: [String: BatchEnd] = [:]
-        for row in rows {
-            do {
-                if row.kind == batchKind {
-                    let batch = try JSONDecoder().decode(Batch.self, from: row.row)
-                    guard batch.route == route, row.once == batch.deliveryID, !batch.deliveryID.isEmpty, !batch.digest.isEmpty,
-                          !batch.members.isEmpty, batch.members.allSatisfy({ !$0.isEmpty }),
-                          Set(batch.members).count == batch.members.count,
-                          !batches.contains(where: { $0.deliveryID == batch.deliveryID }) else {
-                        throw RecordError.malformedDetail(row.seq, "Invalid batch identity or membership")
-                    }
-                    batches.append(batch)
-                } else {
-                    let end = try JSONDecoder().decode(BatchEnd.self, from: row.row)
-                    guard row.once == batchEndKind + ":" + end.deliveryID, ends[end.deliveryID] == nil,
-                          batches.contains(where: { $0.deliveryID == end.deliveryID }) else {
-                        throw RecordError.malformedDetail(row.seq, "Terminal record has no unique batch")
-                    }
-                    ends[end.deliveryID] = end
-                }
-            } catch let error as RecordError { throw error }
-            catch { throw RecordError.malformedDetail(row.seq, error.localizedDescription) }
-        }
-        return batches.map { ($0, ends[$0.deliveryID]) }
+    public static func batches(on route: String, dataRoot: URL) async throws -> [(batch: Batch, end: BatchEnd?)] {
+        try await ExperienceStore.at(dataRoot).attentionBatches(on: route).map { ($0.batch, $0.end) }
+    }
+
+    package struct BatchState: Sendable {
+        package let batch: Batch
+        package let reader: String?
+        package let end: BatchEnd?
+        package let verdict: BatchEnd?
+    }
+
+    package static func batch(_ id: String, on route: String, dataRoot: URL) async throws -> BatchState? {
+        try await ExperienceStore.at(dataRoot).attentionBatch(id, on: route)
+    }
+
+    package static func openBatches(on route: String, dataRoot: URL) async throws -> [BatchState] {
+        try await ExperienceStore.at(dataRoot).attentionBatches(on: route, openOnly: true)
+    }
+
+    package static func requiresSettlement(_ checkpoint: TurnCheckpoint, dataRoot: URL) throws -> Bool {
+        try ExperienceStore.at(dataRoot).attentionOwed(by: checkpoint)
+    }
+
+    package static func claim(_ batch: Batch, reader: String, spending: (id: String, evidence: Experience.Ref)? = nil,
+                              dataRoot: URL) async throws -> Bool {
+        try await ExperienceStore.at(dataRoot).claimAttentionBatch(batch, reader: reader, spending: spending)
+    }
+
+    package static func release(_ batch: Batch, reader: String, dataRoot: URL) async throws {
+        try await ExperienceStore.at(dataRoot).releaseAttentionClaim(batch, reader: reader)
+    }
+
+    package static func retainVerdict(_ batch: Batch, reader: String, status: BatchEnd.Status,
+                                      by evidence: Experience.Ref, dataRoot: URL) async throws {
+        try await ExperienceStore.at(dataRoot).retainAttentionVerdict(batch, reader: reader,
+            end: .init(deliveryID: batch.deliveryID, status: status, evidence: evidence))
     }
 
     public static func members(of batch: Batch, dataRoot: URL) async throws -> [Experience] {
@@ -196,13 +204,12 @@ public enum Attention {
         return members
     }
 
-    /// Settlement is derived from the batch's one terminal record, never from claim-time member writes.
-    public static func finish(_ batch: Batch, status: BatchEnd.Status, by evidence: Experience.Ref, dataRoot: URL) async throws {
-        let end = BatchEnd(deliveryID: batch.deliveryID, status: status, evidence: evidence)
-        try await ExperienceStore.at(dataRoot).finishAttentionBatch(batch, end: end)
+    package static func finish(_ batch: Batch, reader: String?, status: BatchEnd.Status, by evidence: Experience.Ref,
+                               terminal: Experience? = nil, dataRoot: URL) async throws {
+        try await ExperienceStore.at(dataRoot).finishAttention(batch.members, by: evidence,
+            batch: batch, reader: reader, status: status, terminal: terminal)
     }
 
-    /// Every happening not yet weighed remains pending until its attention record commits.
     public static func waiting(dataRoot: URL) async throws -> [Experience] {
         try await ExperienceStore.at(dataRoot).unweighedHappenings()
     }
@@ -214,9 +221,7 @@ public enum Attention {
     public static func letGo(_ happenings: [Experience], reason: ObligationPhase.LetGo, dataRoot: URL) async {
         for experience in happenings {
             guard let destination = experience.happening?.destination, experience.owes[destination] != nil else { continue }
-            await ExperienceStore.record(dataRoot, experience.id) { store in
-                try await store.append([.letGo(key: destination, reason: reason)], to: experience.id)
-            }.value
+            await ExperienceStore.record(dataRoot, experience.id, [.append([.letGo(key: destination, reason: reason)], to: experience.id)]).value
         }
     }
 
@@ -244,6 +249,7 @@ public enum Attention {
 
     private struct LandingRow: Decodable {
         let node: String?
+        let door: String?
         let worth: Double?
         let drive: Double?
         let happenings: [String]?
@@ -273,7 +279,6 @@ public enum Attention {
         public let weighRows: [ExperienceStore.Detail]
     }
 
-    /// The latest ignition closes consumed membership; later committed landings and returns own the outstanding drive.
     @concurrent public static func landed(on node: String, dataRoot: URL) async throws -> Landed {
         let store = ExperienceStore.at(dataRoot)
         let rows = try await store.details(.init(sources: [detailSource], kinds: [weighKind, igniteKind, restoreKind]))
@@ -344,32 +349,48 @@ public enum Attention {
                       weighRows: rows.filter { $0.kind == weighKind && membership.contains($0.subject) })
     }
 
-    /// The agent's thoughts within the horizon, oldest first; a thought that will not fold is this read's failure.
+    public static func contributingDoors(_ happenings: [String], dataRoot: URL) async throws -> [String: String] {
+        guard !happenings.isEmpty else { return [:] }
+        var carried: [String: String] = [:]
+        for detail in try await ExperienceStore.at(dataRoot).details(.init(sources: [detailSource], subjects: Array(Set(happenings)), kinds: [weighKind])) {
+            let row: LandingRow
+            do { row = try JSONDecoder().decode(LandingRow.self, from: detail.row) }
+            catch { throw RecordError.malformedDetail(detail.seq, error.localizedDescription) }
+            guard let worth = row.worth, worth.isFinite, worth > 0 else { continue }
+            guard let door = row.door, !door.isEmpty else {
+                throw RecordError.malformedDetail(detail.seq, "A landing with positive worth requires the door it came through")
+            }
+            carried[detail.subject] = door
+        }
+        return carried
+    }
+
     public static func thoughts(dataRoot: URL, now: Date = Date()) async throws -> [Experience] {
+        try await thoughtHistory(dataRoot: dataRoot, now: now).experiences
+    }
+
+    package static func thoughtHistory(dataRoot: URL, now: Date = Date()) async throws -> ExperienceStore.Folded {
         let read = try await ExperienceStore.at(dataRoot).born(kinds: [.thought], after: now.addingTimeInterval(-horizon), limit: thoughtRecordLimit)
-        if let first = read.unreadable.first { throw first.cause }
-        return read.experiences
+        for row in read.unreadable { log("Thought read failed: %@", row.words) }
+        return read
     }
 
     public static func note(_ kind: String, subject: String, row: Data, once: String? = nil, dataRoot: URL) async throws {
         try await ExperienceStore.at(dataRoot).note([.init(source: detailSource, at: Date(), subject: subject, kind: kind, row: row, once: once)])
     }
 
-    public static func record(thought: Thought, id: String, status: String, cause: [String], dataRoot: URL, steeredBy: [String]) async {
-        let experience = Experience(id: id, kind: .thought, cause: cause, evidence: thought.run.map { [.init(source: "turn", id: $0)] } ?? [],
-            outcome: .init(domain: "attention", status: status, effects: status == "hit" ? .occurred : Experience.Effects.none),
-            addressedTo: ["conversation:" + stream], thought: thought, steeredBy: steeredBy)
-        await ExperienceStore.record(dataRoot, id) { store in
-            _ = try await store.begin(experience)
-            // A thought that read and settled proves the stream reads: every repair the stream owes is met, including per-run debts.
-            if ["hit", "empty", "withheld"].contains(status) {
-                await RepairOwed.settle(dataRoot, owner: stream, after: "thought.read", evidence: .init(source: "thought", id: id)).value
-            }
-        }.value
+    package static func outcome(turnID: String, startedAt: Date, dataRoot: URL, wonderingSaved: Bool?,
+                                withheld: Bool) async throws -> Thought.Outcome {
+        let store = ExperienceStore.at(dataRoot)
+        await store.drained()
+        let acts = try await store.acts(causedBy: turnID, bornAfter: startedAt.addingTimeInterval(-1))
+        if acts.contains(where: { $0.outcome?.effects == .occurred }) || wonderingSaved == true { return .hit }
+        if wonderingSaved == nil { return .failed }
+        return withheld ? .withheld : .empty
     }
 
-    /// A care moving after a thought about it amends that thought: it mattered.
-    public static func amend(thought id: String, dataRoot: URL) async throws {
-        try await ExperienceStore.at(dataRoot).append([.claim(.init(claim: Thought.careMoved, evidence: []))], to: id)
+    public static func amend(thought id: String, evidence: [Experience.Ref], dataRoot: URL) async throws {
+        guard !evidence.isEmpty else { return }
+        try await ExperienceStore.at(dataRoot).append([.claim(.init(claim: Thought.careMoved, evidence: evidence))], to: id)
     }
 }

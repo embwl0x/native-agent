@@ -6,7 +6,6 @@ import NativeAgentShared
 
 // Blueprint: | `BoundedResearchDownload.swift` | `BoundedResearchDownload`: bound bytes before appending |
 
-/// A data-task delegate bounds retained bytes before appending. This avoids URLSession.data buffering the entire remote response before a later clip.
 final class BoundedResearchDownload: NSObject, URLSessionDataDelegate {
     private struct State {
         var limit: Int
@@ -36,7 +35,6 @@ final class BoundedResearchDownload: NSObject, URLSessionDataDelegate {
         self.publicOrigin = publicOrigin
     }
 
-    /// Stop releases the caller without awaiting synchronous DNS; its late result cannot replace cancellation.
     static func resolving<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
         try Task.checkCancellation()
         let result = ContinuationOnce<Result<T, Error>>()

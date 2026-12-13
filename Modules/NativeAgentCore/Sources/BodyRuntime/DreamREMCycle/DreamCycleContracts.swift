@@ -4,7 +4,6 @@ import PersistenceCore
 import MindCore
 // Blueprint: | `DreamCycleContracts.swift` | Dream reports, source ports, effect requests and receipts |
 
-/// Retain the trigger so dream provenance cannot be guessed from time; scheduled runs use the Mac's local clock.
 public enum DreamTrigger: String, Sendable, Equatable, CaseIterable, Codable {
     case schedule
     case manual
@@ -19,7 +18,6 @@ public struct DreamReport: Sendable, Equatable {
     public var busy: [String] = []
     public var disabled: Bool
     public var trigger: DreamTrigger
-    /// Keep nonfailure skips distinct and name their actual reason; an existing diary entry alone cannot justify skipping new material.
     public var skipReason: String?
     public var careNight: CognitiveCareNight?
     public var preview: JSONValue?
@@ -51,19 +49,14 @@ public typealias DreamMemoryDeltaProvider = @Sendable (_ since: Date) async thro
 
 public typealias DreamSurpriseProvider = @Sendable (_ since: Date, _ through: Date) async throws -> String
 
-/// Omit felt tone when affect is absent or disabled; feeling-silence stays silence.
-/// Use bounded substrate evidence to color tone without scripting dream content.
 public typealias DreamFeltSummaryProvider = @Sendable () async throws -> String?
 
 public typealias DreamFeltOriginProvider = @Sendable () async throws -> [CognitiveFeltOrigin]
 
-public typealias DreamCareNightProvider = @Sendable () async throws -> CognitiveCareNight?
+public typealias DreamCareNightProvider = @Sendable (_ replacingSelfReading: Bool) async throws -> CognitiveCareNight?
 
-/// Send receipts to the injected owner because cognition sits above DreamREMCycle.
-/// An unavailable sink must fail explicitly rather than acknowledge.
-public typealias DreamReceiptSink = @Sendable (_ kind: String, _ payload: JSONValue) async throws -> Void
+public typealias DreamReceiptSink = @Sendable (_ kind: String, _ payload: JSONValue, _ mindEpoch: UInt64) async throws -> Void
 
-/// Acknowledge dream affect only after dated persistence or an explicitly disabled owner.
 public typealias DreamDatedMoodSink = @Sendable (
     _ affect: Double,
     _ dateKey: String,
@@ -71,7 +64,6 @@ public typealias DreamDatedMoodSink = @Sendable (
     _ mindEpoch: UInt64
 ) async throws -> DreamEffectResult
 
-/// Save produced reflection judgment before integration so no effect can precede its durable cause.
 public enum DreamEffect: Sendable {
     case reflectionJudgment([String: CognitiveReflectionCause])
     case reflectionIntegration(CognitiveReflectionReceipt)

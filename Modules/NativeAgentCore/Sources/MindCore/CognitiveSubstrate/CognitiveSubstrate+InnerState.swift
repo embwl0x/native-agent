@@ -1,4 +1,3 @@
-
 import Foundation
 import PersistenceCore
 
@@ -12,8 +11,20 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
         case full
     }
 
+    public enum Audience: Sendable, Equatable {
+        case user
+        case peer(String)
+        case unresolved
+    }
+
+    public enum Availability: Sendable, Equatable {
+        case available
+        case disabled
+        case notRunning
+        case bootstrapFailed(String)
+    }
+
     public struct FeltNode: Sendable, Equatable {
-        /// Moments identify whether intensity or recency selected them, keeping quiet recent work visible.
         public enum Selection: String, Sendable, Equatable {
             case felt
             case recent
@@ -40,7 +51,6 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
     public struct Expectation: Sendable, Equatable {
         public let label: String
         public let due: Date
-        /// +1 looking forward, −1 bracing. Never 0 — an expectation with no lean is not an expectation the agent is carrying.
         public let valenceSign: Int
 
         public init(label: String, due: Date, valenceSign: Int) {
@@ -66,7 +76,6 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
         public let valenceSign: Int
         public let due: Date?
         public let peerStartedAt: Date?
-        /// An overdue open horizon means waiting, never a presumed outcome.
         public let isOverdue: Bool
 
         public init(
@@ -113,7 +122,6 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
     public static let subjectLabelCharacters = 32
     public static let careSubjectCharacters = 90
     public static let maximumFeltNodes = 12
-    /// The split inside that cap: the week's loudest, then the newest of what is left. `recentFeltNodes` is what guarantees a quiet day is visible.
     public static let strongestFeltNodes = 8
     public static let recentFeltNodes = 4
     public static let maximumExpectations = 5
@@ -122,7 +130,6 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
     public static let compactFeltNodes = 4
     public static let compactListItems = 2
 
-    /// Preserve strongest and recent quotas within the cap; backfill unused quota from the other pool so a skewed week still fills available slots.
     static func trimmedFelt(_ nodes: [FeltNode], cap: Int) -> [FeltNode] {
         guard cap > 0 else { return [] }
         guard nodes.count > cap else { return nodes }
@@ -139,15 +146,14 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
     public static let maximumWindowHours: Double = 168
     public static let defaultWindowHours: Double = 6
 
-    /// Thirty minutes covers an exchange but separates sittings, so the same subject felt again is not discarded as an echo.
     public static let feltEchoInterval: TimeInterval = 30 * 60
 
 
     public let generatedAt: Date
     public let windowHours: Double
     public let detail: Detail
-    /// False when cognition or affect is switched off. Everything below is then honestly empty rather than zero-shaped: absence reads as absence.
-    public let available: Bool
+    public let availability: Availability
+    public var available: Bool { availability == .available }
 
     public let fingerprint: String?
     public let fingerprintSubject: String?
@@ -178,7 +184,6 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
     public let growthWeek: [String]
     public let cares: [Care]
     public let story: [String]
-    /// Retain exact nightly evidence so the self reading remains attributable.
     public let selfKnowledge: CognitiveSelfKnowledge?
     public let selfKnowledgeIssue: String?
     public let carePeopleIssue: String?
@@ -187,7 +192,7 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
         generatedAt: Date,
         windowHours: Double,
         detail: Detail,
-        available: Bool,
+        availability: Availability,
         fingerprint: String? = nil,
         fingerprintSubject: String? = nil,
         moodValence: Double = 0,
@@ -218,7 +223,7 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
         self.windowHours = min(
             Self.maximumWindowHours, max(Self.minimumWindowHours, windowHours))
         self.detail = detail
-        self.available = available
+        self.availability = availability
         self.fingerprint = fingerprint
         self.fingerprintSubject = fingerprintSubject.map {
             String($0.prefix(Self.careSubjectCharacters))
@@ -232,7 +237,6 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
         self.dispositionValence = dispositionValence.clampedSigned()
         self.dispositionWord = dispositionWord
         let feltCap = detail == .full ? Self.maximumFeltNodes : Self.compactFeltNodes
-        // Trim strongest and recent shares separately; a plain prefix would discard the recent half.
         self.feltNodes = Self.trimmedFelt(feltNodes, cap: feltCap)
         self.chemistryWords = Array(chemistryWords.prefix(4))
         self.fatigue = fatigue.map { $0.clamped01() }
@@ -250,18 +254,12 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
         self.personDayTitle = personDayTitle.map { String($0.prefix(160)) }
         self.personDay = personDay.prefix(3).map { String($0.prefix(400)) }
     }
-
-    public static func unavailable(at date: Date, windowHours: Double, detail: Detail) -> Self {
-        CognitiveInnerStateReading(
-            generatedAt: date, windowHours: windowHours, detail: detail, available: false)
-    }
 }
 
 
 public struct CognitiveInnerStateOrganismReads: Sendable {
     public var projection: OrganismReadout?
     public var fatigue: Double?
-    /// Receive the clock reading, not a caller-chosen phase string, so the substrate alone owns feeling vocabulary.
     public var diurnal: OrganismDiurnalRead?
     public var toward: OrganismTowardRead?
     public var expectations: [CognitiveInnerStateReading.Expectation]
@@ -293,8 +291,6 @@ public struct CognitiveInnerStateOrganismReads: Sendable {
 extension CognitiveSubstrate {
 
 
-    /// Tint reads only the substrate's current felt moments. It neither rebuilds the capsule/workspace nor reads persona, peers or history.
-    /// Both tint and the inner-state face use this exact selection and compact cap.
     public func moodWarmth() -> Double {
         guard configuration.enabled else { return 0 }
         let now = dependencies.now()
@@ -316,9 +312,7 @@ extension CognitiveSubstrate {
         let feltCandidates = nodes
             .filter { node in
                 guard node.turnKind.contributesToLivedState else { return false }
-                // Tool observations affect the body but do not count as lived moments in this readout.
                 guard node.kind != .toolObservation else { return false }
-                // Mechanical rows are excluded from lived moments without changing their stored affect.
                 guard !CognitiveMechanicalRowKind.marksMechanicalRow(node.metadata) else {
                     return false
                 }
@@ -334,7 +328,6 @@ extension CognitiveSubstrate {
                 }
                 return lhs.id.uuidString < rhs.id.uuidString
             }
-        // Collapse subject echoes only within `feltEchoInterval`, after strength sorting and before the cap.
         let interval = CognitiveInnerStateReading.feltEchoInterval
         let maxCharacters = CognitiveInnerStateReading.subjectLabelCharacters
         var keptAt: [String: [Date]] = [:]
@@ -381,6 +374,7 @@ extension CognitiveSubstrate {
         detail: CognitiveInnerStateReading.Detail = .compact,
         organism: CognitiveInnerStateOrganismReads = .none,
         request: CognitiveCapsuleRequest = .init(surface: "inner_state", userMessage: "", turnKind: .live),
+        audience: CognitiveInnerStateReading.Audience,
         at explicitNow: Date? = nil
     ) async -> CognitiveInnerStateReading {
         let now = explicitNow ?? dependencies.now()
@@ -388,43 +382,43 @@ extension CognitiveSubstrate {
             CognitiveInnerStateReading.maximumWindowHours,
             max(CognitiveInnerStateReading.minimumWindowHours, windowHours))
         guard configuration.enabled else {
-            return .unavailable(at: now, windowHours: window, detail: detail)
+            return .init(generatedAt: now, windowHours: window, detail: detail, availability: .disabled)
         }
 
         let read = frozenRead(at: now)
-        // Another agent sees only the cares it shares or that are held with no one, and never the full history.
-        let person = request.fromUser ? CognitiveCare.ownerKey : request.speaker.map {
-            CognitiveCareProvenance.personKey($0, aliases: read.carePersonAliases)
+        let user = audience == .user
+        let peer: String?
+        if case .peer(let identity) = audience, read.carePeopleAvailable {
+            let person = CognitiveCareProvenance.personKey(identity, aliases: read.carePersonAliases)
+            peer = person.isEmpty || CognitiveCareProvenance.independentPersonKey(person) ? nil : person
+        } else {
+            peer = nil
         }
-        let ownerAlias = !request.fromUser && person == CognitiveCare.ownerKey
-        let peer = person.flatMap { CognitiveCareProvenance.independentPersonKey($0) ? nil : $0 }
-        let shownDetail = ownerAlias || peer != nil ? .compact : detail
-        // All substrate-owned inputs are captured before the growth face suspends.
+        let shownDetail: CognitiveInnerStateReading.Detail = user ? detail : .compact
         let frozenDisposition = decayedDispositionValence(at: now, dynamics: read.personalityDynamics)
-        let frozenDream = innerStateDreamResidue(at: now)
+        let frozenDream = user ? innerStateDreamResidue(at: now) : nil
         let frozenStory = shownDetail == .full ? careStoryLines() : []
-        var frozenSelf = selfKnowledge
-        if !request.fromUser, let person {
-            frozenSelf?.people = ownerAlias ? [] : read.personLines[person].map { [.init(person: person, line: $0)] } ?? []
+        var frozenSelf = user || peer != nil ? selfKnowledge : nil
+        if let peer {
+            frozenSelf?.traits = []
+            frozenSelf?.story = []
+            frozenSelf?.people = read.personLines[peer].map { [.init(person: peer, line: $0)] } ?? []
         }
         let frozenSelfIssue = selfKnowledgeReadFailure
         let frozenPeopleIssue = carePeopleReadFailure
         let growthInput = shownDetail == .full ? growthWeekInput(at: now) : nil
         let dyn = read.personalityDynamics
         let mood = read.mood
-        let capsuleItems = read.workspace.items
-            .filter { capsuleEligibleWorkspaceNode($0.node) }
+        let capsuleItems = user ? read.workspace.items.filter { capsuleEligibleWorkspaceNode($0.node) } : []
 
         var request = request
-        if ownerAlias { request.speaker = nil }
+        request.fromUser = user
+        request.speaker = user ? CognitiveCare.ownerKey : peer
         request.organismProjection = organism.projection
-        request.toward = organism.toward
-        let signals = feltSignalsForCapsule(
-            from: capsuleItems, request: request, frozenRead: read)
+        request.toward = user ? organism.toward : nil
+        let signals = user ? feltSignalsForCapsule(from: capsuleItems, request: request, frozenRead: read) : nil
         let fingerprintParts = signals.flatMap { Self.feltFingerprint(
             $0, intensityFloor: dyn.feltIntensityFloor) }
-        // One feeling, one set of words: the reading says what the agent's frame would say this instant (the named feeling, the counter and
-        // the axes included), so it, the agent's paragraph and the felt history are the same words. Nothing here is recorded as shown.
         var unshown = read.capsulePresentationState
         let line = signals.flatMap { feltFingerprintLine(signals: $0, workspaceItems: capsuleItems,
             reachable: Self.capsuleReachableCares(for: request, from: read), request: request, from: read, turn: nil) }
@@ -441,7 +435,7 @@ extension CognitiveSubstrate {
             return feltContributingObject(for: dominant, family: parts.family, reachable: reachable,
                 from: read, maxCharacters: CognitiveInnerStateReading.subjectLabelCharacters)
         }
-        let felt = innerStateFeltNodes(read.snapshot.nodes, among: read.cares, reachable: reachable, at: now, window: window)
+        let felt = user ? innerStateFeltNodes(read.snapshot.nodes, among: read.cares, reachable: reachable, at: now, window: window) : []
         let growthLines: [String]
         if let growthInput { growthLines = await growthWeek(input: growthInput).lines }
         else { growthLines = [] }
@@ -461,13 +455,13 @@ extension CognitiveSubstrate {
             generatedAt: now,
             windowHours: window,
             detail: shownDetail,
-            available: true,
+            availability: .available,
             fingerprint: fingerprint,
             fingerprintSubject: fingerprintSubject,
             moodValence: mood.valence,
             moodBasis: mood.basis,
             moodWord: Self.innerStateMoodWord(mood.valence),
-            chosenRegister: read.affect.chosenRegister,
+            chosenRegister: user ? read.affect.chosenRegister : nil,
             registerChoices: registerChoices,
             registerChoicesIssue: registerChoicesIssue,
             dispositionValence: frozenDisposition,
@@ -476,10 +470,10 @@ extension CognitiveSubstrate {
             chemistryWords: Self.innerStateChemistryWords(organism.projection),
             fatigue: organism.fatigue,
             timeOfDayPhase: Self.innerStateTimeOfDayWord(organism.diurnal),
-            expectations: organism.expectations,
-            personDayTitle: organism.personDayTitle,
-            personDay: organism.personDay,
-            toward: organism.toward.map {
+            expectations: user ? organism.expectations : [],
+            personDayTitle: user ? organism.personDayTitle : nil,
+            personDay: user ? organism.personDay : [],
+            toward: request.toward.map {
                 CognitiveInnerStateReading.Toward(
                     label: $0.displayLabel,
                     sourceKind: $0.sourceKind.rawValue,
@@ -490,10 +484,12 @@ extension CognitiveSubstrate {
                 )
             },
             dream: frozenDream,
-            // Computed only when the agent asked for `full` — the projection walks the timeline, and "how are you" must stay cheap.
             growthWeek: growthLines,
             cares: read.cares.filter { care in
-                care.fadedAt == nil && (care.with.isEmpty || (peer.map(care.with.contains) ?? !ownerAlias))
+                guard care.fadedAt == nil else { return false }
+                if user { return true }
+                guard let peer else { return false }
+                return care.with.allSatisfy { $0 == peer }
             }
                 .map { (care: $0, charge: $0.charge(at: now)) }
                 .sorted { abs($0.charge) != abs($1.charge) ? abs($0.charge) > abs($1.charge)
@@ -507,8 +503,8 @@ extension CognitiveSubstrate {
                 },
             story: frozenStory,
             selfKnowledge: frozenSelf,
-            selfKnowledgeIssue: frozenSelfIssue,
-            carePeopleIssue: frozenPeopleIssue
+            selfKnowledgeIssue: user ? frozenSelfIssue : nil,
+            carePeopleIssue: user ? frozenPeopleIssue : nil
         )
         reading.namedFeeling = read.affect.namedFeeling.flatMap { $0.strength >= Self.namedFeelingFloor ? $0 : nil }
         if shownDetail == .full { reading.feltHistory = read.capsulePresentationState.feltHistory }
@@ -530,7 +526,6 @@ extension CognitiveSubstrate {
         return "even"
     }
 
-    /// Reuse the exact body lexicon and its digit refusal so introspection cannot invent a second chemistry reading.
     static func innerStateChemistryWords(_ projection: OrganismReadout?) -> [String] {
         guard let projection, !projection.isNeutral,
               let raw = projection.bodyLine?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -540,7 +535,6 @@ extension CognitiveSubstrate {
         let body = raw
             .replacingOccurrences(of: #"^-?\s*Body:\s*"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        // Keep only the felt clause; instructions to the agent do not answer how it feels.
         let felt = body.split(separator: ";").first.map(String.init) ?? body
         return felt
             .split(separator: ",")
@@ -550,7 +544,6 @@ extension CognitiveSubstrate {
             .filter { !$0.isEmpty }
     }
 
-    /// Use `feltLatenessFloor` and its mirror for clock words so the capsule and introspection share one threshold; a missing clock is never daytime.
     static func innerStateTimeOfDayWord(_ diurnal: OrganismDiurnalRead?) -> String? {
         guard let diurnal else { return nil }
         if diurnal.nightliness >= feltLatenessFloor { return "late" }
@@ -558,7 +551,6 @@ extension CognitiveSubstrate {
         return "ordinary hours"
     }
 
-    /// The frame and introspection share the recorded tone, never classify an episode's prose.
     func innerStateDreamResidue(at now: Date) -> CognitiveInnerStateReading.DreamResidue? {
         let tone: Double
         let at: Date

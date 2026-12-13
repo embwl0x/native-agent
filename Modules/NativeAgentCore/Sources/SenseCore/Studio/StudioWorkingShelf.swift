@@ -1,9 +1,16 @@
 import Foundation
+import NativeAgentCore
 import NaturalLanguage
 import PersistenceCore
 // Blueprint: | `StudioWorkingShelf.swift` | Shelf quotes preserve corrections and read gaps |
 
 public struct StudioWorkingShelf: Sendable {
+    public static let capacity = 3
+    public static let maximumTitleBytes = 120
+    private static let responseQuoteField = "response"
+    public static let defaultQuoteField = responseQuoteField
+    public static let defaultLimitation = "Not yet tested"
+    public static let quoteFields = [responseQuoteField, "stance.reason"]
     public let dataRoot: URL
     public var path: URL { dataRoot.appendingPathComponent("studio/working_shelf.json") }
     public init(dataRoot: URL) { self.dataRoot = dataRoot }
@@ -21,12 +28,12 @@ public struct StudioWorkingShelf: Sendable {
         public let quoteField: String
         public let limitation: String
 
-        package init(entryID: String, title: String, sentence: String, quoteField: String, limitation: String) {
+        package init(entryID: String, title: String, sentence: String, quoteField: String?, limitation: String?) {
             self.entryID = entryID
             self.title = title
             self.sentence = sentence
-            self.quoteField = quoteField
-            self.limitation = limitation
+            self.quoteField = quoteField ?? StudioWorkingShelf.defaultQuoteField
+            self.limitation = limitation ?? StudioWorkingShelf.defaultLimitation
         }
 
         public var json: JSONValue {
@@ -40,8 +47,8 @@ public struct StudioWorkingShelf: Sendable {
     }
 
     public static func decodeSlots(_ value: JSONValue) throws -> [Slot] {
-        guard case .array(let rows) = value, rows.count <= 3 else {
-            throw Refusal(message: "Supply a complete ordered slots array with at most three entries; [] empties the shelf.")
+        guard case .array(let rows) = value, rows.count <= capacity else {
+            throw Refusal(message: "Supply a complete ordered slots array with at most \(capacity) entries; [] empties the shelf.")
         }
         let slots = try rows.map { row in
             guard case .object(let obj) = row,
@@ -60,16 +67,14 @@ public struct StudioWorkingShelf: Sendable {
             guard let title = try optional("title") else {
                 throw Refusal(message: "Each slot needs a short title chosen for the shelf.")
             }
-            let field = try optional("quote_field") ?? "response"
-            let limitation = try optional("limitation") ?? "Not yet tested"
-            return Slot(entryID: id, title: title, sentence: sentence, quoteField: field, limitation: limitation)
+            return try Slot(entryID: id, title: title, sentence: sentence, quoteField: optional("quote_field"), limitation: optional("limitation"))
         }
         return try validatedSlots(slots)
     }
 
     package static func validatedSlots(_ slots: [Slot]) throws -> [Slot] {
-        guard slots.count <= 3 else {
-            throw Refusal(message: "Supply a complete ordered slots array with at most three entries; [] empties the shelf.")
+        guard slots.count <= capacity else {
+            throw Refusal(message: "Supply a complete ordered slots array with at most \(capacity) entries; [] empties the shelf.")
         }
         var seen = Set<String>()
         for slot in slots {
@@ -82,10 +87,10 @@ public struct StudioWorkingShelf: Sendable {
                     throw Refusal(message: "\(key) must be a nonempty string when supplied.")
                 }
             }
-            guard ["response", "stance.reason"].contains(slot.quoteField) else {
-                throw Refusal(message: "quote_field must be response or stance.reason.")
+            guard quoteFields.contains(slot.quoteField) else {
+                throw Refusal(message: "quote_field must be \(quoteFields.joined(separator: " or ")).")
             }
-            guard slot.title.utf8.count <= 120, !slot.title.contains(where: { $0.isNewline }),
+            guard slot.title.utf8.count <= maximumTitleBytes, !slot.title.contains(where: { $0.isNewline }),
                   slot.sentence.utf8.count <= 4096, slot.limitation.utf8.count <= 2048 else {
                 throw Refusal(message: "Use a short title and aim for about 60 prose words per slot. Choose a shorter sentence from the journal rather than clipping it.")
             }
@@ -118,10 +123,8 @@ public struct StudioWorkingShelf: Sendable {
         var first: StudioAmendment { amendments[0] }
     }
 
-    /// Any overlapping correction supersedes a quoted response; serving it unchanged would recirculate a retracted claim. Only response is amendable, so
-    /// stance.reason quotes cannot match.
     private func supersession(_ slot: Slot, entry: StudioJournalEntry) -> Supersession? {
-        guard slot.quoteField == "response",
+        guard slot.quoteField == Self.responseQuoteField,
               let response = entry.response,
               let sentence = response.range(of: slot.sentence) else { return nil }
         let corrected = entry.correctedResponse(in: sentence)
@@ -134,13 +137,12 @@ public struct StudioWorkingShelf: Sendable {
         case amendment(StudioAmendment)
     }
 
-    /// Corrections remain in the amendment log; quote their exact words and carry the source amendment on shelf reads instead of rewriting history.
     private func quoteSource(_ slot: Slot, entry: StudioJournalEntry) -> QuoteSource? {
-        let source = slot.quoteField == "response" ? entry.response : entry.stance.reason
+        let source = slot.quoteField == Self.responseQuoteField ? entry.response : entry.stance.reason
         let matchesOriginal = source.map { containsSentence(slot.sentence, in: $0) } ?? false
         let superseded = matchesOriginal ? supersession(slot, entry: entry) : nil
         if matchesOriginal, superseded == nil { return .original(nil) }
-        guard slot.quoteField == "response",
+        guard slot.quoteField == Self.responseQuoteField,
               let amendment = entry.amendments.first(where: { containsSentence(slot.sentence, in: $0.correction) }) else {
             return matchesOriginal ? .original(superseded) : nil
         }
@@ -148,7 +150,6 @@ public struct StudioWorkingShelf: Sendable {
     }
 
     private func containsSentence(_ sentence: String, in source: String) -> Bool {
-        // Platform sentence boundaries handle abbreviations; compare bytes so Unicode normalization cannot rewrite quotations.
         let tokenizer = NLTokenizer(unit: .sentence)
         tokenizer.string = source
         var found = false
@@ -160,8 +161,8 @@ public struct StudioWorkingShelf: Sendable {
     }
 
     @concurrent public func validateReplacement(_ slots: [Slot]) async throws {
-        _ = try selections() // Corruption cannot be cleared by a set request.
-        let store = SwiftNativeStudioStore(dataRoot: dataRoot)
+        _ = try selections()
+        let store = StudioStore(dataRoot: dataRoot)
         let entries = try await store.journalEntriesIncludingArchive()
         for slot in slots {
             guard let entry = entry(slot.entryID, in: entries), let source = quoteSource(slot, entry: entry) else {
@@ -197,17 +198,19 @@ public struct StudioWorkingShelf: Sendable {
     @concurrent package func replace(_ slots: [Slot]) async throws {
         try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        try await SwiftNativePersistenceCore.withFileLock(path) {
+        try await DurableFiles.withFileLock(path) {
             try await validateReplacement(slots)
-            try await SwiftNativePersistenceCore.writeJSON(.object(["version": .int(1), "slots": .array(slots.map(\.json))]), to: path)
+            try await DurableFiles.writeJSON(.object(["version": .int(1), "slots": .array(slots.map(\.json))]), to: path)
         }
+        await DerivedStateInvalidationCenter.shared.publish(DerivedSourceChange(
+            namespace: "studio", stableID: "working_shelf", operation: .changed,
+            canonicalLocator: path.standardizedFileURL.path, reason: "studio_working_shelf_replaced"))
     }
 
-    /// Metadata only. The caller supplies the existing file authorization policy.
     @concurrent public func read(availability: @Sendable (String) async -> String) async throws -> JSONValue {
         let slots = try selections()
         guard !slots.isEmpty else { return .object(["status": .string("ok"), "slots": .array([])]) }
-        let store = SwiftNativeStudioStore(dataRoot: dataRoot)
+        let store = StudioStore(dataRoot: dataRoot)
         let entries = try await store.journalEntriesIncludingArchive()
         var cards: [JSONValue] = []
         for slot in slots {
@@ -238,22 +241,19 @@ public struct StudioWorkingShelf: Sendable {
             if case .amendment(let amendment) = source {
                 card["selected_sentence_amendment"] = amendment.toJSON()
             }
-            // Current shelf quotes must carry overlapping corrections, dates and reasons to avoid recirculating retracted claims.
             if case .original(let superseded?) = source {
                 let amendment = superseded.first
                 card["selected_sentence_status"] = .string("superseded")
-                // Strike only the covered passage; striking unchanged words would falsely retract them.
                 card["selected_sentence_as_corrected"] = .string(superseded.correctedSentence)
                 card["correction"] = .string(amendment.correction)
                 card["corrected_on"] = .string(amendment.amendedOn)
                 card["correction_reason"] = .string(amendment.reason)
             } else if !entry.amendments.isEmpty {
-                card["selected_sentence_status"] = .string("current")
+                if !entry.correctionsUnreadable { card["selected_sentence_status"] = .string("current") }
                 if let corrected = entry.responseAsCorrected {
                     card["entry_response_as_corrected"] = .string(corrected)
                 }
             }
-            // Known supersession and completeness of the correction history are independent facts. Carry both, even on superseded sentences.
             card["corrections_unreadable"] = .bool(entry.correctionsUnreadable)
             if entry.correctionsUnreadable {
                 if card["selected_sentence_status"] == nil {

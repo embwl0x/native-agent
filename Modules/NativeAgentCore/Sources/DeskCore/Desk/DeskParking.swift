@@ -9,12 +9,12 @@ public enum DeskParking {
     public static let untouchedPlanDays = 7
 
     public static func lastTouch(_ item: DeskItem, in children: [String?: [DeskItem]]) -> Date? {
-        ([item] + SwiftNativeDeskStore.descendants(of: item.handle, in: children))
+        ([item] + DeskStore.descendants(of: item.handle, in: children))
             .compactMap { NativeTimestampFormat.parseISO8601FractionalFirst($0.updatedAt) }.max()
     }
 
     public static func subtreeHandles(_ handle: String, in children: [String?: [DeskItem]]) -> Set<String> {
-        Set(SwiftNativeDeskStore.descendants(of: handle, in: children).map(\.handle)).union([handle])
+        Set(DeskStore.descendants(of: handle, in: children).map(\.handle)).union([handle])
     }
 
     public static func parking(_ item: DeskItem, plan: DeskSequencing.Plan,
@@ -48,7 +48,6 @@ public enum DeskDeferPreset: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// Use the supplied clock and calendar so midnight and time-zone boundaries remain consistent.
     public func day(from now: Date, calendar: Calendar = .current) -> String {
         let target = calendar.date(byAdding: .day, value: days, to: now) ?? now
         return NativeTimestampFormat.calendarDay(target, timeZone: calendar.timeZone)

@@ -2,7 +2,6 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `SenseWire.swift` | Sense wire bounds and request limit validation |
 
-/// Shape and byte bounds checked independently on both sides of the sense plug.
 public enum SenseWire {
     public static let newsBytes = 4_000, htmlBytes = 256 * 1_024, stateKeyBytes = 256, stateValueBytes = AbilityStore.notebookValueBytes
 

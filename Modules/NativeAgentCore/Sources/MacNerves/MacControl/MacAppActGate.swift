@@ -5,7 +5,7 @@ import PersistenceCore
 import DeskCore
 import AppKit
 import ApplicationServices
-// Blueprint: | `MacAppActGate.swift` | Saved Write switches govern all acts; retain target/authority failures without cold-index waits |
+// Blueprint: | `MacAppActGate.swift` | Saved Write switches govern all acts; retain target/authority failures without cold-index waits; `actingLine`: the exact identity an act takes |
 
 public struct MacAppActRefusal: Error, LocalizedError, Sendable {
     public let code: String
@@ -41,8 +41,8 @@ public enum MacAppActGate {
 
     public static func withAdmission<T>(origin: SecurityOriginContext, dataRoot: URL,
                                         turn: Turn, context: MacOperationContext, operation: (Turn, MacOperationContext) async throws -> T) async throws -> T {
-        let authority = await SwiftNativeSecurityCenter(dataRoot: dataRoot).fullMacYoloAuthority(origin: origin, turn: turn)
-        guard authority.state != .unavailable else { throw SwiftNativeTrustCenter.policyUnavailable(authority.reason) }
+        let authority = await SecurityCenter(dataRoot: dataRoot).fullMacYoloAuthority(origin: origin, turn: turn)
+        guard authority.state != .unavailable else { throw TrustCenter.policyUnavailable(authority.reason) }
         return try await context.holding(\.dataRoot, dataRoot) { context in
             try await context.holding(\.seesAsPerson, authority.admitted) { context in
                 try await turn.holding(\.fullMacAdmitted, authority.admitted, { turn in try await operation(turn, context) })
@@ -50,7 +50,6 @@ public enum MacAppActGate {
         }
     }
 
-    /// Modifier-only scrolling can still read; holding an ordinary key can invoke a command independently of the scroll. Use the executor's parser.
     static func holdingAllowsLooking(_ input: [String: JSONValue]) -> Bool {
         guard let holding = input["holding"], holding != .null else { return true }
         guard let text = holding.stringValue else { return false }
@@ -83,7 +82,6 @@ public enum MacAppActGate {
         return input
     }
 
-    /// Preflight precedes approval, but emission rechecks the actual target. The saved Write switch is final even under Full Mac.
     public static func requestRefusal(tool: String, input: [String: JSONValue], dataRoot: URL, turn: Turn,
         context: MacOperationContext) async throws(CancellationError) -> MacAppActRefusal? {
         try await requestRefusalBody(tool: tool, input: input, dataRoot: dataRoot, turn: turn, context: context)
@@ -111,7 +109,6 @@ public enum MacAppActGate {
             guard !AuthoredToolEffects.appReadOnly(input) else { return nil }
             return refusal(bundleID: bundle, throughAppleEvents: true, dataRoot: dataRoot, context: context)
         }
-        // A part's hand targets its held watch, checked by that owner before approval. Its arguments do not name a frontmost-app operation.
         guard ["act", "menu_press", "hand", "click", "keystroke", "ax_act", "quit_app"].contains(operation) else { return nil }
         if case .array(let steps)? = input["steps"] {
             for (index, raw) in steps.enumerated() {
@@ -136,8 +133,6 @@ public enum MacAppActGate {
         if operation == "act" && MacFourVerbs.parseVerb(verb).0 == "scroll"
             || operation == "hand" && verb == "scroll" {
             if holdingAllowsLooking(input) { return nil }
-            // A named act uses that app (raising it first for front:true). A native hand retains the executor's required foreground pid. Neither sends the
-            // chord to an unrelated app currently in front.
             if operation == "act", let name = input["app"]?.stringValue,
                !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return namedAppRefusal(name, dataRoot: dataRoot, context: context)
@@ -147,7 +142,6 @@ public enum MacAppActGate {
             }
             return refusal(pid: NSWorkspace.shared.frontmostApplication?.processIdentifier, dataRoot: dataRoot, context: context)
         }
-        // Frame/mark ownership is resolved by its owner at execution, not guessed from whichever app happens to be in front during preflight.
         if let id = input["frame_id"]?.stringValue, input["handle"] != nil {
             guard let frame = await MacLookFrameStore.shared.frame(frameId: id, context: context) else {
                 return unavailable("frame \(id) is no longer the latest look",
@@ -204,7 +198,6 @@ public enum MacAppActGate {
         return refusal(pid: NSWorkspace.shared.frontmostApplication?.processIdentifier, dataRoot: dataRoot, context: context)
     }
 
-    /// Looking never asks for Write. Missing/corrupt authority throws through the same disk reader used by the switch; it is never read as permission.
     public static func refusal(bundleID: String, looking: Bool = false, throughAppleEvents: Bool = false, dataRoot: URL? = nil,
         context: MacOperationContext) -> MacAppActRefusal? {
         guard !looking else { return nil }
@@ -214,7 +207,6 @@ public enum MacAppActGate {
         }) {
             return refusal(pid: app.processIdentifier, throughAppleEvents: throughAppleEvents, dataRoot: dataRoot, context: context)
         }
-        // System Events can relay GUI mutations to another process. Its own bundle is not evidence of the affected app; native hands resolve it.
         if throughAppleEvents, bundleID == "com.apple.systemevents" {
             return unavailable("System Events relays input to another app, so its bundle id does not say which",
                 next: "Use native hands on the observed app instead")
@@ -273,13 +265,8 @@ public enum MacAppActGate {
 
     private static func namedAppRefusal(_ name: String, dataRoot: URL, context: MacOperationContext) -> MacAppActRefusal? {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matches = NSWorkspace.shared.runningApplications.filter {
-            !$0.isTerminated && ($0.bundleIdentifier?.caseInsensitiveCompare(name) == .orderedSame
-                || $0.localizedName?.caseInsensitiveCompare(name) == .orderedSame
-                || $0.bundleURL?.path == name)
-        }
+        let matches = exactMatches(name)
         if matches.count == 1 { return refusal(pid: matches[0].processIdentifier, dataRoot: dataRoot, context: context) }
-        // A named stopped app can still have a known owner; no launch is needed.
         do {
             if let url = try MacApplications.installedApplicationURL(named: name),
                let bundle = Bundle(url: url)?.bundleIdentifier {
@@ -302,6 +289,24 @@ public enum MacAppActGate {
         return unavailable("no running or installed app is named \"\(name)\"", next: "Name one of the running apps: \(seen.sorted().joined(separator: ", "))")
     }
 
+    private static func exactMatches(_ name: String) -> [NSRunningApplication] {
+        NSWorkspace.shared.runningApplications.filter {
+            !$0.isTerminated && (MacBackgroundSight.names(name, name: $0.localizedName, bundleIdentifier: $0.bundleIdentifier)
+                || $0.bundleURL?.path == name)
+        }
+    }
+
+    public static func actingLine(name: String, bundleIdentifier: String?, pid: Int32) -> String {
+        guard let bundle = bundleIdentifier, !bundle.isEmpty else {
+            return "\(name) has no bundle id, so no app name picks it out for an act."
+        }
+        let holders = exactMatches(bundle)
+        guard holders.count == 1, holders[0].processIdentifier == pid else {
+            return "\(name) (\(bundle)) shares its name or bundle id with another running process, so no app name picks it out for an act."
+        }
+        return "\(name) is \(bundle): act on it with app \"\(bundle)\"."
+    }
+
     static func frontRefusal(context: MacOperationContext) -> MacAppActRefusal? {
         let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
         if let expected = context.requiredFrontPid, pid != expected {
@@ -315,10 +320,8 @@ public enum MacAppActGate {
     }
 
     static func pointPID(x: Double, y: Double) -> pid_t? {
-        // The AX hit supplies a process, not a named control. Canvases need no label.
         let hit = SystemMacVisualObstructionProbe.hitPID(x: x, y: y)
         let window = SystemMacVisualObstructionProbe.topmost(in: SystemMacVisualObstructionProbe.windows(), x: x, y: y)
-        // AX can hit the agent's pass-through Shotgun overlay. The window inventory excludes it, just as actual agent input passes through it.
         return PersonOnlyWindows.isOwnProcess(hit) ? window?.ownerPID : hit ?? window?.ownerPID
     }
     static func elementRefusal(_ element: AXUIElement, context: MacOperationContext) -> MacAppActRefusal? {

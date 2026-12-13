@@ -1,0 +1,185 @@
+import Foundation
+import SwiftUI
+import NativeAgentShared
+import NativeAgentCore
+import BodyRuntime
+import DeskCore
+// Blueprint: | `AppModel+PersonalitySelfImprovement.swift` | `engine.persona`: Profile/document writes through the persona owner; support and proposals |
+
+enum PersonalityNameSaveOutcome: Equatable {
+    case saved(PersonalityProfile)
+    case refused(String)
+    case failed(String)
+}
+
+enum PersonalityDocumentsReloadOutcome: Equatable {
+    case loaded(documentCount: Int)
+    case failed(detail: String, retainedDocumentCount: Int)
+}
+
+@MainActor
+extension AppModel {
+
+    @discardableResult
+    func savePersonalityName(_ rawName: String) async -> PersonalityNameSaveOutcome {
+        do {
+            let previousName = engine.persona.profile?.name
+            let saved = try await engine.persona.saveName(rawName)
+            refreshPersonaPresentation(previousName: previousName)
+            statusText = "Name saved as \(saved.name)"
+            return .saved(saved)
+        } catch PersonaWriteError.invalidInput(let detail) {
+            statusText = "Name save refused: \(detail)"
+            return .refused(detail)
+        } catch {
+            let detail = UserFacingError.cause(error, action: "save the name")
+            setFailureStatus("Couldn't save the name. " + detail, cause: error)
+            return .failed(detail)
+        }
+    }
+
+    enum SupportDiagnosticsLoadOutcome: Equatable {
+        case unavailable(String)
+        case loaded(SupportDiagnostics, reusedDoctorReport: Bool)
+    }
+
+    @MainActor
+    @discardableResult
+    func loadSupportDiagnostics() async -> SupportDiagnosticsLoadOutcome {
+        guard !supportDiagnosticsLoading else {
+            return .unavailable("A Support Snapshot is already being prepared.")
+        }
+        guard !engine.doctor.isRunning else {
+            return .unavailable("Doctor is currently running. Wait for it to finish before preparing a Support Snapshot.")
+        }
+        supportDiagnosticsLoading = true
+        defer { supportDiagnosticsLoading = false }
+        let reuse = DoctorRuntime<AppDoctorPort>.reusableSupportReport(
+            report: engine.doctor.report, completedAt: engine.doctor.reportCompletedAt
+        )
+        let diagnostics = await SupportDiagnostics.read(reusingChecks: reuse?.checks)
+        statusText = reuse != nil
+            ? "Support diagnostics refreshed (reused recent Doctor result)"
+            : "Support diagnostics refreshed"
+        return .loaded(diagnostics, reusedDoctorReport: reuse != nil)
+    }
+
+
+    @MainActor
+    @discardableResult
+    func reloadPersonalityDocuments() async -> PersonalityDocumentsReloadOutcome {
+        do {
+            let documents = try await engine.persona.loadDocuments()
+            statusText = "Personality documents reloaded"
+            return .loaded(documentCount: documents.count)
+        } catch {
+            let detail = UserFacingError.cause(error, action: "load the personality docs")
+            setFailureStatus("Couldn't load the personality docs. " + detail, cause: error)
+            return .failed(detail: detail, retainedDocumentCount: engine.persona.documents.count)
+        }
+    }
+
+
+    @MainActor
+    func runRemPass() async -> (isSuccess: Bool, message: String) {
+        dreamError = nil
+        do {
+            let response = try await NativeAgentEngine.runRem(dataRoot: engine.dataRoot)
+            let completion = try REMRunReportPayload.validatedManualCompletion(response: response).get()
+            let message: String
+            if completion.nothingToConsolidate {
+                message = "REM consolidation completed — nothing to consolidate yet."
+            } else {
+                let proposals = completion.proposals == 1 ? "1 proposal" : "\(completion.proposals) proposals"
+                let archived = completion.archivedEntries == 1 ? "1 diary entry archived" : "\(completion.archivedEntries) diary entries archived"
+                message = "REM consolidation completed — \(proposals), \(archived)."
+            }
+            statusText = message
+            return (true, message)
+        } catch {
+            let message = UserFacingError.message(error, action: "run the REM cycle")
+            dreamError = message
+            statusText = "REM cycle failed"
+            return (false, message)
+        }
+    }
+
+    @MainActor
+    func setDreamCycleEnabled(_ enabled: Bool) async -> Bool {
+        dreamError = nil
+        do {
+            let saved = try await engine.cognitionView.setDreamCycleEnabled(enabled)
+            engine.trust.publishPolicy(saved)
+            statusText = enabled ? "Dream cycle enabled" : "Dream cycle disabled"
+            return true
+        } catch {
+            dreamError = UserFacingError.message(error, action: "save the dream cycle setting")
+            return false
+        }
+    }
+
+    @MainActor
+    func setRemCycleEnabled(_ enabled: Bool) async -> Bool {
+        dreamError = nil
+        do {
+            let saved = try await engine.cognitionView.setRemCycleEnabled(enabled)
+            engine.trust.publishPolicy(saved)
+            statusText = enabled ? "REM cycle enabled" : "REM cycle disabled"
+            return true
+        } catch {
+            dreamError = UserFacingError.message(error, action: "save the REM cycle setting")
+            return false
+        }
+    }
+
+    @MainActor
+    func setInnerLifeEnabled(_ enabled: Bool) async -> (enabled: Bool, problem: String?) {
+        guard let runtime = NativeAgentEngine.liveCognition else { return (false, "There is no running mind: it starts when setup finishes.") }
+        let (state, contextFlowReady) = await engine.cognitionView.setInnerLifeEnabled(
+            enabled,
+            runtime: runtime,
+            contextFlow: NativeAgentEngine.live.contextFlow
+        )
+
+        var problem: String?
+        if enabled && !contextFlowReady {
+            problem = "Some of my inner life is held off by setup, safety, or provider health."
+        }
+        if enabled && !state.enabled {
+            let voice = AgentVoice(name: agentDisplayName)
+            problem = "Connect a provider, or choose my reflection mind under Personality ▸ \(voice.possessive) minds, before turning this on."
+        }
+        statusText = state.enabled
+            ? "I have an inner life again"
+            : "My inner life is off"
+        return (state.enabled, problem)
+    }
+
+    @MainActor
+    func runDreamPassForDreams(parent: Turn? = nil) async -> (ok: Bool, busy: [String], stopped: Bool) {
+        dreamError = nil
+        do {
+            let result = try await NativeAgentEngine.runDream(dataRoot: engine.dataRoot, trigger: .manual, parent: parent)
+            if result["status"] as? String == "stopped" {
+                statusText = (result["entriesWritten"] as? Int ?? 0) > 0
+                    ? "Dream cycle stopped after writing a diary entry" : "Dream cycle stopped"
+                return (true, [], true)
+            }
+            if let detail = DreamReport.completionFailure(result) {
+                dreamError = "Dream cycle failed: \(detail)"
+                statusText = "Dream cycle failed"
+                return (false, [], false)
+            }
+            statusText = DreamReport.statusText(result)
+            return (true, result["busy"] as? [String] ?? [], false)
+        } catch is CancellationError {
+            statusText = "Dream cycle stopped"
+            return (true, [], true)
+        } catch {
+            dreamError = UserFacingError.message(error, action: "run the dream cycle")
+            statusText = "Dream cycle failed"
+            return (false, [], false)
+        }
+    }
+
+}

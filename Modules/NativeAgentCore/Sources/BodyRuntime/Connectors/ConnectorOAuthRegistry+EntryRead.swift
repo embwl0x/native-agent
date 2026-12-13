@@ -13,7 +13,7 @@ extension ConnectorOAuthRegistry {
         let providerID = normalizedConnectorID(provider)
         guard !providerID.isEmpty else { return nil }
         let path = connectorRegistryPath(root: root)
-        let current = try await SwiftNativePersistenceCore.withFileLock(path) {
+        let current = try await DurableFiles.withFileLock(path) {
             try readRegistry(at: path)
         }
         return current.first { connectorRow($0, matches: providerID) }

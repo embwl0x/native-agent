@@ -1,6 +1,6 @@
 import Foundation
 import PersistenceCore
-// Blueprint: | `ContextSourceDescriptor.swift` | Context source descriptors, entity and range contracts |
+// Blueprint: | `ContextSourceDescriptor.swift` | Context source descriptors and entity contracts |
 
 public struct ContextEntity: Codable, Equatable, Hashable, Sendable {
     public let kind: String

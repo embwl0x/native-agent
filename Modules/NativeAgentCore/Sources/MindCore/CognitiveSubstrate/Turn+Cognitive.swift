@@ -16,8 +16,6 @@ extension Turn {
         get { self[CareWakesPart.self] }
         set { self[CareWakesPart.self] = newValue }
     }
-    /// What a thought of the agent's attends: the ignited node and its drive, the happenings and the readings it was weighed with. Its turn program
-    /// reads it on the opening message.
     public var attended: JSONValue? {
         get { self[AttendedPart.self] }
         set { self[AttendedPart.self] = newValue }

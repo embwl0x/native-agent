@@ -9,9 +9,7 @@ public struct SenseNews: Codable, Sendable, Hashable {
     public var address: String
     public var summary: String
     public var at: Date
-    /// Navigation changes visible addresses without creating a second pending news stream; keep file/tab identity stable.
     public var observationID: String?
-    /// Source change identity must not depend on clipped or redacted summaries.
     public var changeID: String?
     public var watch: String?
 

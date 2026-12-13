@@ -6,8 +6,6 @@ import PersistenceCore
 import Synchronization
 // Blueprint: | `ExperienceStore.swift` | Experience actor, committed writes and delivery, observation and database setup |
 
-/// Keep births and changes in one experience store, validating each transaction through the same law.
-/// Read collection births and ordered events together so projections use one observation.
 public actor ExperienceStore {
     public enum Change: Codable, Sendable, Equatable {
         case cause(String)
@@ -17,7 +15,6 @@ public actor ExperienceStore {
         case outcome(Experience.Outcome)
         case progress(String)
         case obligation(key: String, phase: ObligationPhase, attempt: String? = nil, evidence: Experience.Ref? = nil)
-        /// Giving up outstanding work cannot alter already-settled obligations.
         case letGo(key: String, reason: ObligationPhase.LetGo)
     }
 
@@ -45,9 +42,8 @@ public actor ExperienceStore {
     }
 
     private static let owners = Mutex([URL: ExperienceStore]())
-    /// Order writes per experience without making unrelated experiences wait.
     private static let pending = Mutex([String: (token: UUID, task: Task<Void, Never>)]())
-    private static let log = ModuleLog(category: "Experiences")
+    static let log = ModuleLog(category: "Experiences")
 
     static func recordIdentity(_ dataRoot: URL, _ id: String) -> String {
         at(dataRoot).path.path + "#" + id
@@ -63,22 +59,36 @@ public actor ExperienceStore {
         }
     }
 
-    /// Queue records per experience without retry; only persistence failures create gaps.
-    /// Join recording and gap accounting before retiring work so recording itself never throws into the producing result.
+    @discardableResult
+    public static func record(_ dataRoot: URL, _ id: String, after: Task<Void, Never>? = nil, _ writes: [Write]) -> Task<Void, Never> {
+        queued(dataRoot, id) { store in
+            await after?.value
+            await store.commit(writes, queue: id)
+        }
+    }
+
     @discardableResult
     public static func record(_ dataRoot: URL, _ id: String,
                               _ write: @escaping @Sendable (ExperienceStore) async throws -> Void) -> Task<Void, Never> {
+        queued(dataRoot, id) { store in
+            await store.drainOwed()
+            do { try await write(store) } catch let refused as LawError {
+                log("experience write refused: %@", refused.localizedDescription)
+            } catch {
+                log("experience write failed: %@", error.localizedDescription)
+            }
+        }
+    }
+
+    private static func queued(_ dataRoot: URL, _ id: String,
+                               _ work: @escaping @Sendable (ExperienceStore) async -> Void) -> Task<Void, Never> {
         let store = at(dataRoot)
         let key = recordIdentity(dataRoot, id), token = UUID()
         return pending.withLock { tails in
             let previous = tails[key]?.task
             let task = Task.detached {
                 await previous?.value
-                do { try await write(store) } catch let refused as LawError {
-                    log("experience write refused: %@", refused.localizedDescription)
-                } catch {
-                    log("experience write failed: %@", error.localizedDescription)
-                }
+                await work(store)
                 pending.withLock { if $0[key]?.token == token { $0[key] = nil } }
             }
             tails[key] = (token, task)
@@ -107,8 +117,6 @@ public actor ExperienceStore {
         let projection: [Experience]
         let open: [Experience]
         let openByKind: [Experience.Kind: [Experience]]
-        let openByBornClaim: [String: [Experience]]
-        let openByBornDomain: [String: [Experience]]
         let byID: [String: Experience]
         let unreadable: [Unreadable]
     }
@@ -128,6 +136,9 @@ public actor ExperienceStore {
     var cachedCirculation: ExperienceCirculation?
     var cachedBirths: [[Experience.Kind]: [Int: CachedBirth]] = [:]
     private(set) var gap: String?
+    var owedWrites: [OwedWrite]?
+    var owedUnreadable = false
+    var drainingOwed = false
     private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var addressees: [UUID: (to: String, continuation: AsyncStream<Experience>.Continuation)] = [:]
     public nonisolated static let processID = UUID().uuidString
@@ -143,8 +154,6 @@ public actor ExperienceStore {
 
     private func removeObserver(_ id: UUID) { observers[id] = nil }
 
-    /// Every experience addressed to `to`, as it stands after each committed birth or change: what an owner reading "everything for the user" (or for
-    /// a conversation) keeps in memory, fed at the write instead of read back.
     public func written(addressedTo to: String) -> AsyncStream<Experience> {
         let id = UUID()
         return AsyncStream(bufferingPolicy: .unbounded) { continuation in
@@ -154,12 +163,10 @@ public actor ExperienceStore {
     }
 
     private func removeAddressee(_ id: UUID) { addressees[id] = nil }
-    private func wrote(_ experience: Experience) {
+    func wrote(_ experience: Experience) {
         for (to, continuation) in addressees.values where experience.addressedTo.contains(to) { continuation.yield(experience) }
     }
 
-    /// The newest `limit` experiences addressed to `to` born after `after`, returned oldest first: the one launch read of an owner that then
-    /// follows `written`.
     public func addressed(to: String, after: Date, limit: Int) throws -> [Experience] {
         let address = Experience.addressSpellings(to)
         return try database().read {
@@ -170,8 +177,8 @@ public actor ExperienceStore {
                 order: "experience.at, experience.rowid")
         }
     }
-    private func changed() { for observer in observers.values { observer.yield(()) } }
-    func committed() { guard gap != nil else { return }; gap = nil; changed() }
+    func changed() { for observer in observers.values { observer.yield(()) } }
+    func committed() { guard gap != nil, !owedUnreadable else { return }; gap = nil; changed() }
     func invalidateExperienceState() {
         experienceGeneration &+= 1
         llmCallGeneration &+= 1
@@ -265,13 +272,12 @@ public actor ExperienceStore {
         } else {
             cachedBirths.removeAll()
         }
-        committed()
     }
 
-    func failed(_ error: DatabaseError) {
+    func failed(_ cause: String) {
         invalidateExperienceState()
-        guard gap != error.localizedDescription else { return }
-        gap = error.localizedDescription
+        guard gap != cause else { return }
+        gap = cause
         changed()
     }
 
@@ -281,34 +287,8 @@ public actor ExperienceStore {
 
     @discardableResult
     public func begin(_ new: Experience, durable: Bool = false) throws -> Bool {
-        let inserted = try write(durable: durable, affectedBirthKinds: { $0.map { [$0.kind] } ?? [] }) { db -> Experience? in
-            var proposed = new
-            proposed.normalizeAddresses()
-            if let born = try String.fetchOne(db, sql: "SELECT born FROM experience WHERE id = ?", arguments: [new.id]) {
-                var existing = try Self.decoder.decode(Experience.self, from: Data(born.utf8))
-                existing.normalizeAddresses()
-                // One happening per key (`Happening.once`): a second post from the same door about the same subject, owed to the same place
-                // with the same authority, is that happening, whatever it read this time. What it carried the first time stands. A different
-                // door, subject, destination or authority under one key is a reused id, refused below so the change is never dropped unseen.
-                if let was = existing.happening, let now = proposed.happening,
-                   was.once == now.once, was.kind == now.kind, was.door == now.door, was.subject == now.subject, was.who == now.who,
-                   was.route == now.route, was.reply == now.reply, was.peers == now.peers, was.elevated == now.elevated { return nil }
-                (existing.at, proposed.at) = ("", "")
-                (existing.sequence, proposed.sequence) = (nil, nil)
-                guard existing == proposed else { throw LawError.reused(new.id) }
-                return nil
-            }
-            var born = proposed
-            born.sequence = nil
-            born.at = NativeTimestampFormat.fractionalZulu(Date())
-            try db.execute(sql: "INSERT INTO experience (id, kind, at, born, open, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-                           arguments: [born.id, born.kind.rawValue, born.at, try Self.json(born), born.isOpen, born.at])
-            for address in born.addressedTo {
-                try db.execute(sql: "INSERT INTO experience_address (experience_id, address, born_at) VALUES (?, ?, ?)",
-                               arguments: [born.id, address, born.at])
-            }
-            if born.kind == .answer, !born.addressedTo.isEmpty { try Self.indexSpoken(db, id: born.id) }
-            return born
+        let inserted = try write(durable: durable, affectedBirthKinds: { $0.map { [$0.kind] } ?? [] }) {
+            try Self.begin(new, in: $0)
         }
         guard let inserted else { return false }
         changed()
@@ -319,6 +299,37 @@ public actor ExperienceStore {
         return true
     }
 
+    static func begin(_ new: Experience, in db: Database, requireExisting: Bool = false) throws -> Experience? {
+        var proposed = new
+        proposed.outcome = try proposed.outcome?.checked(for: proposed.kind)
+        proposed.normalizeAddresses()
+        if let born = try String.fetchOne(db, sql: "SELECT born FROM experience WHERE id = ?", arguments: [new.id]) {
+            var existing: Experience
+            do { existing = try Self.decoder.decode(Experience.self, from: Data(born.utf8)) }
+            catch { throw UnreadableBirth(id: new.id, detail: Self.decodeFailure(error)) }
+            existing.normalizeAddresses()
+            if let was = existing.happening, let now = proposed.happening,
+               was.once == now.once, was.kind == now.kind, was.door == now.door, was.subject == now.subject, was.who == now.who,
+               was.route == now.route, was.reply == now.reply, was.peers == now.peers, was.elevated == now.elevated { return nil }
+            (existing.at, proposed.at) = ("", "")
+            (existing.sequence, proposed.sequence) = (nil, nil)
+            guard existing == proposed else { throw LawError.reused(new.id) }
+            return nil
+        }
+        guard !requireExisting else { throw LawError.unknown(new.id) }
+        var born = proposed
+        born.sequence = nil
+        born.at = NativeTimestampFormat.fractionalZulu(Date())
+        try db.execute(sql: "INSERT INTO experience (id, kind, at, born, open, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                       arguments: [born.id, born.kind.rawValue, born.at, try Self.json(born), born.isOpen, born.at])
+        for address in born.addressedTo {
+            try db.execute(sql: "INSERT INTO experience_address (experience_id, address, born_at) VALUES (?, ?, ?)",
+                           arguments: [born.id, address, born.at])
+        }
+        if born.kind == .answer, !born.addressedTo.isEmpty { try Self.indexSpoken(db, id: born.id) }
+        return born
+    }
+
     public func append(_ changes: [Change], to id: String, durable: Bool = false) throws {
         let moved = try write(durable: durable, affectedBirthKinds: { $0.map { [$0.kind] } ?? [] }) { try Self.append(changes, to: id, in: $0) }
         guard let moved else { return }
@@ -326,8 +337,37 @@ public actor ExperienceStore {
         wrote(moved)
     }
 
+    func reserveDelivery(_ id: String, _ door: Door, retrying: Bool) throws -> String? {
+        let key = door.key
+        let reservation = try write(affectedBirthKinds: { $0.moved.map { [$0.kind] } ?? [] }) { db -> (attempt: String?, moved: Experience?) in
+            guard let current = try Self.fold(db, matching: "experience.id = ?", arguments: [id]).first,
+                  ForPerson.acceptsReservations(current),
+                  let owed = current.owes[key],
+                  ForPerson.canReserveDelivery(owed.phase, retrying: retrying) else { return (nil, nil) }
+            if owed.phase == .reserved {
+                guard let attempt = owed.attempt, !attempt.isEmpty else {
+                    throw ToolFailureError("Experience \(id)'s \(key) reservation has no attempt ID.", effects: .none, owner: "experiences:" + id)
+                }
+                return (attempt, nil)
+            }
+            let change = Change.obligation(key: key, phase: .reserved, attempt: UUID().uuidString.lowercased())
+            let moved = try Self.append([change], to: id, from: current, in: db)
+            return (moved?.owes[key]?.attempt, moved)
+        }
+        if let moved = reservation.moved {
+            changed()
+            wrote(moved)
+        }
+        return reservation.attempt
+    }
+
     static func append(_ changes: [Change], to id: String, in db: Database) throws -> Experience? {
-        guard var current = try Self.fold(db, matching: "experience.id = ?", arguments: [id]).first else { throw LawError.unknown(id) }
+        guard let current = try Self.fold(db, matching: "experience.id = ?", arguments: [id]).first else { throw LawError.unknown(id) }
+        return try append(changes, to: id, from: current, in: db)
+    }
+
+    static func append(_ changes: [Change], to id: String, from experience: Experience, in db: Database) throws -> Experience? {
+        var current = experience
         let at = NativeTimestampFormat.fractionalZulu(Date())
         var moved = false
         for change in changes {
@@ -350,60 +390,23 @@ public actor ExperienceStore {
         guard gap == nil else { return false }
         let completionSecond = Date(timeIntervalSince1970: floor(healthyAt.timeIntervalSince1970))
         var settled: [Experience] = []
-        let accepted: Bool
-        do {
-            accepted = try write(durable: true) { db in
-                _ = try Self.projectionRows(db)
-                let candidates = try Self.open(claiming: RepairDebt.settlingLines(operation), in: db).filter {
-                    $0.owes["repair"]?.phase.isSettled == false && RepairDebt($0).isSettled(by: operation)
-                }
-                for owed in candidates {
-                    guard let born = NativeTimestampFormat.parseISO8601FractionalFirst(owed.at),
-                          let updated = NativeTimestampFormat.parseISO8601FractionalFirst(owed.updatedAt ?? owed.at),
-                          max(born, updated) < completionSecond else { return false }
-                }
-                let acceptance = Change.obligation(key: "repair", phase: .accepted, evidence: evidence)
-                settled = try candidates.compactMap { try Self.append([acceptance], to: $0.id, in: db) }
-                return true
+        let accepted = try write(durable: true) { db in
+            _ = try Self.projectionRows(db)
+            let candidates = try Self.open(claiming: RepairDebt.settlingLines(operation), in: db).filter {
+                $0.owes["repair"]?.phase.isSettled == false && RepairDebt($0).isSettled(by: operation)
             }
-        } catch DetailError.fullSyncCleanup(committed: true, transaction: _, cleanup: _) {
-            accepted = false
+            for owed in candidates {
+                guard let born = NativeTimestampFormat.parseISO8601FractionalFirst(owed.at),
+                      let updated = NativeTimestampFormat.parseISO8601FractionalFirst(owed.updatedAt ?? owed.at),
+                      max(born, updated) < completionSecond else { return false }
+            }
+            let acceptance = Change.obligation(key: "repair", phase: .accepted, evidence: evidence)
+            settled = try candidates.compactMap { try Self.append([acceptance], to: $0.id, in: db) }
+            return true
         }
         if !settled.isEmpty { changed() }
         for experience in settled { wrote(experience) }
         return accepted
-    }
-
-    /// The terminal record and all member projections commit together. Stop leaves owed happenings owed.
-    func finishAttentionBatch(_ batch: Attention.Batch, end: Attention.BatchEnd) throws {
-        let detail = Detail(source: Attention.detailSource, at: Date(), subject: batch.route, kind: Attention.batchEndKind,
-            row: try Self.encoder.encode(end), once: Attention.batchEndKind + ":" + batch.deliveryID)
-        guard detail.row.count <= Self.maxRowBytes else { throw DetailError.tooLarge(detail.kind, detail.row.count) }
-        let moved = try write { db -> [Experience] in
-            guard let row = try Row.fetchOne(db, sql: "SELECT \(Self.detailColumns) FROM detail WHERE once = ?", arguments: [batch.deliveryID]),
-                  row["source"] as String == Attention.detailSource, row["kind"] as String == Attention.batchKind,
-                  row["subject"] as String == batch.route,
-                  try Self.decoder.decode(Attention.Batch.self, from: Data((row["row"] as String).utf8)) == batch,
-                  end.deliveryID == batch.deliveryID else { throw LawError.reused(batch.deliveryID) }
-            if let row = try Row.fetchOne(db, sql: "SELECT \(Self.detailColumns) FROM detail WHERE once = ?", arguments: [detail.once]) {
-                guard try Self.decoder.decode(Attention.BatchEnd.self, from: Data((row["row"] as String).utf8)) == end else {
-                    throw LawError.secondOutcome(batch.deliveryID)
-                }
-            }
-            var moved: [Experience] = []
-            for id in batch.members {
-                guard let member = try Self.fold(db, matching: "experience.id = ?", arguments: [id]).first,
-                      let happening = member.happening, (happening.route ?? Attention.stream) == batch.route,
-                      let obligation = member.owes[happening.destination] else { throw LawError.unknown(id) }
-                guard end.status == .completed, !obligation.phase.isSettled else { continue }
-                if let settled = try Self.append([.obligation(key: happening.destination, phase: .accepted,
-                    attempt: obligation.attempt, evidence: end.evidence)], to: id, in: db) { moved.append(settled) }
-            }
-            _ = try Self.insert(detail, db)
-            return moved
-        }
-        if !moved.isEmpty { changed() }
-        for member in moved { wrote(member) }
     }
 
     public func experience(_ id: String) throws -> Experience? {
@@ -421,7 +424,6 @@ public actor ExperienceStore {
         catch CocoaError.fileReadNoSuchFile { return nil }
     }
 
-    /// Committed history is read without initializing storage or entering its write connection.
     nonisolated func readRecorded<T>(_ body: (Database) throws -> T) throws -> T {
         try recordedPool().read(body)
     }
@@ -452,11 +454,10 @@ public actor ExperienceStore {
         }
     }
 
-    /// The count and newest births share one committed snapshot; each birth is folded through the owner's event law. A record that will not fold
-    /// is named in `unreadable` and the rest are returned.
     public func recordedExperiences(id: String? = nil, idPrefix: String? = nil, kind: Experience.Kind? = nil,
-                                    openOnly: Bool = false, conversation: String? = nil,
-                                    limit: Int = 20) throws -> (total: Int, items: [Experience], unreadable: [Unreadable]) {
+                                    openOnly: Bool = false, conversation: String? = nil, before: (at: String, rowid: Int64)? = nil,
+                                    skip: Int = 0, byteBudget: Int? = nil, limit: Int = 20, history: Bool = false)
+        throws -> (total: Int, items: [Experience], unreadable: [Unreadable], places: [(id: String, at: String, rowid: Int64)], history: JSONValue?) {
         var clauses: [String] = [], arguments = StatementArguments()
         if let id { clauses.append("experience.id = ?"); arguments += [id] }
         if let idPrefix {
@@ -486,23 +487,36 @@ public actor ExperienceStore {
                 """)
             arguments += [address, address, conversation, conversation]
         }
+        if let before {
+            clauses.append("(experience.at, experience.rowid) < (?, ?)")
+            arguments += [before.at, before.rowid]
+        }
         let matching = clauses.isEmpty ? "1" : clauses.joined(separator: " AND ")
         return try readRecorded { db in
             guard let total = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM experience WHERE \(matching)", arguments: arguments) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
             var pageArguments = arguments
-            pageArguments += [max(0, limit)]
-            let page = try Self.foldReadable(db, matching: """
-                experience.id IN (SELECT experience.id FROM experience WHERE \(matching)
-                                  ORDER BY experience.at DESC, experience.rowid DESC LIMIT ?)
-                """, arguments: pageArguments, order: "experience.at DESC, experience.rowid DESC")
-            return (total, page.experiences, page.unreadable)
+            pageArguments += [max(0, limit), max(0, skip)]
+            var places: [(id: String, at: String, rowid: Int64)] = [], bytes = 0
+            let candidates = try Row.fetchCursor(db, sql: """
+                SELECT experience.id AS id, experience.at AS at, experience.rowid AS rowid, octet_length(experience.born)
+                    + coalesce((SELECT sum(octet_length(event.event)) FROM event WHERE event.experience_id = experience.id), 0) AS bytes
+                FROM experience WHERE \(matching) ORDER BY experience.at DESC, experience.rowid DESC LIMIT ? OFFSET ?
+                """, arguments: pageArguments)
+            while let candidate = try candidates.next() {
+                bytes += candidate["bytes"] as Int? ?? 0
+                if let byteBudget, bytes > byteBudget, !places.isEmpty { break }
+                places.append((id: candidate["id"], at: candidate["at"], rowid: candidate["rowid"]))
+            }
+            let ids = String(decoding: try JSONEncoder().encode(places.map { $0.id }), as: UTF8.self)
+            let page = try Self.foldReadable(db, matching: "experience.id IN (SELECT value FROM json_each(?))", arguments: [ids],
+                                             order: "experience.at DESC, experience.rowid DESC", history: history && id != nil)
+            return (total, page.experiences, page.unreadable, places, id.flatMap { page.histories[$0] })
         }
     }
 
 
-    /// Drain queued writes before reading newly issued IDs so the owner observes its own recorded work.
     public func drained() async {
         while true {
             let queued = Self.pending.withLock { tails in tails.filter { $0.key.hasPrefix(path.path + "#") }.map(\.value.task) }
@@ -513,7 +527,6 @@ public actor ExperienceStore {
 
 
 
-    /// Create the bounded WAL store in an owner-only folder so sidecars stay private from their first byte.
     func database() throws -> DatabasePool {
         if let opened { return opened }
         let newStore: Bool
@@ -528,7 +541,6 @@ public actor ExperienceStore {
         var config = Configuration()
         config.foreignKeysEnabled = true
         config.busyMode = .immediateError
-        // A written terminal must survive a power loss before its turn's restart checkpoint goes.
         config.prepareDatabase { db in try db.execute(sql: "PRAGMA journal_size_limit = 4194304; PRAGMA synchronous = FULL; PRAGMA temp_store = MEMORY") }
         let pool = try DatabasePool(path: path.path, configuration: config)
         try pool.write { db in
@@ -577,7 +589,6 @@ public actor ExperienceStore {
             }
         }
         committed()
-        // Planner statistics improve reads but are not required for record correctness.
         do { try pool.writeWithoutTransaction { try $0.execute(sql: "PRAGMA optimize=0x10002") } }
         catch { Self.log("experience planner statistics unavailable: %@", error.localizedDescription) }
         do {
@@ -586,6 +597,7 @@ public actor ExperienceStore {
             writerDataVersion = nil
         }
         opened = pool
+        drainOwed()
         return pool
     }
 

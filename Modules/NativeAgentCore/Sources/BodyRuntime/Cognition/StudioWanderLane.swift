@@ -36,20 +36,17 @@ public enum StudioWanderLane {
         return .installed
     }
 
-    /// Desk reads the same settled thought that teaches attention; no hour outcome is stored separately.
-    public enum Outcome: String, Sendable, Equatable { case hit, empty, withheld, failed }
-
     public struct ThoughtReading: Sendable, Equatable {
         public let at: String
-        public let outcome: Outcome
+        public let outcome: Thought.Outcome
     }
 
     public static func latestThought(dataRoot: URL) async throws -> ThoughtReading? {
         guard let entry = try await Attention.thoughts(dataRoot: dataRoot).last(where: {
             $0.thought?.through.contains("sense:hour") == true
         }) else { return nil }
-        guard let status = entry.outcome?.status, let outcome = Outcome(rawValue: status) else {
-            throw PersistenceCoreError.ioFailure("The hour's thought has no known terminal outcome: " + entry.id)
+        guard let outcome = entry.outcome?.thought else {
+            throw PersistenceCoreError.ioFailure("The hour's thought is missing its outcome: " + entry.id)
         }
         return ThoughtReading(at: entry.at, outcome: outcome)
     }
@@ -57,7 +54,6 @@ public enum StudioWanderLane {
 
     public struct Material: Sendable, Equatable {
         public var invitations: [String]
-        /// Recent titles let the agent notice repetition without imposing an automatic avoidance rule.
         public var recentJournalTitles: [String]
         public var cares: [String]
 
@@ -86,8 +82,6 @@ public enum StudioWanderLane {
         }
     }
 
-    /// Offer choice and decline equally without verdicts, quotas or absence pressure.
-    /// Frame decline positively as complete; mentioning a nonexistent scoreboard would itself introduce one.
     public static func prompt(_ material: Material) throws -> String {
         var sections = [try completionPolicy("wander-hour", section: "prompt")
             + completionPolicy("wander-hour", section: "question")]

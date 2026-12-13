@@ -51,11 +51,10 @@ public struct LoopState: Sendable, Equatable {
     public var loopId: String
     public var lastTickAt: Date?
     public var nextTickAt: Date?
-    public var lastResult: String?
+    public var lastOutcome: LoopTickOutcome?
     public var lastError: String?
     public var tickCount: Int
 
-    /// Failures and skips advance attempts, never the durable real-completion stamp.
     public var lastCompletedAt: Date?
 
     public var firstSeenAt: Date?
@@ -64,7 +63,7 @@ public struct LoopState: Sendable, Equatable {
         loopId: String,
         lastTickAt: Date? = nil,
         nextTickAt: Date? = nil,
-        lastResult: String? = nil,
+        lastOutcome: LoopTickOutcome? = nil,
         lastError: String? = nil,
         tickCount: Int = 0,
         lastCompletedAt: Date? = nil,
@@ -73,7 +72,7 @@ public struct LoopState: Sendable, Equatable {
         self.loopId = loopId
         self.lastTickAt = lastTickAt
         self.nextTickAt = nextTickAt
-        self.lastResult = lastResult
+        self.lastOutcome = lastOutcome
         self.lastError = lastError
         self.tickCount = tickCount
         self.lastCompletedAt = lastCompletedAt
@@ -84,9 +83,7 @@ public struct LoopState: Sendable, Equatable {
 public struct LoopEventListenerHealth: Sendable, Equatable {
     public var active: Bool
     public var lastEndedAt: Date?
-    /// Keep restart count monotonic across the registration so repeated listener failures remain visible.
     public var restartCount: Int
-    /// Reset consecutive ends only on delivered input, the sole proof that a replacement listener works.
     public var consecutiveEnds: Int
     public var lastError: String?
 
@@ -114,16 +111,15 @@ public struct LoopStatus: Sendable, Equatable {
     public let lastError: String?
     public let running: Bool
     public let disabledReason: String?
-    /// Running registration does not prove body execution; expose the actual execution gate separately.
     public let executing: Bool
     public let executionStartedAt: Date?
     public let waitingOn: String?
     public let eventListener: LoopEventListenerHealth?
 
-    public let lastResult: String?
+    public let lastOutcome: LoopTickOutcome?
+    public var lastResult: String? { lastOutcome?.statusText }
 
     public let lastSuccessfulWorkAt: Date?
-    /// Measure dormancy from the later durable first registration or real completion, never skipped work.
     public let firstSeenAt: Date?
 
     public init(
@@ -139,7 +135,7 @@ public struct LoopStatus: Sendable, Equatable {
         executionStartedAt: Date? = nil,
         waitingOn: String? = nil,
         eventListener: LoopEventListenerHealth? = nil,
-        lastResult: String? = nil,
+        lastOutcome: LoopTickOutcome? = nil,
         lastSuccessfulWorkAt: Date? = nil,
         firstSeenAt: Date? = nil
     ) {
@@ -155,7 +151,7 @@ public struct LoopStatus: Sendable, Equatable {
         self.executionStartedAt = executionStartedAt
         self.waitingOn = waitingOn
         self.eventListener = eventListener
-        self.lastResult = lastResult
+        self.lastOutcome = lastOutcome
         self.lastSuccessfulWorkAt = lastSuccessfulWorkAt
         self.firstSeenAt = firstSeenAt
     }

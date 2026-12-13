@@ -1,12 +1,12 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `TrustCenter+ChromeControl.swift` | `SwiftNativeTrustCenter.authorizeChromeControlEffect`; Fresh authority per effect. |
+// Blueprint: | `TrustCenter+ChromeControl.swift` | `TrustCenter.authorizeChromeControlEffect`; Fresh authority per effect. |
 
 public enum ChromeControlAuthorityError: Error, LocalizedError, Sendable, Equatable {
     case disabled
     case unavailable
-    case paused(reason: String)
+    case paused(reason: String, remedy: JSONValue)
 
     public var errorDescription: String? {
         switch self {
@@ -17,21 +17,20 @@ public enum ChromeControlAuthorityError: Error, LocalizedError, Sendable, Equata
                 trust_policy_unavailable: Chrome control cannot verify the saved Trust policy. Ask the owner to preserve the damaged policy and \
                 authorize Safe at Trust > Access and policy > Preserve damaged policy and authorize Safe.
                 """
-        case .paused(let reason):
+        case .paused(let reason, _):
             return reason
         }
     }
 }
 
-extension SwiftNativeTrustCenter {
-    /// Recheck authority for every Chrome effect; a relay session cannot cache a grant.
+extension TrustCenter {
     public func authorizeChromeControlEffect(origin: SecurityOriginContext? = nil, turn: Turn?) async throws {
         let snapshot = try await loadAuthorizationSnapshotChecked()
-        if let paused = SwiftNativeSecurityCenter.killSwitchRefusal(policy: snapshot.policy) {
-            throw ChromeControlAuthorityError.paused(reason: paused.reason)
+        if let paused = PermissionLaw.workRefusal(policy: snapshot.policy, for: .effectAuthority) {
+            throw ChromeControlAuthorityError.paused(reason: paused.detail, remedy: paused.remedy)
         }
         if let origin {
-            let authority = await SwiftNativeSecurityCenter(dataRoot: dataRoot)
+            let authority = await SecurityCenter(dataRoot: dataRoot)
                 .fullMacYoloAuthority(origin: origin, snapshot: snapshot, turn: turn)
             if authority.admitted { return }
         }

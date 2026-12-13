@@ -25,7 +25,6 @@ extension FaceLink {
         }
     }
 
-    /// A connection has one incoming consumer and one ordered writer. Its owner closes it on cancellation or process exit.
     public actor Connection {
         public nonisolated let incoming: AsyncThrowingStream<FaceEnvelope, Error>
         private let io: FacePipeIO
@@ -78,12 +77,10 @@ extension FaceLink {
             for write in pending { write.continuation.resume(throwing: FaceWireError.disconnected) }
         }
 
-        /// Clean input EOF is known before the consumer finishes draining buffered envelopes.
         public var reachedEOF: Bool {
             get async { await lifetime.reachedEOF }
         }
 
-        /// Completion means bytes reached the pipe; only a correlated reply establishes the other process's outcome.
         public func send(_ envelope: FaceEnvelope) async throws {
             try await send(envelope, beginWrite: nil)
         }
@@ -116,7 +113,6 @@ extension FaceLink {
             if let index = pending.firstIndex(where: { $0.id == id }) {
                 pending.remove(at: index).continuation.resume(throwing: CancellationError())
             } else if activeWrite == id {
-                // A partially written frame cannot be withdrawn without ending its connection.
                 await end(CancellationError())
             }
         }
@@ -167,7 +163,6 @@ private actor FaceLinkLifetime {
     }
 }
 
-/// Dispatch owns nonblocking pipe readiness and cancellation; no read or write occupies the main actor.
 private final class FacePipeIO: Sendable {
     let chunks: AsyncThrowingStream<Data, Error>
     private let input: DispatchIO
@@ -183,7 +178,6 @@ private final class FacePipeIO: Sendable {
             Darwin.close(readFD)
             throw FaceWireError.io(cause)
         }
-        // SIGPIPE must report EPIPE to the writer rather than terminate the process.
         guard fcntl(writeFD, F_SETNOSIGPIPE, 1) != -1 else {
             let cause = errno
             Darwin.close(readFD)
@@ -234,7 +228,6 @@ private struct FaceFrameDecoder {
     private var buffer = Data()
     private var length: Int?
 
-    /// Compact only after consuming a prefix, releasing framed bytes without copying a growing incomplete payload on each chunk.
     mutating func append(_ bytes: Data) throws(FaceWireError) -> [Data] {
         buffer.append(bytes)
         var frames: [Data] = []

@@ -20,7 +20,6 @@ public final class MacWorkContinuation: Sendable, Equatable {
         get { captureSlot.withLock { $0 } }
         set { captureSlot.withLock { $0 = newValue } }
     }
-    /// Capture takeover context at ingress before queueing so every door retains the user’s original place.
     public static func admit(_ text: String) async -> MacWorkContinuation? {
         guard UserMessageIntentSignals.isTakeOver(text) else { return nil }
         return await capture?(text, UUID().uuidString)

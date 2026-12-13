@@ -5,10 +5,16 @@ import Synchronization
 // Blueprint: | `OwnerAttentionPolicy.swift` | One owner-attention policy from approvals, Desk waits and inbox choices |
 
 
-/// Every surface shares canonical consent, owner-wait and inbox-choice evidence.
-/// Generic blockage never proves the user must act; memory review belongs to the agent.
 public enum OwnerAttentionPolicy {
     private static let genericOwnerNames: Set<String> = ["owner", "user", "human"]
+    fileprivate static let earlierNamesKey = "earlierUserNames"
+
+    static func preserveWaitingName(in profile: inout [String: Any]) {
+        guard let name = profile["userName"] as? String, !name.isEmpty else { return }
+        var earlier = profile[earlierNamesKey] as? [String] ?? []
+        if !earlier.contains(name) { earlier.append(name) }
+        profile[earlierNamesKey] = earlier
+    }
 
     public static func approvalWaits(status: String, agentOwned: Bool) -> Bool {
         !agentOwned && status.lowercased() == "pending"
@@ -34,11 +40,10 @@ public enum OwnerAttentionPolicy {
         if genericOwnerNames.contains(party) { return true }
         guard let names = OwnerName.shared.names(dataRoot: dataRoot), !names.isEmpty else { return nil }
         return names.contains(party) || (inText && names.contains { name in
-            party.range(of: "\\b" + NSRegularExpression.escapedPattern(for: name) + "\\b", options: .regularExpression) != nil
+            party.range(of: "^" + NSRegularExpression.escapedPattern(for: name) + "\\b", options: .regularExpression) != nil
         })
     }
 
-    /// Unresolved cards need a real choice beyond reading or filing; informational notices do not wait on the user.
     public static func inboxAsks(pending: Bool, systemLane: Bool, severity: String, linkedApproval: Bool,
                                  actionIDs: [String]) -> Bool {
         guard pending, !systemLane, severity.lowercased() != "info" else { return false }
@@ -59,8 +64,12 @@ private final class OwnerName: Sendable {
             if let held = roots[root], held.stamp == stamp { return held.names }
             guard let data = try? Data(contentsOf: url),
                   let profile = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-            let full = (profile["userName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let names: Set<String> = full.split(whereSeparator: \.isWhitespace).first.map { [full, String($0)] } ?? []
+            let held = [profile["userName"] as? String ?? ""] + (profile[OwnerAttentionPolicy.earlierNamesKey] as? [String] ?? [])
+            var names: Set<String> = []
+            for name in held {
+                let full = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if let first = full.split(whereSeparator: \.isWhitespace).first { names.formUnion([full, String(first)]) }
+            }
             roots[root] = (stamp, names)
             return names
         }

@@ -1,17 +1,14 @@
 import Foundation
 import GRDB
 import NativeAgentCore
-// Blueprint: | `ExperienceStore+Detail.swift` | `ExperienceStore`: ordered detail writes, checked durable flush and retained attention provenance |
+import PersistenceCore
+// Blueprint: | `ExperienceStore+Detail.swift` | `ExperienceStore`: ordered detail writes that stand once committed, maintenance at a quiet moment that compacts only when the disk has room, its own storage accounting, bounded indexed reads, retained attention provenance and the off-disk snapshot of the record |
 
-/// The record has two grains in one store. An experience is a happening in the agent's life, kept by the law in `ExperienceStore`. A detail is what the body
-/// noticed while it ran: written once and read by subject, kind or time. Attention membership is retained; other details have `detailHorizon`.
 extension ExperienceStore {
     public struct Detail: Sendable, Equatable {
         public let seq: Int64
-        /// The owner that wrote it ("trace", "trust", "body", ...); each owner reads its own, so another owner's detail is never misread.
         public let source: String
         public let at: Date
-        /// The experience it is about (a turn's id is its heard experience's id), or empty when it is about none.
         public let subject: String
         public let kind: String
         public let row: Data
@@ -27,7 +24,7 @@ extension ExperienceStore {
             at = Date(timeIntervalSince1970: row["at"] as Double)
             subject = row["subject"]
             kind = row["kind"]
-            self.row = Data((row["row"] as String).utf8)
+            self.row = Data(((row["row"] as String?) ?? "").utf8)
             once = row["once"]
         }
     }
@@ -43,12 +40,12 @@ extension ExperienceStore {
         public var after: Int64?
         public var before: Int64?
         public var limit: Int?
+        public var offset: Int?
+        public var byteBudget: Int?
         public var newestFirst: Bool
-        /// Each `holding` path holds exactly that JSON (`"\"end\""`, `"false"`), each `lacking` path is absent and each `bearing` path holds text.
         public var holding: [String: String] = [:]
         public var conversation: String?
         public var closingDispatchIDs: Set<String>?
-        /// Only `tool.dispatch` details whose receipt names this action, found through their index rather than read row by row.
         public var dispatchAction: String?
         public var lacking: [String] = []
         public var bearing: [String] = []
@@ -80,36 +77,29 @@ extension ExperienceStore {
     }
 
     public static let detailHorizon: TimeInterval = 7 * 86_400
-    /// The largest row any writer may build: a model call's trace (FeedPolicy.traceMaximumBytes).
     public static let maxRowBytes = 8 << 20
 
     private static func isLLMCall(_ detail: Detail) -> Bool {
         detail.source == TurnTracePersistLane.source && detail.kind == "llm.call"
     }
 
-    /// Write details in one transaction, in order. Returns each one's sequence, or nil for a repeat of a `once` key. A `durable` write is flushed
-    /// through the drive's cache (F_FULLFSYNC) before it returns, for a detail something else will be removed on the strength of.
     @discardableResult
     public func note(_ details: [Detail], durable: Bool = false) throws -> [Int64?] {
         guard !details.isEmpty else { return [] }
         for detail in details where detail.row.count > Self.maxRowBytes { throw DetailError.tooLarge(detail.kind, detail.row.count) }
-        let written = try write(
+        return try write(
             durable: durable,
             changesExperiences: false,
             changesLLMCalls: { sequences in
                 zip(details, sequences).contains { $1 != nil && Self.isLLMCall($0) }
             }
         ) { db in try details.map { try Self.insert($0, db) } }
-        try forgetPastHorizon()
-        return written
     }
 
-    /// Write one detail unless the details its owner already wrote about its subject say it is not needed; the read and the write are one
-    /// transaction.
     @discardableResult
     public func note(_ detail: Detail, durable: Bool = false, unless already: @Sendable ([Detail]) throws -> Bool) throws -> Bool {
         guard detail.row.count <= Self.maxRowBytes else { throw DetailError.tooLarge(detail.kind, detail.row.count) }
-        let wrote = try write(
+        return try write(
             durable: durable,
             changesExperiences: false,
             changesLLMCalls: { $0 && Self.isLLMCall(detail) }
@@ -119,16 +109,12 @@ extension ExperienceStore {
             guard try !already(existing) else { return false }
             return try Self.insert(detail, db) != nil
         }
-        if wrote { try forgetPastHorizon() }
-        return wrote
     }
 
-    /// Write one detail unless the latest its owner already wrote of that kind about its subject says it is not needed; the read and
-    /// the write are one transaction.
     @discardableResult
     public func note(_ detail: Detail, durable: Bool = false, unlessLatest already: @Sendable (Detail?) throws -> Bool) throws -> Bool {
         guard detail.row.count <= Self.maxRowBytes else { throw DetailError.tooLarge(detail.kind, detail.row.count) }
-        let wrote = try write(
+        return try write(
             durable: durable,
             changesExperiences: false,
             changesLLMCalls: { $0 && Self.isLLMCall(detail) }
@@ -141,12 +127,8 @@ extension ExperienceStore {
             guard try !already(latest) else { return false }
             return try Self.insert(detail, db) != nil
         }
-        if wrote { try forgetPastHorizon() }
-        return wrote
     }
 
-    /// One transaction; a durable one also syncs through the drive's cache, which SQLite's ordinary sync on macOS does not.
-    /// The store's one write door: only its own database failure opens the gap, in order with the commits that close it.
     func write<T>(
         durable: Bool = false,
         changesExperiences: Bool = true,
@@ -162,7 +144,7 @@ extension ExperienceStore {
                 affectedBirthKinds: affectedBirthKinds,
                 body
             )
-        } catch let error as DatabaseError { failed(error); throw error }
+        } catch let error as DatabaseError { failed(error.localizedDescription); throw error }
     }
 
     private func committedWrite<T>(
@@ -175,6 +157,7 @@ extension ExperienceStore {
         let pool = try database()
         let poolID = ObjectIdentifier(pool)
         var committed = false
+        var wroteRows = false
         var completedCleanly = false
         var preStamps: ProjectionStamps?
         var postStamps: ProjectionStamps?
@@ -182,6 +165,7 @@ extension ExperienceStore {
         var dataVersionAfter: Int64?
         var evictBirthKinds: Set<Experience.Kind>?
         var didChangeLLMCalls = false
+        var uncertain = false
         defer {
             if completedCleanly && committed {
                 finishCommittedWrite(
@@ -194,12 +178,10 @@ extension ExperienceStore {
                     dataVersionBefore: dataVersionBefore,
                     dataVersionAfter: dataVersionAfter
                 )
-            } else if committed {
-                invalidateExperienceState()
-                self.committed()
             } else {
                 invalidateExperienceState()
             }
+            if committed && wroteRows { self.committed() }
         }
         let result: T = try pool.writeWithoutTransaction { db in
             var originalFullSync: Int?
@@ -211,26 +193,35 @@ extension ExperienceStore {
                 if original == 0 { try db.execute(sql: "PRAGMA fullfsync = ON") }
             }
             var outcome: Result<T, Error>?
+            var cleanup: [String] = []
             do {
                 try db.inTransaction(.immediate) {
                     preStamps = Self.projectionStamps(at: path)
                     dataVersionBefore = try Int64.fetchOne(db, sql: "PRAGMA data_version")
+                    let changesBefore = db.totalChangesCount
                     outcome = .success(try body(db))
+                    wroteRows = db.totalChangesCount != changesBefore
                     return .commit
                 }
                 committed = true
             } catch { outcome = .failure(error) }
             if let originalFullSync, originalFullSync == 0 {
                 do { try db.execute(sql: "PRAGMA fullfsync = OFF") } catch {
-                    let transaction: String?
-                    if let outcome, case .failure(let failure) = outcome { transaction = failure.localizedDescription } else { transaction = nil }
-                    throw DetailError.fullSyncCleanup(committed: committed, transaction: transaction, cleanup: error.localizedDescription)
+                    guard committed else {
+                        let transaction: String?
+                        if let outcome, case .failure(let failure) = outcome { transaction = failure.localizedDescription } else { transaction = nil }
+                        throw DetailError.fullSyncCleanup(committed: false, transaction: transaction, cleanup: error.localizedDescription)
+                    }
+                    cleanup.append("fullfsync restoration: " + error.localizedDescription)
                 }
             }
             if committed {
                 postStamps = Self.projectionStamps(at: path)
-                dataVersionAfter = try Int64.fetchOne(db, sql: "PRAGMA data_version")
+                do { dataVersionAfter = try Int64.fetchOne(db, sql: "PRAGMA data_version") }
+                catch { cleanup.append("data_version: " + error.localizedDescription) }
             }
+            if !cleanup.isEmpty { Self.log("experience write committed; its cleanup failed: %@", cleanup.joined(separator: "; ")) }
+            uncertain = !cleanup.isEmpty
             guard let outcome else { throw DetailError.missingTransactionResult }
             return try outcome.get()
         }
@@ -240,7 +231,7 @@ extension ExperienceStore {
             evictBirthKinds = []
         }
         didChangeLLMCalls = changesLLMCalls?(result) ?? false
-        completedCleanly = true
+        completedCleanly = !uncertain
         return result
     }
 
@@ -249,29 +240,38 @@ extension ExperienceStore {
         return try database().read { try Self.selectDetails(query, in: $0).items }
     }
 
-    /// A history page and its full match count share the store's read-only snapshot; reading never trims retained rows.
-    public func recordedDetails(_ query: DetailQuery) throws -> (total: Int, items: [Detail]) {
-        try readRecorded { try Self.selectDetails(query, in: $0, counting: true) }
+    public func recordedDetails(_ query: DetailQuery) throws -> (total: Int, items: [Detail], scopeUnchecked: Bool) {
+        try readRecorded { db in
+            let page = try Self.selectDetails(query, in: db, counting: true)
+            let scopeUnchecked = try Self.hasUnreadableScope(query, in: db)
+            return (page.total, page.items, scopeUnchecked)
+        }
+    }
+
+    private static func hasUnreadableScope(_ query: DetailQuery, in db: Database) throws -> Bool {
+        guard query.conversation != nil else { return false }
+        return try Int.fetchOne(db, sql: "SELECT 1 FROM detail WHERE NOT \(detailJSONValid) LIMIT 1") != nil
     }
 
     package nonisolated func recordedDispatchOutcomes(turnID: String) throws -> [String] {
-        let status = "(row ->> '$.payload.status')"
+        let status = """
+            (CASE WHEN row ->> '$.payload.receipt.resultClass' = 'cancelled' THEN 'cancelled' ELSE row ->> '$.payload.status' END)
+            """
         let detail = """
-            CASE \(status) WHEN 'failed' THEN coalesce(row ->> '$.payload.receipt.errorDetail', row ->> '$.payload.errorDetail')
+            CASE WHEN \(status) IN ('failed', 'cancelled')
+            THEN coalesce(row ->> '$.payload.receipt.errorDetail', row ->> '$.payload.errorDetail')
             ELSE row ->> '$.payload.receipt.outcomeDetail' END
             """
         return try readRecorded { db in
             try String.fetchAll(db, sql: """
                 SELECT \(Self.dispatchedAction) || ': ' || \(status) || coalesce(', ' || (\(detail)), '') FROM detail
                 WHERE source = ? AND subject = ? AND \(Self.closingDispatch)
-                    AND length(\(Self.dispatchedAction)) > 0 AND \(status) IN ('ok', 'failed')
+                    AND length(\(Self.dispatchedAction)) > 0 AND \(status) IN ('ok', 'failed', 'cancelled')
                 GROUP BY 1 ORDER BY min(seq) LIMIT 8
                 """, arguments: [TurnTracePersistLane.source, turnID])
         }
     }
 
-    /// The distinct strings one JSON path holds across the committed details a query matches. SQLite answers from the rows; none is decoded
-    /// here. A store not yet written holds none, and reading never initializes it.
     public nonisolated func recordedDetailValues(_ query: DetailQuery, at value: String) throws -> [String] {
         guard let found = try Self.conditions(query) else { return [] }
         var clauses = found.clauses, arguments = found.arguments
@@ -282,7 +282,6 @@ extension ExperienceStore {
         catch CocoaError.fileReadNoSuchFile { return [] }
     }
 
-    /// A query's conditions and their arguments; nil when an empty list in it matches nothing.
     private static func conditions(_ query: DetailQuery) throws -> (clauses: [String], arguments: StatementArguments)? {
         var clauses: [String] = [], arguments = StatementArguments()
         if let ids = query.closingDispatchIDs {
@@ -301,8 +300,8 @@ extension ExperienceStore {
         }
         if let subjects = query.subjects {
             guard !subjects.isEmpty else { return nil }
-            clauses.append("subject IN (" + Array(repeating: "?", count: subjects.count).joined(separator: ",") + ")")
-            arguments += StatementArguments(subjects)
+            clauses.append("subject IN (SELECT value FROM json_each(?))")
+            arguments += [String(decoding: try JSONEncoder().encode(subjects), as: UTF8.self)]
         }
         if let kinds = query.kinds {
             guard !kinds.isEmpty else { return nil }
@@ -323,11 +322,7 @@ extension ExperienceStore {
             arguments += [key, json]
         }
         if let conversation = query.conversation {
-            clauses.append("""
-                CASE WHEN json_valid(row, 5) THEN json_extract(row,
-                    CASE WHEN source = 'trust' AND kind = 'consent' THEN '$.origin.session_id' ELSE '$.sessionId' END)
-                END = ?
-                """)
+            clauses.append("\(detailConversation) = ?")
             arguments += [conversation]
         }
         for key in query.lacking {
@@ -353,10 +348,25 @@ extension ExperienceStore {
             }
             total = count
         } else { total = 0 }
-        var sql = "SELECT \(detailColumns) FROM detail" + matching
-        sql += query.newestFirst ? " ORDER BY seq DESC" : " ORDER BY seq"
-        if let limit = query.limit { sql += " LIMIT \(max(0, limit))" }
-        let items = try Row.fetchAll(db, sql: sql, arguments: arguments).map(Detail.init(row:))
+        let order = query.newestFirst ? " ORDER BY seq DESC" : " ORDER BY seq"
+        var window = query.limit.map { " LIMIT \(max(0, $0))" } ?? (query.offset == nil ? "" : " LIMIT -1")
+        if let offset = query.offset { window += " OFFSET \(max(0, offset))" }
+        guard let budget = query.byteBudget else {
+            let items = try Row.fetchAll(db, sql: "SELECT \(detailColumns) FROM detail" + matching + order + window, arguments: arguments)
+                .map(Detail.init(row:))
+            return (counting ? total : items.count, items)
+        }
+        var chosen: [Int64] = [], bytes = 0
+        let sizes = try Row.fetchCursor(db, sql: "SELECT seq, octet_length(row) AS bytes FROM detail" + matching + order + window,
+                                        arguments: arguments)
+        while let size = try sizes.next() {
+            bytes += size["bytes"] as Int? ?? 0
+            if bytes > budget, !chosen.isEmpty { break }
+            chosen.append(size["seq"])
+        }
+        guard !chosen.isEmpty else { return (counting ? total : 0, []) }
+        let items = try Row.fetchAll(db, sql: "SELECT \(detailColumns) FROM detail WHERE seq IN (SELECT value FROM json_each(?))" + order,
+                                     arguments: [String(decoding: try JSONEncoder().encode(chosen), as: UTF8.self)]).map(Detail.init(row:))
         return (counting ? total : items.count, items)
     }
 
@@ -404,37 +414,139 @@ extension ExperienceStore {
         return db.changesCount == 0 ? nil : db.lastInsertedRowID
     }
 
-    /// Detail retention preserves attention's outstanding membership and consumption boundaries.
-    private func forgetPastHorizon() throws {
+    public enum MaintenancePass: Sendable { case notDue, completed, deferred }
+
+    @discardableResult
+    public func maintainIfDue() -> MaintenancePass {
         let now = Date()
-        guard now.timeIntervalSince(detailsForgottenAt) >= 6 * 3_600 else { return }
+        guard now.timeIntervalSince(detailsForgottenAt) >= 6 * 3_600 else { return .notDue }
+        detailsForgottenAt = now
+        let root = path.deletingLastPathComponent().deletingLastPathComponent()
+        do {
+            guard try forgetPastHorizon(now) else { return .deferred }
+            RepairOwed.settle(root, operation: Self.maintenanceOperation, evidence: .init(source: "maintenance", id: UUID().uuidString.lowercased()))
+            return .completed
+        } catch {
+            Self.log("experience record maintenance owed: %@", error.localizedDescription)
+            RepairOwed.owe(root, id: Self.maintenanceOperation, kind: .run, operation: Self.maintenanceOperation, owner: path.path,
+                words: "The written detail stands; pruning past seven days or compacting the record failed and is owed: "
+                    + error.localizedDescription)
+            return .deferred
+        }
+    }
+
+    private static let maintenanceOperation = "experiences.maintenance"
+
+    private func forgetPastHorizon(_ now: Date) throws -> Bool {
         _ = try write(changesExperiences: false, changesLLMCalls: { _ in true }) { db in
             let marks = Self.retainedAttentionKinds.map { _ in "?" }.joined(separator: ",")
             var arguments: StatementArguments = [now.addingTimeInterval(-Self.detailHorizon).timeIntervalSince1970, Attention.detailSource]
             arguments += StatementArguments(Self.retainedAttentionKinds)
             try db.execute(sql: "DELETE FROM detail WHERE at < ? AND NOT (source = ? AND kind IN (\(marks)))", arguments: arguments)
         }
-        detailsForgottenAt = now
-        try compactWhenMostlyFree()
+        return try compactWhenMostlyFree()
     }
 
-    /// Forgetting frees pages inside the file, not on disk. Once more than a quarter of the record is free pages, one VACUUM gives them
-    /// back; in steady state each prune's pages are reused by the next week's details and this does nothing. The copy VACUUM makes goes to
-    /// a temp file, not memory: the record is hundreds of megabytes.
-    private func compactWhenMostlyFree() throws {
-        try database().writeWithoutTransaction { db in
-            guard let free = try Int.fetchOne(db, sql: "PRAGMA freelist_count"),
-                  let pages = try Int.fetchOne(db, sql: "PRAGMA page_count"), free * 4 > pages else { return }
+    private func compactWhenMostlyFree() throws -> Bool {
+        let folder = path.deletingLastPathComponent()
+        return try database().writeWithoutTransaction { db -> Bool in
+            guard let free = try Int64.fetchOne(db, sql: "PRAGMA freelist_count"),
+                  let pages = try Int64.fetchOne(db, sql: "PRAGMA page_count"),
+                  let pageSize = try Int64.fetchOne(db, sql: "PRAGMA page_size"), free * 4 > pages else { return true }
+            let available = try folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity.map { Int64($0) } ?? 0
+            guard available >= pages * pageSize else {
+                Self.log("experience record compaction waits for disk: %@ free, the record holds %@",
+                         Self.shownBytes(available), Self.shownBytes(pages * pageSize))
+                return false
+            }
             try db.execute(sql: "PRAGMA temp_store = FILE")
             defer { try? db.execute(sql: "PRAGMA temp_store = MEMORY") }
             try db.execute(sql: "VACUUM")
+            return true
         }
     }
 
+    public static func diskStorageOwner(dataRoot: URL) -> DiskStorageOwner {
+        DiskStorageOwner(id: "experiences", plan: {
+            DiskStorageOwner.Plan(owner: "experiences", roots: ["experiences"], policy: """
+                The experience record is memory; Clean Up keeps it. Detail older than seven days is pruned, and the file is compacted once a \
+                quarter of it is free and the disk has room for a copy, at a quiet moment after a turn.
+                """, candidates: [:], notes: try ExperienceStore.at(dataRoot).storageNotes())
+        }, reclaim: { _ in [] })
+    }
+
+    nonisolated func storageNotes() throws -> [String] {
+        let measured: (size: Int64, free: Int64)
+        do {
+            measured = try readRecorded { db -> (size: Int64, free: Int64) in
+                guard let pages = try Int64.fetchOne(db, sql: "PRAGMA page_count"),
+                      let free = try Int64.fetchOne(db, sql: "PRAGMA freelist_count"),
+                      let pageSize = try Int64.fetchOne(db, sql: "PRAGMA page_size") else { throw CocoaError(.fileReadCorruptFile) }
+                return (pages * pageSize, free * pageSize)
+            }
+        } catch CocoaError.fileReadNoSuchFile { return ["There is no experience record yet."] }
+        return ["experiences/experiences.sqlite holds \(Self.shownBytes(measured.size)); \(Self.shownBytes(measured.free)) of it is free pages "
+                + "the record reuses before it grows."]
+    }
+
+    private static func shownBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .binary)
+    }
+
+    public func withWritesHeld<T: Sendable>(_ body: @Sendable () throws -> T) throws -> T {
+        try body()
+    }
+
+    public nonisolated func offDiskSnapshot() throws -> DatabaseSnapshot {
+        try recordedPool().makeSnapshot()
+    }
+
+    public static func exportOffDiskBackup(from record: DatabaseSnapshot, to destination: URL) throws {
+        var configuration = Configuration()
+        configuration.foreignKeysEnabled = false
+        let copy = try DatabaseQueue(path: destination.path, configuration: configuration)
+        let tables = ["experience", "event", "experience_address", "detail"]
+        let retained = Self.retainedAttentionKinds.map { "'\($0)'" }.joined(separator: ", ")
+        try record.read { src in
+            try copy.write { db in
+                for table in tables {
+                    let schema = "FROM sqlite_schema WHERE tbl_name = '\(table)' AND sql IS NOT NULL"
+                    guard let ddl = try String.fetchOne(src, sql: "SELECT sql \(schema) AND type = 'table'") else { continue }
+                    try db.execute(sql: ddl)
+                    let filter = table == "detail" ? " WHERE source = '\(Attention.detailSource)' AND kind IN (\(retained))" : ""
+                    let rows = try Row.fetchCursor(src, sql: "SELECT * FROM \(table)\(filter)")
+                    let insert = "INSERT INTO \(table) VALUES (\(Array(repeating: "?", count: rows.columnCount).joined(separator: ", ")))"
+                    while let row = try rows.next() {
+                        try Task.checkCancellation()
+                        try db.cachedStatement(sql: insert).execute(arguments: StatementArguments(row.databaseValues))
+                    }
+                    for index in try String.fetchAll(src, sql: "SELECT sql \(schema) AND type = 'index'") { try db.execute(sql: index) }
+                }
+                try db.execute(sql: "SELECT id FROM experience LIMIT 0; SELECT seq FROM event LIMIT 0; SELECT seq FROM detail LIMIT 0")
+                if try String.fetchOne(src, sql: "SELECT name FROM sqlite_schema WHERE name = 'sqlite_sequence'") != nil {
+                    let names = tables.map { "'\($0)'" }.joined(separator: ", ")
+                    try db.execute(sql: "DELETE FROM sqlite_sequence WHERE name IN (\(names))")
+                    for row in try Row.fetchAll(src, sql: "SELECT name, seq FROM sqlite_sequence WHERE name IN (\(names))") {
+                        try db.execute(sql: "INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", arguments: StatementArguments(row.databaseValues))
+                    }
+                }
+                if let version = try Int64.fetchOne(src, sql: "PRAGMA user_version") { try db.execute(sql: "PRAGMA user_version = \(version)") }
+            }
+        }
+        try copy.close()
+    }
+
     private static let retainedAttentionKinds = [Attention.weighKind, Attention.igniteKind, Attention.restoreKind,
-                                                 Attention.batchKind, Attention.batchEndKind, Attention.nightKind]
-    static let detailColumns = "seq, source, at, subject, kind, CASE typeof(row) WHEN 'blob' THEN json(row) ELSE row END AS row, once"
-    // Rows are JSON text or JSONB; flag 5 accepts either.
+                                                 Attention.batchKind, Attention.batchClaimKind, Attention.batchEndKind,
+                                                 Attention.batchVerdictKind, Attention.nightKind]
+    static let detailColumns = """
+        seq, source, at, subject, kind, CASE typeof(row) WHEN 'blob' THEN CASE WHEN \(detailJSONValid) THEN json(row) END ELSE row END AS row, once
+        """
+    private static let detailJSONValid = "json_valid(row, 9)"
+    private static let detailConversation = """
+        (CASE WHEN \(detailJSONValid) THEN json_extract(row,
+            CASE WHEN source = 'trust' AND kind = 'consent' THEN '$.origin.session_id' ELSE '$.sessionId' END) END)
+        """
     private static let closingDispatch = "kind = 'tool.dispatch' AND CASE WHEN json_valid(row, 5) THEN row ->> '$.payload.phase' END = 'end'"
     private static let receiptID = "(row ->> '$.payload.receipt.id')"
     private static let dispatchedAction = "(CASE WHEN json_valid(row, 5) THEN row ->> '$.payload.receipt.action' END)"
@@ -451,6 +563,8 @@ extension ExperienceStore {
         CREATE INDEX IF NOT EXISTS detail_dispatch_action ON detail(\(dispatchedAction), seq) WHERE kind = 'tool.dispatch';
         CREATE INDEX IF NOT EXISTS detail_at ON detail(at);
         CREATE UNIQUE INDEX IF NOT EXISTS detail_once ON detail(once) WHERE once IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS detail_unreadable ON detail(seq) WHERE NOT \(detailJSONValid);
+        CREATE INDEX IF NOT EXISTS detail_conversation ON detail(\(detailConversation), seq);
         CREATE INDEX IF NOT EXISTS experience_kind_at ON experience(kind, at);
         CREATE INDEX IF NOT EXISTS experience_open_domain ON experience(
             CASE WHEN json_valid(born) THEN json_extract(born, '$.outcome.domain') END

@@ -13,9 +13,9 @@ extension NativeCognitionRuntime {
         switch outcome {
         case .completed:
             break
-        case .skipped(let detail, _) where detail == "no new replay evidence":
+        case .skipped(_, _, .notNeeded):
             break
-        case .skipped(let detail, _), .failed(error: let detail):
+        case .skipped(let detail, _, _), .failed(error: let detail):
             await substrate.recordReceipt(
                 kind: "replay.reconciliation_pending",
                 payload: .object([
@@ -56,11 +56,9 @@ extension NativeCognitionRuntime {
                     }
                     await self.reportLoopOutcome(loopId: "cognition_replay", outcome: result)
                     let complete: Bool = switch result {
-                    case .completed: true
-                    case .skipped(let detail, _): detail == "no new replay evidence"
-                    case .failed: false
+                    case .completed, .skipped(_, _, .notNeeded): true
+                    case .skipped, .failed: false
                     }
-                    // Integrate any commit arriving after captured inputs before reflecting its material.
                     if complete && !self.eventReplayAgain, let material = self.replayReflectionMaterial {
                         self.replayReflectionMaterial = nil
                         await self.scheduleEventDrivenReflection(reason: "reflection_" + reason, material: material)
@@ -81,34 +79,23 @@ extension NativeCognitionRuntime {
         if let replayTask {
             let result = await replayTask.value
             guard requiringFreshInput else { return result }
-            // Start a fresh pass after the prior flight clears so inputs include this event's later commit.
             return await runReplay(reason: reason)
         }
         guard !isAdmissionClosed else { return .skipped(reason: "runtime stopping") }
         let flight = Task {
             let result = await self.performReplay(reason: reason)
             self.replayTask = nil
-            Self.beatReplay(result)
+            OrganJudge.beat("cognition_replay", tick: result, cadence: Self.substrateClockCadence)
             return result
         }
         replayTask = flight
         return await flight.value
     }
 
-    /// One beat per replay pass, whichever path started it; a caller that joins the flight shares its beat. Finding no new evidence is a pass that
-    /// found nothing.
-    private static func beatReplay(_ result: LoopTickOutcome) {
-        if case .skipped(let reason, _) = result, reason == "no new replay evidence" {
-            OrganJudge.beat("cognition_replay", .nothing, note: reason, cadence: substrateClockCadence)
-        } else {
-            OrganJudge.beat("cognition_replay", tick: result, cadence: substrateClockCadence)
-        }
-    }
-
     private func performReplay(reason: String) async -> LoopTickOutcome {
         let configuration = await substrate.configurationSnapshot()
         guard configuration.enabled else {
-            return .skipped(reason: LoopTickOutcome.offPrefix + "cognitive replay disabled")
+            return .off("cognitive replay disabled")
         }
         do {
             let persistenceEnabled = configuration.persistenceEnabled
@@ -123,7 +110,7 @@ extension NativeCognitionRuntime {
                 return .failed(error: "replay input incomplete; independently committed artifacts kept: " + input.unavailableEvidence.joined(separator: "; "))
             }
             guard !result.episodeIds.isEmpty || !result.schemaProposalIds.isEmpty || !result.timelineEventIds.isEmpty else {
-                return .skipped(reason: "no new replay evidence")
+                return .notNeeded("no new replay evidence")
             }
             publishRuntimeChange(reason: "replay:completed")
             return .completed(result: persistenceEnabled

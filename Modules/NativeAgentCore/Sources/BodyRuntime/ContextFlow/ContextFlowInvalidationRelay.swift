@@ -2,7 +2,6 @@ import MindCore
 import NativeAgentCore
 // Blueprint: | `ContextFlowInvalidationRelay.swift` | Relay invalidations to the attached ContextFlow runtime |
 
-/// Forwarding uses the returned sink outside the relay's isolation.
 actor ContextFlowInvalidationRelay {
     static let shared = ContextFlowInvalidationRelay()
 

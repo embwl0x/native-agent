@@ -9,7 +9,6 @@ public enum MemoryLifecycle {
     public static let corrected = "corrected"
     public static let contradicted = "contradicted"
     public static let deleted = "deleted"
-    /// A standing lesson approved into GROWTH: kept as history (and in the miss ledger), no longer recalled — the prefix carries it now.
     public static let graduated = "graduated"
 
     public static let recallExcluded: Set<String> = [corrected, contradicted, deleted, graduated]

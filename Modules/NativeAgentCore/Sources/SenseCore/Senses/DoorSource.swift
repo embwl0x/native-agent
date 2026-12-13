@@ -34,6 +34,11 @@ actor DoorSource: SenseNativePageSource, SenseSourceWatchingProvider, SenseFileR
 
     func fileEnvelope() -> [String: JSONValue]? { fileRead }
 
+    nonisolated func fileWatchAddress(dataRoot: URL) -> String? {
+        guard case .fileKind = corner, let requested = input["path"]?.stringValue ?? address else { return nil }
+        return ExistingCornersSourceProvider.watchPath(requested, dataRoot: dataRoot).path
+    }
+
     func changes(for corner: SenseCorner, address: String?, operation: SenseReadOperation) async throws -> AsyncStream<SenseSourceChange> {
         guard input["__sense_action"] != .string("web.read") else {
             throw SenseFailure(code: "unsupported", message: "A fetched web document has no event-backed live source; no Chrome page was substituted.")
@@ -44,12 +49,8 @@ actor DoorSource: SenseNativePageSource, SenseSourceWatchingProvider, SenseFileR
         guard corner == self.corner, let source = SensesHub.shared.source as? any SenseSourceWatchingProvider else {
             throw SenseFailure(code: "unsupported", message: "This corner has no event-backed source watch.")
         }
-        if case .file(let path, _, _)? = captured {
-            guard case .object(var arguments) = try JSONValue.parse(Data(readAddress().utf8)) else {
-                throw SenseFailure(code: "source_unavailable", message: "A file watch requires its admitted read address.")
-            }
-            arguments["path"] = .string(path)
-            return try await source.changes(for: corner, address: JSONValue.object(arguments).serialize(pretty: false), operation: operation)
+        if case .fileKind = corner, let address {
+            return try await source.changes(for: corner, address: address, operation: operation)
         }
         return try await source.changes(for: corner, address: readAddress(), operation: operation)
     }
@@ -114,7 +115,6 @@ actor DoorSource: SenseNativePageSource, SenseSourceWatchingProvider, SenseFileR
         return completePage
     }
 
-    /// The admitted read owns its shared raw flight through exit; cancellation prevents late material publication.
     func rawResult(operation: SenseReadOperation) async throws -> JSONValue {
         try Task.checkCancellation()
         let task: Task<JSONValue, Error>
@@ -136,7 +136,6 @@ actor DoorSource: SenseNativePageSource, SenseSourceWatchingProvider, SenseFileR
 
     func material(for corner: SenseCorner, address: String?, operation: SenseReadOperation) async throws -> SenseMaterial {
         guard corner == self.corner else { throw SenseFailure(code: "source_unavailable", message: "That corner is outside this read.") }
-        // Sense addresses select only things in this call's authorized material, never another file, app or tab.
         if case .fileKind = corner, let address {
             let path = try Self.requestedFilePath(address)
             let capturedPath: String? = if case .file(let file, _, _)? = captured { file } else { nil }
@@ -146,7 +145,6 @@ actor DoorSource: SenseNativePageSource, SenseSourceWatchingProvider, SenseFileR
                 if let capturedPath { return identity == capturedPath }
                 return admittedPaths.contains { Self.absoluteFileIdentity($0) == identity }
             }
-            // Any address a view served in this scope published (a cursor, a page, a thing) names a position within its own file.
             guard path.map(matches) == true || (input["__sense_address"] == .string(address)
                 && SenseDoorViews.shared.latest.contains { view in
                     guard view.scope == scope, view.page.corner == corner,

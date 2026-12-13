@@ -16,17 +16,19 @@ package enum ToolCallParser {
     private static let invokeOpeningRegex = try! NSRegularExpression(pattern: "(?i)<invoke")
 
     package static func writtenCalls(_ raw: String, resolves: (String) throws -> Bool) rethrows -> [ParsedToolCall]? {
-        let unquoted = unquotedProtocolText(raw) as NSString
+        let quoted = codeRanges(in: raw)
+        let unquoted = unquotedProtocolText(raw, excluding: quoted) as NSString
         let start = regionStartRegex.rangeOfFirstMatch(in: unquoted as String, range: NSRange(location: 0, length: unquoted.length))
         guard start.location != NSNotFound else { return nil }
-        let region = (raw as NSString).substring(from: start.location) as NSString
-        let whole = NSRange(location: 0, length: region.length)
+        let original = (raw as NSString).substring(from: start.location) as NSString
+        let region = unquoted.substring(from: start.location)
+        let whole = NSRange(location: 0, length: original.length)
         let rest = NSMutableString(string: region)
         func blank(_ range: NSRange) { rest.replaceCharacters(in: range, with: String(repeating: "\u{FFFC}", count: range.length)) }
         var calls: [(at: Int, call: ParsedToolCall)] = []
         var fields: [(at: Int, key: String, text: String?, object: [String: JSONValue]?)] = []
-        for m in parameterRegex.matches(in: region as String, range: whole) {
-            let key = region.substring(with: m.range(at: 1)), text = region.substring(with: m.range(at: 2))
+        for m in parameterRegex.matches(in: region, range: whole) {
+            let key = original.substring(with: m.range(at: 1)), text = original.substring(with: m.range(at: 2))
             if let object = markerObject(text.trimmingCharacters(in: .whitespacesAndNewlines)), try resolves(key) {
                 calls.append((m.range.location, ParsedToolCall(id: "", name: key, input: object)))
             } else { fields.append((m.range.location, key, text, nil)) }
@@ -38,7 +40,7 @@ package enum ToolCallParser {
             guard brace.location != NSNotFound else { break }
             let before = rest.substring(to: brace.location)
             guard before.last(where: { !$0.isWhitespace }) == ">" else { cursor = brace.location + 1; continue }
-            guard let object = writtenObject(rest.substring(from: brace.location)) else { return [] }
+            guard let object = writtenObject(original.substring(from: brace.location)) else { return [] }
             let lead = (before as NSString).substring(from: cursor) as NSString
             let leadRange = NSRange(location: 0, length: lead.length)
             let names = writtenNameRegex.matches(in: lead as String, range: leadRange).map { lead.substring(with: $0.range(at: 1)) }
@@ -56,7 +58,7 @@ package enum ToolCallParser {
             cursor = brace.location + object.length
         }
         for m in looseParameterRegex.matches(in: rest as String, range: whole) {
-            fields.append((m.range.location, rest.substring(with: m.range(at: 1)), rest.substring(with: m.range(at: 2)), nil))
+            fields.append((m.range.location, rest.substring(with: m.range(at: 1)), original.substring(with: m.range(at: 2)), nil))
         }
         for m in emptyInvokeRegex.matches(in: rest as String, range: whole) {
             calls.append((m.range.location, ParsedToolCall(id: "", name: rest.substring(with: m.range(at: 1)), input: [:])))
@@ -127,7 +129,6 @@ package enum ToolCallParser {
         return cut
     }
 
-    // The model's trained <invoke> tag around a JSON object is the same call, closed by either tag; any other <invoke> body is the <parameter> form.
     private static let invokeMarker = #"<invoke(?=[^>]*>\s*\{)\s+name="([^"]+)"\s*>([\s\S]*?)(</(?:tool_use|invoke)>)"#
 
     private static let toolUseMarkerRegexes = [
@@ -148,7 +149,6 @@ package enum ToolCallParser {
             for match in rx.matches(in: s, range: NSRange(s.startIndex..., in: s))
                 where !quoted.contains(where: { NSLocationInRange(match.range.location, $0) }) {
                 guard match.range.location >= spans.last.map({ NSMaxRange($0) }) ?? 0 else { continue }
-                // A call goes through its JSON's end, so a closing marker inside one of its strings goes with it.
                 let end = max(NSMaxRange(match.range), callEnd(at: match.range.location, in: s) ?? 0)
                 spans.append(NSRange(location: match.range.location, length: end - match.range.location))
             }
@@ -185,23 +185,37 @@ package enum ToolCallParser {
         return raw.range(of: start + "[ \t]*" + callAttributeHead + #"[^\r\n]*\z"#, options: [.regularExpression, .caseInsensitive])
     }
 
-    private static let codeRegionRegexes = [
-        #"(?ms)^[ \t]*(`{3,})[^\r\n]*\r?\n(.*?)(?:^[ \t]*\1`*[ \t]*\r?$|\z)"#,
-        #"(?ms)^[ \t]*(~{3,})[^\r\n]*\r?\n(.*?)(?:^[ \t]*\1~*[ \t]*\r?$|\z)"#,
-        #"(?m)^[ \t]*>[^\r\n]*"#,
-        #"(?s)["'“‘]\s*<(?:function_calls>|tool_use\b|invoke\b).*?</(?:function_calls|tool_use|invoke)>\s*["'”’]"#,
-        #"(?s)(`+)(?!`)(.*?)(?<!`)\1(?!`)"#,
-    ].map { try! NSRegularExpression(pattern: $0) }
+    private static let protocolContentRegex = try! NSRegularExpression(pattern: [
+        #"(?ms:^[ \t]*(?<fence>`{3,})[^\r\n]*\r?\n.*?(?:^[ \t]*\k<fence>`*[ \t]*\r?$|\z))"#,
+        #"(?ms:^[ \t]*(?<tilde>~{3,})[^\r\n]*\r?\n.*?(?:^[ \t]*\k<tilde>~*[ \t]*\r?$|\z))"#,
+        #"(?m:^[ \t]*>[^\r\n]*)"#,
+        #"(?s:["'“‘]\s*<(?:function_calls>|tool_use\b|invoke\b).*?</(?:function_calls|tool_use|invoke)>\s*["'”’])"#,
+        #"(?s:(?<!`)(?<inline>`+)(?!`).*?(?<!`)\k<inline>(?!`))"#,
+        "(?<parameter>" + parameterRegex.pattern + ")",
+        #"(?<object>>[ \t\r\n]*(?=\{))"#,
+    ].joined(separator: "|"))
 
     private static func codeRanges(in raw: String) -> [NSRange] {
-        codeRegionRegexes.flatMap { $0.matches(in: raw, range: NSRange(raw.startIndex..., in: raw)).map(\.range) }
+        let text = raw as NSString
+        var cursor = 0
+        var quoted: [NSRange] = []
+        while let match = protocolContentRegex.firstMatch(in: raw, options: [.withTransparentBounds, .withoutAnchoringBounds],
+            range: NSRange(location: cursor, length: text.length - cursor)) {
+            cursor = NSMaxRange(match.range)
+            if match.range(withName: "object").location != NSNotFound {
+                if let object = writtenObject(text.substring(from: cursor)) { cursor += object.length }
+            } else if match.range(withName: "parameter").location == NSNotFound {
+                quoted.append(match.range)
+            }
+        }
+        return quoted
     }
 
-    /// Keep offsets while hiding quoted examples from protocol detection.
-    private static func unquotedProtocolText(_ raw: String) -> String {
+    private static func unquotedProtocolText(_ raw: String, excluding quoted: [NSRange]) -> String {
         let text = NSMutableString(string: raw)
-        for range in codeRanges(in: raw) {
-            text.replaceCharacters(in: range, with: String(repeating: " ", count: range.length))
+        for range in quoted {
+            let masked = text.substring(with: range).utf16.map { unit in unit == 10 || unit == 13 ? unit : UInt16(0xFFFC) }
+            text.replaceCharacters(in: range, with: String(decoding: masked, as: UTF16.self))
         }
         return text as String
     }
@@ -230,9 +244,6 @@ package enum ToolCallParser {
         let end: Int
     }
 
-    /// A marker match's name, body and end, in whichever spelling it was written. The body is read as JSON: one JSON object runs to its own
-    /// end and the closing marker written right after it, so a closing marker inside one of its strings is content. Any other body ends where
-    /// the pattern ends it, at the first closing marker.
     private static func marker(_ m: NSTextCheckingResult, in ns: NSString) -> Marker {
         let g = m.range(at: 2).location != NSNotFound ? 2 : 5
         let name = ns.substring(with: m.range(at: g))
@@ -256,7 +267,6 @@ package enum ToolCallParser {
             .map { marker($0, in: ns).end }
     }
 
-    /// Each call marker in order, read through its JSON; a match that starts inside an earlier call is that call's text.
     private static func framedMarkers(in text: String) -> [(match: NSTextCheckingResult, call: Marker)] {
         let ns = text as NSString
         var found: [(match: NSTextCheckingResult, call: Marker)] = []
@@ -267,10 +277,8 @@ package enum ToolCallParser {
         return found
     }
 
-    /// Offsets kept, each call's JSON arguments blanked: what their strings say is content, never Markdown around a marker.
     private static func blankingArguments(_ text: String) -> String {
         let result = NSMutableString(string: text)
-        // Only arguments holding a "<" can hold marker text.
         for (_, call) in framedMarkers(in: text) where call.body.contains("<")
             && markerObject(call.body.trimmingCharacters(in: .whitespacesAndNewlines)) != nil {
             result.replaceCharacters(in: call.bodyRange, with: String(repeating: " ", count: call.bodyRange.length))
@@ -279,14 +287,11 @@ package enum ToolCallParser {
     }
     private static let parameterRegex = try! NSRegularExpression(pattern: #"<parameter\s+name="([^"]+)"\s*>([\s\S]*?)</parameter>"#)
 
-    /// Control debris is not prose, even when the provider ends inside it. Keep fenced and inline code and complete calls intact, including their
-    /// arguments.
     package static func stripProtocolDebris(_ raw: String, lineHasProse: Bool = false) -> String {
         if lineHasProse { return String(stripProtocolDebris("x" + raw).dropFirst()) }
         let ns = raw as NSString
         let framed = framedMarkers(in: raw).filter { $0.call.end > NSMaxRange($0.match.range) }
         guard !framed.isEmpty else { return strippingDebris(raw) }
-        // A call whose JSON runs past the first closing marker (one written inside a string) is kept whole; the pattern reads the rest.
         let quoted = codeRanges(in: raw)
         var kept = ""
         var from = 0
@@ -303,7 +308,6 @@ package enum ToolCallParser {
             + #"|<invoke\b[^<>]*>\s*\{.*?</(?:tool_use|invoke)>|<invoke\b[^<>]*>.*?</invoke>)|(?:"# + protocolDebrisPattern + ")")
 
     private static func strippingDebris(_ raw: String) -> String {
-        // Expected protocol debris carries no receipt because a stamp cannot distinguish it from valid protocol.
         return strippingDebrisRegex.stringByReplacingMatches(
             in: raw, options: [], range: NSRange(raw.startIndex..., in: raw), withTemplate: "$1")
     }
@@ -329,8 +333,8 @@ package enum ToolCallParser {
         if let name = textCallName(in: raw), try resolvesTextCall(name) {
             return ToolCallProtocolViolation(kind: .textOnlyCall)
         }
-        let unquoted = unquotedProtocolText(raw)
-        // Remove complete calls before looking for orphan tags or placeholders. Their arguments may legitimately contain these strings.
+        let quoted = codeRanges(in: raw)
+        let unquoted = unquotedProtocolText(raw, excluding: quoted)
         let argumentsBlanked = blankingArguments(unquoted)
         let remainder = stripToolUseMarkers(argumentsBlanked)
         let stray: String? = if regexMatches(orphanRegex, in: remainder) || regexMatches(brokenCallRegex, in: remainder) {
@@ -347,13 +351,11 @@ package enum ToolCallParser {
             return ToolCallProtocolViolation(kind: .formattedToolUseMarker)
         }
 
-        // Require an exact call header followed by a fenced JSON object to avoid bouncing ordinary discussion of calls.
         if regexMatches(headerRegex, in: unquoted), regexMatches(fencedJSONRegex, in: raw) {
             return ToolCallProtocolViolation(kind: .markdownToolCallBlock)
         }
 
         let ns = raw as NSString
-        let quoted = codeRanges(in: raw)
         for m in invokeRegex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
             where !quoted.contains(where: { NSLocationInRange(m.range.location, $0) }) {
             if invokeParameters(in: ns.substring(with: m.range(at: 2))) == nil {
@@ -361,7 +363,6 @@ package enum ToolCallParser {
             }
         }
         for (m, call) in framedMarkers(in: raw) where !quoted.contains(where: { NSLocationInRange(m.range.location, $0) }) {
-            // Only the text protocol runs invoke markup; on any other wire it is a call that will not run.
             if !parseInvoke, m.range(at: 5).location != NSNotFound {
                 return ToolCallProtocolViolation(kind: .malformedToolUseMarker, marker: "invoke markup, which this conversation does not run")
             }
@@ -387,23 +388,17 @@ package enum ToolCallParser {
         guard let open = openMarkerRegex.matches(in: held, range: NSRange(location: 0, length: ns.length)).last,
               let name = Range(open.range(at: 1), in: held), let body = Range(open.range, in: held) else { return nil }
         let input = held[body.upperBound...]
-        // The input is read as JSON: while its object is still open, a closing marker inside one of its strings is content.
         if JSONByteScanner.objectRead(input, closers: []) == .open { return (String(held[name]), input) }
         guard !input.contains("</tool_use>"), !input.contains("</invoke>") else { return nil }
         return (String(held[name]), input)
     }
 
-    /// Where a text-wire reply ends, read by the app as it arrives; nil while it has not ended. A `<function_calls>` block ends with its
-    /// closing mark. A call that opens its own line with no
-    /// block around it is a block of one and ends the reply where it ends: no closing mark is coming for it, and a model that is never
-    /// stopped writes it again until the output runs out. Every call is read through its JSON, so a mark inside one of its strings is
-    /// content, and so is a mark in prose that no block opened. `appended` is how many characters just arrived: a reply can only have
-    /// ended inside them, so text read before is not read again. The end is a UTF-16 offset, as marker text is measured.
     package static func replyEnd(in text: String, appended: Int) -> Int? {
         let tail = text.suffix(appended + 20)
         guard ["</tool_use>", "</invoke>", "</function_calls>"].contains(where: tail.contains) else { return nil }
         let ns = text as NSString
-        let unquoted = unquotedProtocolText(text) as NSString
+        let quoted = codeRanges(in: text)
+        let unquoted = unquotedProtocolText(text, excluding: quoted) as NSString
         var cursor = 0
         var inBlock = false
         func blockClose(upTo limit: Int) -> Int? {
@@ -414,12 +409,10 @@ package enum ToolCallParser {
             let closer = unquoted.range(of: "</function_calls>", range: NSRange(location: from, length: limit - from))
             return closer.location == NSNotFound ? nil : NSMaxRange(closer)
         }
-        for call in callSpans(text) where call.lowerBound >= cursor {
+        for call in callSpans(unquoted as String) where call.lowerBound >= cursor {
             if let close = blockClose(upTo: call.lowerBound) { return close }
-            // A call still being written owns what follows its opening: a closing marker read so far is inside one of its strings.
             guard let end = writtenEnd(of: call, in: ns) else { return nil }
             if !inBlock {
-                // A call opens its own line. One written after other words on a line may be an example whose closing backtick has not arrived.
                 let line = ns.range(of: "\n", options: .backwards, range: NSRange(location: 0, length: call.lowerBound))
                 let lineStart = line.location == NSNotFound ? 0 : NSMaxRange(line)
                 if ns.substring(with: NSRange(location: lineStart, length: call.lowerBound - lineStart)).allSatisfy(\.isWhitespace) { return end }
@@ -460,7 +453,6 @@ package enum ToolCallParser {
         return raw.range(of: marker, options: options)
     }
 
-    /// Hold potential call text until the complete round can distinguish calls from examples.
     package static func earliestPotentialProtocolMarker(in raw: String) -> Range<String.Index>? {
         var candidates = protocolMarkerStarts.compactMap { protocolMarkerRange($0, in: raw) }
         if let placeholder = raw.range(of: placeholderPattern, options: .regularExpression) {
@@ -472,7 +464,6 @@ package enum ToolCallParser {
         if let region = raw.range(of: regionStartRegex.pattern, options: .regularExpression) { candidates.append(region) }
         if let tool = raw.range(of: "<tool", options: [.caseInsensitive]) {
             let prefix = raw[..<tool.lowerBound]
-            // Keep a surrounding Markdown wrapper until the round can distinguish an example.
             for wrapper in ["```", "~~~", "**", "__", "`"] {
                 if let start = prefix.range(of: wrapper, options: .backwards) {
                     candidates.append(start)
@@ -483,7 +474,7 @@ package enum ToolCallParser {
     }
 
     package static func visiblePrefix(in raw: String, lineHasProse: Bool = false) -> String {
-        let unquoted = unquotedProtocolText(raw)
+        let unquoted = unquotedProtocolText(raw, excluding: codeRanges(in: raw))
         if let candidate = earliestPotentialProtocolMarker(in: unquoted),
            let marker = Range(NSRange(candidate, in: unquoted), in: raw) {
             return stripProtocolDebris(String(raw[..<marker.lowerBound]), lineHasProse: lineHasProse)
@@ -501,7 +492,6 @@ package enum ToolCallParser {
         return object
     }
 
-    /// Validate the entire invoke body before constructing an argument map. Empty/whitespace bodies are the valid zero-argument call.
     private static func invokeParameters(in body: String) -> [NSTextCheckingResult]? {
         let ns = body as NSString
         let range = NSRange(location: 0, length: ns.length)
@@ -516,8 +506,6 @@ package enum ToolCallParser {
     private static func callSpans(_ raw: String) -> [Range<Int>] {
         let ns = raw as NSString
         let whole = NSRange(location: 0, length: ns.length)
-        let quoted = codeRanges(in: raw)
-        func written(_ m: NSTextCheckingResult) -> Bool { !quoted.contains { NSLocationInRange(m.range.location, $0) } }
         func field(_ keys: [String], in body: String) -> String? {
             let b = body as NSString
             let found = parameterRegex.matches(in: body, range: NSRange(location: 0, length: b.length))
@@ -531,24 +519,21 @@ package enum ToolCallParser {
             guard m.range.location >= consumed[hasID, default: 0] else { continue }
             let call = marker(m, in: ns)
             consumed[hasID] = call.end
-            guard written(m) else { continue }
-            // An unclosed ID-less marker cannot swallow a later call; one JSON object swallowed none, whatever its strings say.
             if !hasID, call.body.contains("<tool_use"), markerObject(call.body.trimmingCharacters(in: .whitespacesAndNewlines)) == nil { continue }
             ends[m.range.location] = call.end
         }
-        for m in invokeRegex.matches(in: raw, range: whole) where written(m) && invokeParameters(in: ns.substring(with: m.range(at: 2))) != nil {
+        for m in invokeRegex.matches(in: raw, range: whole) where invokeParameters(in: ns.substring(with: m.range(at: 2))) != nil {
             ends[m.range.location] = NSMaxRange(m.range)
         }
-        for m in namelessInvokeRegex.matches(in: raw, range: whole) where written(m) {
+        for m in namelessInvokeRegex.matches(in: raw, range: whole) {
             let body = ns.substring(with: m.range(at: 2))
             guard invokeParameters(in: body) != nil, field(["name", "tool"], in: body)?.isEmpty == false else { continue }
             ends[m.range.location] = NSMaxRange(m.range)
         }
         for m in parameterRunRegex.matches(in: raw, range: whole)
-            where written(m) && field(["action"], in: ns.substring(with: m.range))?.isEmpty == false {
+            where field(["action"], in: ns.substring(with: m.range))?.isEmpty == false {
             ends[m.range.location] = NSMaxRange(m.range)
         }
-        // A call written inside another call's body is that call's text, never a second call.
         var owned = 0
         return ends.keys.sorted().compactMap { start in
             guard start >= owned else { return nil }

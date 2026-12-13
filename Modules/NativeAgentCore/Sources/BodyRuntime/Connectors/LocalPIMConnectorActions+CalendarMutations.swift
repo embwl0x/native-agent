@@ -237,7 +237,6 @@ extension LocalPIMConnectorActions {
         do { arguments = try calendarModifyArguments(input: input) }
         catch { return error.result }
         let store = LocalPIMStore()
-        // Modifying an event requires full access to read it first.
         let granted = try await store.requestCalendarAccess(.read)
         guard granted else {
             return permissionEnvelope(
@@ -304,7 +303,6 @@ extension LocalPIMConnectorActions {
         return .object(receipt)
     }
 
-    /// Reject invalid preconditions before prompting for access or mutating.
     static func calendarDeleteExpectation(input: [String: JSONValue]) throws(CalendarArgumentError) -> (id: String, title: String, start: Date) {
         guard let id = calendarEventID(input: input), let title = input["expected_title"]?.scalarText,
               let start = parseInputDate(input["expected_start"]) else {
@@ -312,12 +310,6 @@ extension LocalPIMConnectorActions {
                 reason: "Provide exact id, expected_title, and expected_start from mac_calendar_list_upcoming.")
         }
         return (id, title, start)
-    }
-
-    static func calendarDeleteMatches(title: String?, start: Date?, expectedTitle: String, expectedStart: Date) -> Bool {
-        guard let start else { return false }
-        return NativeAppSecretRedactor.redactText(title ?? "(Untitled event)") == expectedTitle
-            && abs(start.timeIntervalSince(expectedStart)) < 1
     }
 
     public static func calendarDeleteEvent(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
@@ -338,8 +330,8 @@ extension LocalPIMConnectorActions {
         guard let event = try await store.occurrence(of: found, expectedStart: expected.start) else {
             return failed("event_changed: occurrence unavailable; refresh the event and confirm its id and start before retrying")
         }
-        guard calendarDeleteMatches(title: event.title, start: event.startDate,
-                                    expectedTitle: expected.title, expectedStart: expected.start) else {
+        guard NativeAppSecretRedactor.redactText(event.title ?? "(Untitled event)") == expected.title,
+              LocalPIMStore.startMatches(event.startDate, expected.start) else {
             return failed("event_changed: refresh the event and confirm the intended occurrence before retrying")
         }
         guard event.calendar.allowsContentModifications else { return failed("calendar_read_only") }

@@ -1,6 +1,3 @@
-// Preserve supplied kinds; stamp absent kinds as general without decay changes. `write_default_v1` keeps machine defaults eligible for approved classification,
-// while unsourced kinds remain deliberate caller signals.
-
 import Foundation
 import NativeAgentCore
 import PersistenceCore
@@ -8,10 +5,8 @@ import PersistenceCore
 
 public enum MemoryKindStamp {
 
-    /// General has no decay half-life; every replacement still requires explicit intent.
     public static let defaultKind = "general"
 
-    /// kind_source for the write-time default stamp. Rows carrying this source are still classifiable by the approval-gated backfill.
     public static let writeDefaultSource = "write_default_v1"
 
     public static let backfillSource = "backfill_llm_v1"
@@ -30,6 +25,8 @@ public enum MemoryKindStamp {
 
     public static let genericCommitKind = "note"
 
+    public static let agreementKinds: Set<String> = ["correction", "instruction", "preference"]
+
     public static let taxonomy: [String] = [
         "identity", "relationship", "preference", "attribute",
         "location", "employment", "schedule", "goal", "skill",
@@ -45,7 +42,6 @@ public enum MemoryKindStamp {
         metadata?.objectValue?["kind_source"]?.nonemptyString
     }
 
-    /// Existing kinds always win; preserve non-object metadata rather than destroying an unknown shape.
     public static func stampingDefaultKind(_ metadata: JSONValue?) -> JSONValue? {
         switch metadata {
         case nil:

@@ -8,13 +8,13 @@ import Synchronization
 public actor BackgroundLoopLifetimes {
     public static let shared = BackgroundLoopLifetimes()
 
-    internal let scheduler = SwiftNativeLoopScheduler()
+    internal let scheduler = LoopScheduler()
+    private nonisolated let pulseWork = WorkDrain()
     internal var started = false
     private var starting = false
     private var stopped = false
     private var startedAt: Date?
     internal var lifecycleGeneration: UInt64 = 0
-    // Share lifecycle with engine observation; retain a cancelled predecessor until exit before admitting its successor.
     private var residentObservation: (@Sendable () async -> Void)?
     private var residentObservationTask: Task<Void, Never>?
     private var residentObservationID: UUID?
@@ -22,15 +22,12 @@ public actor BackgroundLoopLifetimes {
     private var registrations: [String: LoopRegistration] = [:]
     private var configuredRegistrations: [String: LoopRegistration] = [:]
     private var registeredIds: [String] = []
-    /// Keep event and periodic work under one owner; registration identity prevents stale wakes from executing replacements.
     internal var physiologyRunners: [String: any EventDeadlineLoopRunner] = [:]
     internal var physiologyGenerations: [String: UUID] = [:]
-    /// Own startup reconciliation independently of listeners so start stays nonblocking and stop can still join it.
     internal var physiologyStartupTasks: [String: Task<Void, Never>] = [:]
     internal var physiologyEventTasks: [String: Task<Void, Never>] = [:]
     internal var physiologyDebounceTasks: [String: Task<Void, Never>] = [:]
     internal var physiologyDebounceTokens: [String: UUID] = [:]
-    /// Transfer firing wakes to owned execution; new debounce arrivals must not cancel work already running.
     internal var physiologyExecutionTasks: [String: [UUID: Task<Void, Never>]] = [:]
     internal var physiologyPendingEvents: Set<String> = []
     internal var physiologyDeadlineTasks: [String: Task<Void, Never>] = [:]
@@ -39,7 +36,6 @@ public actor BackgroundLoopLifetimes {
     internal var wallClockObservers: [NSObjectProtocol] = []
     internal var physiologyListenerHealth: [String: LoopEventListenerHealth] = [:]
     internal var physiologyListenerRestartTasks: [String: Task<Void, Never>] = [:]
-    /// Cap dead-listener retries at 30 seconds to avoid spinning; retain consecutive ends so status exposes the fault.
     internal let eventListenerRestartBackoff: [TimeInterval] = [1, 5, 30]
 
     public init() {}
@@ -54,13 +50,11 @@ public actor BackgroundLoopLifetimes {
         await scheduler.setFailureOutcome(outcome)
     }
 
-    /// The app's one fact that setup has finished, so the agent exists. Until it is installed every pass may start.
     private struct AgentFact: Sendable {
         let exists: @Sendable () -> Bool
     }
     private nonisolated let agentFact = Mutex<AgentFact?>(nil)
 
-    /// Install the fact before start: a pass that needs the agent is not started until it holds.
     public nonisolated func admitAgentPasses(when agentExists: @escaping @Sendable () -> Bool) {
         agentFact.withLock { $0 = AgentFact(exists: agentExists) }
     }
@@ -75,24 +69,28 @@ public actor BackgroundLoopLifetimes {
         await scheduler.setFailureRecoveryPush(push)
     }
 
-    /// Install pulse recording and the body read before any organ can beat, so its first pulse reaches durable loop state. `felt` hears each beat once it
-    /// is in its ring: the mind's nerve, attached while a mind runs and detached (nil) when it closes.
     public nonisolated func receiveOrganPulses(felt: (@Sendable (OrganPulse) async -> Void)? = nil) {
         let scheduler = scheduler
-        OrganPulse.install { pulse in Task { await scheduler.recordPulse(pulse); await felt?(pulse) } }
+        let pulseWork = pulseWork
+        OrganPulse.install { pulse in
+            pulseWork.launch {
+                await scheduler.recordPulse(pulse)
+                await felt?(pulse)
+            }
+        }
         OrganBody.install { now in try await self.organBody(now: now) }
     }
 
-    /// The body projection, judged against this launch: a loop manager that has not started judges no silence. Each organ's record (its ring,
-    /// latest beat and deviation) is read from the beats themselves; an organ whose beats do not decode is named unreadable, and a failed
-    /// record read throws.
+    public nonisolated func joinPendingOrganPulses() async {
+        await pulseWork.drain()
+    }
+
     public func organBody(now: Date) async throws -> OrganBody {
         let reading = try await scheduler.organRecords()
         return OrganBody(records: reading.records, unreadable: reading.unreadable, now: now,
                          launchedAt: now.addingTimeInterval(-uptimeSeconds(now: now)))
     }
 
-    /// Repeated starts add only missing ids; use restartLoop for reconfiguration so unrelated tasks and counters survive.
     @discardableResult
     public func start(loops: [LoopRegistration] = [],
                       residentObservation: (@Sendable () async -> Void)? = nil) async -> Bool {
@@ -113,7 +111,6 @@ public actor BackgroundLoopLifetimes {
         startTransition = ScopedWaiter()
         lifecycleGeneration &+= 1
         let generation = lifecycleGeneration
-        // Retain gates across stop/start while cancelled work still owns physical execution.
         for loop in loops where registrations[loop.loopId] == nil {
             await register(loop)
         }
@@ -152,7 +149,6 @@ public actor BackgroundLoopLifetimes {
         residentObservationID = nil
     }
 
-    /// Terminal shutdown cannot restart; ordinary stop retains registrations for a later start.
     public func shutdown() async {
         stopped = true
         await stop()
@@ -174,7 +170,7 @@ public actor BackgroundLoopLifetimes {
         await scheduler.stop()
         await settle {
             await observation?.value
-            for task in replacements { await task.value }
+            for task in replacements { _ = await task.value }
         }
         while !retiringTasks.isEmpty {
             let retiring = Array(retiringTasks.values)
@@ -191,9 +187,7 @@ public actor BackgroundLoopLifetimes {
         for state in states {
             guard let runner = currentRegistrations[state.loopId]?.runner as? ManagedLoopRunner else { continue }
             let snapshot = await runner.gate.snapshot()
-            let nextRun = runner.wake.period == nil ? nil : [state.nextTickAt, physiologyDeadlines[state.loopId]]
-                .compactMap { $0 }
-                .min()
+            let nextRun = [state.nextTickAt, physiologyDeadlines[state.loopId]].compactMap { $0 }.min()
             result.append(LoopStatus(
                 name: state.loopId,
                 wake: runner.wake,
@@ -205,11 +199,10 @@ public actor BackgroundLoopLifetimes {
                 executing: snapshot.executing,
                 executionStartedAt: snapshot.executionStartedAt,
                 waitingOn: snapshot.executing ? runner.waitingOn : nil,
-                // Listener liveness is separate from registration and manager uptime.
                 eventListener: physiologyRunners[state.loopId] == nil
                     ? nil
                     : (physiologyListenerHealth[state.loopId] ?? LoopEventListenerHealth()),
-                lastResult: state.lastResult,
+                lastOutcome: state.lastOutcome,
                 lastSuccessfulWorkAt: state.lastCompletedAt,
                 firstSeenAt: state.firstSeenAt
             ))
@@ -219,7 +212,7 @@ public actor BackgroundLoopLifetimes {
                 result.append(LoopStatus(
                     name: loopId, wake: nil, lastRun: nil, nextRun: nil,
                     runCount: 0, lastError: nil, disabledReason: reason,
-                    lastResult: "skipped: " + LoopTickOutcome.offPrefix + reason
+                    lastOutcome: .off(reason)
                 ))
             } else if case .unreadable(let loopId, let error) = registration {
                 result.append(LoopStatus(
@@ -254,7 +247,6 @@ public actor BackgroundLoopLifetimes {
         return max(0, now.timeIntervalSince(startedAt))
     }
 
-    /// Use the periodic runner’s single-flight gate so manual requests join active execution instead of overlapping it.
     @discardableResult
     public func runTickOnce(loopId: String) async -> LoopTickOutcome {
         if starting { await startTransition.park() }
@@ -272,18 +264,11 @@ public actor BackgroundLoopLifetimes {
         )
     }
 
-    /// Share outcome accounting with out-of-band work so skips cannot claim completion and failures keep their streak.
     public func recordOutOfBandOutcome(loopId: String, outcome: LoopTickOutcome, startedAt: Date? = nil) async {
         switch outcome {
-        case .completed(let result):
-            await scheduler.recordResult(loopId: loopId, result: result ?? "completed", startedAt: startedAt)
-        case .skipped(let reason, _):
+        case .completed, .skipped:
             guard !outcome.isHealthNeutralSkip else { return }
-            await scheduler.recordResult(
-                loopId: loopId,
-                result: "skipped: \(reason)",
-                completedWork: false, startedAt: startedAt
-            )
+            await scheduler.recordResult(loopId: loopId, outcome: outcome, startedAt: startedAt)
         case .failed(let error):
             await scheduler.recordFailure(loopId: loopId, error: error)
         }
@@ -298,20 +283,17 @@ public actor BackgroundLoopLifetimes {
     ) async -> LoopTickOutcome {
         let outcome = await runner.tickOutcome(ifRegistered: stillRegistered, execution: execution)
         let execution = await gate.snapshot()
-        // Admission checks cannot discard a produced outcome. Stop and replacement
-        // drain this execution's accounting before releasing its registration.
         await recordOutOfBandOutcome(loopId: loopId, outcome: outcome, startedAt: execution.executionStartedAt)
         return outcome
     }
 
-    /// Revalidate registration after suspension and gate admission; automatic wakes also retain their admitting lifecycle.
     internal func executeRegisteredTick(
         loopId: String,
         runner: ManagedLoopRunner,
         lifecycle: UInt64?
     ) async -> LoopTickOutcome {
         guard registrationIsCurrent(loopId: loopId, gate: runner.gate, lifecycle: lifecycle) else {
-            return .skipped(reason: LoopTickOutcome.notDueSkipReason, healthNeutral: true)
+            return .skipped(reason: LoopTickOutcome.notDueSkipReason, kind: .notDue)
         }
         let stillRegistered: @Sendable () async -> Bool = { [weak self, gate = runner.gate] in
             guard let self else { return false }
@@ -325,7 +307,7 @@ public actor BackgroundLoopLifetimes {
     }
 
     internal func automaticLifecycleIsCurrent(_ lifecycle: UInt64?) -> Bool {
-        guard let lifecycle else { return true } // Explicit manual execution.
+        guard let lifecycle else { return true }
         return !Task.isCancelled && started && lifecycleGeneration == lifecycle
     }
 
@@ -338,30 +320,36 @@ public actor BackgroundLoopLifetimes {
             && managedRunner(loopId: loopId)?.gate === gate
     }
 
-    /// Close admission while the target drains; preserve unrelated registrations and counters.
-    /// Serialize same-id restarts in arrival order and build at admission so an older suspended restart cannot replace a newer one.
-    public func restartLoop(id: String, newLoop: @escaping @Sendable () async -> LoopRegistration?) async {
-        guard !stopped else { return }
-        // Before start, defer to manifest assembly so the last requested configuration wins.
-        guard started || starting else { earlyRestarts[id] = newLoop; return }
+    public enum RestartResult: Sendable {
+        case registered(LoopRegistration)
+        case removed
+        case deferred
+        case interrupted
+    }
+
+    @discardableResult
+    public func restartLoop(id: String, newLoop: @escaping @Sendable () async -> LoopRegistration?) async -> RestartResult {
+        guard !stopped else { return .interrupted }
+        guard started || starting else { earlyRestarts[id] = newLoop; return .deferred }
         let lifecycle = lifecycleGeneration
         let prior = restartTails[id]?.task
         let token = UUID()
-        let turn = Task {
-            await withTaskCancellationHandler {
+        let turn = Task { () -> RestartResult in
+            _ = await withTaskCancellationHandler {
                 await prior?.value
             } onCancel: { prior?.cancel() }
-            guard replacementIsCurrent(lifecycle) else { return }
+            guard replacementIsCurrent(lifecycle) else { return .interrupted }
             let replacement = await newLoop()
-            guard replacementIsCurrent(lifecycle) else { return }
-            await replaceLoop(id: id, newLoop: replacement, lifecycle: lifecycle)
+            guard replacementIsCurrent(lifecycle) else { return .interrupted }
+            return await replaceLoop(id: id, newLoop: replacement, lifecycle: lifecycle)
         }
         restartTails[id] = (token, turn)
-        await turn.value
+        let result = await turn.value
         if restartTails[id]?.token == token { restartTails.removeValue(forKey: id) }
+        return result
     }
 
-    private var restartTails: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+    private var restartTails: [String: (token: UUID, task: Task<RestartResult, Never>)] = [:]
     private var earlyRestarts: [String: @Sendable () async -> LoopRegistration?] = [:]
     private var replacingLoopIds: Set<String> = []
 
@@ -369,39 +357,44 @@ public actor BackgroundLoopLifetimes {
         !stopped && !Task.isCancelled && lifecycleGeneration == lifecycle
     }
 
-    private func replaceLoop(id: String, newLoop: LoopRegistration?, lifecycle: UInt64) async {
-        if let newLoop, newLoop.loopId != id { return }
+    @discardableResult
+    private func replaceLoop(id: String, newLoop: LoopRegistration?, lifecycle: UInt64) async -> RestartResult {
+        if let newLoop, newLoop.loopId != id { return .interrupted }
 
         replacingLoopIds.insert(id)
         defer { replacingLoopIds.remove(id) }
         cancelPhysiologyTasks(loopId: id)
         await scheduler.stopWorkForReplacement(loopId: id)
-        guard replacementIsCurrent(lifecycle) else { return }
+        guard replacementIsCurrent(lifecycle) else { return .interrupted }
         cancelPhysiology(loopId: id)
         registrations.removeValue(forKey: id)
         registeredIds.removeAll { $0 == id }
         await scheduler.unregister(loopId: id)
-        guard replacementIsCurrent(lifecycle) else { return }
+        guard replacementIsCurrent(lifecycle) else { return .interrupted }
 
         if let newLoop {
-            await register(newLoop)
-        } else {
-            configuredRegistrations.removeValue(forKey: id)
+            let registered = await register(newLoop)
+            guard replacementIsCurrent(lifecycle) else { return .interrupted }
+            return .registered(registered)
         }
+        configuredRegistrations.removeValue(forKey: id)
+        return .removed
     }
 
-    private func register(_ registration: LoopRegistration) async {
+    @discardableResult
+    private func register(_ registration: LoopRegistration) async -> LoopRegistration {
         let loopId = registration.loopId
         configuredRegistrations[loopId] = registration
         if !registeredIds.contains(loopId) { registeredIds.append(loopId) }
         guard let loop = registration.runner else {
             registrations[loopId] = registration
-            return
+            return registration
         }
-        // A change-woken organ needs events to be woken by; without them it would never run.
         guard loop.wake != .onChange || loop is any EventDeadlineLoopRunner else {
-            registrations[loopId] = .unreadable(loopId: loopId, error: "\(loopId) declares it runs on change but has no events; it cannot be woken")
-            return
+            let unreadable = LoopRegistration.unreadable(
+                loopId: loopId, error: "\(loopId) declares it runs on change but has no events; it cannot be woken")
+            registrations[loopId] = unreadable
+            return unreadable
         }
         let gate = LoopExecutionGate()
         let runner = ManagedLoopRunner(
@@ -412,7 +405,8 @@ public actor BackgroundLoopLifetimes {
             },
             agentExists: { [weak self] in self?.agentExists() ?? true }
         )
-        registrations[loop.loopId] = .enabled(runner)
+        let enabled = LoopRegistration.enabled(runner)
+        registrations[loop.loopId] = enabled
         if let physiology = loop as? any EventDeadlineLoopRunner {
             physiologyRunners[loop.loopId] = physiology
             physiologyGenerations[loop.loopId] = UUID()
@@ -429,9 +423,9 @@ public actor BackgroundLoopLifetimes {
         if started {
             activatePhysiology(loopId: loop.loopId)
         }
+        return enabled
     }
 
-    /// Retain replaced tasks until exit even after slot reuse; these joins admit no new work.
     internal var retiringTasks: [UUID: Task<Void, Never>] = [:]
 
     private func finishStartTransition() {

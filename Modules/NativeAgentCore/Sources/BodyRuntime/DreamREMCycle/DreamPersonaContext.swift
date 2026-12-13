@@ -4,22 +4,20 @@ import DeskCore
 import MindCore
 // Blueprint: | `DreamPersonaContext.swift` | Read checked persona inputs and render shared dream and REM context |
 
-/// Use the live compiler's checked persona selection so dream context and USER projection share its authority.
 func readDreamPersonaDocs(
     dataRoot: URL, personaRoot: URL, surface: String, preview: Bool
 ) async throws -> [String: String] {
     let compiler = PersonaCompiler(
-        engine: SwiftNativePersonaEngine(root: personaRoot, dataRoot: dataRoot)
+        engine: PersonaEngine(root: personaRoot, dataRoot: dataRoot)
     )
     let snapshot = try await compiler.contextSourceSnapshot(surface: surface)
     let userCore: [String]
     if try !MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: dataRoot) {
         userCore = []
     } else if preview {
-        // Unreadable preview input cannot become an empty self section; successful reads assemble the same admitted prompt.
-        userCore = try await SwiftNativeMemoryV2.resolvedOwner(dataRoot: dataRoot).userPromptCore(surface: "chat", preview: true)
+        userCore = try await MemoryStore.resolvedOwner(dataRoot: dataRoot).userPromptCore(surface: "chat", preview: true)
     } else {
-        userCore = try await SwiftNativeMemoryV2.userCoreForBackground(dataRoot: dataRoot)
+        userCore = try await MemoryStore.userCoreForBackground(dataRoot: dataRoot)
     }
     var docs: [String: String] = [:]
     for id in ["SOUL", "VOICE", "GROWTH", "USER", "AGENTS"] {

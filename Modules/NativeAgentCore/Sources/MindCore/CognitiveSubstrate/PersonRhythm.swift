@@ -4,7 +4,6 @@ import PersistenceCore
 
 // Blueprint: | `PersonRhythm.swift` | `PersonRhythm`: zone-bound daily evidence, standing claims and break identities |
 
-/// Only cognition mutates lived day evidence; daily contributions prevent a busy conversation from counting as independent days.
 public struct PersonRhythm: Codable, Sendable, Equatable {
     public struct Activity: Codable, Sendable, Equatable {
         public var at: Date
@@ -24,7 +23,6 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
                       active >= 0, observed >= active, squared >= 0, squared <= observed else {
                     throw CocoaError(.coderReadCorrupt)
                 }
-                // Check the mass too, before squaring it. Finite JSON numbers need not fit an integer.
                 _ = try PersonRhythm.count(observed)
                 return try squared > 0 ? PersonRhythm.count(min(observed, observed * observed / squared)) : 0
             }
@@ -33,7 +31,6 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
     struct Day: Codable, Sendable, Equatable {
         var at: Date
         var observed = Array(repeating: 0.0, count: 24)
-        /// First activity in each hour, not a transcript or an event log.
         var activity: [Activity] = []
         var completeStart = true
     }
@@ -62,10 +59,29 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
     public struct Break: Codable, Sendable, Equatable {
         public var at: Date
         public var claim: Claim
-        public init(at: Date, claim: Claim) { self.at = at; self.claim = claim }
+        public let observationTimeZone: String?
+
+        public init(at: Date, claim: Claim, timeZone: TimeZone) {
+            self.at = at
+            self.claim = claim
+            self.observationTimeZone = timeZone.identifier
+        }
+
+        var isValid: Bool {
+            at.timeIntervalSinceReferenceDate.isFinite && claim.isValid
+                && (observationTimeZone.map { TimeZone(identifier: $0) != nil } ?? true)
+        }
+
         public func words(person: String) -> String {
             guard claim.isValid else { return "The user's pending rhythm claim is invalid; its time is unavailable." }
-            let calendar = Calendar.current
+            guard let observationTimeZone, let zone = TimeZone(identifier: observationTimeZone) else {
+                let observation = claim.kind == .quiet
+                    ? "\(person) was active during their usual quiet hours."
+                    : "I hadn't heard from \(person) by their usual start time."
+                return "\(observation) \(claim.words(person: person, day: at))"
+            }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = zone
             let minute = calendar.component(.hour, from: at) * 60 + calendar.component(.minute, from: at)
             if claim.kind == .quiet {
                 return """
@@ -103,7 +119,7 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
               value.carriedAt.timeIntervalSinceReferenceDate.isFinite, value.starts.count <= 64,
               value.starts.allSatisfy({ $0.timeIntervalSinceReferenceDate.isFinite }),
               value.breaks.values.allSatisfy({ $0.timeIntervalSinceReferenceDate.isFinite }),
-              value.pending.values.allSatisfy({ $0.at.timeIntervalSinceReferenceDate.isFinite && $0.claim.isValid }),
+              value.pending.values.allSatisfy(\.isValid),
               value.claims.count <= 3, value.claims.allSatisfy(\.isValid),
               value.days.allSatisfy({ $0.observed.count == 24 && $0.activity.count <= 24
                   && $0.at.timeIntervalSinceReferenceDate.isFinite
@@ -113,7 +129,6 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
         for bin in value.bins + value.carried { _ = try bin.tries }
         return value
     }
-    /// A damaged tally is unavailable evidence, never a clamped count or a trapping conversion.
     private static func count(_ value: Double) throws -> Int {
         guard value.isFinite, value >= 0, let count = Int(exactly: value.rounded(.down)) else {
             throw CocoaError(.coderReadCorrupt)
@@ -122,8 +137,9 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
     }
     public func save(_ root: URL) throws {
         let path = Self.path(root)
-        try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(JSONEncoder().encode(self), to: path)
+        let bytes = try JSONEncoder().encode(self)
+        let checked = Result { _ = try Self.load(root) }
+        try DurableFiles.writeDataAtomicDurable(bytes, to: path, replacingDamaged: (try? checked.get()) == nil)
     }
     private mutating func day(_ at: Date, calendar: Calendar) -> Int {
         let start = calendar.startOfDay(for: at)
@@ -143,7 +159,6 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
             if value.at < days[i].activity[old].at { days[i].activity[old] = value }
         } else { days[i].activity.append(value) }
     }
-    /// Workspace edges close real awake intervals. No tick, no inferred uptime across launch.
     public mutating func observed(from: Date, to: Date, present: Bool) {
         let calendar = Calendar.current
         rebucket(to: calendar)
@@ -156,7 +171,6 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
             cursor = end
         }
     }
-    /// Only complete indexed days support message-silence evidence; silence cannot establish Mac uptime.
     public mutating func coldStart(_ rows: [Activity], at: Date) throws {
         for row in rows { activity(row) }
         let today = Calendar.current.startOfDay(for: at)
@@ -167,7 +181,6 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
         }
         try recompute(at: at)
     }
-    /// Hour fractions need their recorded zone; timestamp-free aggregates cannot travel.
     private mutating func rebucket(to calendar: Calendar) {
         if timeZone != calendar.timeZone.identifier, let zone = TimeZone(identifier: timeZone) {
             var oldCalendar = calendar
@@ -210,11 +223,9 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
         days.removeAll { $0.at < cutoff }
         bins = carried
         for day in days { contribution(day, into: &bins) }
-        // Validate derived bins before ratios or integer counts can admit a claim.
         for bin in bins { _ = try bin.tries }
         breaks = breaks.filter { $0.value >= cutoff }
         pending = pending.filter { $0.value.at >= cutoff }
-        // One coarse quiet run; never treat its hours as independent nights.
         let quiet = bins.map { $0.observed > 0 && $0.active / $0.observed <= 0.1 }
         var run: (from: Int, length: Int)?
         for h in 0..<24 where quiet[h] && !quiet[(h + 23) % 24] {
@@ -226,13 +237,11 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
         starts = days.filter { $0.completeStart }.compactMap { day in
             day.activity.filter { calendar.component(.hour, from: $0.at) >= quietEnd }.map(\.at).min()
         }.sorted()
-        // Only coarse candidates are checked: a quiet run and the observed upper bound of starts. Hour activity is offered after three weeks of days.
         let activeCandidate = days.count >= 21 ? bins.indices.max(by: {
             bins[$0].active / max(1, bins[$0].observed) < bins[$1].active / max(1, bins[$1].observed)
         }) : nil
         let among = (run == nil ? 0 : 1) + (starts.isEmpty ? 0 : 1) + (activeCandidate == nil ? 0 : 1)
         func standing(_ hits: Int, _ tries: Int) -> Double? {
-            // A private, care-gated fact has half the cost of withholding a useful noticing. This standing buys attention only, never action.
             let result = NativeAgentCore.Expectation.stands(hits: hits, tries: tries, cHit: 1, cMiss: 0.5, among: among)
             return result.stands ? result.lower : nil
         }
@@ -264,9 +273,18 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
             if let lower = standing(hits, n) { claims.append(Claim(kind: .activeIn, from: h, to: (h + 1) % 24, confidence: lower)) }
         }
     }
-    /// The part of one gap that fell in the user's usual quiet: the hours in which they were absent on most observed days. One observed day is set
-    /// aside, since this gap may already be in the bins and cannot be evidence of its own habit, and two more count as present, so thin evidence
-    /// never makes an hour quiet. A day or more is an absence whatever the rhythm: bins keep observing while the user is gone.
+    public var nightCenterHour: Double? {
+        var x = 0.0, y = 0.0
+        for (hour, bin) in bins.enumerated() where bin.observed > 0 {
+            let angle = 2 * Double.pi * (Double(hour) + 0.5) / 24
+            x += bin.active / bin.observed * cos(angle)
+            y += bin.active / bin.observed * sin(angle)
+        }
+        guard x != 0 || y != 0 else { return nil }
+        let day = atan2(y, x) * 24 / (2 * Double.pi)
+        return (day + 36).truncatingRemainder(dividingBy: 24)
+    }
+
     public func usualQuiet(from: Date, to: Date) -> TimeInterval {
         guard to > from, to.timeIntervalSince(from) < 86_400, bins.count == 24, let zone = TimeZone(identifier: timeZone) else { return 0 }
         var calendar = Calendar.current
@@ -284,7 +302,6 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
     }
     public static func time(_ minute: Int, on _: Date) -> String {
         guard (0..<1440).contains(minute) else { return "time unavailable" }
-        // These are local wall-clock minutes, including a learned hour skipped on today's DST transition.
         let hour = minute / 60
         return String(format: "%d:%02d %@", (hour + 11) % 12 + 1, minute % 60, hour < 12 ? "AM" : "PM")
     }

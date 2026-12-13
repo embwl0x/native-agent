@@ -24,7 +24,6 @@ public struct NativeContextFlowConfiguration: Sendable, Equatable {
         let isPublicSafe = NativeAgentPublicSafety.isPublicSafeMode(environment: environment)
         let preOnboarding = isPublicSafe
             && !NativeAgentPublicSafety.hasCompletedOnboarding(dataRoot: dataRoot)
-        // Validate every present setting, even under an environment override or before onboarding. Only absence supplies a default.
         let savedMode: ContextFlowMode?
         if let raw = defaults.object(forKey: modeDefaultsKey) {
             guard let value = raw as? String, let parsed = ContextFlowMode(rawValue: value) else {

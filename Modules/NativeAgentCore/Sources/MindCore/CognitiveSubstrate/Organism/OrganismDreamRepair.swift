@@ -47,7 +47,6 @@ public struct OrganismDreamRepairEvidence: Codable, Sendable, Equatable, Identif
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !oneLine.isEmpty else { return fallback }
         let lower = oneLine.lowercased()
-        // Share credential-shape detection; evidence key markers apply an additional conservative text rule.
         if JSONValueBounding.containsSecretLikeValue(oneLine)
             || lower.contains("authorization:")
             || lower.contains("api_key")

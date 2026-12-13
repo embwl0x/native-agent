@@ -2,7 +2,6 @@ import Darwin
 import Foundation
 // Blueprint: | `NativeMessagingFramer.swift` | Read and write bounded little-endian native-message frames |
 
-/// Share Chrome's length-prefixed UTF-8 framing on both pipes and socket so the relay stays opaque and transport-only.
 public struct NativeMessagingFramer: Sendable {
     private static let maximumMessageBytes = 1_048_576
 
@@ -22,7 +21,6 @@ public struct NativeMessagingFramer: Sendable {
         }
     }
 
-    /// Update authentication deadlines per fragment; only an empty read proves EOF, while short reads accumulate.
     public func readMessage(read: (Int) throws -> Data) throws -> Data? {
         guard let header = try readExactly(4, allowCleanEOF: true, read: read) else {
             return nil
@@ -48,7 +46,6 @@ public struct NativeMessagingFramer: Sendable {
         try handle.write(contentsOf: encode(payload))
     }
 
-    /// Borrows the descriptor for a bounded complete frame and restores its timeout.
     public func readMessage(fromSocket descriptor: Int32, timeout: TimeInterval) throws -> Data? {
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         defer { var none = timeval(); unsafe setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &none, socklen_t(MemoryLayout<timeval>.size)) }
@@ -134,7 +131,6 @@ public struct NativeMessagingFramer: Sendable {
                 throw NativeMessagingFramingError.unexpectedEndOfFile
             }
             guard chunk.count <= count - result.count else {
-                // Refuse oversized custom-reader chunks instead of dropping bytes belonging to the next frame.
                 throw NativeMessagingFramingError.messageTooLarge(
                     actual: result.count + chunk.count,
                     maximum: count

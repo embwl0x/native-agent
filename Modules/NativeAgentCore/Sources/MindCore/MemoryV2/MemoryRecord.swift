@@ -4,7 +4,6 @@ import PersistenceCore
 import NativeAgentShared
 // Blueprint: | `MemoryRecord.swift` | Durable memory record and lossless unknown-field codec |
 
-/// Preserve on-disk memory keys losslessly, including unknown fields in `extras`.
 public struct MemoryRecord: Sendable, Codable, Equatable, Identifiable {
     public var id: String
     public var text: String
@@ -22,7 +21,6 @@ public struct MemoryRecord: Sendable, Codable, Equatable, Identifiable {
     public var tags: [String]?
     public var correction: JSONValue?
     public var provenance: JSONValue?
-    /// Temporal evidence is descriptive canonical data; it grants no authority or ranking change without explicit policy.
     public var validFrom: String?
     public var validTo: String?
     public var observedAt: String?
@@ -155,5 +153,11 @@ public struct MemoryRecord: Sendable, Codable, Equatable, Identifiable {
         try c.encodeIfPresent(observedAt, forKey: JSONKey("observedAt"))
         try c.encodeIfPresent(evidence, forKey: JSONKey("evidence"))
         try c.encodeUnknownFields(extras, excluding: Self.knownKeys)
+        if case .object(let fields)? = extras {
+            let collisions = fields.filter { Self.knownKeys.contains($0.key) }
+            if !collisions.isEmpty {
+                try c.encode(JSONValue.object(collisions), forKey: JSONKey("extras"))
+            }
+        }
     }
 }

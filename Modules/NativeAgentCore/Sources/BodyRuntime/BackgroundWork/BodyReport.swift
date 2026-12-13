@@ -3,8 +3,6 @@ import Foundation
 import SenseCore
 // Blueprint: | `BodyReport.swift` | Fatal-signal/process-exit logging into the lives record `BodyReport` reads |
 
-/// Re-raise fatal signals after recording a launch-opened backtrace so macOS also files its report.
-/// Backtrace calls are not guaranteed async-signal-safe; this is best effort.
 extension BodyReport {
     nonisolated(unsafe) private static var crashFD: Int32 = -1
 

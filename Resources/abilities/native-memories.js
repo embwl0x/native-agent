@@ -22,13 +22,13 @@ function face(input) {
         if (raw.startsWith("standing-correction")) return {words: "you corrected me", sentence: "You corrected me"};
         if (raw.startsWith("dream:")) return {words: "a dream", sentence: "It came to me while dreaming"};
         if (raw.startsWith("consolidat") || raw.startsWith("hygiene")) return {words: "tidied up", sentence: "I tidied it up from older notes"};
-        return {words: null, sentence: "I don't remember where this came from"};
+        return {words: null, sentence: ""};
     }
     // Who else's words a memory holds travels beside it, each name one clean line of at most 160 characters.
     function attributed(text, sources) {
         const names = sources.map(source => Array.from(source.replace(/[\p{Cc}\p{Cf}]/gu, " ").split(/\s+/).filter(Boolean).join(" "))
             .slice(0, 160).join("")).filter(Boolean);
-        return names.length ? text + " — from " + names.join(", ") : text;
+        return names.length ? (text ? text + " — from " : "From ") + names.join(", ") : text;
     }
     function memoryRow(memory, inPinned = false) {
         const meta = [];
@@ -36,13 +36,15 @@ function face(input) {
         if (memory.pinned && !inPinned) meta.push("Pinned");
         if (memory.lifecycle === "graduated") meta.push("graduated → GROWTH");
         if (!memory.atReadable) meta.push("when, I'm not sure");
-        const from = provenance(memory.source);
-        meta.push(attributed(from.sentence, memory.from));
+        const from = provenance(memory.source), roots = memory.roots, count = roots.length;
+        const said = attributed(from.sentence, memory.from);
+        if (said) meta.push(said);
+        else if (count === 0) meta.push("I don't remember where this came from");
         // Under it, the moments I came to know it, each with its own date: all of them up to three, past three the earliest, the latest and how
         // many more, so the row says it whole in four lines.
-        const roots = memory.roots, count = roots.length;
-        const told = count <= 3 ? roots.map(root => root.line) : [roots[0].line, roots[count - 1].line, "+" + (count - 2) + " more"];
-        const detail = [meta.join(" · ")].concat(told).join("\n");
+        const lines = roots.map(root => count > 1 ? root.line.replace("; where it came from isn't recorded", "") : root.line);
+        const told = count <= 3 ? lines : [lines[0], lines[count - 1], "+" + (count - 2) + " more"];
+        const detail = (meta.length ? [meta.join(" · ")] : []).concat(told).join("\n");
         const id = "memory:" + memory.id, excerpt = line(memory.text, 96);
         const row = {id, title: excerpt || "An empty note", detail, value: from.words, open: keys[id].open,
             actions: [memory.pinned ? {id: "unpin", label: "Unpin"} : {id: "pin", label: "Pin to the top"}]};

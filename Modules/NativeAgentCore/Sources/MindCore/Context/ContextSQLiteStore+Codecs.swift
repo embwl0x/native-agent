@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import GRDB
 import PersistenceCore
-// Blueprint: | `ContextSQLiteStore+Codecs.swift` | `ContextSQLiteStore` persisted atom payloads, row decoding, JSON dates and vector bytes |
+// Blueprint: | `ContextSQLiteStore+Codecs.swift` | `ContextSQLiteStore` persisted atom payloads, row decoding (a feedback row naming a retired signal reads as absent), JSON dates and vector bytes |
 
 extension ContextSQLiteStore {
     struct PersistedAtomPayload: Codable {
@@ -122,13 +122,17 @@ extension ContextSQLiteStore {
         )
     }
 
-    static func decodeFeedbackEvent(_ row: Row) throws -> ContextFeedbackEvent {
+    static func decodeFeedbackEvent(_ row: Row) throws -> ContextFeedbackEvent? {
         guard let id: String = row["id"],
               let atomIDsJSON: String = row["atom_ids_json"],
               let signalJSON: String = row["signal_json"],
               let timeBucket: Int64 = row["time_bucket"],
               let evidenceIDsJSON: String = row["evidence_ids_json"] else {
             throw ContextFlowStoreError.malformedStoredValue("feedback_event")
+        }
+        if let named = try JSONSerialization.jsonObject(with: Data(signalJSON.utf8)) as? [String: Any], named.count == 1,
+           let name = named.keys.first, !["selection", "expansion", "correction"].contains(name) {
+            return nil
         }
         return ContextFeedbackEvent(
             id: id,

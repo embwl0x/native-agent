@@ -192,7 +192,6 @@ public struct MacAssistantStatusResult: Sendable, Equatable {
              lightweight: lightweight)
     }
 
-    /// Sampling time is not a change in watch content; the caller still receives its own reading's timestamp.
     public func hasSameContent(as other: Self) -> Bool {
         status == other.status && summary == other.summary && access == other.access && watchTemplates == other.watchTemplates
             && blockedAccessCount == other.blockedAccessCount && templateAttentionCount == other.templateAttentionCount

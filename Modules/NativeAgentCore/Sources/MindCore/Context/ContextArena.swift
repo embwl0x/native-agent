@@ -103,7 +103,6 @@ public struct ContextArenaMetrics: Sendable, Equatable {
     public let prewarmingAllowed: Bool
 }
 
-/// Explicit release promptly unpins the snapshot; deinitialization still releases an abandoned lease.
 public final class ContextGenerationLease: Sendable {
     public let snapshot: ContextGenerationSnapshot
 
@@ -129,7 +128,6 @@ public final class ContextGenerationLease: Sendable {
     }
 }
 
-/// One short-held lock serializes swaps and lease accounting; construct snapshots before taking it.
 public final class ContextArena: Sendable {
     public let healthEvents: ContextHealthEvents
 
@@ -187,7 +185,6 @@ public final class ContextArena: Sendable {
         }
     }
 
-    /// Required mirror updates land at every pressure level for the exact published generation and source fingerprint.
     @discardableResult
     public func rehydrate(
         _ candidate: ContextGenerationSnapshot

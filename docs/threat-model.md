@@ -5,14 +5,14 @@ boundaries, and what remains exposed to an already trusted system or process.
 
 ## Trust boundaries
 
-`NativeAgentEngine` composes the in-process Mac runtime. `SwiftNativeTurnEngine`
+`NativeAgentEngine` composes the in-process Mac runtime. `TurnEngine`
 serves admitted turns, and the model's [one door](ONE_DOOR.md) is `app`.
 External words from peers, pages, tools or model responses supply data.
 Authority comes from the admitted origin and the checked policy.
 
 | Boundary | Enforcing owner |
 |---|---|
-| Mac and remote operator turns | `SwiftNativeSecurityCenter` checks the origin and saved Full Mac policy. `SwiftNativeTrustCenter` checks policy, and `SwiftToolDispatcher` applies action admission and the applicable domain checks. |
+| Mac and remote operator turns | `SecurityCenter` checks the origin and saved Full Mac policy. `TrustCenter` checks policy, and `ToolDispatcher` applies action admission and the applicable domain checks. |
 | Connected peers | `AgentBridgePrincipal` resolves per-contact credentials. `PeerTurnEffectPolicy` and the [contact authority contract](agent-communication.md#identity-and-authority) govern their effects and steering. |
 | Local runtime bridge | `ClaudeBridgeRuntime` publishes a private operator token and URL. The peer discovery document supplies only the URL. `BridgeCore` checks operator authentication, and `AgentContactRoutes` restricts peer methods. |
 | Browser connector | `BrowserIPCServer` uses its own loopback address and token. |
@@ -39,7 +39,7 @@ an operation; Trust and the domain decide the effect.
 ### Shell process boundary
 
 `AuthoredToolEffects` recognizes literal certified shell reads.
-`SwiftToolDispatcher` executes them with fixed argv and the shared read-only
+`ToolDispatcher` executes them with fixed argv and the shared read-only
 Git sandbox even under Full Mac. That sandbox
 blocks writes, network access, Apple Events and reads of protected credential
 stores. Other shell calls follow the saved builder posture. Strict mode keeps
@@ -64,6 +64,10 @@ gates.
 | Ability and Slack credentials | `Keyring` and `SlackCredentials`, respectively |
 | Grok credentials | `GrokLinkCredential`, through the [protected contact setup](grok-bot-connection.md#connect) |
 | Phone pairing | `PairingSecretManager` and the phone's `PairingStore` |
+
+The xAI store records sign-out before removal. Launch reconciliation and authorized
+credential writes or sign-out retries can finish interrupted cleanup. Credential
+reads report pending sign-out as unavailable while the record remains.
 
 `TurnSecretRedactor` supplies shared text recognition for output and receipts.
 `NativeAgentSecretRedactor` supplies structured/runtime redaction.

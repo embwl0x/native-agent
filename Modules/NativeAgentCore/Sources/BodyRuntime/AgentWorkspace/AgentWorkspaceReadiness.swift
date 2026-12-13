@@ -20,14 +20,26 @@ package enum AgentWorkspaceReadiness {
     }
 
     static func allows(workspace: WorkspaceOperation, tool name: String) -> Bool {
-        guard let gate = workspace.ports.tools.macIntegrationAccess(name)
-            ?? workspace.ports.tools.macIntegrationAccess(name.replacingOccurrences(of: ".", with: "_")) else { return true }
-        guard case .success(let permissions)? = workspace.readiness?.permissions else { return false }
-        return !(gate.mode == .read ? permissions.operatorReadOff : permissions.operatorWriteOff).contains(gate.integration)
+        let gate = workspace.ports.tools.macIntegrationAccess(name)
+            ?? workspace.ports.tools.macIntegrationAccess(name.replacingOccurrences(of: ".", with: "_"))
+        return allows(workspace: workspace, gate: gate)
     }
 
     static func allows(workspace: WorkspaceOperation, _ action: AgentWorkspaceAction) -> Bool {
-        return tool(action).map { allows(workspace: workspace, tool: $0) } ?? true
+        switch action {
+        case .open(.record("app", let input, _)):
+            let gate = input["find"]?.stringValue.flatMap { ToolDispatcher.macIntegrationAccess(forTool: $0) }
+            return allows(workspace: workspace, gate: gate)
+        case .perform(let tool, _, _, _, _), .open(.record(let tool, _, _)):
+            return allows(workspace: workspace, tool: tool)
+        default: return true
+        }
+    }
+
+    private static func allows(workspace: WorkspaceOperation, gate: MacIntegrationAccess?) -> Bool {
+        guard let gate else { return true }
+        guard case .success(let permissions)? = workspace.readiness?.permissions else { return false }
+        return !(gate.mode == .read ? permissions.operatorReadOff : permissions.operatorWriteOff).contains(gate.integration)
     }
 
     static func filter(workspace: WorkspaceOperation, _ projection: WorkspacePage) -> WorkspacePage {
@@ -79,13 +91,5 @@ package enum AgentWorkspaceReadiness {
             result.content = .object(content)
         }
         return result
-    }
-
-    private static func tool(_ action: AgentWorkspaceAction) -> String? {
-        switch action {
-        case .perform(let tool, _, _, _, _): return tool
-        case .open(.record(let tool, _, _)): return tool
-        default: return nil
-        }
     }
 }

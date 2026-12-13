@@ -11,12 +11,9 @@ public struct OrganismResolutionFeltEvent: Sendable, Equatable {
 
     public let kind: Kind
     public let pathKind: OrganismPredictionKind
-    /// Retain the resolved organ as the felt node's actual aboutness.
     public let sourceOrgan: String
     public let magnitude: Double
     public let occurredAt: Date
-    /// Semantic resolution provenance, nil for other path kinds. The runtime nests `sessionField` and `turnField` under
-    /// `OrganismSemanticExpectation.mintMetadataKey` on the felt cognitive event.
     public let semanticScope: OrganismSemanticScope?
 
     public init(
@@ -37,12 +34,10 @@ public struct OrganismResolutionFeltEvent: Sendable, Equatable {
 }
 
 public enum OrganismResolutionFelt {
-    /// Resolutions below these floors stay chemistry-only and never mint a memory.
     static let reliefBracingFloor = 0.35
     static let disappointmentExpectationFloor = 0.6
     static let feltInterval: TimeInterval = 3600
 
-    /// Diff against pre-application bracing so felt magnitude matches released chemistry; rate stamps travel in the returned ledger.
     public static func events(
         before: OrganismPredictionLedger,
         after: OrganismPredictionLedger,
@@ -53,7 +48,6 @@ public enum OrganismResolutionFelt {
         for (id, resolved) in after.predictions {
             guard let prior = before.predictions[id], prior.status == .pending else { continue }
             guard OrganismProspectiveAffect.carriesFeeling(prior.kind) else { continue }
-            // The runtime composes horizon resolutions from the ledger; excluding them here prevents duplicate announcements.
             guard prior.horizon == nil else { continue }
             switch resolved.status {
             case .satisfied:
@@ -106,7 +100,6 @@ public enum OrganismResolutionFelt {
     ) {
         var stamps = ledger.lastResolutionFeltAt ?? [:]
         stamps[kind.rawValue] = now
-        // Restrict rate keys to real prediction kinds so the map stays bounded.
         let valid = Set([
             OrganismPredictionKind.toolCompletion, .providerCompletion,
             .phoneDelivery, .approvalResolution, .workflowAdvance,

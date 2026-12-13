@@ -7,7 +7,6 @@ import NativeAgentCore
 public struct ContextSelector: Sendable {
     public static let memoryKinds: Set<ContextAtomKind> = [.memory, .correction]
     public let configuration = ContextSelectionConfiguration()
-    /// Ambient moments require a higher standout bar than direct messages so incidental observations do not surface weak associations.
     public let memoryStandout: Double
 
     private let excludedMemoryIDs: Set<ContextAtomID>
@@ -34,14 +33,14 @@ public struct ContextSelector: Sendable {
         try admit(run)
         let scoreContext = scoreCandidates(run)
         seedMandatory(run)
-        rankMemory(run, scoreContext: scoreContext)
+        let floors = rankMemory(run, scoreContext: scoreContext)
         pack(run)
-        let threshold = run.memoryTouch.relevance.count < 3 ? configuration.minimumRelevance : memoryStandout
         let seeds = run.selectedItems.compactMap { item -> ContextAtomID? in
             let id = item.pointer.atomID
-            return !item.mandatory && (run.memoryTouch.relevance[id] ?? 0) >= threshold ? id : nil
+            return !item.mandatory && (run.memoryTouch.relevance[id] ?? 0) >= floors.relevance ? id : nil
         }
-        return (packet(run, sourceReadFailures: sourceReadFailures, selectionStarted: selectionStarted), seeds, run.effectiveMemoryRowLimit)
+        let selected = packet(run, floors: floors, sourceReadFailures: sourceReadFailures, selectionStarted: selectionStarted)
+        return (selected, seeds, run.effectiveMemoryRowLimit)
     }
 }
 
@@ -56,12 +55,15 @@ private final class SelectionRun {
     var mandatoryIDs: Set<ContextAtomID> = []
     var mandatoryAtoms: [ContextStoredAtom] = []
     var mandatoryCharacters = 0
+    var withheldAgreements: [ContextAtomID: String] = [:]
     var lexicalIndex: [ContextAtomID: ContextSelectionIndexEntry] = [:]
     var scores: [ContextAtomID: ContextCandidateScoreFeatures] = [:]
     var baseScores: [ContextAtomID: ContextCandidateScoreFeatures] = [:]
     var rankedCandidates: [ContextStoredAtom] = []
     var memoryTouch: (relevance: [ContextAtomID: Double], cosines: [ContextAtomID: Double], looks: Int) = ([:], [:], 0)
     var flooredMemoryIDs: Set<ContextAtomID> = []
+    var belowCosineFloorIDs: Set<ContextAtomID> = []
+    var retoldMemory: [ContextAtomID: ContextAtomID] = [:]
     var memoryRecall: [ContextMemoryRecallScore] = []
     var memoryPicks: [ContextStoredAtom] = []
     var effectiveMemoryRowLimit: Int?
@@ -109,7 +111,6 @@ private extension ContextSelector {
         let atomByID = Dictionary(sortedAtoms.map { ($0.draft.id, $0) }, uniquingKeysWith: { first, _ in first })
 
         var decisions: [ContextEligibilityDecision] = []
-        var excludedIDs: [ContextAtomID] = []
         var eligible: [ContextStoredAtom] = []
         var mandatoryIDs = need.mandatoryAtomIDs
         let now = Date()
@@ -132,15 +133,34 @@ private extension ContextSelector {
             ))
             if reason == nil { eligible.append(atom) } else { run.excludedIDs.append(atom.draft.id) }
             if reason == .notYetValid || reason == .expired { mandatoryIDs.remove(atom.draft.id) }
+            if let reason, yields(atom, need) {
+                mandatoryIDs.remove(atom.draft.id)
+                run.withheldAgreements[atom.draft.id] = reason.rawValue
+            }
         }
         run.decisions = decisions
         run.eligible = eligible
 
-        // Always-atoms are mandatory only within this request's authorized source scope.
         mandatoryIDs.formUnion(eligible.lazy.filter {
             $0.draft.injectionPolicy == .always
                 && !need.precoveredSourceIDs.contains($0.draft.sourceID)
         }.map(\.draft.id))
+        var room = max(0, min(need.characterBudget, need.mandatoryCharacterBudget) - mandatoryIDs.compactMap { atomByID[$0] }
+            .filter { !yields($0, need) }.reduce(0) { $0 + $1.draft.body.count }) / 2
+        var kept = 0
+        let agreements = mandatoryIDs.compactMap { atomByID[$0] }.filter { yields($0, need) }
+            .sorted { ($0.draft.freshness.updatedAt, $0.draft.id) > ($1.draft.freshness.updatedAt, $1.draft.id) }
+        for atom in agreements {
+            let overLimit = kept >= configuration.maximumAtoms(forKind: .memory)
+            if !overLimit, atom.draft.body.count <= room {
+                kept += 1
+                room -= atom.draft.body.count
+                continue
+            }
+            mandatoryIDs.remove(atom.draft.id)
+            run.withheldAgreements[atom.draft.id] = overLimit ? "over_limit" : "over_budget"
+        }
+        run.eligible.removeAll { run.withheldAgreements[$0.draft.id] != nil }
         run.mandatoryIDs = mandatoryIDs
         let eligibleIDs = Set(eligible.map(\.draft.id))
         let unavailableMandatory = mandatoryIDs.subtracting(eligibleIDs).sorted()
@@ -148,7 +168,6 @@ private extension ContextSelector {
             throw ContextSelectionError.mandatoryUnavailable(unavailableMandatory)
         }
 
-        // Budget expansion must not pay for a scoring pass it will discard.
         let mandatoryAtoms = mandatoryIDs.compactMap { atomByID[$0] }.sorted(by: mandatoryOrder)
         let mandatoryCharacters = mandatoryAtoms.reduce(0) { $0 + $1.draft.body.count }
         run.mandatoryAtoms = mandatoryAtoms
@@ -162,10 +181,12 @@ private extension ContextSelector {
         }
     }
 
-    /// Scores every scorable atom once; `baseScores` keeps that pass while packing reranks `scores`.
+    func yields(_ atom: ContextStoredAtom, _ need: NeedSignal) -> Bool {
+        atom.draft.kind == .memory && need.mandatoryAtomIDs.contains(atom.draft.id) && ContextCorrectionScope.isStandingAgreement(atom.draft)
+    }
+
     func scoreCandidates(_ run: SelectionRun) -> ScoreContext {
         let need = run.need, snapshot = run.snapshot, mandatoryIDs = run.mandatoryIDs
-        // Precovered sources need eligibility receipts but no dynamic ranking work; explicit mandatory atoms remain scorable for complete receipts.
         let scorable = run.eligible.filter {
             if need.precoveredSourceIDs.contains($0.draft.sourceID), !mandatoryIDs.contains($0.draft.id) {
                 run.excludedIDs.append($0.draft.id)
@@ -234,7 +255,7 @@ private extension ContextSelector {
         }
     }
 
-    func rankMemory(_ run: SelectionRun, scoreContext: ScoreContext) {
+    func rankMemory(_ run: SelectionRun, scoreContext: ScoreContext) -> (relevance: Double, rest: Double) {
         let need = run.need, mandatoryIDs = run.mandatoryIDs, scores = run.scores, baseScores = run.baseScores
         let memoryKinds = Self.memoryKinds
         let rankedCandidates = run.eligible
@@ -243,25 +264,24 @@ private extension ContextSelector {
             .filter { relevance(of: scores[$0.draft.id]) >= configuration.minimumRelevance }
             .sorted { rankedBefore($0, $1, scores: scores) }
         run.rankedCandidates = rankedCandidates
-        // Touch gates memory admission; relevance × reachability ranks it. Recent service rests unless singled out; triggered scoped corrections remain
-        // mandatory.
         let memoryTouch = run.memoryTouch
         let relevanceByAtom = memoryTouch.relevance
         let smallMemoryPopulation = relevanceByAtom.count < 3
-        let relevanceFloor = memoryStandout
+        let relevanceFloor = smallMemoryPopulation ? configuration.minimumRelevance : memoryStandout
         let restFloor = memoryStandout + 1
         func touched(_ atom: ContextStoredAtom) -> Bool {
             if let mark = configuration.memorySemanticFloor(forModel: need.queryEmbeddingModelID),
                let cosine = memoryTouch.cosines[atom.draft.id], cosine <= mark { return false }
-            // A relative floor is in standard deviations; a small population instead uses the ordinary model-scaled semantic contribution.
-            let floor = smallMemoryPopulation ? configuration.minimumRelevance : relevanceFloor
-            if let relevance = relevanceByAtom[atom.draft.id], relevance >= floor { return true }
+            if let relevance = relevanceByAtom[atom.draft.id], relevance >= relevanceFloor { return true }
             guard let features = baseScores[atom.draft.id] else { return false }
             return features.messageCoverage >= 0.5 || (features.lexicalExact >= 1 && features.messageCoverage > 0)
         }
         let memoryCandidates = rankedCandidates.filter { memoryKinds.contains($0.draft.kind) }
         let flooredMemoryIDs = Set(memoryCandidates.filter { !touched($0) }.map(\.draft.id))
         run.flooredMemoryIDs = flooredMemoryIDs
+        if let mark = configuration.memorySemanticFloor(forModel: need.queryEmbeddingModelID) {
+            run.belowCosineFloorIDs = flooredMemoryIDs.filter { memoryTouch.cosines[$0].map { $0 <= mark } == true }
+        }
         var memoryRecall: [ContextMemoryRecallScore] = []
         var memoryRank: [ContextAtomID: Double] = [:]
         for atom in memoryCandidates where !flooredMemoryIDs.contains(atom.draft.id) {
@@ -271,23 +291,24 @@ private extension ContextSelector {
             let reachability = need.memoryReachability[id] ?? 1
             let rested = (need.servedTurnsAgo[id].map { $0 < configuration.memoryRestTurns } ?? false)
                 && (relevance ?? -.infinity) < restFloor
-            memoryRecall.append(ContextMemoryRecallScore(
-                atomID: id, relevance: relevance, reachability: reachability, rested: rested
-            ))
+            var rank: Double?
             if !rested {
-                let rank: Double
+                let strength: Double
                 if smallMemoryPopulation {
-                    // Semantic scores use their own scale; a lexical-only touch still needs a positive rank when no semantic score exists.
                     if let relevance, relevance > 0 {
-                        rank = relevance
+                        strength = relevance
                     } else {
-                        rank = configuration.minimumRelevance
+                        strength = configuration.minimumRelevance
                     }
                 } else {
-                    rank = max(relevance ?? 0, relevanceFloor)
+                    strength = max(relevance ?? 0, relevanceFloor)
                 }
-                memoryRank[id] = rank * reachability
+                rank = strength * reachability
+                memoryRank[id] = rank
             }
+            memoryRecall.append(ContextMemoryRecallScore(
+                atomID: id, relevance: relevance, reachability: reachability, rested: rested, rank: rank
+            ))
         }
         run.memoryRecall = memoryRecall
         run.memoryPicks = memoryCandidates.filter {
@@ -298,7 +319,6 @@ private extension ContextSelector {
             return $0.draft.id < $1.draft.id
         }
 
-        // Short messages narrow memory rows at the message-coverage damp's own threshold.
         run.effectiveMemoryRowLimit = {
             guard configuration.shortMessageMemoryRowCap > 0,
                   scoreContext.messageTokens.count
@@ -308,6 +328,7 @@ private extension ContextSelector {
             let short = configuration.shortMessageMemoryRowCap
             return min(need.memoryAtomRowLimit ?? short, short)
         }()
+        return (relevanceFloor, restFloor)
     }
 
     func pack(_ run: SelectionRun) {
@@ -329,8 +350,16 @@ private extension ContextSelector {
         var usedCharacters = run.mandatoryCharacters
         var sourceCounts: [ContextSourceID: Int] = [:]
         var kindCounts: [ContextAtomKind: Int] = [:]
-        // Reserve memory rows before ordinary selection so operations cannot crowd out what the message touched.
+        let retoldMark = need.queryEmbeddingModelID.flatMap { configuration.memoryRetoldMarks[$0] }
+        var chosenMemory = generation.atoms.filter { excludedMemoryIDs.contains($0.draft.id) && memoryKinds.contains($0.draft.kind) }
         for atom in memoryPicks where selectedDynamicCount < configuration.maximumDynamicAtoms {
+            if let retoldMark, let embedding = atom.draft.embedding, let told = chosenMemory.first(where: { chosen in
+                chosen.draft.embedding?.modelFingerprint == embedding.modelFingerprint
+                    && VectorMath.cosine(embedding.values, chosen.draft.embedding?.values) >= retoldMark
+            }) {
+                run.retoldMemory[atom.draft.id] = told.draft.id
+                continue
+            }
             let unit = SelectionUnit(stableKey: "atom:\(atom.draft.id.rawValue)", atoms: [atom])
             guard quotaAllows(
                 unit,
@@ -343,6 +372,7 @@ private extension ContextSelector {
                 remainingCharacters: need.characterBudget - usedCharacters
             )?.first else { continue }
             selectedItems.append(item)
+            chosenMemory.append(atom)
             selectedIDs.insert(item.pointer.atomID)
             selectionOrdinals[item.pointer.atomID] = selectedItems.count
             selectedDynamicCount += 1
@@ -351,7 +381,7 @@ private extension ContextSelector {
             kindCounts[item.pointer.kind, default: 0] += 1
         }
         let selectedTokenSets = selectedItems.map { Self.tokens($0.text) }
-        var redundancyByAtom = Dictionary(boundedCandidates.map { atom in
+        var redundancyByAtom = Dictionary(admittedCandidates.map { atom in
             (
                 atom.draft.id,
                 maximumTokenSimilarity(
@@ -391,7 +421,6 @@ private extension ContextSelector {
             let remainingAtomSlots = configuration.maximumDynamicAtoms - selectedDynamicCount
             var examinedKeys = Set<String>()
             var selectedPlan: [ContextPacketItem]?
-            // Rejected units change no ranking input; retain this order until a selection lands.
             for candidate in reranked where selectedPlan == nil {
                 let unit = candidate.unit
                 examinedKeys.insert(unit.stableKey)
@@ -446,9 +475,9 @@ private extension ContextSelector {
         run.usedCharacters = usedCharacters
     }
 
-    func packet(_ run: SelectionRun, sourceReadFailures: [ContextDegradedSourceNotice], selectionStarted: UInt64) -> ContextPacket {
+    func packet(_ run: SelectionRun, floors: (relevance: Double, rest: Double),
+                sourceReadFailures: [ContextDegradedSourceNotice], selectionStarted: UInt64) -> ContextPacket {
         let need = run.need, generation = run.generation, selectedItems = run.selectedItems, mandatoryIDs = run.mandatoryIDs
-        // Summaries and renderer-truncated bodies retain a route to the full atom. This adds at most one pointer per bounded selected item.
         var pointers: [ContextAtomPointer] = []
         var published: Set<ContextAtomID> = []
         for item in selectedItems where item.isExpandable(thresholdChars: need.packetAtomExpandThresholdChars) {
@@ -511,8 +540,13 @@ private extension ContextSelector {
             measuredSelectionMicroseconds: measuredSelectionMicroseconds,
             selectionLatencyProvenance: .monotonicClock,
             memoryPopulation: run.memoryTouch.looks,
+            memoryRelevanceFloor: floors.relevance,
+            memoryRestFloor: floors.rest,
             memoryFloorDroppedCount: run.flooredMemoryIDs.count,
-            memoryRecall: run.memoryRecall.sorted { $0.atomID < $1.atomID }
+            memoryRecall: run.memoryRecall.sorted { $0.atomID < $1.atomID },
+            withheldAgreements: run.withheldAgreements,
+            belowCosineFloorAtomIDs: run.belowCosineFloorIDs.sorted(),
+            retoldMemory: run.retoldMemory
         )
 
         return ContextPacket(

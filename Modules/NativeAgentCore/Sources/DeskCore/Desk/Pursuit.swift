@@ -99,7 +99,6 @@ public struct DeskWorkAttempt: Sendable, Equatable {
             artifactRefs: artifacts
         )
     }
-    /// Omission means no attempts; a present collection must decode whole to preserve accounting.
     static func readAttempts(_ object: [String: JSONValue]) -> [DeskWorkAttempt]? {
         if case .object(let pursuit)? = object["pursuit"], pursuit["reservations"] != nil { return nil }
         guard let attempts = deskStoredCollection(object["workAttempts"], decode: Self.fromJSON),
@@ -108,8 +107,6 @@ public struct DeskWorkAttempt: Sendable, Equatable {
     }
 }
 
-// Required evidence rides the create op so a pursuit cannot exist without its admission proof.
-// Read and write gates enforce lifetime bounds; attempts and daily counts preserve spent budget.
 
 public struct Pursuit: Sendable, Equatable {
     public static let defaultMaxSessions = 12
@@ -152,7 +149,6 @@ public struct Pursuit: Sendable, Equatable {
         self.retiredSessionsByDay = retiredSessionsByDay
     }
 
-    /// Share structural validation between admission and decoding so persisted work cannot bypass evidence gates.
     public func validationError() -> String? {
         if !(1...Self.maxMaxSessions).contains(maxSessions) { return "pursuit: maxSessions must be in 1...\(Self.maxMaxSessions)" }
         if !(1...Self.maxMaxDays).contains(maxDays) { return "pursuit: maxDays must be in 1...\(Self.maxMaxDays)" }
@@ -180,7 +176,6 @@ public struct Pursuit: Sendable, Equatable {
         return .object(obj)
     }
 
-    /// Reject lossy accounting from feed and base so replay preserves the same budget.
     public static func fromJSON(_ value: JSONValue) -> Pursuit? {
         guard case .object(let obj) = value, obj["reservations"] == nil,
               let why = obj["why"]?.stringValue,

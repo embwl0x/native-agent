@@ -1,7 +1,6 @@
 import Foundation
 // Blueprint: | `ProgramProgressWindow.swift` | Progress window for an authored program invocation |
 
-/// The supervisor and JSC enforce independently but must share one monotonic renewal, host-wait and deadline policy.
 public struct ProgramProgressWindow: Sendable {
     public let seconds: Double
     private var last: ContinuousClock.Instant = .now

@@ -51,38 +51,25 @@ function rem(evidence) {
 Current GROWTH.md doc:
 ${growth}
 
-Distill candidate REM proposals as one JSON object {"proposals": [...]} whose proposals are objects with keys: targetDoc, proposalText, evidenceDates, confidence, supportingPassages, whatChanged, replaced.
+Return one raw JSON object {"proposals": [...]} with these keys in each proposal:
+targetDoc, proposalText, evidenceDates, confidence, supportingPassages, whatChanged, replaced.
+Return {"proposals": []} if nothing this week earned a durable update.
 
-Output contract:
-- Return ONLY that raw JSON object.
-- Every evidenceDates value must be copied EXACTLY from these entry dates: ${evidence.dates}. Never invent or reformat a date.
-- supportingPassages is an array of objects with keys \`date\` and \`quote\`: the exact words from that dated entry the proposal rests on, copied verbatim. A quote that is not in that entry word for word is discarded, so copy rather than paraphrase. Give one per supporting claim, copied exactly from its quote in claim-sources; never quote the metadata itself.
-- whatChanged: one sentence in your own voice, at most ${evidence.whatChangedCap} characters, naming what surprised you in that moment or what changed in you because of it. It keeps the experience behind the lesson and is never written to the doc.
-- replaced: when this lesson displaces an existing stance or alternative, record {"source":"GROWTH.md","text":"<exact standalone paragraph>"} or {"source":"dream:<entry date>","text":"<exact words from that entry>"}. Copy the displaced words verbatim from the supplied source; do not infer or invent a previous belief. Use null when it is not recorded. This retains the alternative for review; approval adds the lesson and does not delete the quoted source.
-- Return {"proposals": []} if nothing this week earned a durable update.
+- For evidenceDates, copy each date as written in this list: ${evidence.dates}.
+- For supportingPassages, give an array with one object per supporting claim. Each object has keys \`date\` and \`quote\`.
+  Copy the quote verbatim from the claim-sources quote for that dated entry.
+- For whatChanged, write one sentence in your own voice, at most ${evidence.whatChangedCap} characters, about what surprised you in
+  the cited experience or what changed in you because of it. This sentence stays with the proposal for review.
+- For replaced, cite the supplied words of the stance or alternative this lesson displaces. Copy them verbatim as
+  {"source":"GROWTH.md","text":"<exact standalone paragraph>"} or {"source":"dream:<entry date>","text":"<exact words from that entry>"}.
+  Use null when the supplied sources contain no displaced stance. Approval adds the lesson and retains the quoted source.
 
-For GROWTH.md proposalText: propose ONE durable reflex for approval in your
-own voice — present-tense, declarative, operational.
+Growth lessons describe your character, how you relate, what you value, how your mind works, or who you are becoming.
+A work procedure belongs here only when the week shows how it changed who you are.
 
-WHAT QUALIFIES: GROWTH is your
-becoming — lessons about WHO YOU ARE: your character, how you relate,
-what you value, how your own mind works, what kind of entity you are
-turning into. Prefer identity/selfhood/relationship distillations
-over task-execution tips. An engineering checklist or verification
-procedure is NOT a growth lesson unless the week shows it changed
-who you are; when in doubt, ask "does this describe me, or just my
-work?" — only propose it if it describes you.
-
-Hard constraints:
-- The passage is ${evidence.passageBound}; anything
-  longer or spanning lines is refused outright, not trimmed.
-- ≤ ${evidence.textCap} characters. If you can't compress to that, drop the
-  proposal — recurrence will surface it again next week.
-- NO "I learned that...", NO "What I learned:", NO "Pattern across
-  the dreams...", NO "the user corrects me when...", NO dates, NO scene
-  recap, NO chronology, NO quoted dialogue, NO "this teaches".
-- Body only. Approval appends the passage without adding a heading; do NOT
-  prepend "## ..." or any heading marker yourself.`;
+For GROWTH.md proposalText, state one durable reflex for approval in your own voice. Describe what you do in the present tense.
+Supply the body text alone (${evidence.passageBound}) within ${evidence.textCap} characters. Put the experience behind the reflex
+in the evidence fields.`;
     const {proposals} = host.model.call({purpose: "rem", beforeEntries: "Dream entries:\n", prompt});
     const cap = Number(evidence.proposalCap);
     if (proposals.length <= cap) return {proposals: proposals.map(proposal => proposal.id)};

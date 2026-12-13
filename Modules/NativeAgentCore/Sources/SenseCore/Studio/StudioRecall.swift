@@ -44,14 +44,11 @@ public struct StudioRecallResult: Sendable, Equatable {
     public var entries: [StudioJournalEntry]
     public var matchedCount: Int
     public var hasMore: Bool
-    /// The corrections file was damaged on this read, so an entry here may be showing a claim that has already been corrected. Never false by omission.
     public var correctionsUnreadable: Bool = false
-    /// Journal history this read could not see (unreadable archives, damaged or undecodable lines). Matches and counts cover only what was read.
     public var historyUnreadable: [String] = []
 }
 
 
-/// Studio's shared vocabulary for an unjournaled work already in reach; intake invents no work.
 public struct StudioEncounterCandidate: Sendable, Equatable, Hashable {
     public enum Source: String, Sendable, CaseIterable, Equatable {
         case named
@@ -59,10 +56,8 @@ public struct StudioEncounterCandidate: Sendable, Equatable, Hashable {
     }
 
     public var source: Source
-    /// Titles stay optional: consult refs cannot prove a work's name.
     public var title: String?
     public var creator: String?
-    /// Intake exposes paths as text only; an encounter requires actually viewing the work through the vision or browser owner.
     public var reference: String?
     public var originID: String
 

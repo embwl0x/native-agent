@@ -64,8 +64,8 @@ and export answers for the archive and its distribution. [Privacy policy](../PRI
 >
 > Complete Mac setup and use the same Apple Account on both devices.
 > On the phone, open **Pair with Mac** and choose **Connect** when the key is
-> available. On the Mac, use **Control → Connectors → iPhone**, match both
-> code groups, and choose **Pair**. Wait for confirmation, then send one
+> available. While it waits, open **Control → Connectors → iPhone** on the Mac,
+> match both code groups, and choose **Pair**. Wait for confirmation, then send one
 > message from the phone and read the reply in that conversation.
 
 `PairingView` also exposes **Skip** when setup allows it. The shell opens

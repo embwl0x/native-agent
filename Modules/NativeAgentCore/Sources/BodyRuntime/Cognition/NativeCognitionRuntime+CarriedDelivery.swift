@@ -12,7 +12,7 @@ import ProviderRouting
 extension NativeCognitionRuntime {
     func runHabit(_ entry: MyQueue.Entry, once: String, at: Date, admission: MomentAdmission) async {
         let root = dataRoot, handle = entry.item.handle, carried = Self.carriedOnce(once)
-        let store = SwiftNativeDeskStore(dataRoot: root)
+        let store = DeskStore(dataRoot: root)
         do {
             let receipt: JSONValue
             let ranNow: Bool
@@ -24,7 +24,6 @@ extension NativeCognitionRuntime {
                     }
                     return
                 }
-                // A run kept before its effects is never repeated: it continues from what it returned, or goes to the agent if it never returned.
                 guard let saved = run.habitReceipt else {
                     throw PersistenceCoreError.ioFailure("The saved habit run has no receipt: " + once)
                 }
@@ -38,15 +37,10 @@ extension NativeCognitionRuntime {
                     "call": entry.step.action ?? .null])
                 try await MyQueueCarried.keep(entry.item, once: once, receipt: reserved, store: store)
                 guard await admits(admission) else {
-                    // No call began. Withdraw only this exact reservation, so a fresh pass may admit unchanged work.
-                    let withdrawn: Result<Void, Error> = await settle {
-                        do { try await MyQueueCarried.withdrawUnstarted(once: once, receipt: reserved, dataRoot: root); return .success(()) }
-                        catch { return .failure(error) }
-                    }
-                    try withdrawn.get()
+                    try await settle { try await MyQueueCarried.withdrawUnstarted(once: once, receipt: reserved, dataRoot: root) }
                     return
                 }
-                receipt = await EnginePartWake.runCarried(entry.step, handle: handle, engine: engine)
+                receipt = await PartWakeCoordinator.runCarried(entry.step, handle: handle, engine: engine)
                 ranNow = true
             }
             let reply = ToolResult(receipt)
@@ -66,13 +60,11 @@ extension NativeCognitionRuntime {
                 && outcome.objectValue?["handed_back"] == nil
                 && outcome.objectValue?["accounting_error"] == nil
                 && (result.objectValue?["again"] == nil || result.objectValue?["again"] == .null)
-            // A completed call cannot decide its own worded end condition.
             let judgedEnd: Bool = { if case .words = MyQueue.until(entry) { return true }; return false }()
             let ran = reply.payload.objectValue?["receipts"]?.arrayValue?.compactMap(\.objectValue) ?? [reply.payload.objectValue ?? [:]]
             let looked = !ran.isEmpty && ran.allSatisfy {
                 $0["read_only"] == .bool(true) && $0["action"]?.stringValue?.hasPrefix("authored.") != true
             }
-            // Fixed words from other origins need judgment even when the action finished.
             let hasWords = entry.step.say.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
             let words = MyQueue.spoken(entry)
             let completed = finished && !judgedEnd && !looked && (!hasWords || words != nil)
@@ -80,13 +72,10 @@ extension NativeCognitionRuntime {
             let noteAwaitingSpeech = words == nil ? nil : note
             let pending: MyQueueCarried.Settlement?
             if ranNow || noteAwaitingSpeech != nil {
-                let saved: Result<MyQueueCarried.Settlement?, Error> = await settle {
-                    do {
-                        return .success(try await MyQueueCarried.keep(entry.item, once: once, receipt: receipt,
-                            noteAwaitingSpeech: noteAwaitingSpeech, store: store))
-                    } catch { return .failure(error) }
+                pending = try await settle {
+                    try await MyQueueCarried.keep(entry.item, once: once, receipt: receipt,
+                        noteAwaitingSpeech: noteAwaitingSpeech, store: store)
                 }
-                pending = try saved.get()
             } else {
                 pending = nil
             }
@@ -100,18 +89,13 @@ extension NativeCognitionRuntime {
             }
             if let words {
                 var delivered = false
-                // Speaking is new work; only the still-current step can admit it.
                 if !isAdmissionClosed, !Task.isCancelled,
                    let current = try await MyQueue.entry(handle, store: store), current.step == entry.step {
                     delivered = await deliverSay(current, words: words, once: once, at: at,
                         habitNote: pending?.notes.first ?? note, admission: admission)
                 }
                 if let pending {
-                    let unsaved: (any Error)? = await settle {
-                        do { try await MyQueueCarried.finish(pending, store: store); return nil }
-                        catch { return error }
-                    }
-                    if let unsaved { throw unsaved }
+                    try await settle { try await MyQueueCarried.finish(pending, store: store) }
                 }
                 if delivered {
                     await settle { _ = await self.settleQueueRepair(operation: "habit", owner: carried, id: carried) }
@@ -125,11 +109,10 @@ extension NativeCognitionRuntime {
         } catch is CancellationError {
             return
         } catch {
-            owe("habit", carried, "Its habit needs reconciliation: " + error.localizedDescription)
+            owe("habit", carried, "Its habit needs reconciliation: " + error.localizedDescription, underlying: error)
         }
     }
 
-    /// Outer success cannot confirm uncertain inner effects.
     private static func hasUnknownHabitEffects(_ value: JSONValue) -> Bool {
         switch value {
         case .object(let fields):
@@ -142,23 +125,22 @@ extension NativeCognitionRuntime {
 
     private static let knockLine = "Left you something in chat. No reply needed."
 
-    /// Fixed words land in the current conversation between turns. Speech is keyed by the moment, so an uncertain delivery is reconciled at its original
-    /// destination before any repeat; words that could not be said stay due and are tried again at the next read, never turned into a thought.
     @discardableResult
     func deliverSay(_ entry: MyQueue.Entry, words: String, once: String, at: Date, habitNote: String? = nil,
                             admission: MomentAdmission) async -> Bool {
         let root = dataRoot, handle = entry.item.handle
-        let key = SwiftNativeChatOrchestrationClient.proactiveSpeechIdempotencyKey(scope: "intention.say:" + handle, content: once)
+        let delivery = habitNote == nil ? MyQueueReady.delivery(entry, words: words, occurrence: once) : once
+        let key = TurnRunner.proactiveSpeechIdempotencyKey(scope: "intention.say:" + handle, content: delivery)
         guard let anchor = ConversationAnchor.currentSessionId(dataRoot: root) else {
             nativeLog("intention say: no current conversation for %@", handle)
             return false
         }
         do {
-            if habitNote == nil, try await MyQueueCarried.run(once: once, dataRoot: root)?.done == true {
-                await post(entry.item, once: once, at: at, admission: admission)
-                return false
+            var spent = habitNote == nil && delivery != once && MyQueue.spokeUnderOccurrence(entry, words: words)
+            if habitNote == nil, !spent { spent = try await MyQueueCarried.run(once: delivery, dataRoot: root)?.done == true }
+            if spent {
+                return await post(entry.item, once: once, at: at, speechSpent: true, admission: admission)
             }
-            // Stamp the destination conversation's route rather than the turn that released the intention.
             let route = try await HumanConversationReader.read(sessionID: anchor, dataRoot: root).route
             guard ChatTurnSteering.liveSessions(dataRoot: root).isEmpty, await admits(admission) else { return false }
             let engine = try rootEngine()
@@ -180,10 +162,9 @@ extension NativeCognitionRuntime {
                     } catch { await knockFailed(error, eventID: key) }
                 }
             case .duplicate:
-                // A duplicate proves the append committed; finish any interrupted Desk settlement.
                 break
             }
-            return await settle { await self.settleCarriedDelivery(entry, once: once, words: words, habitNote: habitNote, at: at) }
+            return await settle { await self.settleCarriedDelivery(entry, once: delivery, words: words, habitNote: habitNote, at: at) }
         } catch {
             nativeLog("intention say: %@ stays due: %@", handle, error.localizedDescription)
             return false
@@ -217,8 +198,7 @@ extension NativeCognitionRuntime {
             if let words {
                 notes.append("Said \(MyQueue.shown(at)): \"\(words)\"")
             }
-            // Spend the moment and record its Desk debt in one write; recovery closes only the unchanged once-step.
-            let store = SwiftNativeDeskStore(dataRoot: dataRoot)
+            let store = DeskStore(dataRoot: dataRoot)
             let debt = try await MyQueueCarried.delivered(entry.item, once: once, notes: notes,
                 reason: habitNote == nil ? "said" : "habit finished", store: store)
             let finished = try await MyQueueCarried.finish(debt, store: store, keepProof: true)
@@ -232,7 +212,7 @@ extension NativeCognitionRuntime {
             await settleAndClearFinished(debt)
             return true
         } catch {
-            owe("settlement", carried, "Its delivery finished but its Desk settlement remains owed: " + error.localizedDescription)
+            owe("settlement", carried, "Its delivery finished but its Desk settlement remains owed: " + error.localizedDescription, underlying: error)
             return false
         }
     }
@@ -240,7 +220,7 @@ extension NativeCognitionRuntime {
     func finishOwedCarriedSettlements() async {
         await settle {
             do {
-                let store = SwiftNativeDeskStore(dataRoot: self.dataRoot)
+                let store = DeskStore(dataRoot: self.dataRoot)
                 for debt in try await MyQueueCarried.owedSettlements(dataRoot: store.dataRoot) {
                     do { _ = try await MyQueueCarried.finish(debt, store: store, keepProof: true) }
                     catch { nativeLog("intention settlement: %@ remains owed: %@", debt.id, error.localizedDescription) }
@@ -280,12 +260,15 @@ extension NativeCognitionRuntime {
         }
     }
 
-    func owe(_ operation: String, _ subject: String, _ words: String) {
+    func owe(_ operation: String, _ subject: String, _ words: String, underlying: (any Error)? = nil) {
         nativeLog("MY QUEUE %@ %@: %@", operation, subject, words)
         queueFailures += 1
         queueUnsettled.insert(operation)
+        let journal = (underlying as? DeskError)?.needsJournalRepair == true
         RepairOwed.owe(dataRoot, id: "queue." + operation + ":" + subject, kind: .run, operation: "queue." + operation, owner: subject,
-            words: subject + ": " + words, tap: "Repair the named storage, preserving its records; the Desk's next read takes the step again.")
+            words: subject + ": " + words, lever: journal ? DeskError.repairAction : nil,
+            nextCall: journal ? DeskRepairAction.nextCall : nil,
+            tap: journal ? nil : "Repair the named storage, preserving its records; the Desk's next read takes the step again.")
     }
 
     func mended(_ operations: [String]) {

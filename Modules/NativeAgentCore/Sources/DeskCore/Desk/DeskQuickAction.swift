@@ -6,12 +6,10 @@ import NativeAgentCore
 
 public enum DeskQuickAction: Equatable, Sendable {
     case close(handle: String, outcome: String)
-    /// Bind palette closes to the observed row revision so Enter cannot acknowledge a later state.
     case closeIfCurrent(handle: String, outcome: String, expectedUpdatedAt: String)
     case setStatus(handle: String, status: DeskStatus)
     case note(handle: String, text: String)
 
-    /// Record the close’s source because the required reason must not invent an outcome.
     public static let deskCloseOutcome = "Closed from the desk."
 
     public var tool: String {

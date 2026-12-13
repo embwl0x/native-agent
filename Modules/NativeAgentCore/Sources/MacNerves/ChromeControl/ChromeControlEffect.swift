@@ -7,7 +7,6 @@ public enum ChromeControlEffect: String, Sendable, CaseIterable {
     case navigate
     case snapshot = "page.snapshot.read"
     case look = "page.look"
-    /// Local Screen pane only; never an agent-facing action or image slot.
     case preview = "page.preview"
     case click = "page.element.click"
     case fill = "page.element.fill"

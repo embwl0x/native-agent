@@ -8,7 +8,8 @@ The Chrome `NativeAgent` tab group is the resident agent's workspace and ownersh
 Every other tab belongs to the user. Activation, the user's trusted pointer/keyboard/wheel/touch
 input, or an address-bar navigation ungroups one of their tabs immediately and
 stops their pending actions. App and extension restarts recover tabs directly
-from the group. Nothing closes a tab except an explicit close of their own tab.
+from the group. Nothing closes a tab except an explicit close of their own tab, or a
+cancellation while a new tab is still being grouped, which removes the blank tab it had just made.
 
 Each conversation remembers its last tab ID. Navigation reuses that tab while
 it remains in the group. `chrome.navigate {url, new_tab:true}` opens another
@@ -231,17 +232,17 @@ only the node, text and transport budget content leaves. The phase travels in
 every continuation, including transport folds, so deferred covers are not lost.
 A paged read reports `has_more` and `next`/`element_more`, preserving the
 reader's exact offset-bearing continuation; budgets do not make it `partial`.
-Only named unread parts in `summary.gaps` produce `status:partial`; each names
+Named unread parts in `summary.gaps` produce `status:partial`. Each names
 its frame, code and cause. There is no settled/unsettled field or label.
 Workspace pages preserve the read without deriving a loading verdict from rendering metadata.
-Missing or malformed gap metadata stays beside captured content as unknown
-coverage, with its frame and raw evidence retained. It cannot discard the read
-or establish a completed coverage verdict.
+Missing or malformed gap metadata makes a window with readable content
+`status:partial`. The text reports unknown coverage and the receipt retains
+any raw gap evidence.
 An embedding gap carries the cause observed by its parent; an absent cause
 remains unknown.
-An empty window or unobserved find reports `empty_window` without `ok:false`;
-it establishes neither page-wide absence nor a failed read. That observation
-is returned directly without asking a sense to invent missing material.
+With no readable material and no named gap, the receipt reports `empty_window`
+without `ok:false`. The observation applies to the requested window and returns
+directly without asking a sense for additional material.
 
 Visible dialog/alertdialog regions and fixed covers are read after the
 content and labelled `overlay`; both scopes retain them.
@@ -382,6 +383,8 @@ retries the extension reload once after ten seconds, within the existing
 and observed attempt count; the app still requires matching code digests.
 If no greeting arrives, status retains the last accepted version/time,
 handshake and extension error; after-version and retry count stay unknown.
+On Mac app restart, a saved reload that was waiting for verification settles as
+`unconfirmed`. A later accepted connection can establish the currently running code.
 
 `chrome.status.extension_code_matches_folder` compares exactly the printed
 `extension_running_code` and `extension_files_code`: equal observed digests mean

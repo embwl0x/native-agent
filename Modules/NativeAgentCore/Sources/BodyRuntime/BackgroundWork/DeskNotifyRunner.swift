@@ -25,7 +25,7 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
     public var loopId: String { "desk_notify" }
 
     public func physiologyEvents() -> AsyncStream<Void> {
-        let store = SwiftNativeDeskStore(dataRoot: dataRoot)
+        let store = DeskStore(dataRoot: dataRoot)
         let events = EventDeadlinePhysiology.storeAndFileEvents(
             paths: [store.opsPath, store.basePath, DeskNagConfigStore(dataRoot: dataRoot).configPath,
                     dataRoot.appendingPathComponent("abilities/desk-notify.js"),
@@ -86,7 +86,7 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
     }
 
     private func notify() async -> LoopTickOutcome {
-        let store = SwiftNativeDeskStore(dataRoot: dataRoot)
+        let store = DeskStore(dataRoot: dataRoot)
         var released = 0
         var failures: [String] = []
         if !Task.isCancelled {
@@ -141,12 +141,22 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
                 : decision.observedUpdatedAt
             var outcome: AttentionOutcome?
             if !Task.isCancelled {
-                do { outcome = try await attention.tell(Matter(id: "desk_notify:\(decision.handle):\(revision)",
-                    form: decision.level == "urgent" ? .wentWrong : item.status.isTerminal ? .done : .words,
-                    from: "desk", title: decision.title, summary: decision.body,
-                    open: "page:desk/" + decision.handle, evidence: [.init(source: "desk", id: decision.handle)]),
-                    reach: .person(from: nil), turn: nil
-                ) } catch is CancellationError { return cancelledOutcome(failures: failures) }
+                do {
+                    let prefix = "desk_notify:\(decision.handle):"
+                    let id: String
+                    if decision.oneTimeAnnouncement {
+                        let explicitID = prefix + "explicit"
+                        let saved = try await ForPerson.at(dataRoot).matters()
+                        id = saved.first { $0.id == explicitID }?.id ?? saved.last { $0.id.hasPrefix(prefix) }?.id ?? explicitID
+                    } else {
+                        id = prefix + revision
+                    }
+                    outcome = try await attention.tell(Matter(id: id,
+                        form: decision.level == "urgent" ? .wentWrong : item.status.isTerminal ? .done : .words,
+                        from: "desk", title: decision.title, summary: decision.body,
+                        open: "page:desk/" + decision.handle, evidence: [.init(source: "desk", id: decision.handle)]),
+                        reach: .person(from: nil), turn: nil, retrying: false)
+                } catch is CancellationError { return cancelledOutcome(failures: failures) }
                 catch { failures.append("\(decision.handle) notification route: \(error.localizedDescription)") }
             }
             if let outcome {
@@ -158,7 +168,7 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
             }
             if let message = outcome?.deferredFields?["message"]?.stringValue { deferred.insert(message) }
             if outcome?.destinationOutcomes.values.contains(.delivered) == true { notified += 1 }
-            guard outcome != nil else { continue }
+            guard outcome?.deliveryProjection == .accepted else { continue }
             let stampError: String? = await settle {
                 do {
                     if decision.oneTimeAnnouncement {
@@ -190,7 +200,7 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
         if proposal.openWindow {
             if !proposal.digest.isEmpty {
                 if try await deliverNag(title: proposal.digestTitle, body: proposal.digestBody,
-                    label: "unmute digest:\(read.config.windowId)", failures: &failures, deferred: &deferred) {
+                    label: "unmute digest:\(read.config.windowId)", failures: &failures, deferred: &deferred)?.deliveryProjection == .accepted {
                     let error: String? = await settle {
                         do {
                             _ = try await read.commit(proposal, dataRoot: self.dataRoot, digestAccepted: true)
@@ -206,8 +216,9 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
         var delivered = 0
         for nag in proposal.nags {
             try Task.checkCancellation()
-            if try await deliverNag(title: nag.title, body: nag.body, label: "\(nag.handle):\(read.config.windowId)",
-                deskHandle: nag.handle, failures: &failures, deferred: &deferred) {
+            if let outcome = try await deliverNag(title: nag.title, body: nag.body, label: "\(nag.handle):\(read.config.windowId)",
+                deskHandle: nag.handle, failures: &failures, deferred: &deferred),
+               outcome.deliveryProjection == .accepted || outcome.deliveryProjection == .deferred {
                 delivered += 1
                 let error: String? = await settle {
                     do { try await read.recordNagDelivery(nag, dataRoot: self.dataRoot); return nil }
@@ -226,13 +237,15 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
         deskHandle: String? = nil,
         failures: inout [String],
         deferred: inout Set<String>
-    ) async throws -> Bool {
+    ) async throws -> AttentionOutcome? {
         try Task.checkCancellation()
         let outcome: AttentionOutcome?
-        do { outcome = try await attention.tell(Matter(id: "desk_nag:\(label)", form: .words, from: "desk",
-            title: title, summary: body, open: deskHandle.map { "page:desk/" + $0 } ?? "page:desk",
-            evidence: deskHandle.map { [.init(source: "desk", id: $0)] } ?? []), reach: .person(from: nil), turn: nil
-        ) } catch is CancellationError { throw CancellationError() }
+        do {
+            outcome = try await attention.tell(Matter(id: "desk_nag:\(label)", form: .words, from: "desk",
+                title: title, summary: body, open: deskHandle.map { "page:desk/" + $0 } ?? "page:desk",
+                evidence: deskHandle.map { [.init(source: "desk", id: $0)] } ?? []),
+                reach: .person(from: nil), turn: nil, retrying: false)
+        } catch is CancellationError { throw CancellationError() }
         catch {
             outcome = nil
             failures.append("\(label) nag route: \(error.localizedDescription)")
@@ -243,6 +256,6 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
             }
         }
         if let message = outcome?.deferredFields?["message"]?.stringValue { deferred.insert(message) }
-        return outcome != nil
+        return outcome
     }
 }

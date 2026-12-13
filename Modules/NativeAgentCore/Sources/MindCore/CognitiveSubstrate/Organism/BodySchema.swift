@@ -13,15 +13,12 @@ public struct BodySchema: Codable, Sendable, Equatable {
     public var iPhoneReachable: Bool
     public var providersHealthy: Bool
     public var providersAvailable: Bool
-    /// Typed provider reads carry uncertainty; absent reads retain exact body-sample fields without granting provider-selection authority.
     public var providerPathBelief: ProviderPathEstimate?
-    /// Transient domain-owned reads. They are rebuilt from canonical evidence after restart and intentionally omitted from organism persistence.
     public var peerPresenceBelief: PeerPresenceBelief?
     public var notificationDeliveryBelief: NotificationDeliveryBelief?
     public var memoryIntegrityReading: MemoryIntegrityReading?
     public var dreamIntegrityReading: DreamIntegrityReading?
     public var toolCapabilityReading: ToolCapabilityReading?
-    /// Transient projection of canonical tool receipts; absent evidence makes no recovery claim.
     public var handPain: [OrganismHandPain] = []
     public var approvalPathReading: ApprovalPathReading?
     public var resourcePressureReading: ResourcePressureReading?
@@ -29,7 +26,6 @@ public struct BodySchema: Codable, Sendable, Equatable {
     public var dreamHealthy: Bool
     public var toolHandsAvailable: Bool
     public var approvalChannelsOpen: Bool
-    /// Delivery evidence only; nil means no current delivery verdict.
     public var notificationPathHealthy: Bool?
     public var resourcePressure: OrganismResourcePressure
 
@@ -88,7 +84,6 @@ public struct BodySchema: Codable, Sendable, Equatable {
             && resourcePressure == .nominal
     }
 
-    /// Persist exact body facts only; rebuild uncertain domain reads from their canonical owners after restart.
     private enum CodingKeys: String, CodingKey {
         case macAwake, iPhoneReachable, providersHealthy, providersAvailable, memoryHealthy
         case dreamHealthy, toolHandsAvailable, approvalChannelsOpen

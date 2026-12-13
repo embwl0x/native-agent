@@ -121,7 +121,6 @@ extension FileSenseRegistry {
         }
     }
 
-    /// Missing paths permit publication; symlinks in any existing component and other filesystem failures must refuse it.
     static func safeURL(_ relative: String, under root: URL) throws -> URL {
         guard !relative.hasPrefix("/"),
             !relative.split(separator: "/", omittingEmptySubsequences: false).contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {

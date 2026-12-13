@@ -51,7 +51,6 @@ enum JSONValueBounding {
         }
     }
 
-    /// Token-start prefixes catch truncated credentials and AWS keys without a minimum tail length.
     private static let secretValueMarkers = [
         "bearer ",
         "sk-", "sk_live_", "rk_live_",
@@ -61,15 +60,12 @@ enum JSONValueBounding {
         "akia",
     ]
 
-    /// Shared cognitive credential detection checks short prefixes, then the canonical redactor.
     static func containsSecretLikeValue(_ value: String) -> Bool {
         let lower = value.lowercased()
         if secretValueMarkers.contains(where: { startsAToken($0, in: lower) }) { return true }
         return NativeAgentSecretRedactor.redactText(value) != value
     }
 
-    /// A marker starts a token at the string's start or after a non-alphanumeric character; embedded suffixes in ordinary desk/task labels remain ordinary
-    /// text.
     static func startsAToken(_ marker: String, in lower: String) -> Bool {
         var searchStart = lower.startIndex
         while let range = lower.range(of: marker, range: searchStart..<lower.endIndex) {

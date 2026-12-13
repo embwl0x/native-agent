@@ -80,10 +80,9 @@ public enum ChromeExtensionFolder {
         }
         await chrome.reconcilePolicy( context: context)
         var status = await chrome.setupConnectionStatus( context: context)
-        try require(.init(ok: status.enabled, text: "Chrome control is off or unavailable in Trust.",
+        try require(.init(ok: status.enabled, text: status.pause?.localizedDescription ?? "Chrome control is off or unavailable in Trust.",
             detail: ["remedy": status.diagnostics["remedy"] ?? .null, "effects": .string("none")]))
         let folder = try prepare()
-        // Copying can replace same-version bytes. Observe after that write.
         status = await chrome.setupConnectionStatus(fresh: true, context: context)
         if status.state == .connected, status.diagnostics["extension_path"] == .string(folder.path),
            await chrome.acceptedExtensionMatchesShipped == true { return folder }
@@ -109,7 +108,6 @@ public enum ChromeExtensionFolder {
             }
             try require(await hands.go("com.google.Chrome", front: true, turn: turn, context: context))
             var toggles = try await developerMode()
-            // The Extensions window lists itself under Window; avoid opening a duplicate.
             if toggles.isEmpty {
                 try require(await hands.act(verb: "click", target: "Window > Extensions", app: "com.google.Chrome", turn: turn, context: context))
                 try require(await hands.wait(until: "Developer mode", seconds: 15, turn: turn, context: context))

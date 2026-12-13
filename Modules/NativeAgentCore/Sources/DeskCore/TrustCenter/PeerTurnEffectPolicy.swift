@@ -3,16 +3,12 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `PeerTurnEffectPolicy.swift` | Untrusted peer effects ask; memory retains provenance. |
 
-/// Peer sessions keep ordinary agent context, but untrusted peer-steered effects require the user's decision.
 public enum PeerTurnEffectPolicy {
-    /// The declared contract, not a name or argument reading: a peer-steered call that is not a read needs the user, except the agent's own
-    /// words to the user (`voice`), which no one's steering turns into the user's approval.
     public static func requiresPeerApproval(
         _ tool: String,
         input: [String: JSONValue] = [:],
         turn: Turn?
     ) throws -> Bool {
-        // A folded door action is a read here: it re-enters under its own tool and is judged there.
         try PermissionLaw.toolClass(tool, input: input, turn: turn) != .read && !PermissionLaw.voice(tool: tool, input: input, turn: turn)
     }
 
@@ -22,9 +18,7 @@ public enum PeerTurnEffectPolicy {
             .replacingOccurrences(of: ".", with: "_")
     }
 
-    /// Share the transport's header marker so writer and reader cannot drift.
     public static let turnHeaderOpening = "[Agent bridge — this turn came from "
-    /// Content after the contact record. The caller decides whether this is a persisted bridge turn.
     public static func contactMessage(in text: String) -> String? {
         guard let contact = text.range(of: "\n[Contact: "),
               let end = text.range(of: "]\n", range: contact.upperBound..<text.endIndex) else { return nil }
@@ -32,7 +26,6 @@ public enum PeerTurnEffectPolicy {
     }
     private static let turnHeaderPeerSuffix = ", another agent"
 
-    /// Session titles name the peer instead of exposing its transport header.
     public static func peerName(inTurnHeader text: String) -> String? {
         let head = String(text.prefix(240))
         guard head.hasPrefix(turnHeaderOpening) else { return nil }
@@ -47,8 +40,6 @@ public enum PeerTurnEffectPolicy {
         ConversationSurfaceProfile(surface).isAgentBridge
     }
 
-    /// Attribute bridge turns and continuations without adding peer framing to the user's own sessions. Callers supply taint from the higher-level runtime
-    /// and the contact name resolved from Trust.
     public static func peerRequester(
         surface: String,
         peerID: String?,
@@ -82,7 +73,6 @@ public enum PeerTurnEffectPolicy {
             + "This is \(kind), so it waits for you."
     }
 
-    /// Peer identity comes from the verified transport credential and contact record, never message text.
     public struct PeerIdentity: Sendable, Equatable {
         public let id: String?
         public let name: String?

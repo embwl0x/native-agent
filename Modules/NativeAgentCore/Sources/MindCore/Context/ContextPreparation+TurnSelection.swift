@@ -49,8 +49,8 @@ extension ContextPreparation {
     struct GenerationDerivedTurnState: Sendable {
         let allowedSourceIDs: Set<ContextSourceID>
         let precoveredSourceIDs: Set<ContextSourceID>
-        let protectedCorrectionAtomIDs: Set<ContextAtomID>
-        let memoryPersonaPrefix: String
+        let protectedAgreementAtomIDs: Set<ContextAtomID>
+        let memoryPersonaPrefix: String?
         let slotScopedMemorySourceCount: Int
     }
 
@@ -59,7 +59,7 @@ extension ContextPreparation {
         request: ContextTurnRequest,
         mirror: RequiredDocumentMirror,
         kernel: StablePromptKernel
-    ) throws -> GenerationDerivedTurnState {
+    ) throws -> (state: GenerationDerivedTurnState, cacheState: ContextSelectionCacheState) {
         let excludedSourceOwners = Set(compiledProjectionProviders.flatMap(\.excludedSourceOwners))
         let key = GenerationDerivedCacheKey(
             generation: generation,
@@ -69,14 +69,11 @@ extension ContextPreparation {
             excludedSourceOwners: excludedSourceOwners
         )
         if let cached = generationDerivedCache[key] {
-            return cached
+            return (cached, .hit)
         }
 
         let personaPrefix = ContextPersonaSourceNaming.locatorPrefix(for: mirror.personaID)
-        let normalizedPersonaID = mirror.personaID.rawValue
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        let memoryPersonaPrefix = "memory-v2/personas/\(ContextStableID.digest(parts: [normalizedPersonaID]))/"
+        let memoryPersonaPrefix = ContextPersonaSourceNaming.scopedMemoryLocatorPrefix(for: mirror.personaID.rawValue)
         var selectedSources: [ContextStoredSource] = []
         selectedSources.reserveCapacity(generation.sources.count)
         var slotScopedMemorySourceCount = 0
@@ -86,7 +83,9 @@ extension ContextPreparation {
             if !request.memoryRecallEnabled,
                ["nativeagent.memory-v2", "nativeagent.knowledge-graph"].contains(source.descriptor.owner) { continue }
             if source.descriptor.owner == "nativeagent.memory-v2",
-               source.descriptor.canonicalLocator.hasPrefix(memoryPersonaPrefix) {
+               let memoryPersonaPrefix,
+               let record = ContextPersonaSourceNaming.memoryRecord(in: source.descriptor.canonicalLocator),
+               record.prefix == memoryPersonaPrefix[...] {
                 slotScopedMemorySourceCount += 1
             }
             if source.descriptor.permittedSurfaces.contains(request.surface),
@@ -98,12 +97,10 @@ extension ContextPreparation {
         }
 
         let allowedSourceIDs = Set(selectedSources.map(\.descriptor.id))
-        // Persona documents reach every turn through the stable segment. Existing stored persona atoms remain covered, never ranked.
         var precoveredSourceIDs = Set(selectedSources.lazy.filter { source in
             source.descriptor.owner == ContextPersonaSourceNaming.owner
                 && source.descriptor.permittedSurfaces.contains(request.surface)
         }.map(\.descriptor.id))
-        // Suppress canonical memory only for carried USER pins, independent of whether persona atoms were ever stored.
         if let user = mirror.documents.first(where: { $0.id.rawValue == "USER.md" }),
            user.permitsStablePrefix(on: request.surface) {
             let carried = UserMDAutogenMarkers.userSection(user.text, userMemoryCore: request.userMemoryCore)
@@ -125,10 +122,9 @@ extension ContextPreparation {
             }
         }
 
-        let protectedCorrectionAtomIDs = Set(generation.atoms.lazy.filter { atom in
+        let protectedAgreementAtomIDs = Set(generation.atoms.lazy.filter { atom in
             atom.validToGeneration == nil
-                && atom.draft.kind == .correction
-                && atom.draft.authority == .explicitCorrection
+                && ContextCorrectionScope.isStandingAgreement(atom.draft)
                 && ContextCorrectionScope.hasTopics(atom.draft)
                 && allowedSourceIDs.contains(atom.draft.sourceID)
                 && request.allowedPrivacy.contains(atom.draft.privacy)
@@ -137,12 +133,12 @@ extension ContextPreparation {
         let derived = GenerationDerivedTurnState(
             allowedSourceIDs: allowedSourceIDs,
             precoveredSourceIDs: precoveredSourceIDs,
-            protectedCorrectionAtomIDs: protectedCorrectionAtomIDs,
+            protectedAgreementAtomIDs: protectedAgreementAtomIDs,
             memoryPersonaPrefix: memoryPersonaPrefix,
             slotScopedMemorySourceCount: slotScopedMemorySourceCount
         )
         generationDerivedCache[key] = derived
-        return derived
+        return (derived, .miss)
     }
 
     func invalidateGenerationDerivedCache() {
@@ -161,7 +157,7 @@ extension ContextPreparation {
     }
 
     private func generationInputs(_ request: ContextTurnRequest, generation: ContextStoredGeneration, snapshot: ContextGenerationSnapshot)
-        throws -> (RequiredDocumentMirror, StablePromptKernel, GenerationDerivedTurnState) {
+        throws -> (RequiredDocumentMirror, StablePromptKernel, (state: GenerationDerivedTurnState, cacheState: ContextSelectionCacheState)) {
         let surface = ContextSurfaceVariant(rawValue: request.surface.rawValue)
         let candidates = snapshot.requiredDocumentMirrors.filter { $0.kernel(for: surface) != nil }
         let mirror = request.personaIDHint.flatMap { hint in candidates.first { $0.personaID.rawValue == hint } }
@@ -208,7 +204,6 @@ extension ContextPreparation {
             }
         }
         if feedbackRestoreFailure != nil { await restoreFeedbackEvents() }
-        // The turn reads the published generation; it never joins a compile.
         guard let generation = activeStoredGeneration else {
             reconcileInBackground(reason: "turn_generation_recovery")
             throw ContextTurnPreparationError.generationUnavailable
@@ -218,14 +213,13 @@ extension ContextPreparation {
         }
         let lease = try arena.acquireSnapshot()
         do {
-            let (mirror, kernel, generationDerived) = try generationInputs(request, generation: generation, snapshot: lease.snapshot)
-            // Diagnose slot-ID memory scopes, including slot/agent name collisions. Emit once per turn, never per atom.
-            if generationDerived.slotScopedMemorySourceCount > 0 {
+            let (mirror, kernel, (generationDerived, cacheState)) = try generationInputs(request, generation: generation, snapshot: lease.snapshot)
+            if generationDerived.slotScopedMemorySourceCount > 0, let memoryPersonaPrefix = generationDerived.memoryPersonaPrefix {
                 diagnostics(
                     "[context-flow] ERROR memory-scope vocabulary drift: "
                     + "\(generationDerived.slotScopedMemorySourceCount) live memory source(s) are scoped by "
                     + "persona SLOT id \"\(mirror.personaID.rawValue)\" (prefix "
-                    + "\(generationDerived.memoryPersonaPrefix)). MemoryV2 record persona ids are AGENT NAMES; "
+                    + "\(memoryPersonaPrefix)). MemoryV2 record persona ids are AGENT NAMES; "
                     + "a slot-id-scoped record means the two vocabularies merged. Memory is "
                     + "deliberately shared across persona slots — re-review that decision "
                     + "before shipping a per-slot memory shard."
@@ -244,7 +238,7 @@ extension ContextPreparation {
             }
             let selection = try Self.selectTurnPacket(
                 selector: selector, request: request, generation: generation, snapshot: lease.snapshot,
-                derived: generationDerived, readFailures: readFailures, activation: activation,
+                derived: generationDerived, cacheState: cacheState, readFailures: readFailures, activation: activation,
                 utility: feedbackByAtom.mapValues(\.utility), decay: feedbackByAtom.mapValues(\.decay),
                 reachability: feedbackByAtom.mapValues(\.reachability),
                 servedTurnsAgo: servedTurnsAgo(sessionID: request.sessionID, recentExchanges: request.recentExchanges))
@@ -300,13 +294,16 @@ extension ContextPreparation {
 
     private static func selectTurnPacket(
         selector: ContextSelector, request: ContextTurnRequest, generation: ContextStoredGeneration,
-        snapshot: ContextGenerationSnapshot, derived: GenerationDerivedTurnState, readFailures: [ContextDegradedSourceNotice],
+        snapshot: ContextGenerationSnapshot, derived: GenerationDerivedTurnState, cacheState: ContextSelectionCacheState,
+        readFailures: [ContextDegradedSourceNotice],
         activation: [ContextAtomID: Double], utility: [ContextAtomID: Double], decay: [ContextAtomID: Double],
         reachability: [ContextAtomID: Double], servedTurnsAgo: [ContextAtomID: Int]
     ) throws -> (packet: ContextPacket, seeds: [ContextAtomID], rowLimit: Int?, need: NeedSignal, expansion: ContextFlowBudgetExpansion?) {
         let mandatory = Set(generation.atoms.lazy.filter {
-            derived.protectedCorrectionAtomIDs.contains($0.draft.id)
-                && ContextCorrectionScope.applies($0.draft, message: request.userMessage, recentTurns: request.recentTurns)
+            derived.protectedAgreementAtomIDs.contains($0.draft.id) && ($0.draft.kind == .correction
+                ? ContextCorrectionScope.applies($0.draft, message: request.userMessage, recentTurns: request.recentTurns)
+                : !request.suppressedAtomIDs.contains($0.draft.id) && !derived.precoveredSourceIDs.contains($0.draft.sourceID)
+                    && ContextCorrectionScope.names($0.draft, message: request.userMessage, recentTurns: request.recentTurns))
         }.map(\.draft.id))
         func makeNeed(_ characterBudget: Int) -> NeedSignal {
             NeedSignal(
@@ -324,7 +321,7 @@ extension ContextPreparation {
                 queryEmbeddingModelFingerprint: request.queryEmbedding?.modelFingerprint,
                 queryEmbeddingModelID: request.queryEmbedding?.modelID, availableGenerationID: generation.generation.id,
                 characterBudget: characterBudget, packetAtomExpandThresholdChars: request.packetAtomExpandThresholdChars,
-                memoryAtomRowLimit: request.memoryAtomRowLimit, now: Date(), cacheState: .hit)
+                memoryAtomRowLimit: request.memoryAtomRowLimit, now: Date(), cacheState: cacheState)
         }
         let need = makeNeed(request.characterBudget)
         do {
@@ -361,7 +358,6 @@ extension ContextPreparation {
         }
     }
 
-    /// Verification changes delivered items and pointers, never selection accounting; outcome feedback retains the original IDs.
     @concurrent private static func verified(
         _ packet: ContextPacket, by verifier: @Sendable ([ContextStoredAtom]) async -> ContextTurnExclusion,
         in generation: ContextStoredGeneration, seeds: [ContextAtomID]
@@ -382,12 +378,16 @@ extension ContextPreparation {
         if !check.atomIDs.isDisjoint(with: seeds) {
             withheld.formUnion(packet.associationPointers.map(\.atomID))
         }
+        let removed = packet.selectedItems.filter { check.atomIDs.contains($0.pointer.atomID) }
+        let budget = ContextBudgetUsage(characterLimit: packet.budget.characterLimit,
+            usedCharacters: packet.budget.usedCharacters - removed.reduce(0) { $0 + $1.characterCount },
+            mandatoryCharacters: packet.budget.mandatoryCharacters - removed.filter(\.mandatory).reduce(0) { $0 + $1.characterCount })
         return ContextPacket(
             generationID: packet.generationID, sourceFingerprint: packet.sourceFingerprint,
             selectedItems: packet.selectedItems.filter { !check.atomIDs.contains($0.pointer.atomID) },
             expandablePointers: packet.expandablePointers.filter { !withheld.contains($0.atomID) },
             degradedSources: packet.degradedSources + check.unverified,
-            budget: packet.budget, receipt: packet.receipt, associationWalkMicroseconds: packet.associationWalkMicroseconds)
+            budget: budget, receipt: packet.receipt, associationWalkMicroseconds: packet.associationWalkMicroseconds)
     }
 
 }

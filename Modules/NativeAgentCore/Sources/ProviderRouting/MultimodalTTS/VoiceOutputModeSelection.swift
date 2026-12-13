@@ -9,7 +9,7 @@ public enum VoiceOutputModeResolution: Equatable {
 
 public enum VoiceOutputModeSelection {
     public static func resolve(for trustPolicy: TrustPolicy) -> VoiceOutputModeResolution {
-        trustPolicy.multimodalPolicy?.tts_openai == true ? .openAI : .localConfigured
+        (trustPolicy.multimodalPolicy ?? TrustMultimodalPolicy()).tts_openai ? .openAI : .localConfigured
     }
 
     @MainActor

@@ -3,7 +3,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `SenseDoor.swift` | Routes admitted sense reads and retains views for follow-up reads |
 
-/// Retain the admitted raw result for explicit raw views and failure evidence; its reader still owns admission.
 public enum SenseDoor {
 
     public static func read(
@@ -96,7 +95,6 @@ public enum SenseDoor {
            observation["status"] == .string("ok"),
            observation["running"] == .bool(false)
                 || (observation["running"] == .bool(true) && observation["windows"] == .int(0)) {
-            // No window material is a successful source observation, not evidence of a broken sense.
             SenseDoorViews.shared.forget(corner: corner, scope: scope)
             return .object(result)
         }
@@ -122,7 +120,6 @@ public enum SenseDoor {
     @concurrent private static func continueAppView(corner: SenseCorner, input: [String: JSONValue], scope: String,
                                         record: SenseRecord?, operation: SenseReadOperation,
                                         registry: FileSenseRegistry?) async throws -> JSONValue? {
-        // Continue the named snapshot after Mac read admission so old offsets cannot select handles in a new window.
         if case .app = corner, input["raw"] != .bool(true), input["wrong"] != .bool(true),
            case .string(let requested)? = input["__sense_address"],
            requested.hasPrefix("{"), case .object(let cursor) = try JSONValue.parse(Data(requested.utf8)),
@@ -205,7 +202,6 @@ public enum SenseDoor {
     @concurrent private static func readNativeView(corner: SenseCorner, address: String?, input: [String: JSONValue], scope: String,
                                        record: SenseRecord, operation: SenseReadOperation, registry: FileSenseRegistry?,
                                        source: DoorSource) async throws -> JSONValue {
-        // Preserve raw payload representation and presentation; provenance belongs outside it.
         let result = try await source.rawResult(operation: operation)
         guard isSuccessfulRaw(result) else {
             let verdict = result.objectValue?["status"] == .string("refused") ? "refused this read" : "failed on this read"
@@ -300,7 +296,6 @@ public enum SenseDoor {
             SensesHub.shared.didServe(provenance, reads: operation.senseReads)
             let captured: SenseMaterial? = switch corner {
             case .app, .site: try await source.material(for: corner, address: address, operation: operation)
-            // Reuse material already captured by this read without a second source read.
             default: await (source as? DoorSource)?.captured
             }
             if case .site = corner, let more = page.more,
@@ -317,9 +312,7 @@ public enum SenseDoor {
                 capturedMaterial: captured, turn: operation.turn
             )
             if case .site = corner, case .object(var fields) = try await source.rawResult(operation: operation) {
-                // Structured Chrome consumers need the exact snapshot/action envelope beside the served view; direct text callers receive the rendered page.
                 let servedText = render(page, provenance: provenance, readContent: operation.readContent)
-                // A place's own sense must not duplicate the builtin's text and continuations.
                 if record.origin != .builtIn { fields.removeValue(forKey: "text"); fields.removeValue(forKey: "element_more") }
                 fields["sense_page"] = .string(servedText)
                 fields["source_bytes"] = fields["bytes"]
@@ -331,7 +324,6 @@ public enum SenseDoor {
                 return .object(fields)
             }
             if case .fileKind = corner {
-                // Derive identity from material delivered to the sense, not the raw reader's first byte window or package refusal.
                 guard var fields = await source.fileEnvelope() else {
                     return senseFailure(SenseFailure(code: "bad_output", message: "The sense file read has no material receipt."), record: record)
                 }
@@ -344,7 +336,20 @@ public enum SenseDoor {
                 fields["sense_provenance"] = .string(provenance.line(now: Date(), readContent: operation.readContent))
                 return .object(fields)
             }
-            return .string(render(page, provenance: provenance, readContent: operation.readContent))
+            let served = render(page, provenance: provenance, readContent: operation.readContent)
+            if case .app = corner, case .object(let observed) = try await source.rawResult(operation: operation) {
+                let seen = observed["detail"]?.objectValue ?? [:]
+                var detail: [String: JSONValue] = [:]
+                detail["coverage"] = seen["coverage"]
+                if let status = seen["pixels"]?.objectValue?["status"] { detail["pixels"] = .object(["status": status]) }
+                if observed["partial"] == .bool(true) || !detail.isEmpty {
+                    var fields: [String: JSONValue] = ["ok": .bool(true), "text": .string(served)]
+                    if observed["partial"] == .bool(true) { fields["partial"] = .bool(true) }
+                    if !detail.isEmpty { fields["detail"] = .object(detail) }
+                    return .object(fields)
+                }
+            }
+            return .string(served)
         case .failed(let failure):
             return senseFailure(failure, record: record)
         case .acted:
@@ -362,7 +367,6 @@ public enum SenseDoor {
         let records = try await registry.all()
         if let exact = records.first(where: { $0.corner == corner && $0.status == .on }) { return exact }
         if let unavailable = records.first(where: { $0.corner == corner && $0.status == .unavailable }) { return unavailable }
-        // Respect a concrete corner's off-switch before considering a generic reader.
         if records.contains(where: { $0.corner == corner && $0.status == .off }) { return nil }
         guard let generic = nativeCorner ?? BuiltInSenses.fallbackCorner(for: corner), generic != corner else { return nil }
         return records.first { $0.corner == generic && ($0.status == .on || $0.status == .unavailable) }
@@ -392,8 +396,6 @@ public enum SenseDoor {
 
     public static func render(_ page: NativePage, provenance: SenseProvenance, readContent: OwnedProgramRunner.ReadContent? = nil) -> String {
         if SenseScreenThings.isNativeScreenPage(page) {
-            // Keep inline screen things and their action index on continuations; preserve exceptional raw-view reasons without duplicating ordinary reader
-            // attribution.
             let text = provenance.senseID == "builtin-screen"
                 ? page.text.components(separatedBy: "\n").filter { $0 != SenseScreenThings.accessibilityReadLine }.joined(separator: "\n")
                 : page.text
@@ -431,14 +433,12 @@ public enum SenseDoor {
         if !page.folded.isEmpty { lines.append("Folded: " + page.folded.joined(separator: ", ")) }
         if let more = page.more {
             lines.append("More: " + more)
-            // One way to continue: the cursor rides inside item's string, so no call shape can drop its host keys.
             let item = (try? JSONValue.string(more).serialize(pretty: false)) ?? "\"\""
             lines.append("Continue: app {page: \"\(page.corner.key)\", item: " + item + "}")
         }
         return lines.isEmpty ? "" : "\n" + lines.joined(separator: "\n")
     }
 
-    /// Return sense failures with identity and repair; a second raw read requires the caller's explicit raw:true choice.
     private static func senseFailure(_ failure: SenseFailure, record: SenseRecord) -> JSONValue {
         let read = JSONValue.object(["tool": .string("app"), "input": .object(["action": .string("sense.versions"),
             "args": .object(["sense_id": .string(record.id)])])])

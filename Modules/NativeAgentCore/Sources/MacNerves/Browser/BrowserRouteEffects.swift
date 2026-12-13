@@ -77,7 +77,6 @@ extension BrowserRouteEffects {
                     dataRoot: dataRoot
                 )
             }
-            // Create and attach in one non-suspending MainActor turn so WebKit cannot start before cancellation hookup.
             cancellationLatch.install {
                 task.cancel()
                 cancelVisibleNavigation(runID: runID)

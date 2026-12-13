@@ -12,7 +12,6 @@ public enum CognitiveEventKind: String, Codable, Sendable, Equatable, CaseIterab
     case toolCancelled
     case userCorrection
     case providerFailure
-    /// Emitted only on provider health-band transitions; metadata carries band and direction so the body can distinguish sluggishness from relief.
     case providerVitalsShift
     case appWake
     case appSleep
@@ -36,21 +35,14 @@ public enum CognitiveEventKind: String, Codable, Sendable, Equatable, CaseIterab
     }
 }
 
-/// Templated writers identify themselves by closed provenance; text matching must never exclude real prose. Raw values persist under `metadataKey` on both chat
-/// rows and cognitive events.
 public enum CognitiveMechanicalRowKind: String, Sendable, Equatable, CaseIterable {
-    /// Connector and permission consequence copy is mechanical, including `cardLaneProse` on surfaces without cards.
     case cardLane
-    /// A provider/transport failure recorded as an assistant row ("Chat error: …"). The machine reporting that it broke, not the agent saying so.
     case systemRow
     case attentionNotice
-    /// A bot's receipt or headline row, including history imported from the shelf. The bot ran; the agent did not live it.
     case botReceipt
-    /// Receipt-only bridge rows are identified structurally, never by header wording.
     case transportNotice
     public static let metadataKey = "mechanicalKind"
 
-    /// Only provenance metadata excludes a row: `mechanicalKind`. Stored affect remains untouched; wording is never evidence.
     public static func marksMechanicalRow(_ metadata: [String: JSONValue]) -> Bool {
         if case .string(let raw)? = metadata[metadataKey],
            CognitiveMechanicalRowKind(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines)) != nil {
@@ -67,7 +59,6 @@ public enum CognitiveTurnKind: String, Codable, Sendable, Equatable, CaseIterabl
     case verification
     case mechanical
 
-    /// Diagnostic traffic may remain observable but must not change lived affect, mood, relational presence or body chemistry.
     public var contributesToLivedState: Bool {
         switch self {
         case .live, .system:
@@ -108,7 +99,7 @@ public struct CognitiveEvent: Codable, Sendable, Equatable {
         turnKind: CognitiveTurnKind? = nil,
         metadata: [String: JSONValue] = [:]
     ) {
-        let safeID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeID = subject.studioEntryID != nil ? id : id.trimmingCharacters(in: .whitespacesAndNewlines)
         let defaultTurnKind: CognitiveTurnKind
         switch kind {
         case .toolStarted, .toolSucceeded, .toolFailed, .toolCancelled, .providerFailure, .providerVitalsShift, .appWake, .appSleep, .organismResolutionFelt:
@@ -121,8 +112,6 @@ public struct CognitiveEvent: Codable, Sendable, Equatable {
             ?? defaultTurnKind
         var enrichedMetadata = metadata
         enrichedMetadata[CognitiveTurnKind.metadataKey] = .string(resolvedTurnKind.rawValue)
-        // Continuity nodes intentionally collapse several event kinds into one node kind. Preserve the closed event class so later appraisal never has to infer
-        // success/failure/cancellation from human-readable prose.
         enrichedMetadata["eventKind"] = .string(kind.rawValue)
 
         self.id = safeID

@@ -6,7 +6,6 @@ import PersistenceCore
 import NativeAgentShared
 // Blueprint: | `AbilityStore.swift` | Sealed ability files, lifecycle, selection and state publication |
 
-/// Catalog files and separate accounting/notebooks share backup with credential exclusions; phone sync carries eligible metadata only.
 public struct AbilityStore: Sendable {
     public static func fileReachAllows(_ path: URL, write: Bool = false, turn: Turn?) -> Bool {
         guard let reach = turn?.fileReach, !write || reach.write else { return false }
@@ -283,7 +282,6 @@ public struct AbilityStore: Sendable {
     static func fileRevision(_ info: stat) -> String {
         FileIdentity(info).revision
     }
-    /// Change notifications only announce completed source work; they never run parts.
     public func signal(_ name: String, part: String? = nil, _ payload: [String: JSONValue] = [:], origin: WakeOrigin = .signal) {
         let message = Signalled(root: dataRoot.path, signal: name, part: part, payload: payload, origin: origin)
         NotificationCenter.default.post(message, subject: message.root as NSString)
@@ -340,12 +338,10 @@ public struct AbilityStore: Sendable {
     public func inventory() throws -> Inventory {
         try fileSnapshot().value.inventory
     }
-    /// `writing` runs at the write boundary: anything thrown before it left the disk untouched.
     public func write(_ file: File, slot: Slot = .current, turn: Turn?, writing: () -> Void = {}) throws {
         try Self.withLock {
             try CapabilityLifecycle.requireWrite(turn: turn)
             let siblings = try inventory().files.filter { $0.file.id.lowercased() == file.id.lowercased() }
-            // A taken id must point to its current part rather than silently replace it.
             if let owner = siblings.map(\.file).first(where: { $0.id != file.id || $0.kind != file.kind }) {
                 let record = owner.record
                 let name = record["name"]?.stringValue ?? owner.id
@@ -374,7 +370,6 @@ public struct AbilityStore: Sendable {
             } == true
         }
     }
-    /// The shipped catalog reserves its ids; native- reserves names for future seeds.
     public static func seedCatalog(resources: URL = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources")) throws -> [URL] {
         try FileManager.default.contentsOfDirectory(at: resources.appendingPathComponent("abilities"),
             includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]).filter { $0.pathExtension == "js" }
@@ -384,15 +379,11 @@ public struct AbilityStore: Sendable {
         for url in try seedCatalog() where try decode(url).id == id { return id }
         return nil
     }
-    /// Update bundled seeds only while their complete authored/sealed identity is untouched; retain displaced seeds as previous.
     package func isCurrentSeed(_ file: File) throws -> Bool {
         guard let current = try readFile(id: file.id, slot: .current), Self.isSeed(current) else { return false }
         return Self.seedIdentity(current) == Self.seedIdentity(file)
     }
 
-    /// A current version follows the shipped part while it is a seed or is that same part (`samePart`, read by the executable owner under this
-    /// selection lock); any other is the agent's own and stays. A different part is retained as previous and returned; the same part is replaced
-    /// in place, so its previous version stays the way back.
     @discardableResult
     package func installSeed(_ file: File, turn: Turn?, samePart: (File) throws -> Bool) throws -> File? {
         try Self.withLock { () throws -> File? in
@@ -404,7 +395,6 @@ public struct AbilityStore: Sendable {
             let same = try samePart(current)
             guard Self.isSeed(current) || same, !Self.isSeed(current) || Self.seedIdentity(current) != Self.seedIdentity(file) else { return nil }
             try CapabilityLifecycle.requireWrite(turn: turn)
-            // Off is the ability's, not the bundle version's: it stays off, by whoever switched it.
             var file = file
             if var record = file.metadata["record"]?.objectValue, let before = current.metadata["record"]?.objectValue,
                before["status"] == .string("disabled") {
@@ -416,7 +406,6 @@ public struct AbilityStore: Sendable {
             return same ? nil : current
         }
     }
-    /// Exclude admission and installation bookkeeping from authored identity; manifests, programs and dependencies remain sealed inputs.
     private static func seedIdentity(_ file: File) -> JSONValue {
         let installed: Set<String> = ["status", "createdAt", "updatedAt", "promotedAt", "enabledAt",
             "disabledBy", "disabledReason", "activePath", "admission", "codeFingerprint"]
@@ -426,7 +415,6 @@ public struct AbilityStore: Sendable {
             "record": .object(Self.storedRecord(file.record, kind: file.kind).filter { !installed.contains($0.key) })
         ])
     }
-    /// Only seed seals identify replaceable seeds: the bundle's, or a kept version that is the shipped part. Authored edits survive installation.
     public static func isSeed(_ file: File) -> Bool {
         file.metadata["proof"]?.objectValue?["domain"] == .string("owned-program-seed")
     }
@@ -449,7 +437,6 @@ public struct AbilityStore: Sendable {
             }
             if preview { return }
             try CapabilityLifecycle.requireWrite(turn: turn)
-            // Its notebook (host.state) goes with it: a new ability under this id starts blank. Never through a link, checked before anything is removed.
             let notebook = Self.notebookPath(dataRoot: dataRoot, id: id)
             try Self.checkPath(notebook)
             for slot in Slot.allCases { try remove(id: id, slot: slot, turn: turn) }
@@ -458,7 +445,6 @@ public struct AbilityStore: Sendable {
             if FileManager.default.fileExists(atPath: notebook.path) { try FileManager.default.removeItem(at: notebook) }
         }
     }
-    /// Reserved for recovery of the agent's throwing turn program, never a capability action.
     public func swap(id: String, turn: Turn?) throws {
         try Self.withLock {
             try CapabilityLifecycle.requireWrite(turn: turn)
@@ -496,46 +482,6 @@ public struct AbilityStore: Sendable {
             ?? file.metadata["record"]?.objectValue?["codeFingerprint"]?.stringValue
             ?? (file.kind == .sense ? file.record["version"]?.integer.map(String.init) : nil)
     }
-    public func restoreState(_ state: JSONValue, expectedDigest: String, turn: Turn?) throws -> URL {
-        try Self.withLock {
-            try CapabilityLifecycle.requireWrite(turn: turn)
-            let url = root.appendingPathComponent("state.json")
-            try Self.checkPath(url)
-            let original = try Data(contentsOf: url)
-            guard SHA256Hex.of(original) == expectedDigest else {
-                throw ToolFailureError("Ability run state changed. Read abilities/state.json again before restoring it.", argumentPath: "expected_digest",
-                    effects: .none)
-            }
-            if (try? Self.decodeState(original)) != nil {
-                throw ToolFailureError("Ability run state is readable; nothing was restored.", argumentPath: "state", effects: .none)
-            }
-            try state.validate(schema: Self.recoveryStateSchema)
-            let bytes = try state.serializedData(pretty: true)
-            let restored: [String: JSONValue]
-            do { restored = try Self.decodeState(bytes) }
-            catch { throw ToolFailureError("state must contain recovered accounting rows, including pending work.", argumentPath: "state", effects: .none) }
-            if case .object(let readable)? = try? JSONValue.parse(original) {
-                for (id, row) in readable where (try? Self.validateCounters([id: row])) != nil && restored[id] != row {
-                    throw ToolFailureError("Preserve readable accounting rows unchanged; only repair damaged rows.", argumentPath: "state.\(id)",
-                        effects: .none)
-                }
-            }
-            for (id, value) in restored {
-                _ = try path(id: id)
-                guard let row = value.objectValue, Set(row.keys).isSubset(of: Self.statistics) else {
-                    throw ToolFailureError("Restore only accounting fields; authority remains in each ability file.", argumentPath: "state.\(id)",
-                        effects: .none)
-                }
-            }
-            let archive = root.appendingPathComponent(".state-damaged-\(UUID().uuidString).json")
-            try SwiftNativePersistenceCore.writeDataAtomicDurable(original, to: archive)
-            guard try Data(contentsOf: archive) == original else { throw Self.failure("Damaged state preservation failed; state.json was not replaced.") }
-            try SwiftNativePersistenceCore.writeDataAtomicDurable(bytes, to: url)
-            guard try readState() == restored else { throw Self.failure("Restored ability state did not read back; the damaged bytes remain preserved.") }
-            Self.DidChange(path: root.path).post()
-            return archive
-        }
-    }
     func writeState(_ state: [String: JSONValue], changedIDs: Set<String>? = nil) throws {
         let url = root.appendingPathComponent("state.json")
         let previous = held.accounting
@@ -551,11 +497,10 @@ public struct AbilityStore: Sendable {
             try Self.validateCounters(state)
         }
         let bytes = try JSONValue.object(state).serializedData(pretty: true)
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(bytes, to: url)
-        let revision = try stateRevision()
-        if let walk = Self.walk, revision != "missing" {
+        let written = try DurableFiles.writeDataAtomicDurable(bytes, to: url, trackingRevision: true)
+        if let walk = Self.walk, let written, let info = try Self.fileStatus(url), SnapshotTailOpLog.FileStamp(info) == written {
             var current = held
-            current.accounting = Stamped(revision: revision, value: Accounting(rows: state, previous: previousCurrent))
+            current.accounting = Stamped(revision: Self.fileRevision(info), value: Accounting(rows: state, previous: previousCurrent))
             walk.changed[root.path] = current
         }
     }
@@ -594,7 +539,6 @@ public struct AbilityStore: Sendable {
         switch file.kind {
         case .part:
             action = "ability.save"
-            // Revisions carry unchanged fields forward so code-only edits preserve their declarations.
             args.merge(["id": .string(file.id), "description": record["description"] ?? .string(file.id),
                 "code": .string(file.body)]) { _, new in new }
         case .sense:

@@ -5,7 +5,6 @@ import PersistenceCore
 import NativeAgentCore
 // Blueprint: | `HelperSenseRunner.swift` | Progress supervision, selected-lifetime retirement, source wakes and cancellation-safe receipts |
 
-/// Only a caller's act request may reach the installed door; live helpers are source-bound and on-call helpers end after answering.
 public actor HelperSenseRunner: SenseWatchReporting {
     public typealias SandboxProfile = @Sendable (SenseRecord, URL, URL) throws -> String
 
@@ -126,10 +125,10 @@ public actor HelperSenseRunner: SenseWatchReporting {
             let address: String? = switch request {
             case .read(let address): address
             case .act(_, let address, _): address
-            case .watch: nil
+            case .watch: (source as? DoorSource)?.fileWatchAddress(dataRoot: dataRoot)
             case .event: route?.address
             }
-            let key = try await slotKey(record, selection: selection, source: source, address: address, operation: operation)
+            let key = try await slotKey(record, selection: selection, source: source, address: address, operation: operation, watching: request == .watch)
             if let route, key != route.slot {
                 throw SenseFailure(code: "view_unavailable", message: "The source of this sense view has changed. Read it again before sending another event.")
             }
@@ -170,12 +169,14 @@ public actor HelperSenseRunner: SenseWatchReporting {
             let outcome: SenseOutcome
             if record.mode == .live, request != .watch, !isEvent {
                 let result = await process.requestFollowing(request, source: source, operation: operation)
-                outcome = result.outcome
+                if case .fileKind = record.corner, let failure = result.watchFailure {
+                    outcome = .failed(await process.fileWatchRefusal(failure))
+                } else { outcome = result.outcome }
                 if live[key]?.generation == generation {
                     live[key]?.following = result.following
                     armIdle(key)
                 }
-                if let failure = result.watchFailure, !shutDown, admissions[callID] == selection {
+                if case .page = outcome, let failure = result.watchFailure, !shutDown, admissions[callID] == selection {
                     if record.status == .on {
                         await SenseNewsBoard.shared.post(SenseNews(senseID: record.id, version: record.version,
                             address: address ?? record.corner.key,
@@ -189,7 +190,19 @@ public actor HelperSenseRunner: SenseWatchReporting {
                 var helperOperation = operation
                 if isEvent { helperOperation.perform = nil }
                 let eventSource: any SenseSourceProvider = if let bound = route?.siteSource { bound } else { source }
-                outcome = await process.request(request, source: eventSource, operation: helperOperation, eventRoute: route)
+                let result = await process.request(request, source: eventSource, operation: helperOperation, eventRoute: route)
+                if request == .watch, case .fileKind = record.corner {
+                    let following = await process.isFollowing()
+                    if case .failed(let failure) = result { outcome = .failed(await process.fileWatchRefusal(failure)) }
+                    else if !following {
+                        outcome = .failed(await process.fileWatchRefusal(
+                            .init(code: "source_unavailable", message: "The file observation ended before following could be confirmed.")))
+                    } else { outcome = result }
+                    if live[key]?.generation == generation {
+                        live[key]?.following = following
+                        armIdle(key)
+                    }
+                } else { outcome = result }
             }
             if record.mode == .onCall {
                 let failure = await process.stop()
@@ -208,7 +221,6 @@ public actor HelperSenseRunner: SenseWatchReporting {
 
     private func complete(_ outcome: SenseOutcome, record: SenseRecord, request: SenseRequest, turn: Turn?) async -> SenseOutcome {
         guard !Task.isCancelled else {
-            // Keep settled action receipts after Stop; the receipt's status distinguishes completion from interruption.
             if case .acted = outcome { return Self.attributed(outcome, to: record) }
             return .failed(SenseFailure(code: "cancelled", message: "Sense request cancelled.", provenance: SenseProvenance(record: record)))
         }
@@ -229,7 +241,6 @@ public actor HelperSenseRunner: SenseWatchReporting {
             if record.status == .on, !record.verbsEnabled { for i in page.things.indices { page.things[i].verbs = [] } }
             if case .read = request, record.status == .on, let registry = SensesHub.shared.registry {
                 do {
-                    // Native reads have no JS runner accounting, even when a lifecycle override gives them an ability file.
                     if record.language == .native {
                         try await registry.recordUse(senseID: record.id, version: record.version, turn: turn)
                         let (uses, overflow) = provenance.uses.addingReportingOverflow(1)
@@ -246,13 +257,11 @@ public actor HelperSenseRunner: SenseWatchReporting {
     func retire(selection: String) async {
         defer { NotificationCenter.default.post(SenseNewsBoard.PresentationDidChange()) }
         admissions = admissions.filter { $0.value != selection }
-        // Close admission and detach all passive resources before the first await.
         let slots = live.filter { $0.value.selection == selection }
         for (key, slot) in slots { live.removeValue(forKey: key); slot.idle?.cancel() }
         let calls = onCall.filter { $0.value.selection == selection && $0.value.passive }
         for (id, _) in calls { onCall.removeValue(forKey: id) }
         await SenseNewsBoard.shared.retirePresentation(selection: selection)
-        // Accepted human reads/actions keep their call-owned helper until settlement.
         for slot in slots.values { await slot.process?.stop() }
         for call in calls.values { await call.process.stop() }
     }
@@ -279,16 +288,18 @@ public actor HelperSenseRunner: SenseWatchReporting {
     }
 
     private func slotKey(_ record: SenseRecord, selection: String, source: any SenseSourceProvider, address: String?,
-        operation: SenseReadOperation) async throws -> String {
+        operation: SenseReadOperation, watching: Bool = false) async throws -> String {
         let identity: String
-        if case .fileKind = record.corner, case .file(let path, _, _) = try await source.material(for: record.corner, address: address, operation: operation) {
+        if case .fileKind = record.corner, watching, let address {
+            identity = address
+        } else if case .fileKind = record.corner, !watching,
+                  case .file(let path, _, _) = try await source.material(for: record.corner, address: address, operation: operation) {
             identity = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
         } else { identity = record.corner.key }
         return record.id + "\0" + selection + "\0" + identity
     }
 
     private func makeProcess(_ record: SenseRecord, selection: String, key: String, generation: UUID, address: String?) throws -> SenseHelperProcess {
-        // Shutdown is terminal; this actor check and helper publication never suspend.
         try requireRunning()
         try requireHelper()
         guard record.language == .javascript else {
@@ -328,7 +339,6 @@ public actor HelperSenseRunner: SenseWatchReporting {
         }
     }
 
-    /// Only EnginePartWake admits unattended interpretation; source-bound material cannot be consumed by a retired generation.
     public func sourceChanged(slot key: String, generation: UUID) async {
         guard !shutDown, let slot = live[key], slot.generation == generation else { return }
         await slot.process?.drainChange()
@@ -359,7 +369,6 @@ public actor HelperSenseRunner: SenseWatchReporting {
 
     private func expireIdle(_ id: String, deadline: Date) async {
         guard let slot = live[id], slot.idleAt == deadline, !slot.following else { return }
-        // Idle retention cannot limit a running entry; settlement revisits deadlines crossed during execution.
         if let process = slot.process, !(await process.stopIfIdle()) { return }
         guard live[id]?.idleAt == deadline, live[id]?.generation == slot.generation else { return }
         await stopSlot(id)
@@ -370,7 +379,6 @@ public actor HelperSenseRunner: SenseWatchReporting {
         await expireIdle(id, deadline: slot.idleAt)
     }
 
-    /// A crash reports its cause and makes this selected version unavailable; the failed helper is never restarted (SENSES.md).
     private func crashed(_ id: String, generation: UUID, failure: SenseFailure?) async {
         defer { NotificationCenter.default.post(SenseNewsBoard.PresentationDidChange()) }
         guard let slot = live[id], slot.generation == generation else { return }
@@ -398,7 +406,10 @@ public actor HelperSenseRunner: SenseWatchReporting {
     private static func attributed(_ outcome: SenseOutcome, to record: SenseRecord) -> SenseOutcome {
         let provenance = SenseProvenance(record: record)
         switch outcome {
-        case .page(let page, _): return .page(page, provenance)
+        case .page(let page, let served):
+            var provenance = provenance
+            provenance.useCountUnconfirmed = served.useCountUnconfirmed
+            return .page(page, provenance)
         case .acted(let result, _): return .acted(result, provenance)
         case .failed(var failure): failure.provenance = provenance; return .failed(failure)
         }

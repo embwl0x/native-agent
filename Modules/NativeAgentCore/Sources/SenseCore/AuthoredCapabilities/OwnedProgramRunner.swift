@@ -9,13 +9,11 @@ import PersistenceCore
 
 public struct OwnedProgramRunner: OwnedProgramRunning {
     public static let sourceLimit = AbilityStore.sourceLimit
-    /// Abilities bypass script action/read caps but retain OwnedProgram's 4 MiB I/O bounds.
     public static let actionLimit = 50
     public static let readLimit = 100
     public static let logLimit = 2 * 1024
     public static let inputLimit = 16 * 1024
     public static let stepLimit = 50
-    /// Share dependency refresh within an invocation; failure lasts until owner change, and retired generations cannot validate newer revisions.
     public actor Binding {
         private var revision: [String]
         private var checked: Task<Void, Error>?
@@ -118,7 +116,6 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
             throw error
         }
     }
-    /// Stop kills the helper and cancels host work; join the host's actual result into the journal before returning without resuming the helper.
     public func run(_ program: OwnedProgram, input: JSONValue? = nil, preview: Bool = false,
                     replay: Replay? = nil, host: any OwnedProgramHostProfile, execution: OwnedProgramExecution) async -> JSONValue {
         await run(program, input: input, preview: preview, replay: replay, host: host, execution: execution, held: nil)
@@ -127,7 +124,6 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
         on held: Held) async -> JSONValue {
         await run(program, input: input, preview: false, replay: nil, host: host, execution: execution, held: held)
     }
-    /// A proof may reuse its lazily opened helper, but every fixture needs a fresh journal and context.
     public func rehearsal() -> any OwnedProgramRunning { Rehearsal(runner: self) }
     private actor Rehearsal: OwnedProgramRunning {
         let runner: OwnedProgramRunner
@@ -169,7 +165,6 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
             var next = execution
             next.wake = nil
             let receipt = await run(program, input: .object(fields), preview: preview, replay: replay, host: host, execution: next, held: held)
-            // Resume does not deliver a wake, so no wake waits on its slot.
             if replay == nil, Self.turnedAway(receipt) {
                 Self.residents.turnAway(AbilityStore(dataRoot: dataRoot).root.appendingPathComponent(program.id).path)
             }
@@ -177,7 +172,6 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
         }
         let startedAt = Date()
         var receipt = await execute(program, input: input, preview: preview, replay: replay, host: host, execution: execution, held: held)
-        // Ad hoc scripts must not leave ability evidence because they are not parts.
         if !preview, !program.isPart, program.kind != .script, program.entry != .face, !(host is OwnedProgramFixtures) {
             let observed = execution.dependencySnapshot
             receipt = await AbilityStore(dataRoot: dataRoot).settleRun(id: program.id, version: program.version,
@@ -192,7 +186,6 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
         let actions = ActionTasks()
         let receipt = await executeEffect(program, input: input, preview: preview, replay: replay, host: host, execution: execution, held: held,
             actions: actions)
-        // Wait for child host settlement before returning even when Stop has already ended the helper.
         await settle { await actions.finish() }
         return receipt
     }
@@ -233,7 +226,6 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
             if program.isResident, !preview, held == nil, !(host is OwnedProgramFixtures) {
                 try await Self.residents.settle(store, program: program)
             }
-            // Resume must use its own helper under the resident slot's lease.
             let leased = program.isResident && replay != nil && !preview && held == nil && !(host is OwnedProgramFixtures)
                 ? try Self.residents.lease(store, program: program) : nil
             defer { if let leased { Self.residents.unlease(leased, program: program) } }
@@ -245,7 +237,6 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
             else if let pooled { process = pooled.process }
             else { process = try Self.helpers.pristine(self) }
             if let fixture = host as? OwnedProgramFixtures {
-                // All passes of one fixture share its notebook; other fixtures on this helper have their own.
                 journal.notebookRoot = process.scratch.appendingPathComponent(fixture.notebookID)
             } else if preview { journal.notebookRoot = process.scratch }
             var keep = false
@@ -263,7 +254,6 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
                     ]
                     message["freshContext"] = .bool(!resident)
                     if program.isPart {
-                        // The helper's HOME is scratch; supply the user's home separately.
                         message["home"] = .string(FileManager.default.homeDirectoryForCurrentUser.path)
                         message["workspace"] = .string(try NativeAgentWorkspaceRoot.prepare(dataRoot: dataRoot).path)
                         message["dataRoot"] = .string(dataRoot.path)
@@ -329,7 +319,6 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
                                 guard !["primitive", "state"].contains(kind) || program.isPart else {
                                     throw SenseFailure(code: "bad_output", message: "Only an ability reaches host primitives and host.state.")
                                 }
-                                // Host work counts as progress; only unaccompanied JavaScript may stall.
                                 let waitStarted = try process.suspend(1)
                                 if program.kind == .turn, kind == "turn" {
                                     reply = try JSONValue.object(["ok": .bool(true), "value": try await host.reach(id, execution: execution)])
@@ -408,7 +397,6 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
                 if let active = state.active { state.settling.append(active.task) }
                 return state.active?.task
             }
-            // Keep the continuation until the host actually answers so its result can be journaled after the helper stops.
             action?.cancel()
         }
         func finish() async {
@@ -417,8 +405,7 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
             for task in tasks { await task.value }
         }
     }
-    /// Unclear strict receipts remain visible to the script and retain unknown write effects in the ledger.
-    enum Outcome { case ok, preview, failed, stop, unclear }
+    enum Outcome { case ok, preview, failed, stop, unclear, unconfirmed }
     static func classify(_ receipt: JSONValue, strict: Bool = false, write: Bool = false,
                          host: any OwnedProgramHostProfile)
         -> (outcome: Outcome, reason: String, detail: String) {
@@ -434,8 +421,8 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
         let detail = String([text("detail"), text("message")].first { !$0.isEmpty }?.prefix(400) ?? "")
         let waiting = text("not_run_status")
         let evidence = host.evidence(receipt)
-        if !waiting.isEmpty || evidence.waiting
-            || host.evidence(fields["result"] ?? .null).waiting {
+        let innerEvidence = host.evidence(fields["result"] ?? .null)
+        if !waiting.isEmpty || evidence.waiting || innerEvidence.waiting {
             return (.stop, waiting.isEmpty ? "waiting_on_user" : waiting, detail)
         }
         if fields["status"] == .string("preview") {
@@ -447,31 +434,33 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
         if fields["status"] == .string("did_not_stick") { return (.failed, "did_not_stick", detail) }
         if fields["status"] == .string("needs_glass") { return (.stop, "needs_glass", String(text("reason").prefix(400))) }
         if evidence.successful {
+            if !strict, evidence.verdict == .unconfirmed || innerEvidence.verdict == .unconfirmed {
+                let reason = text("reason")
+                return (.unconfirmed, reason.isEmpty ? "outcome_unknown" : reason,
+                        detail.isEmpty ? "The call reported an unconfirmed outcome." : detail)
+            }
             guard strict, let fault = strictFault(fields, write: write, host: host, outer: evidence) else { return (.ok, "", detail) }
             return (.unclear, fault, detail.isEmpty ? "Its receipt is not a clear success (\(fault))." : detail)
         }
         let reason = [text("reason"), text("failure_code")].first { !$0.isEmpty && !$0.contains(" ") } ?? "failed"
         return (host.floorReasons.contains(reason) ? .stop : .failed, reason, detail)
     }
-    /// Judge strict success through every nested result: writes require terminal success, and reads reject failures, nonfinal status, previews and partial or
-    /// unknown effects.
     static func strictFault(_ fields: [String: JSONValue], write: Bool, host: any OwnedProgramHostProfile, outer: OwnedProgramReceiptEvidence) -> String? {
         for (depth, at) in resultChain(fields).enumerated() {
             let evidence = depth == 0 ? outer : host.evidence(.object(at))
-            let outcome = evidence.resultClass
             let status = JSONValue.trimmedScalarTextOrEmpty(at["status"]).lowercased()
             let reason = JSONValue.trimmedScalarTextOrEmpty(at["reason"])
-            let effects = JSONValue.trimmedScalarTextOrEmpty(at["effects"])
-            if ["failed", "refused", "timeout", "cancelled"].contains(outcome) {
+            let effects = reportedEffect(at["effects"])
+            if evidence.verdict == .failed {
                 return reason.isEmpty || reason.contains(" ") ? "failed" : reason
             }
             if evidence.pending { return "status_\(status)" }
             if at["dry_run"] == .bool(true) || at["dryRun"] == .bool(true) { return "dry_run" }
-            if ["unknown", "partial"].contains(effects) { return "effects_\(effects)" }
+            if let effects, effects == .unknown || effects == .partial { return "effects_\(effects.rawValue)" }
             if evidence.effectUnconfirmed {
                 return "effect_unconfirmed"
             }
-            guard write, outcome != "succeeded", depth == 0 || !status.isEmpty else { continue }
+            guard write, evidence.verdict != .succeeded, depth == 0 || !status.isEmpty else { continue }
             return status.isEmpty ? "no_success_said" : "status_\(status)"
         }
         return nil
@@ -481,12 +470,13 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
         while case .object(let inner)? = chain.last?["result"] { chain.append(inner) }
         return chain
     }
-    /// Aggregate nested effects with unknown over partial over occurred, regardless of the outer receipt.
-    package static func effects(_ fields: [String: JSONValue]) -> JSONValue? {
-        let said = resultChain(fields).map { JSONValue.trimmedScalarTextOrEmpty($0["effects"]) }.filter { !$0.isEmpty }
-        return (["unknown", "partial", "occurred"].first(where: said.contains) ?? said.first).map(JSONValue.string)
+    package static func reportedEffect(_ value: JSONValue?) -> ToolFailureError.Effects? {
+        value.map { .init(reported: $0.stringValue ?? "") }
     }
-    /// Retain real ids through nested objects regardless of result size; lists and input echoes do not supply them.
+
+    package static func effects(_ fields: [String: JSONValue]) -> ToolFailureError.Effects? {
+        ToolFailureError.Effects.merge(resultChain(fields).compactMap { reportedEffect($0["effects"]) })
+    }
     static func returnedIDs(_ receipt: JSONValue) -> [String: JSONValue] {
         let names = ["approval_id", "message_id", "run_id", "request_id", "id", "version", "page_version"]
         var found: [String: JSONValue] = [:]
@@ -529,7 +519,6 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
         for key in ["n", "line"] { fields.removeValue(forKey: key) }
         return fields["value"] ?? .object(fields)
     }
-    /// Read and write versions must come from the run's own ordered journal.
     public static func ownVersions(_ journal: [JSONValue]) -> [String] {
         journal.compactMap { entry -> String? in
             guard case .object(let fields) = entry, case .array(let call)? = fields["call"], let kind = call.first,
@@ -552,7 +541,6 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
     public static func versionScope(_ version: String) -> String {
         version.split(separator: "@", maxSplits: 1).first.map(String.init) ?? version
     }
-    /// A changed read is named by its version, else by its value's measured identity (size and digest), never by its text.
     static func brief(_ out: String) -> JSONValue {
         let value = readValue(out)
         if case .object(let fields) = value, let version = fields["version"] { return version }

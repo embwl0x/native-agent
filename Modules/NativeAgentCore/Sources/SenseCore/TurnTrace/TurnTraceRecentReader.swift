@@ -10,11 +10,9 @@ public struct TurnTraceRecentReader: Sendable {
     public struct Snapshot: Sendable {
         public let events: [TurnTraceEvent]
         public let unreadable: Int
-        /// The query reached its row bound; earlier evidence may remain outside this read.
         public let limitReached: Bool
         public let firstRetainedAt: Date?
         public let lastSeq: Int64?
-        /// The read covered its whole window readably. It says nothing about health; an empty window is covered, not settled.
         public var completeSequences: Bool { !limitReached && unreadable == 0 }
 
         public init(events: [TurnTraceEvent], unreadable: Int = 0, limitReached: Bool = false,
@@ -35,11 +33,8 @@ public struct TurnTraceRecentReader: Sendable {
         self.rowLimit = max(1, rowLimit)
     }
 
-    /// A since window or a named turn reads its full retained evidence through `now`. Other reads take the newest bounded record window of
-    /// `now`'s whole day (with history, of every retained day through it), as a day's evidence read before. Holding selects kinds or turn ids
-    /// after coverage is checked; `kinds` narrows the query itself. Trace names a turn's subject in the record.
     public func read(now: Date = Date(), history: Bool = false, since: Date? = nil, holding marks: [String] = [],
-                     trace: String? = nil, kinds: [String]? = nil, kindContains: String? = nil, receipt: String? = nil,
+                     trace: String? = nil, kinds: [String]? = nil, kindContains: String? = nil, receipt: String? = nil, message: String? = nil,
                      sessionID: String? = nil, includeFirstRetainedAt: Bool = true) async throws -> Snapshot {
         if let trace, NativeAgentChatSessionID.normalizedPathComponent(trace) != trace {
             throw PersistenceCoreError.ioFailure("trace must name a turn id in the record.")
@@ -57,15 +52,16 @@ public struct TurnTraceRecentReader: Sendable {
         var query = ExperienceStore.DetailQuery(subjects: trace.map { [$0] }, kinds: kinds, from: from, through: through, limit: limit,
                                                 newestFirst: limit != nil)
         query.kindContains = kindContains
-        // One receipt is found by its id in the store, never by reading the whole history.
         if let receipt { query.holding["$.payload.receipt.id"] = try JSONValue.string(receipt).serialize(pretty: false) }
-        let encodedSession: String? = if let sessionID { try JSONValue.string(sessionID).serialize(pretty: false) } else { nil }
-        if let encodedSession { query.holding["$.sessionId"] = encodedSession }
+        if let message {
+            query.holding["$.payload.receipt.resultReceipt.message_facts.id"] = try JSONValue.string(message).serialize(pretty: false)
+        }
+        query.conversation = sessionID
         let read = try await lane.events(query)
         var firstRetainedAt: Date?
         if includeFirstRetainedAt {
             var firstQuery = ExperienceStore.DetailQuery(through: now, limit: 1)
-            if let encodedSession { firstQuery.holding["$.sessionId"] = encodedSession }
+            firstQuery.conversation = sessionID
             firstRetainedAt = try await lane.events(firstQuery).events.first?.ts
         }
         let ordered = limit == nil ? read.events : Array(read.events.reversed())
@@ -121,26 +117,17 @@ public struct TurnTraceRecentReader: Sendable {
 
     @concurrent public func modelCalls(now: Date = Date()) async throws -> JSONValue {
         let weekAgo = now.addingTimeInterval(-7 * 86_400)
-        let evidence = try await traceEvidence(now: now, since: weekAgo,
-                                               kinds: ["llm.call", "turn.terminal", "work.identified", "tool.dispatch"])
+        let week = try await read(now: now, since: weekAgo, kinds: ["llm.call", "turn.terminal", "work.identified", "tool.dispatch"])
         var calls: [(Date, String, String, Int64?)] = []
-        for row in evidence.rows {
-            guard case .object(let object) = row,
-                  case .string(let rawDate)? = object["createdAt"],
-                  let date = TurnTraceEvent.parseISO8601(rawDate) else {
-                throw PersistenceCoreError.ioFailure("Model calls: a trace row has no readable createdAt; inspect the retained trace sources.")
-            }
-            guard object["kind"] == .string("llm.call"), date <= now,
-                  date >= now.addingTimeInterval(-7 * 86_400) else { continue }
-            guard case .object(let payload)? = object["payload"] else {
+        for event in week.events where event.kind == "llm.call" {
+            guard case .object(let payload) = event.payload else {
                 throw PersistenceCoreError.ioFailure("Model calls: a call has no payload; inspect the retained trace sources.")
             }
             let purpose = if case .string(let value)? = payload["purpose"] { value } else { "other" }
-            let turn = if case .string(let value)? = payload["turnId"], !value.isEmpty { value } else { "unknown" }
+            let turn = event.turnId.isEmpty ? "unknown" : event.turnId
             let duration = try TraceMeasurement.value(payload["durationMs"], field: "durationMs")
-            calls.append((date, purpose, turn, duration))
+            calls.append((event.ts, purpose, turn, duration))
         }
-        let week = evidence.turns
         let rounds = Self.rounds(week.events)
         let windows: [JSONValue] = try [("24h", 86_400.0), ("7d", 7 * 86_400.0)].map { label, seconds in
             let since = now.addingTimeInterval(-seconds)
@@ -194,14 +181,13 @@ public struct TurnTraceRecentReader: Sendable {
                 rounds (its first call and one per round of calls, from its turn.terminal detail), \
                 nearest-rank p50/p90; heaviest_asks are the week's five turns with the most rounds, ! marking a call that failed.
                 """),
-            "unreadable_details": .int(Int64(evidence.turns.unreadable)),
+            "unreadable_details": .int(Int64(week.unreadable)),
             "windows": .array(windows),
             "heaviest_asks": .array(heaviest),
             "limit_reached": .bool(week.limitReached),
         ])
     }
 
-    /// Read model-round counts from the terminal owner: first call plus one per tool round.
     public static func rounds(_ events: [TurnTraceEvent]) -> [(turn: String, at: Date, rounds: Int)] {
         events.compactMap { event in
             guard event.kind == "turn.terminal", case .object(let payload) = event.payload,
@@ -220,7 +206,6 @@ public struct TurnTraceRecentReader: Sendable {
         let decoded: [String: JSONValue]? = if case .string(let raw)? = payload["args"],
             case .object(let args)? = try? JSONValue.parse(Data(raw.utf8)) { args } else { nil }
         let args = decoded ?? [:]
-        // A long script's args are clipped past parsing; its key names still say what it was.
         let keys: [JSONValue] = if case .array(let names)? = payload["argKeys"] { names } else { args.keys.map(JSONValue.string) }
         let blank: [JSONValue] = [.null, .string(""), .array([])]
         guard let key = ["actions", "script", "find", "page", "item"].first(where: {
@@ -233,9 +218,9 @@ public struct TurnTraceRecentReader: Sendable {
         }
     }
 
-    @concurrent public func usage(since: Date, now: Date = Date(), by: String = "model") async throws -> JSONValue {
-        let evidence = try await traceEvidence(now: now, since: since, kinds: ["llm.call"])
-        let snapshot = evidence.turns
+    @concurrent public func usage(since: Date, now: Date = Date(), by: String = "model", turn: String? = nil,
+                                  limit: Int? = nil, session: String? = nil) async throws -> JSONValue {
+        let snapshot = try await read(now: now, since: since, kinds: ["llm.call"], sessionID: session, includeFirstRetainedAt: session == nil)
         let metrics = ["inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "cacheWriteInputTokens",
                        "cacheWrite5mInputTokens", "cacheWrite1hInputTokens", "cacheWrite30mInputTokens", "cacheWrite12hInputTokens",
                        "outputTokens", "durationMs"]
@@ -244,18 +229,19 @@ public struct TurnTraceRecentReader: Sendable {
         var groups: [String: [String: Int64]] = [:]
         var missing: [String: [String: Int64]] = [:]
         var totalMissing: [String: Int64] = [:]
-        for row in evidence.rows {
-            guard case .object(let object) = row, object["kind"] == .string("llm.call") else { continue }
-            guard case .string(let rawDate)? = object["createdAt"],
-                  let date = TurnTraceEvent.parseISO8601(rawDate),
-                  case .object(let payload)? = object["payload"] else {
-                throw PersistenceCoreError.ioFailure("Damaged usage evidence: a model call has no readable date or payload.")
+        var latest: [String: Date] = [:]
+        for event in snapshot.events where event.kind == "llm.call" {
+            guard case .object(let payload) = event.payload else {
+                throw PersistenceCoreError.ioFailure("Damaged usage evidence: a model call has no readable payload.")
             }
-            guard date >= since, date <= now else { continue }
+            let date = event.ts
+            if let turn, event.turnId != turn { continue }
             let key: String
             if by == "day" { key = TurnTracePersistLane.dayString(from: date) }
+            else if by == "turn" { key = event.turnId.isEmpty ? "unknown" : event.turnId }
             else if case .string(let value)? = payload[by], !value.isEmpty { key = value }
             else { key = "unknown" }
+            latest[key] = max(latest[key] ?? date, date)
             groups[key, default: zero]["calls", default: 0] += 1
             totals["calls", default: 0] += 1
             for metric in metrics {
@@ -277,12 +263,16 @@ public struct TurnTraceRecentReader: Sendable {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions.insert(.withFractionalSeconds)
         let incomplete = snapshot.unreadable > 0 || snapshot.limitReached
+        let ordered = by == "turn"
+            ? groups.sorted { (latest[$0.key] ?? .distantPast, $0.key) > (latest[$1.key] ?? .distantPast, $1.key) }
+            : groups.sorted { $0.key < $1.key }
+        let shown = limit.map { Array(ordered.prefix($0)) } ?? ordered
         return .object([
             "status": .string(incomplete ? "incomplete" : totals["calls"] == 0 ? "unmeasured" : "ok"), "by": .string(by),
             "since": .string(formatter.string(from: since)), "until": .string(formatter.string(from: now)),
             "first_retained_detail_at": snapshot.firstRetainedAt.map { .string(formatter.string(from: $0)) } ?? .null,
             "coverage": .string("Recorded values only. Gaps and forgotten details cannot be estimated; record order does not prove a time boundary."),
-            "unreadable_details": .int(Int64(evidence.turns.unreadable)),
+            "unreadable_details": .int(Int64(snapshot.unreadable)),
             "limit_reached": .bool(snapshot.limitReached),
             "measurement": .string("""
                 Exact checked sums of recorded llm.call details, including standalone calls. missing_fields counts absent or null measurements; invalid \
@@ -290,11 +280,13 @@ public struct TurnTraceRecentReader: Sendable {
                 reads and creation; OpenAI input includes cached tokens. Retention and read damage limit coverage.
                 """),
             "totals": .object(counts(totals, missing: totalMissing)),
-            "groups": .array(groups.sorted { $0.key < $1.key }.map { key, values in
+            "groups": .array(shown.map { key, values in
                 var row = counts(values, missing: missing[key] ?? [:])
                 row[by] = .string(key)
+                if by == "turn" { row["last_call_at"] = latest[key].map { JSONValue.string(formatter.string(from: $0)) } ?? .null }
                 return .object(row)
             }),
+            "groups_omitted": .int(Int64(ordered.count - shown.count)),
         ])
     }
 }

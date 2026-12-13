@@ -15,27 +15,38 @@ extension ExperienceStore {
                 ORDER BY at DESC LIMIT 1
                 """, arguments: [end, conversation.map { "conversation:" + $0 }])
             let since = step ?? reply.flatMap(NativeTimestampFormat.parseISO8601FractionalFirst) ?? now.addingTimeInterval(-3600)
+            let known = Thought.Outcome.allCases.map(\.rawValue)
+            let evidence = Thought.Outcome.allCases.filter(\.isEvidence).map(\.rawValue)
+            let start = NativeTimestampFormat.fractionalZulu(since)
+            func marks(_ words: [String]) -> String { Array(repeating: "?", count: words.count).joined(separator: ",") }
+            let arguments = StatementArguments([end] + evidence + [start, end, Experience.answer(run: ""), start] + known)
             let rows = try Self.foldReadable(db, matching: """
                 experience.id IN (
-                    WITH recent AS (
+                    WITH thoughts AS NOT MATERIALIZED (
+                        SELECT id, kind, born, at, rowid, json_extract(born, '$.outcome.status') AS status
+                        FROM experience WHERE kind = 'thought' AND at <= ? AND json_extract(born, '$.steeredBy') = '[]'
+                    ), completed AS (
+                        SELECT id, kind, born, at, rowid FROM thoughts WHERE status IN (\(marks(evidence)))
+                        ORDER BY at DESC, rowid DESC LIMIT 1
+                    ), recent AS (
                         SELECT id, kind, born FROM experience WHERE at > ? AND at <= ?
                           AND kind IN ('heard', 'answer', 'message', 'thought', 'happening')
                         UNION
-                        SELECT id, kind, born FROM experience WHERE id = (
-                            SELECT t.id FROM experience t
-                            WHERE t.kind = 'thought' AND t.at <= ?
-                              AND json_extract(t.born, '$.outcome.status') IN ('hit', 'empty')
-                              AND json_extract(t.born, '$.steeredBy') = '[]'
-                            ORDER BY t.at DESC, t.rowid DESC LIMIT 1)
+                        SELECT id, kind, born FROM completed
                     )
                     SELECT id FROM recent
                     UNION SELECT value FROM recent, json_each(recent.born, '$.cause') WHERE recent.kind = 'answer'
-                    UNION SELECT 'answer:' || json_extract(born, '$.thought.run') FROM recent WHERE kind = 'thought'
+                    UNION SELECT ? || json_extract(born, '$.thought.run') FROM recent WHERE kind = 'thought'
+                    UNION SELECT id FROM (
+                        SELECT t.id FROM thoughts t WHERE t.at <= ? AND t.status NOT IN (\(marks(known)))
+                          AND t.at >= COALESCE((SELECT at FROM completed), '')
+                          AND NOT EXISTS (SELECT 1 FROM completed c WHERE c.at = t.at AND c.rowid > t.rowid)
+                        ORDER BY t.at DESC, t.rowid DESC LIMIT 1)
                 )
                 AND (experience.kind != 'happening'
                      OR (json_extract(experience.born, '$.happening.kind') IS NOT 'world'
                          AND json_extract(experience.born, '$.happening.kind') IS NOT 'self'))
-                """, arguments: [NativeTimestampFormat.fractionalZulu(since), end, end],
+                """, arguments: arguments,
                 order: "experience.at DESC, experience.rowid DESC")
             return (since, rows)
         }
@@ -65,7 +76,6 @@ extension ExperienceStore {
         var arguments = StatementArguments(kinds.map(\.rawValue))
         arguments += [cutoff, limit]
         let rows = try pool.read {
-            // A capped read keeps the newest births in the window (still returned oldest first): the latest thought is never the one dropped.
             try Self.foldReadable($0, matching: "experience.id IN (SELECT id FROM experience WHERE kind IN (\(marks)) AND at > ? ORDER BY at DESC LIMIT ?)",
                                   arguments: arguments, order: "experience.at, experience.rowid")
         }
@@ -75,7 +85,38 @@ extension ExperienceStore {
         return rows
     }
 
-    /// Recent life follows the last change, so an older act settling between replies is still in the window.
+    func acts(causedBy cause: String, bornAfter: Date) async throws -> [Experience] {
+        if let gap { throw NSError(domain: "Experiences", code: 1, userInfo: [NSLocalizedDescriptionKey: gap]) }
+        let pool = try recordedPool()
+        return try await pool.read {
+            try Self.fold($0, matching: """
+                experience.id IN (
+                    WITH RECURSIVE caused(id) AS (
+                        SELECT e.id FROM experience e WHERE e.kind = :kind AND e.at > :start
+                            AND CASE WHEN json_valid(e.born) THEN
+                                EXISTS (SELECT 1 FROM json_each(e.born, '$.cause') AS cause WHERE cause.value = :cause)
+                            END
+                        UNION
+                        SELECT e.id FROM experience e JOIN caused ON e.kind = :kind AND e.at > :start
+                            AND CASE WHEN json_valid(e.born) THEN
+                                EXISTS (SELECT 1 FROM json_each(e.born, '$.cause') AS cause WHERE cause.value = caused.id)
+                            END
+                    )
+                    SELECT id FROM caused)
+                """, arguments: ["kind": Experience.Kind.act.rawValue, "cause": cause,
+                                 "start": NativeTimestampFormat.fractionalZulu(bornAfter)])
+        }
+    }
+
+    package func acts(_ ids: [String]) async throws -> [Experience] {
+        if let gap { throw NSError(domain: "Experiences", code: 1, userInfo: [NSLocalizedDescriptionKey: gap]) }
+        guard !ids.isEmpty else { return [] }
+        let list = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
+        return try await recordedPool().read {
+            try Self.fold($0, matching: "experience.kind = 'act' AND experience.id IN (SELECT value FROM json_each(?))", arguments: [list])
+        }
+    }
+
     public func recentLife(after: Date?, through: Date, limit: Int, readOnly: Bool = false) async throws -> [Experience] {
         if let gap { throw NSError(domain: "Experiences", code: 1, userInfo: [NSLocalizedDescriptionKey: gap]) }
         var arguments: StatementArguments = [NativeTimestampFormat.fractionalZulu(through)]
@@ -96,7 +137,6 @@ extension ExperienceStore {
         }
     }
 
-    /// Only the destination's recorded delivery acceptance establishes when an answer was spoken.
     public func lastSpoken(in conversation: String, through: Date, readOnly: Bool = false) async throws -> Date? {
         if let gap { throw NSError(domain: "Experiences", code: 1, userInfo: [NSLocalizedDescriptionKey: gap]) }
         let pool = try readOnly ? recordedPool() : database()

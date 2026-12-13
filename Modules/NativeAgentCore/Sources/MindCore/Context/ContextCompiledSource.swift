@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `ContextCompiledSource.swift` | Compiled context source and its health |
+// Blueprint: | `ContextCompiledSource.swift` | Compiled descriptor, content hash and atoms. See `ContextStoredSource` for source health |
 
 public struct ContextCompiledSource: Codable, Equatable, Sendable {
     public let descriptor: ContextSourceDescriptor

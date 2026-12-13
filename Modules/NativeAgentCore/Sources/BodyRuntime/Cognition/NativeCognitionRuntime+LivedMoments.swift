@@ -29,11 +29,15 @@ extension NativeCognitionRuntime {
                 try await store.recordMomentAnswer(id, route: route)
             },
             recordOwed: { [weak self] turn in await self?.recordOwedMoment(turn) },
-            prepare: { [weak self] id, origin, reply in
+            prepare: { [weak self] id, origin, reply, judging in
                 guard let self else { throw LivedMomentPreparationFailure.local("The cognition runtime is unavailable.") }
-                return try await self.prepareMoment(id, origin: origin, reply: reply)
+                return try await self.prepareMoment(id, origin: origin, reply: reply, judging: judging)
             },
             meant: { [weak self] id, meaning in await self?.markMomentMeant(id, meaning: meaning) ?? false },
+            settlePart: { [weak self] id, part in
+                guard let store = await self?.cognitiveStore else { throw CognitivePersistenceError.storeUnavailable }
+                try await store.settleMomentParts(id, [part])
+            },
             lived: { [weak self] id in await self?.settleMoment(id, as: .lived) },
             refuse: { [weak self] id, reason in await self?.settleMoment(id, as: .refused, reason: reason) },
             unlived: { [weak self] in await self?.unlivedMoments() },
@@ -43,8 +47,6 @@ extension NativeCognitionRuntime {
         )
     }
 
-    /// Journal identity is the turn's `momentID`. A moment judged for settlement alone has no mind share: it is recorded facts-only, with no
-    /// admission. Failure to record leaves repair owed; an unrecorded turn cannot fold.
     func recordOwedMoment(_ turn: CognitiveMomentTurn) async -> String? {
         await bootstrap()
         guard let id = turn.momentID else { return nil }
@@ -62,7 +64,6 @@ extension NativeCognitionRuntime {
         let held: CognitiveDeferredTurnRecord?
         if !settlesOnly, let origin = turn.origin { held = await substrate.deferredTurnRecord(origin: origin) }
         else { held = nil }
-        // A turn whose held entry is gone (a restart between its row and its reply) is admitted again from its saved row.
         let admission: CognitiveDeferredTurnRecord?
         if let held { admission = held } else if !settlesOnly, !turn.isCareWake { admission = await readmission(turn) } else { admission = nil }
         let current = await substrate.forgettingEpochs()
@@ -92,9 +93,10 @@ extension NativeCognitionRuntime {
         }
     }
 
-    /// Keep the judgment's caring evidence on its journal entry so the fold needs no second sealed-request store.
-    func prepareMoment(_ id: String, origin: AfterTurnOrigin, reply: String) async throws -> AfterTurnContext {
+    func prepareMoment(_ id: String, origin: AfterTurnOrigin, reply: String, judging: Set<AfterTurnPart>) async throws -> AfterTurnContext {
         await bootstrap()
+        await enterDoor()
+        defer { leaveDoor() }
         guard let cognitiveStore, var row = await readMoment(id),
               row.state == .owed || row.state == .meant else {
             if Task.isCancelled { throw CancellationError() }
@@ -115,7 +117,8 @@ extension NativeCognitionRuntime {
         let context: AfterTurnContext
         do {
             context = try await substrate.afterTurnContext(record: record,
-                exchange: row.state == .owed ? origin.userMessage + "\n" + reply : nil,
+                exchange: judging.contains(.cares) ? origin.userMessage + "\n" + reply : nil,
+                refreshCaring: judging.contains(.caring),
                 careWakes: row.input?.turn?.isCareWake == true ? row.input?.turn?.careWakes ?? [] : [])
         } catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
@@ -125,7 +128,7 @@ extension NativeCognitionRuntime {
                 tap: "Repair the embedding owner in Settings → Memory. The moment remains owed.")
             throw LivedMomentPreparationFailure.embedding(error.localizedDescription)
         }
-        if row.state == .owed {
+        if judging.contains(.caring) {
             row.input?.deferred?.caring = context.caring
             do { try await cognitiveStore.saveMoment(row) } catch {
                 await noteMomentReadFailed(id, why: "caring request not saved: \(error)")
@@ -133,7 +136,9 @@ extension NativeCognitionRuntime {
             }
         }
         RepairOwed.settle(dataRoot, operation: "cognition.moment.read:" + id, evidence: .init(source: "lived_moments", id: id))
-        RepairOwed.settle(dataRoot, operation: "cognition.moment.context:" + id, evidence: .init(source: "lived_moments", id: id))
+        if judging.contains(.cares) {
+            RepairOwed.settle(dataRoot, operation: "cognition.moment.context:" + id, evidence: .init(source: "lived_moments", id: id))
+        }
         return context
     }
 
@@ -156,14 +161,15 @@ extension NativeCognitionRuntime {
 
     private func readmission(_ turn: CognitiveMomentTurn) async -> CognitiveDeferredTurnRecord? {
         guard let messageId = turn.messageId, !messageId.isEmpty,
-              let event = await SwiftNativeChatOrchestrationClient.savedUserRowEvent(
+              let event = await TurnRunner.savedUserRowEvent(
                 dataRoot: dataRoot, sessionId: turn.sessionId, messageId: messageId),
               turn.runId == nil || event.metadata["runId"] == turn.runId.map(JSONValue.string) else { return nil }
         return await substrate.admission(of: event)
     }
 
-    /// Persist meaning before applying it so interrupted folds can resume without another model judgment.
     func markMomentMeant(_ id: String, meaning: JSONValue) async -> Bool {
+        await enterDoor()
+        defer { leaveDoor() }
         guard let cognitiveStore, var row = await readMoment(id) else { return false }
         func current(_ meaning: JSONValue) -> JSONValue {
             guard case .object(var fields) = meaning, case .array(let cares)? = fields["cares"] else { return meaning }
@@ -174,10 +180,17 @@ extension NativeCognitionRuntime {
             })
             return .object(fields)
         }
-        if row.state == .meant { return row.meaning.map(current) == current(meaning) }
-        guard row.state == .owed, row.meaning == nil,
-              row.input?.deferred != nil || row.input?.factsOnly == true else { return false }
-        row.meaning = current(meaning)
+        if row.state == .meant {
+            guard let prior = row.meaning, let saved = AdaptiveMemoryPromoter.decodedMeaning(prior),
+                  let proposed = AdaptiveMemoryPromoter.decodedMeaning(meaning) else { return false }
+            if current(prior) == current(meaning) || saved.rejections == nil { return true }
+            guard let combined = AdaptiveMemoryPromoter.encodedMeaning(saved.adding(proposed)) else { return false }
+            row.meaning = current(combined)
+        } else {
+            guard row.state == .owed, row.meaning == nil,
+                  row.input?.deferred != nil || row.input?.factsOnly == true else { return false }
+            row.meaning = current(meaning)
+        }
         row.state = .meant
         do {
             try await cognitiveStore.saveMoment(row)
@@ -188,19 +201,18 @@ extension NativeCognitionRuntime {
         }
     }
 
-    /// Drop settled payloads but retain identity for deduplication.
     func settleMoment(_ id: String, as state: CognitiveMomentState, reason: String? = nil) async {
         if state == .lived {
             guard let row = await readMoment(id), row.state == .meant,
-                  row.input?.factsOnly == true || (row.input?.deferred != nil && row.foldSeq != nil
-                    && row.input?.folded == row.foldSeq) else { return }
+                  let meaning = row.meaning.flatMap(AdaptiveMemoryPromoter.decodedMeaning),
+                  meaning.rejections?.isEmpty != false,
+                  AfterTurnPart.allCases.allSatisfy({ row.partProgress[$0]?.settled == true }) else { return }
         }
         do { try await cognitiveStore?.settleMoment(id, as: state, reason: reason) } catch {
             nativeLog("cognition: moment %@ not settled %@: %@", id, state.rawValue, String(describing: error))
         }
     }
 
-    /// Refuse moments from another life so backup restoration cannot replay old effects into a new one.
     func unlivedMoments() async -> [CognitiveLivedMoment]? {
         await bootstrap()
         let life: String
@@ -216,14 +228,11 @@ extension NativeCognitionRuntime {
         return live
     }
 
-    /// The mind's own work after a reply and at night reads cares through the warm embedder, so it warms the one it needs and awaits that load
-    /// by its own completion: a cold model is loaded, never a reason that work stays owed. A live turn's preparation never loads it.
     public func warmEmbedderForOwnWork() async throws {
         guard await substrate.configurationSnapshot().enabled else { return }
-        try await SwiftNativeMemoryV2.resolvedOwner(dataRoot: dataRoot).warmUpEmbedder()
+        try await MemoryStore.resolvedOwner(dataRoot: dataRoot).warmUpEmbedder()
     }
 
-    /// Retain settled identity beyond redelivery while bounding journal growth; unsettled rows never expire.
     static let settledMomentRetention: TimeInterval = 30 * 24 * 60 * 60
 
     func liveOwedMomentsAtWake() async {
@@ -236,7 +245,6 @@ extension NativeCognitionRuntime {
         await AdaptiveMemoryPromoter.shared.drainOwedMomentsAtWake()
     }
 
-    /// An unrecorded turn cannot change the agent; retain a named repair obligation and still attempt its receipt.
     func noteMomentUnrecorded(_ id: String, why: String) async {
         nativeLog("cognition: lived moment %@ not recorded, not folded: %@", id, why)
         RepairOwed.owe(dataRoot, id: "cognition.moment.unrecorded:" + id, kind: .run,
@@ -248,10 +256,11 @@ extension NativeCognitionRuntime {
         ]))
     }
 
-    /// Wrong-shaped stored meaning is damage, never permission to judge again.
     private func checkedMeaning(_ row: CognitiveLivedMoment) async throws -> CognitiveLivedMoment? {
-        if let meaning = row.meaning, AdaptiveMemoryPromoter.decodedMeaning(meaning) == nil {
-            try await cognitiveStore?.refuseUnreadableMoment(row.id, why: "meaning_json: invalid interpretation shape")
+        guard let raw = row.meaning else { return row }
+        guard let interpretation = AdaptiveMemoryPromoter.decodedMeaning(raw),
+              row.partProgress.keys.allSatisfy(interpretation.accepted) else {
+            try await cognitiveStore?.refuseUnreadableMoment(row.id, why: "meaning_json: invalid interpretation or part progress")
             return nil
         }
         return row
@@ -263,7 +272,6 @@ extension NativeCognitionRuntime {
             guard let row = try await cognitiveStore.loadMoment(id) else { return nil }
             return try await checkedMeaning(row)
         } catch {
-            // A cancelled read failed nothing; the moment stays owed and owes no repair.
             if error is CancellationError || Task.isCancelled { return nil }
             await noteMomentReadFailed(id, why: String(describing: error))
             return nil
@@ -294,8 +302,6 @@ extension NativeCognitionRuntime {
             tap: "Settings → Doctor")
     }
 
-    /// A moment that lived was read, and a journal that reads has been read: neither owes a read repair.
-    /// Paid at opening, because settlement is a queued write that a quit can lose.
     func settleReadRepairsAlreadyPaid() async {
         guard let cognitiveStore, let open = try? await ExperienceStore.at(dataRoot).open() else { return }
         let prefix = "cognition.moment.read:"

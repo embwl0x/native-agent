@@ -21,9 +21,14 @@ struct DreamLesson: Sendable, Codable {
         self.from = from
         self.kind = kind
     }
+
+    private init(lesson: String, from: String, kind: String) {
+        (self.lesson, self.from, self.kind) = (lesson, from, kind)
+    }
+
+    func citing(_ line: String) -> DreamLesson { DreamLesson(lesson: lesson, from: line, kind: kind) }
 }
 
-/// Use the dream's own judgment rather than later lexical inference; unknown judgment grants no outreach eligibility.
 public struct DreamClaim: Sendable, Codable {
     public var provenance: DreamEntryProvenance
     public var gentle: Bool?
@@ -45,7 +50,6 @@ public struct DreamClaim: Sendable, Codable {
         try container.encode(aboutOwner, forKey: .aboutOwner)
     }
 
-    /// Absent judgments remain unknown; only trailing section blocks establish them.
     public static func read(in content: String) -> [DreamClaimSection<Self>] {
         DreamEntryProvenance.readClaims(in: content)
     }
@@ -61,7 +65,7 @@ struct DreamPayload: Decodable, Sendable {
     let surprisingMoments: [String]
     let claims: [DreamClaim]
     let cares: [String]
-    let lessons: [DreamLesson]
+    private(set) var lessons: [DreamLesson]
     let careMerges: [CognitiveCareMerge]
     let careStanceChanges: [CognitiveCareStanceChange]
     private(set) var traits: [CognitiveSelfKnowledge.Trait]
@@ -76,6 +80,17 @@ struct DreamPayload: Decodable, Sendable {
         story.removeAll { !$0.shownBy.allSatisfy(night.selfChangeRefs.contains) }
         people.removeAll { !night.selfPeople.contains($0.person) }
         drops.total += proposed - (traits.count + story.count + people.count)
+    }
+
+    mutating func bindLessons(to surprises: String) {
+        let given = DreamSurprises.entries(in: surprises)
+        let offered = lessons.count
+        lessons = lessons.compactMap { lesson in
+            let cited = lesson.from.hasPrefix(DreamSurprises.entryPrefix)
+                ? String(lesson.from.dropFirst(DreamSurprises.entryPrefix.count)) : lesson.from
+            return given.contains(cited) ? lesson.citing(cited) : nil
+        }
+        drops.total += offered - lessons.count
     }
 
     private enum CodingKeys: String, CodingKey {

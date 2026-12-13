@@ -2,7 +2,6 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `ToolSignature.swift` | `call`, `doorArgs`: checked argument shapes |
-// Required object names remain renderable without properties; explicit open-object door shapes preserve unconstrained arguments.
 
 public enum ToolSignature {
     private static func properties(_ data: Data) throws -> (props: [String: [String: Any]], required: Set<String>) {
@@ -10,7 +9,6 @@ public enum ToolSignature {
             throw ToolFailureError("The action's parameter schema is not an object. Repair its schema before reading its arguments or running it.",
                 effects: .none, code: "tool_schema_unavailable")
         }
-        // JSON Schema permits an object without named property declarations, including a required list whose values are otherwise unconstrained.
         let props: [String: Any]
         if let value = raw["properties"] {
             guard let declared = value as? [String: Any] else {
@@ -38,7 +36,7 @@ public enum ToolSignature {
             visible[key] = property
         }
         for key in required where props[key] == nil && key != "__session_id" {
-            visible[key] = [:] // A required name with no property schema accepts any value.
+            visible[key] = [:]
         }
         return (visible, required)
     }
@@ -54,6 +52,12 @@ public enum ToolSignature {
             return any.compactMap(type).first { $0 != "null" }
         }
         return nil
+    }
+
+    private static func choices(_ property: [String: Any]) -> [String]? {
+        guard let values = property["enum"] as? [Any],
+              let strings = values.filter({ !($0 is NSNull) }) as? [String], !strings.isEmpty else { return nil }
+        return strings
     }
 
     private static func shape(_ property: [String: Any], depth: Int = 0) -> String {
@@ -74,9 +78,16 @@ public enum ToolSignature {
             guard depth <= 1, let props = property["properties"] as? [String: Any], !props.isEmpty else { return "{}" }
             let required = Set(property["required"] as? [String] ?? [])
             let keys = props.keys.sorted { a, b in required.contains(a) != required.contains(b) ? required.contains(a) : a < b }
-            return "{" + keys.map { $0 + (required.contains($0) ? "*" : "") }.joined(separator: ",") + "}"
+            let fields = keys.map { key in
+                let field = props[key] as? [String: Any] ?? [:]
+                let alternatives = (field["anyOf"] ?? field["oneOf"]) as? [[String: Any]] ?? []
+                let values = choices(field) ?? alternatives.compactMap(choices).flatMap { $0 }
+                let inner = values.isEmpty && type(field) == "object" ? shape(field, depth: depth + 1) : "{}"
+                return key + (required.contains(key) ? "*" : "") + (values.isEmpty ? (inner == "{}" ? "" : ":" + inner) : ":" + values.joined(separator: "|"))
+            }
+            return "{" + fields.joined(separator: ",") + "}"
         default:
-            if let values = property["enum"] as? [String], (1...8).contains(values.count) { return values.joined(separator: "|") }
+            if let values = choices(property) { return values.joined(separator: "|") }
             return type(property) == nil ? "any" : "str"
         }
     }
@@ -94,7 +105,6 @@ public enum ToolSignature {
         return name + "(" + parts.joined(separator: ", ") + ")"
     }
 
-    /// Use `?` only for omittable/null fields and omit `:str` to keep action signatures compact.
     public static func doorArgs(_ parametersJSON: Data) throws -> [String] {
         let (props, required) = try properties(parametersJSON)
         return ordered(props, required).map { key in
@@ -130,7 +140,6 @@ public enum ToolSignature {
             return .object(["type": .string("string"),
                 "enum": .array(shape.split(separator: "|").map { .string(String($0)) })])
         }
-        // Short names and JSON Schema's own both name a type; an unlisted name silently made offset?:number a string ("0").
         let type = ["int": "integer", "integer": "integer", "num": "number", "number": "number", "bool": "boolean", "boolean": "boolean",
                     "object": "object", "array": "array"][shape] ?? "string"
         return .object(["type": .string(type)])
@@ -165,7 +174,6 @@ public enum ToolSignature {
         }
     }
 
-    /// Match signature argument order and omit auto-filled fields so field help agrees with callable input.
     public static func argumentNames(_ parametersJSON: Data) throws -> (required: [String], optional: [String]) {
         let (props, required) = try properties(parametersJSON)
         let all = ordered(props, required)

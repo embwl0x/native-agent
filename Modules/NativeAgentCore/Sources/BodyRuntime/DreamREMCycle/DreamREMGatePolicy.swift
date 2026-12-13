@@ -18,12 +18,11 @@ public struct DreamREMGatePolicy: Sendable, Equatable {
         self.remCycleEnabled = remCycleEnabled
     }
 
-    /// Resolve all flags from the same validated authority snapshot.
     public init(policy: [String: JSONValue]) throws {
         try self.init(
-            dreamScheduler: SwiftNativeTrustCenter.policyFlag(policy, block: "trainingPolicy", key: "dream_scheduler", default: true),
-            dreamCycleEnabled: SwiftNativeTrustCenter.policyFlag(policy, block: "personalityPolicy", key: "dream_cycle_enabled", default: true),
-            remCycleEnabled: SwiftNativeTrustCenter.policyFlag(policy, block: "trainingPolicy", key: "rem_cycle_enabled", default: true)
+            dreamScheduler: TrustCenter.policyFlag(policy, block: "trainingPolicy", key: "dream_scheduler", default: true),
+            dreamCycleEnabled: TrustCenter.policyFlag(policy, block: "personalityPolicy", key: "dream_cycle_enabled", default: true),
+            remCycleEnabled: TrustCenter.policyFlag(policy, block: "trainingPolicy", key: "rem_cycle_enabled", default: true)
         )
     }
 

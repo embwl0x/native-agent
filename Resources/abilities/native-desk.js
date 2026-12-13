@@ -279,11 +279,13 @@ function face(input) {
         && !(item.status === "blocked" || item.status === "flag" || (item.waitingOn !== null && item.waitingOn !== ""))
         && !families.has(item.handle);
     function projectLine(item) {
-        const named = (item.plan === null ? [] : item.plan.blockers).map(h => byHandle.get(h)).filter(Boolean).map(i => i.title);
+        const blockers = item.plan === null ? [] : item.plan.blockers;
+        const named = blockers.map(h => byHandle.get(h)).filter(Boolean).map(i => i.title);
         if (named.length) {
             const more = named.length - 1;
             return "Held by " + line(named[0], 70) + (more > 0 ? " and " + spelled(more) + " more." : ".");
         }
+        if (blockers.length) return stuckReason(item);
         const kids = input.items.filter(kid => kid.parent === item.handle && !terminal(kid) && ready(kid));
         for (const status of ["now", "next", "todo"]) {
             const next = kids.find(kid => kid.status === status);
@@ -372,6 +374,7 @@ function face(input) {
 
     // Other work the overview reads, apart from what the board already shows.
     const overview = {};
+    let recentRemainder = null;
     if (input.overview !== null) {
         const onBoard = new Set(input.items.map(item => item.handle));
         for (const [id, title, source] of [["attention", "Needs you", input.overview.needsYou],
@@ -380,9 +383,16 @@ function face(input) {
                 title: r.title, detail: id === "attention" && gone.inbox !== null && ["approval","inbox"].includes(r.kind)
                     ? r.summary + " · " + gone.inbox : r.summary, value: r.state, at: r.at,
                 tone: id === "attention" ? "attention" : "done", open: open(r.id)}));
-            if (rows.length || source.omitted > 0) overview[id] = row({id, title, style: "timeline",
-                footer: source.omitted > 0 ? source.omitted + " more items remain in the board, Activity and history." : null, rows});
+            const remainder = source.omitted > 0 ? source.omitted + " more items remain in the board, Activity and history." : null;
+            if (id === "recent-work" && !rows.length) recentRemainder = remainder;
+            else if (rows.length || remainder !== null) overview[id] = row({id, title, style: "timeline", footer: remainder, rows});
         }
+    }
+    if (recentRemainder !== null) {
+        const home = board["done-today"];
+        if (home) home.footer = home.footer ? home.footer + "\n" + recentRemainder : recentRemainder;
+        else overview["recent-work"] = {id: "recent-work", style: "note",
+            rows: [{id: "recent-work:remainder", title: recentRemainder, tone: "quiet"}]};
     }
 
     // The tools stay within reach at the top; then what waits, what I made, the work under way; what is set aside, the readings and what is

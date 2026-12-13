@@ -10,7 +10,6 @@ import NativeAgentShared
 
 struct AgentWorld: Sendable {
     var records: [AgentConversationRecord] = []
-    /// Keep handed-off helper entry IDs so delivered results do not announce twice.
     var handed: Set<String> = []
     var chats: [AgentScreen.BridgeChat] = []
     var contacts: [AgentScreen.Contact] = []
@@ -35,7 +34,6 @@ struct AgentWorld: Sendable {
     var approvals: [ApprovalRecord] = []
     var trials: [TrialLevers.Line] = []
     var reviews: (count: Int, capped: Bool) = (0, false)
-    /// Count an approval's inbox card only once under OwnerAttentionPolicy.
     var asks = 0
     var newestAsk: String?
     var phonePlaces: [PhonePlaceEvent] = []
@@ -45,7 +43,6 @@ struct AgentWorld: Sendable {
     var unread: [String] = []
     var pending: [String] = []
     var failures: [String: String] = [:]
-    /// Identity of each retained source result, including a failure. Home reuses only derivations of these exact owner readings.
     var readings: [String: (identity: UUID, at: Date)] = [:]
     var oldest: Date?
     var profile: PersonalityProfile?
@@ -54,11 +51,11 @@ struct AgentWorld: Sendable {
     var queueEvidence: (revision: String, context: MyQueue.Context, conditions: [String: Experience])?
     var asksToOpen: [InboxItemRecord] = []
     var windows: [MacRoomWindow] = []
-    var mailPreviewAllowed: Bool?
 
     struct MindLine: Sendable {
         let thought: Experience
         let attended: [Experience]
+        let consequences: [Consequence]
     }
 
     var dayDoors: [String] {

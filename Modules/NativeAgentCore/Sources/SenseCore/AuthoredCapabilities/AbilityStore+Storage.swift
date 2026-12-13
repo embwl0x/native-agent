@@ -41,6 +41,97 @@ extension AbilityStore {
         return .object(result)
     }()
 
+    package enum TrialVerdict: String, CaseIterable, Sendable {
+        case kept, setAside = "set_aside", superseded
+    }
+
+    package static func retainedTrialVerdict(_ record: JSONValue) -> TrialVerdict? {
+        record.objectValue?["verdict"]?.stringValue.flatMap(TrialVerdict.init(rawValue:))
+    }
+
+    package struct TrialRecord: Sendable {
+        package struct Closure: Sendable {
+            package let at: Date
+            package let verdict: TrialVerdict
+            package let by: String
+            package let why: String?
+        }
+
+        package let version: String
+        package let kept: String
+        package let why: String?
+        package let opening: (text: String, date: Date)?
+        package let closure: Closure?
+
+        package var displayIssue: String? {
+            switch (why == nil, opening == nil) {
+            case (true, true): "The trial reason and opening time are unreadable."
+            case (true, false): "The trial reason is unreadable."
+            case (false, true): "The trial opening time is unreadable."
+            case (false, false): nil
+            }
+        }
+    }
+
+    package struct OpenTrial: Sendable {
+        package let version: String
+        package let kept: String
+        package let opened: String
+        package let openedAt: Date
+        package let keptTurns: JSONValue?
+    }
+
+    package static func openTrial(id: String, row: JSONValue?) throws -> OpenTrial? {
+        guard let trial = row?.objectValue?["trial"] else { return nil }
+        let field = "state.\(id).trial"
+        let record = try trialRecord(trial, field: field, closed: false)
+        guard record.why != nil, let opening = record.opening else {
+            throw failure("Expected a reason and opening time in the trial at \(field).")
+        }
+        if let aside = trial.objectValue?["aside"] {
+            guard let marker = aside.objectValue, let version = marker["version"]?.stringValue, !version.isEmpty,
+                  marker["why"] == nil || marker["why"]?.stringValue != nil else {
+                throw failure("Invalid set-aside marker at \(field).aside.")
+            }
+        }
+        return OpenTrial(version: record.version, kept: record.kept, opened: opening.text, openedAt: opening.date,
+            keptTurns: trial.objectValue?["kept_turns"])
+    }
+
+    package static func latestTrial(id: String, row: JSONValue) throws -> TrialRecord? {
+        if let open = row.objectValue?["trial"] { return try trialRecord(open, field: "state.\(id).trial", closed: false) }
+        guard let saved = row.objectValue?["trials"] else { return nil }
+        guard let trials = saved.arrayValue else { throw failure("Invalid trial history at state.\(id).trials.") }
+        guard let last = trials.last else { return nil }
+        return try trialRecord(last, field: "state.\(id).trials[\(trials.count - 1)]", closed: true)
+    }
+
+    private static func trialRecord(_ value: JSONValue, field: String, closed: Bool) throws -> TrialRecord {
+        guard let record = value.objectValue, let version = record["version"]?.stringValue, !version.isEmpty,
+              let kept = record["kept"]?.stringValue, !kept.isEmpty else {
+            throw failure("Expected the version and kept version in the trial at \(field).")
+        }
+        let opening = record["opened"]?.stringValue.flatMap { text in
+            NativeTimestampFormat.parseISO8601(text).map { (text, $0) }
+        }
+        let closure: TrialRecord.Closure?
+        if closed {
+            guard let at = record["closed"]?.stringValue.flatMap(NativeTimestampFormat.parseISO8601),
+                  let verdict = retainedTrialVerdict(value),
+                  let by = record["by"]?.stringValue, trialDeciders.contains(by),
+                  record["set_aside_why"] == nil || record["set_aside_why"]?.stringValue != nil else {
+                throw failure("Expected a closing time, verdict and decider in the trial at \(field).")
+            }
+            closure = .init(at: at, verdict: verdict, by: by, why: record["set_aside_why"]?.stringValue)
+        } else {
+            guard record["closed"] == nil, record["verdict"] == nil, record["by"] == nil else {
+                throw failure("The open trial at \(field) contains closure fields.")
+            }
+            closure = nil
+        }
+        return TrialRecord(version: version, kept: kept, why: record["why"]?.stringValue, opening: opening, closure: closure)
+    }
+
     func readFile(id: String, slot: Slot) throws -> File? {
         _ = try Self.fileName(id: id, slot: slot, pathExtension: "js")
         while true {
@@ -63,7 +154,6 @@ extension AbilityStore {
             throw failure("Ability storage cannot follow symbolic links: \(url.path).")
         }
     }
-    /// Inventory reports each unreadable file separately; only a folder read failure prevents the whole catalog.
     public struct Inventory: Sendable {
         public struct Damaged: Sendable {
             public let id: String
@@ -181,7 +271,7 @@ extension AbilityStore {
         let data = try Self.encode(file)
         writing()
         let other = try path(id: file.id, slot: slot, pathExtension: file.pathExtension == "js" ? "md" : "js")
-        try SwiftNativePersistenceCore.writeDataAtomicDurable(data, to: destination)
+        try DurableFiles.writeDataAtomicDurable(data, to: destination)
         if FileManager.default.fileExists(atPath: other.path) { try FileManager.default.removeItem(at: other) }
         _ = try? fileSnapshot()
         if slot == .current { Self.DidChange(path: root.appendingPathComponent(file.id).path).post() }
@@ -204,7 +294,7 @@ extension AbilityStore {
     public static func decode(_ url: URL) throws -> File {
         try decodeContents(checkedBytes(url).0, at: url)
     }
-    private static func checkedBytes(_ url: URL) throws -> (Data, String) {
+    static func checkedBytes(_ url: URL) throws -> (Data, String) {
         let descriptor = try VerifiedPath.open(url, flags: O_RDONLY | O_NONBLOCK)
         defer { _ = Darwin.close(descriptor) }
         var info = stat()
@@ -254,12 +344,12 @@ extension AbilityStore {
     }
     func stateRevision() throws -> String {
         let url = root.appendingPathComponent("state.json")
-        let revision = try Self.fileRevision(url)
         do {
+            let revision = try Self.fileRevision(url)
             if revision == "missing" { try Self.checkPath(url) }
             else { try VerifiedPath.confirmNoSymlink(url) }
-        } catch { throw repairFailure(source: url, detail: error.localizedDescription) }
-        return revision
+            return revision
+        } catch { throw stateRepairFailure(error) }
     }
     func readState() throws -> [String: JSONValue] {
         try accountingSnapshot().value.rows
@@ -310,22 +400,11 @@ extension AbilityStore {
             guard read.1 == revision else { throw ReadingChanged() }
             bytes = read.0
         } catch is ReadingChanged { throw ReadingChanged() }
-        catch { throw repairFailure(source: url, detail: error.localizedDescription) }
+        catch { throw stateRepairFailure(error) }
         do {
             return try Self.decodeState(bytes)
         }
-        catch {
-            throw ToolFailureError("""
-                Ability run state is unreadable: \(error.localizedDescription) Read abilities/state.json with files.read, recover its state object without \
-                inventing run evidence, then pass state to abilities.restore_state. Saved bytes were preserved.
-                """, effects: .none,
-                owner: "abilities/state.json", nextCall: ToolFailureError.call("app", ["action": .string("files.read"), "args": .object(["path": .string(url
-                    .path)])]),
-                instruction: """
-                    After reconstructing state, call abilities.restore_state with state and expected_digest: \
-                    \(SHA256Hex.of(bytes)).
-                    """)
-        }
+        catch { throw stateRepairFailure(error) }
     }
     static func decodeState(_ bytes: Data) throws -> [String: JSONValue] {
         guard case .object(let values) = try JSONValue.parse(bytes), values.values.allSatisfy({ $0.objectValue != nil }) else {
@@ -349,7 +428,6 @@ extension AbilityStore {
         guard let fields = value.objectValue else { throw failure("Invalid accounting object at \(field).") }
         return fields
     }
-    private static let runOutcomes = ["ok", "cut", "network", "error", "refused"]
     static func outcomeCount(_ evidence: [String: JSONValue], at path: String, names: [String] = runOutcomes) throws -> Int64 {
         var total: Int64 = 0
         for name in names {
@@ -395,7 +473,6 @@ extension AbilityStore {
         }
     }
 
-    /// The trial reader and store admission share the exact counter, hour and histogram laws. No multiplication in integer space.
     static func tallyCounters(_ evidence: [String: JSONValue], at path: String) throws -> (uses: Int, misses: Int, surprises: Int, rounds: [Int: Int]) {
         func add(_ a: Int64, _ b: Int64, _ field: String) throws -> Int64 {
             let (sum, overflow) = a.addingReportingOverflow(b)
@@ -428,17 +505,24 @@ extension AbilityStore {
             guard surpriseKinds.contains(kind) else { throw failure("Unknown accounting surprise at \(path).surprise.\(kind).") }
             surprises = try add(surprises, counter(value, field: path + ".surprise." + kind), path + ".surprise")
         }
-        var rounds: [Int: Int] = [:], tries: Int64 = 0
-        for (key, value) in try accountingObject(evidence["rounds"], field: path + ".rounds") {
-            guard let n = Int(key), n >= 0, String(n) == key else { throw failure("Invalid accounting round bucket at \(path).rounds.\(key).") }
-            let count = try counter(value, field: path + ".rounds." + key)
-            tries = try add(tries, count, path + ".rounds")
-            guard tries <= uses, let count = Int(exactly: count) else { throw failure("Accounting round uses exceed \(path).count.") }
-            rounds[n] = count
-        }
+        let rounds = try roundHistogram(evidence["rounds"], at: path, uses: uses)
         guard let uses = Int(exactly: uses), let misses = Int(exactly: misses), let surprises = Int(exactly: surprises) else {
             throw failure("Accounting tally exceeds the integer range at \(path).")
         }
         return (uses, misses, surprises, rounds)
+    }
+
+    package static func roundHistogram(_ value: JSONValue?, at path: String, uses: Int64) throws -> [Int: Int] {
+        var rounds: [Int: Int] = [:], tries: Int64 = 0
+        for (key, value) in try accountingObject(value, field: path + ".rounds") {
+            guard let n = Int(key), n >= 0, String(n) == key else { throw failure("Invalid accounting round bucket at \(path).rounds.\(key).") }
+            let count = try counter(value, field: path + ".rounds." + key)
+            let (total, overflow) = tries.addingReportingOverflow(count)
+            guard !overflow else { throw failure("Accounting counter overflow at \(path).rounds.") }
+            guard total <= uses, let bucketUses = Int(exactly: count) else { throw failure("Accounting round uses exceed \(path).count.") }
+            tries = total
+            rounds[n] = bucketUses
+        }
+        return rounds
     }
 }

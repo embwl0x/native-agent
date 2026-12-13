@@ -10,7 +10,6 @@ public struct DeskHold: Codable, Sendable, Equatable {
     public var at: Date
 }
 
-/// Only a stopped run with a retained checkpoint can refuse another caller.
 public struct DeskHoldConflict: LocalizedError, Sendable {
     public let holder: DeskHold
     let subject: String
@@ -39,7 +38,7 @@ public struct DeskHoldConflict: LocalizedError, Sendable {
     }
 }
 
-extension SwiftNativeDeskStore {
+extension DeskStore {
     var holdsPath: URL { deskDir.appendingPathComponent("holds.json") }
 
     private func retainedRun(_ hold: DeskHold) throws -> Bool {
@@ -61,7 +60,6 @@ extension SwiftNativeDeskStore {
         }
     }
 
-    /// A stopped run reserves its journaled items through its retained checkpoint.
     @concurrent public func hold(_ refs: [String], run: String, session: String?) async throws -> [String] {
         try await editHolds { holds, state in
             var names: [String] = []
@@ -75,7 +73,6 @@ extension SwiftNativeDeskStore {
         }
     }
 
-    /// Taking up a stopped run releases its reservations, without consuming its checkpoint.
     @concurrent public func passHolds(run: String) async throws -> [String: DeskHold] {
         try await editHolds { holds, _ in
             let passed = holds.filter { $0.value.by == "run " + run }
@@ -84,7 +81,6 @@ extension SwiftNativeDeskStore {
         }
     }
 
-    /// A refused resume restores its reservations without stealing another stopped run's items.
     @discardableResult
     @concurrent public func returnHolds(_ passed: [String: DeskHold]) async throws -> [String] {
         guard !passed.isEmpty else { return [] }
@@ -100,14 +96,12 @@ extension SwiftNativeDeskStore {
     }
 
     static func holdItem(_ ref: String, _ state: DeskState) -> DeskItem? {
-        var key = ref.trimmingCharacters(in: .whitespacesAndNewlines)
-        if key.lowercased().hasPrefix("desk.") { key = String(key.dropFirst(5)) }
+        let key = DeskState.exactNumber(ref.trimmingCharacters(in: .whitespacesAndNewlines))
         return state.items.first { !$0.status.isTerminal && ($0.handle == key || $0.alias == key) }
     }
 
-    /// The sole editor drops non-run markers and reservations without an open item or retained checkpoint.
     @concurrent private func editHolds<T: Sendable>(_ edit: @Sendable (inout [String: DeskHold], DeskState) throws -> T) async throws -> T {
-        try await SwiftNativePersistenceCore.withFileLock(opsPath) {
+        try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
             let state = Self.compact(base: feed.base, feed.ops)
             return try editHoldsUnlocked(in: state) { try edit(&$0, state) }
@@ -130,7 +124,7 @@ extension SwiftNativeDeskStore {
         holds = try holds.filter { try open.contains($0.key) && retainedRun($0.value) }
         let result = try edit(&holds)
         if holds != before {
-            try SwiftNativePersistenceCore.writeDataAtomicDurable(try JSONEncoder().encode(holds), to: holdsPath)
+            try DurableFiles.writeDataAtomicDurable(try JSONEncoder().encode(holds), to: holdsPath)
         }
         return result
     }

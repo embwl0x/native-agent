@@ -13,10 +13,6 @@ record changes.
 | [North Star](NORTHSTAR.md) | Product intent: one mind, no theater, flows like a body, the agent is the app; each clause's Reach, the line above what is built |
 | [The agent is the app](AGENT_IS_THE_APP.md) | The current part, turn-program, wake and Face owners |
 | [AGENTS.md](../AGENTS.md) | Rules for agents (and people) working on this repository |
-| [README](../README.md) and [Getting started](GETTING_STARTED.md) | What to install, how to connect a model and how to start a conversation |
-| [Project Status](../PROJECT_STATUS.md) | What the checkout implements and what depends on a live service or surface |
-| [North Star](NORTHSTAR.md) and [The agent is the app](AGENT_IS_THE_APP.md) | The product's design and its laws |
-| [AGENTS.md](../AGENTS.md) | How to work on the checkout and verify a change |
 | [Architecture Blueprint](ARCHITECTURE_BLUEPRINT.md) | The path from a behavior to its owner, with source-owned tables |
 
 ## Using NativeAgent
@@ -34,14 +30,6 @@ record changes.
 | [Agent conversations](agent-communication.md), [Grok Bot connection](grok-bot-connection.md) | Talking to other agents and peers |
 | [Settings](SETTINGS.md) | Mac and iPhone settings, model accounts, permissions, pairing, and data |
 | [Where things are](WHERE_THINGS_ARE.md) | Window pages, chat controls, menus, shortcuts, and iPhone screens |
-| [User and Agent Guide](USER_GUIDE.md), [Settings](SETTINGS.md) and [Where things are](WHERE_THINGS_ARE.md) | How to use the app, configure it and find its controls |
-| [Desk](DESK.md) | What a work item means and how it waits, moves and settles |
-| [Siri and notification actions](siri-notification-actions.md) | How to reach the named agent and answer a system notification |
-| [Support](../SUPPORT.md) | How to install, pair, update and troubleshoot |
-| [Privacy](../PRIVACY.md), [Security](../SECURITY.md) and [Threat model](threat-model.md) | What data and authority cross a boundary |
-| [Data bounds](data-bounds.md) | What state the app retains and for how long |
-| [Mobile companion](mobile_companion.md), [iPhone approval pairing](ios-device-pairing.md), [APNs push](apns-push.md) and [iOS sharing](ios-sharing.md) | How the phone pairs, exchanges signed work and receives or shares content |
-| [Agent conversations](agent-communication.md) and [Grok Bot connection](grok-bot-connection.md) | How to reach another agent and connect a peer |
 
 ## Following a behavior
 
@@ -65,29 +53,28 @@ record changes.
 | [Automated systems](AUTOMATED_SYSTEMS.md) | The clock, background services and Doctor readings |
 | [Subconscious](SUBCONSCIOUS.md), [Cognition wiring](COGNITION_WIRING.md), [Organism](ORGANISM.md) | Inner life, attention and checked thought words |
 | [Continuous cognitive substrate](CONTINUOUS_COGNITIVE_SUBSTRATE.md) | Owner map from durable experience to the next turn |
-| [Jev (retired)](JEV.md) | Retirement and legacy-data guidance |
-| [Continuous cognitive substrate](CONTINUOUS_COGNITIVE_SUBSTRATE.md) | The substrate engineering boundaries |
 | [Protected credential path](JEV.md) | The file-access owners for the Jev credential path |
 | [Chrome surface](../Extensions/NativeAgentChrome/README.md), [Chrome protocol](../Extensions/NativeAgentChrome/protocol/PROTOCOL.md) | Group-owned tabs, trusted text/key input, document-selected DOM/picture reads and effect/cleanup evidence |
 | [Image generation](IMAGE_GENERATION.md) | Image requests, Work routing and artifact receipts |
-| [Skill manifest spec](skill_manifest_spec.md), [example manifests](example_manifests/), [Approval schema](approval-schema.md) | Formats |
-| [Image generation](IMAGE_GENERATION.md) | Specific integrations |
 | [Ability manifest](skill_manifest_spec.md) | Declaration, admission, execution, wakes, notebooks and faces for authored parts |
 | [Approval action schema](approval-schema.md) | Signed phone requests and the Mac-owned decision and execution receipts |
 | [Connector documentation pointers](example_manifests/) | Six JSON files pointing to [One Door](ONE_DOOR.md) for current action discovery |
+
+## Starting in source
+
 | Document | Start in source |
 |---|---|
 | [Internal Workings](INTERNAL_WORKINGS.md) and [Capabilities](CAPABILITIES.md) | `NativeAgentEngine` for composition. Use the blueprint for the type behind each capability. |
-| [Anatomy of a Turn](ANATOMY_OF_A_TURN.md), [Turn resilience](TURN_RESILIENCE.md) and [Stop](STOP.md) | `TurnAdmission` for ingress and arrivals, `SwiftNativeChatOrchestrationClient` for execution and settlement |
+| [Anatomy of a Turn](ANATOMY_OF_A_TURN.md), [Turn resilience](TURN_RESILIENCE.md) and [Stop](STOP.md) | `TurnAdmission` for ingress and arrivals, `TurnRunner` for execution and settlement |
 | [Session conversations](session-conversations.md) and [Conversation context history](conversation-context-history.md) | `ConversationHistory` for exchange history and `SessionHistoryTail` for model replay |
 | [One Door](ONE_DOOR.md) and [Approval schema](approval-schema.md) | `AppToolExecutor` and `AppActions` for the door, `ApprovalExecution` for approval effects |
 | [Part manifest](skill_manifest_spec.md) and [Example manifests](example_manifests/) | `AbilityStore` for part storage, `Parts` for authored operations and `OwnedProgramRunner` for execution |
 | [Senses](SENSES.md), [Chrome surface](../Extensions/NativeAgentChrome/README.md) and [Chrome protocol](../Extensions/NativeAgentChrome/protocol/PROTOCOL.md) | `HelperSenseRunner` for registered senses and `ChromeControlRuntime` for Chrome control |
 | [Experience](EXPERIENCE.md) and [Subconscious](SUBCONSCIOUS.md) | `ExperienceStore` for the record, `Attention` for happening intake and `NativeCognitionRuntime` for attention |
 | [Organism](ORGANISM.md), [Cognition wiring](COGNITION_WIRING.md) and [Continuous cognitive substrate](CONTINUOUS_COGNITIVE_SUBSTRATE.md) | `OrganismKernel` for the body's state and `CognitiveSubstrate` for substrate state |
-| [Intentions](INTENTIONS.md), [Habits](HABITS.md), [Rhythm](RHYTHM.md) and [Automated Systems](AUTOMATED_SYSTEMS.md) | `MyQueue` for intentions, `OneClock` for declared times and `EnginePartWake` for watched signals |
-| [Face Link](../Modules/NativeAgentCore/FACE_LINK.md) | `FaceFeedSource`, `EngineFaceActs` and `BodyFaceConnection` for the Mac body and window boundary |
-| [Memory system map](MEMORY_SYSTEM_MAP.md), [Memory quality](memory-quality.md) and [Personality ablation](personality-ablation.md) | `SwiftNativeMemoryV2` for durable memory and `SwiftNativePersonaEngine` for persona assembly |
+| [Intentions](INTENTIONS.md), [Habits](HABITS.md), [Rhythm](RHYTHM.md) and [Automated Systems](AUTOMATED_SYSTEMS.md) | `MyQueue` for intentions, `OneClock` for declared times and `PartWakeCoordinator` for watched signals |
+| [Face Link](../Modules/NativeAgentCore/FACE_LINK.md) | `FaceFeedSource`, `FaceActRouter` and `BodyFaceConnection` for the Mac body and window boundary |
+| [Memory system map](MEMORY_SYSTEM_MAP.md), [Memory quality](memory-quality.md) and [Personality ablation](personality-ablation.md) | `MemoryStore` for durable memory and `PersonaEngine` for persona assembly |
 | [Canonical data paths](canonical_data_paths.md) and [Runtime storage limits](runtime-storage-limits.md) | `PersistenceCore.defaultDataRoot` for data-root resolution and the named domain stores for retention |
 | [Image generation](IMAGE_GENERATION.md) | `SwiftCodexImageGenerationClient` for the Codex image route |
 | [Project Direction](PROJECT_DIRECTION.md) | Links from product principles to their owning contracts |
@@ -97,23 +84,13 @@ record changes.
 - [Contributing](../CONTRIBUTING.md) covers development and privacy.
 - [Release setup](release_setup.md) covers Mac signing, notarization and distribution.
 - [App Store submission kit](app_store_submission.md) holds iPhone store material.
+- [Release workflow](release-migration.md) names the packaging, signing and publishing owners.
+- [Release notes](release-notes/) hold per-version notes, bundled into the app for "what changed".
+- [Where to report work](agent_inbox/REPORTING.md) holds repository reporting rules and app receipt owners.
 
 The [public export script](../script/make_public_export.sh) excludes
 `docs/HANDOFF_CURRENT.md` and other private material. It regenerates and checks
 the Blueprint against the scrubbed source.
-
-## Files with app or script readers
-
-Keep paths stable with their readers.
-
-| Path | Reader |
-|---|---|
-| [Contributing](../CONTRIBUTING.md) | Development and privacy workflow |
-| [Where to report work](agent_inbox/REPORTING.md) | Repository reporting rules and app receipt owners |
-| [Release setup](release_setup.md), [Release migration](release-migration.md) | Signing, notarization, GitHub Releases, Sparkle |
-| [Release setup](release_setup.md) | Signing, notarization, GitHub Releases, Sparkle |
-| [Release notes](release-notes/) | Per-version notes (bundled into the app for "what changed") |
-| [App Store submission kit](app_store_submission.md) | iPhone metadata drafts and review notes |
 
 ## Research and history
 
@@ -138,16 +115,11 @@ Do not move or rename these without updating their readers:
   slots once; missing files, sections or mismatched slots fail explicitly.
   Serializers and the connection probe stay with their callers; courier
   and morning-brief parts retain their policies.
+- `Resources/abilities/*.js` — bundled part seeds, installed by `NativeAgentEngine` through `AbilityStore`.
 - `ARCHITECTURE_BLUEPRINT.md` — generated source coverage and policy declarations
-  read by `script/generate_architecture_blueprint.swift --check`, which the public export runs.
+  read by `script/generate_architecture_blueprint.swift --check`, which the public export runs; `script/check_timer_inventory.swift` reads its production roots.
 - `HANDOFF_CURRENT.md`, `history/` and `build_plans/` — private maintainer notes, stripped by
   `script/make_public_export.sh`. `HANDOFF_CURRENT.md` is the current state (what is true
   now and not stated elsewhere, standing rulings); `history/` holds dated logs,
   archived execution handoffs and maintainer receipts.
   Remaining `build_plans/` files are dated plans and receipts, never a work queue.
-| `docs/data-bounds.md` | `SettingsPresentation` opens the reference from the window bundle. `project.yml` packages it. |
-| `docs/IMAGE_GENERATION.md` | `CodexImageGenerationHelp` names the guide and the Mac stamp phase packages it. |
-| `docs/release-notes/*.md` | `ChatUpdateNote` reads bundled notes by version. `script/release.sh` uses the matching file for the release when present. |
-| `Resources/prompts/*.md` | `completionPolicy` reads sections delimited by `<!-- section -->` (using the section name) and `<!-- end -->`. It substitutes positional `%@` slots once and throws for unreadable files, missing or repeated sections, mismatched slot counts or any other use of `%` in the template. `project.yml` copies the prompts with the app. |
-| `Resources/abilities/*.js` | `NativeAgentEngine` installs bundled part seeds through `AbilityStore`. |
-| `docs/ARCHITECTURE_BLUEPRINT.md` | `script/generate_architecture_blueprint.swift` reads the source map and its policy. `script/check_timer_inventory.swift` reads its production roots. |

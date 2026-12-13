@@ -6,6 +6,11 @@ import PersistenceCore
 import Synchronization
 // Blueprint: | `AgentACPPipeWriter.swift` | Bounded ACP pipe writes and per-frame completion receipts |
 
+package struct AgentPipePartialWrite: LocalizedError {
+    package let cause: any Error
+    package var errorDescription: String? { cause.localizedDescription }
+}
+
 final class AgentACPPipeWriter: Sendable {
     typealias Receipt = ContinuationOnce<Result<Void, Error>>
     let closed = ScopedWaiter()
@@ -69,10 +74,15 @@ final class AgentACPPipeWriter: Sendable {
     func retire(_ receipts: [Receipt]) -> Bool {
         let (retired, partial) = queue.withLock { q in
             var retired = false
-            for receipt in receipts where receipt.resume(.failure(CancellationError())) {
+            for receipt in receipts {
+                let index = q.frames.firstIndex(where: { $0.receipt === receipt })
+                if index == 0, q.offset > 0 {
+                    close(&q, partialCause: CancellationError())
+                    return (true, true)
+                }
+                guard receipt.resume(.failure(CancellationError())) else { continue }
                 retired = true
-                guard let index = q.frames.firstIndex(where: { $0.receipt === receipt }) else { continue }
-                if index == 0, q.offset > 0 { close(&q); return (true, true) }
+                guard let index else { continue }
                 q.bytes -= q.frames.remove(at: index).data.count
                 if q.frames.isEmpty { source.suspend() }
             }
@@ -120,11 +130,14 @@ final class AgentACPPipeWriter: Sendable {
         }
     }
 
-    private func close(_ q: inout Queue) {
+    private func close(_ q: inout Queue, partialCause: any Error = AgentACPClient.Failure.interrupted) {
         guard !source.isCancelled else { return }
         if q.frames.isEmpty { source.resume() }
         source.cancel()
-        for frame in q.frames { frame.receipt.resume(.failure(AgentACPClient.Failure.interrupted)) }
+        for (index, frame) in q.frames.enumerated() {
+            let error: any Error = index == 0 && q.offset > 0 ? AgentPipePartialWrite(cause: partialCause) : AgentACPClient.Failure.interrupted
+            frame.receipt.resume(.failure(error))
+        }
         q.frames.removeAll()
         q.bytes = 0
     }

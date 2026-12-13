@@ -4,11 +4,9 @@ import PersistenceCore
 // Blueprint: | `DeskOperations.swift` | `DeskOpBody`: complete ops and explicit clears; `updateTitle` commits refs atomically |
 
 
-/// Persisted operations must decode completely before replay so no mutation disappears.
 public enum DeskOpBody: Sendable, Equatable {
     case createItem(alias: String, kind: DeskKind, project: String, title: String, parent: String?, summary: String?, assignee: String?, laneOf: String?,
         origin: DeskOrigin, pursuit: Pursuit?, findingKey: String? = nil)
-    /// A dedicated token prevents generic creation from bypassing pursuit evidence gates.
     case openPursuit(alias: String, project: String, title: String, summary: String?, pursuit: Pursuit, notify: NotifyPolicy)
     case setStatus(
         status: DeskStatus,
@@ -21,11 +19,10 @@ public enum DeskOpBody: Sendable, Equatable {
     case updateTitle(title: String?, summary: String?, refs: [DeskRef]? = nil)
     case addRef(ref: DeskRef)
     case appendNote(text: String, author: String? = "system", releaseCondition: String? = nil, carriedOccurrence: String? = nil)
-    /// Record veto and cancellation atomically so the rationale survives replay.
     case vetoPursuit(note: String)
     case setCadence(cadence: Cadence)
     case setNotify(policy: NotifyPolicy)
-    case closeItem(outcomeSummary: String, status: DeskStatus)   // status ∈ {done, canceled}
+    case closeItem(outcomeSummary: String, status: DeskStatus)
     case markNotified(at: String)
     case archiveItem
     case reserveWorkAttempt(attemptId: String, lane: DeskWorkAttempt.Lane, day: String, slot: String)
@@ -33,7 +30,7 @@ public enum DeskOpBody: Sendable, Equatable {
     case handOffWorkReceipt(reservationId: String)
     case workLog(receipt: String)
     case setBlockedOn(handles: [String])
-    case setDeferUntil(until: String?)     // nil / "" CLEARS the parked date
+    case setDeferUntil(until: String?)
     case setContinuation(record: DeskContinuation)
 
     public var token: String {
@@ -145,10 +142,8 @@ public struct DeskOp: Sendable, Equatable {
         case let .workLog(receipt):
             obj["receipt"] = .string(receipt)
         case let .setBlockedOn(handles):
-            // Emit even an empty set: omission would lose an explicit clear on replay.
             obj["blockedOn"] = .array(handles.map { .string($0) })
         case let .setDeferUntil(until):
-            // An empty string is an explicit clear and must survive replay.
             obj["until"] = .string(until ?? "")
         case let .setContinuation(record):
             obj["continuation"] = record.toJSON()
@@ -181,7 +176,7 @@ public struct DeskOp: Sendable, Equatable {
             if let raw = obj["origin"]?.stringValue {
                 guard let value = DeskOrigin(rawValue: raw) else { return nil }
                 origin = value
-            } else { origin = .owner } // omitted by the current owner-origin writer
+            } else { origin = .owner }
             body = .createItem(alias: alias, kind: kind, project: project, title: title,
                                parent: obj["parent"]?.stringValue, summary: obj["summary"]?.stringValue,
                                assignee: obj["assignee"]?.stringValue, laneOf: obj["laneOf"]?.stringValue,
@@ -196,7 +191,7 @@ public struct DeskOp: Sendable, Equatable {
             if let raw = obj["notify"] {
                 guard let policy = NotifyPolicy.fromJSON(raw) else { return nil }
                 notify = policy
-            } else { notify = NotifyPolicy() } // current writer omits the default policy
+            } else { notify = NotifyPolicy() }
             body = .openPursuit(
                 alias: alias,
                 project: project,

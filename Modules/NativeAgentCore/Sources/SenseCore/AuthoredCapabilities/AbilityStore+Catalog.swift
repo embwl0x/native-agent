@@ -51,8 +51,28 @@ extension AbilityStore {
             if try folderRevision() == files.revision { return try value.get() }
         }
     }
+    package func publishCatalogProjection(revision: [String], snapshot: CatalogSnapshot? = nil, _ publish: () -> Void) throws {
+        try Self.withLock {
+            guard try self.revision() == revision else { return }
+            if let snapshot, (try? stateRevision()) != snapshot.accountingRevision { return }
+            publish()
+        }
+    }
     public func catalog() throws -> (files: [File], retained: [Slot: [String: File]], states: [String: JSONValue]) {
         try withCatalog { $0.catalog }
+    }
+    package typealias TurnProgramSelection = (file: File?, trial: JSONValue?, trialError: String?)
+
+    package func turnProgram(_ id: String, in snapshot: CatalogSnapshot) throws -> TurnProgramSelection {
+        let file = try snapshot.source.file(id: id, slot: .current, in: self)
+        guard let file, let trial = snapshot.accounting.rows[id]?.objectValue?["trial"] else { return (file, nil, nil) }
+        guard let version = trial.objectValue?["version"]?.stringValue, !version.isEmpty else {
+            return (file, nil, "The retained trial has no readable version in abilities/state.json.")
+        }
+        guard version == file.bodyDigest else {
+            return (file, nil, "The retained trial belongs to a different turn-program version.")
+        }
+        return (file, trial, nil)
     }
     public func registry(kind: Kind? = nil) throws -> JSONValue {
         try withCatalog { try registry($0, kind: kind) }
@@ -90,7 +110,7 @@ extension AbilityStore {
         let revision = try source.revisionKeys.read { try files.revision.map { try $0.key() } }
         return SelectedPart(row: row, file: current, revision: revision, files: files)
     }
-    private func registry(_ snapshot: CatalogSnapshot, kind: Kind?) throws -> JSONValue {
+    package func registry(_ snapshot: CatalogSnapshot, kind: Kind?) throws -> JSONValue {
         guard let registry = snapshot.source.registries[kind] else { throw Self.failure("Missing ability registry projection.") }
         let result = try registry.read {
             let selected = snapshot.source.selected.filter { kind == nil || ($0.kind == kind && Self.isPublished($0)) }
@@ -183,7 +203,6 @@ extension AbilityStore {
                 let target = kind == .sense ? input["candidateDigest"]?.stringValue : input["codeFingerprint"]?.stringValue
                 return (input: input, id: id, current: current, next: next, promote: target != nil && target == next.flatMap(identity) ? next : nil)
             }
-            // Admit the complete publication before displacing any selected version.
             if enabling || publications.contains(where: { $0.promote != nil }) {
                 try CapabilityLifecycle.requireKeep(ownerAuthorized: ownerAuthorized || CapabilityLifecycle.keepAuthority(dataRoot))
             }
@@ -194,8 +213,6 @@ extension AbilityStore {
                 stats.removeValue(forKey: file.id)
             }
             for (input, id, current, next, promote) in publications {
-                // Lifecycle projections may be redacted. Canonical run/trial evidence never comes back from that presentation.
-                // SenseRecord owns only these four accounting fields; all other accounting stays with catalog.states.
                 if kind == .sense {
                     var accounting = stats[id]?.objectValue ?? [:]
                     for key in ["uses", "corrections", "lastUsedAt", "unavailableReason"] { accounting[key] = input[key] }
@@ -241,7 +258,6 @@ extension AbilityStore {
             && !["kind", "permissions", "bundledDefault", "body", "run_counts", "callable", "validationStatus"].contains($0.key)
             && (kind == .sense || $0.key != "version") }
     }
-    /// Retained and bundled senses share SenseRecord's numeric Codable date projection.
     public static func senseRecord(_ input: [String: JSONValue]) throws -> [String: JSONValue] {
         var row = input
         if case .string(let at)? = row["lastUsedAt"] {
@@ -260,7 +276,6 @@ extension AbilityStore {
     }
     static func publishedStatistics(_ value: JSONValue) -> JSONValue {
         var statistics = (value.objectValue ?? [:]).filter { Self.statistics.contains($0.key) }
-        // A run accounted before receipts kept only metadata still holds its calls' raw results; they leave as metadata.
         if case .object(var last)? = statistics["lastRun"], case .array(let calls)? = last["calls"] {
             last["calls"] = .array(calls.map(CallLedger.published))
             statistics["lastRun"] = .object(last)
@@ -280,7 +295,6 @@ extension AbilityStore {
         let currentRuns = use["count"] ?? .int(0)
         var runTotals = use.filter { ["count", "ok", "error", "refused", "cut", "network"].contains($0.key) }
         runTotals["count"] = currentRuns
-        // Lifetime accounting survives retired versions; selected-version evidence belongs only to this exact file identity.
         row["run_counts"] = .object(["all_versions": row["useCount"] ?? .int(0), "current_version": currentRuns])
         var versions: [JSONValue] = []
         for (retained, slot) in [(file, "current")] + (previous.map { [($0, "previous")] } ?? []) {
@@ -306,7 +320,6 @@ extension AbilityStore {
         }
         return row
     }
-    /// Reapply today's content policy to retained evidence without rewriting its accounting or truncating the reached-call labels.
     static func redactedEvidence(_ value: JSONValue) -> JSONValue {
         var strings: [Data: String] = [:]
         return value.mapStrings { text in
@@ -331,7 +344,6 @@ extension AbilityStore {
         guard let proof = value?.objectValue else { return nil }
         if proof["domain"] == .string("owned-program-seed") { return "bundled" }
         if proof["domain"] == .string("owned-program-kept") { return "kept" }
-        // Recorded practice replayed exactly from its tape: verified, still no live competence.
         if proof["domain"] == .string("owned-program-validation"), proof["receipts"]?.arrayValue?.isEmpty == false {
             return proof["tape"] != nil ? "replayed" : "rehearsed"
         }
@@ -345,14 +357,12 @@ extension AbilityStore {
         let tape: JSONValue = proof["tape"] ?? .null
         return .object(["kind": .string(kind),
             "behavioral": .bool(false), "candidate": proof["candidate"] ?? .null, "tape": tape,
-            // Inputs leave the store only as their redacted description, like learned previews.
             "inputs": .array(proof.isEmpty ? [] : fixtures.compactMap { $0.objectValue?["input"] }.map(inputDescription)),
             "runs": .array((proof["receipts"]?.arrayValue ?? []).map { receipt in
                 let fields = receipt.objectValue ?? [:]
                 return .object(["input": inputDescription(fields["input"] ?? (fixtures.count == 1 ? fixtures[0].objectValue?["input"] ?? .null : .null)),
                     "status": fields["status"] ?? .null,
                     "calls": .array((fields["calls"]?.arrayValue ?? []).map {
-                        // A call's label can carry its input ("find " + query): redacted like the inputs.
                         .object(($0.objectValue ?? [:]).filter { ["call", "line", "status"].contains($0.key) }
                             .mapValues { if case .string(let text) = $0 { .string(ContextSecretContentPolicy.redactedFragment(text)) } else { $0 } }) })])
             })])

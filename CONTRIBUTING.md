@@ -43,7 +43,7 @@ read back documentation-only changes.
 
 ## Review and publication
 
-The pre-commit hook checks staged content for secrets and private material.
+The pre-commit hook checks staged content for secrets and private material. For staged Swift it also checks timer ownership, each file's blueprint row and the agent-ready shape (`script/check_shape.sh`: no file past 1,000 lines, no comment but the blueprint row, no personal names); run that script in a worktree to check a change before handing it over.
 `script/check_tracked_privacy.sh` checks the tracked and unignored source
 snapshot before publication. Keep personal runtime state, workspace files,
 credentials, provisioning inputs, and local receipts outside public changes.

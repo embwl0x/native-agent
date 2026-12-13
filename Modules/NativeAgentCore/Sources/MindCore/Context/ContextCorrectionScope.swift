@@ -1,15 +1,21 @@
 import Foundation
 import PersistenceCore
 
-// Blueprint: | `ContextCorrectionScope.swift` | `ContextCorrectionScope`: canonical scope gates, never authority |
+// Blueprint: | `ContextCorrectionScope.swift` | `ContextCorrectionScope`: canonical scope gates and the standing agreements a scope admits, never authority |
 
-/// Applicability grants no authority: only canonical topics scope corrections; attention cannot widen them. Graph relations require endpoint matches
-/// (`outsideContextScope` otherwise); unscoped atoms stay global.
 public enum ContextCorrectionScope {
     public static let entityKind = "context_topic"
     public static let relationshipEntityKind = "kg_entity"
-    /// STUDIO pointers are scoped by work title, creator and medium, never judgment text.
     public static let studioEntityKind = "studio_work"
+    static let standingMemoryKinds: Set<String> = ["preference", "instruction"]
+
+    static func isStandingAgreement(_ atom: ContextAtomDraft) -> Bool {
+        switch atom.kind {
+        case .correction: atom.authority == .explicitCorrection
+        case .memory: atom.entities.contains { $0.kind == "memory_record" && standingMemoryKinds.contains($0.label.lowercased()) }
+        default: false
+        }
+    }
 
     static func scopingEntityKind(for kind: ContextAtomKind) -> String? {
         switch kind {
@@ -19,7 +25,6 @@ public enum ContextCorrectionScope {
         }
     }
 
-    /// Scope comes from the atom's own metadata, never ambient attention.
     static func scopingEntityKind(for atom: ContextAtomDraft) -> String? {
         if let byKind = scopingEntityKind(for: atom.kind) { return byKind }
         if atom.entities.contains(where: { $0.kind == entityKind }) { return entityKind }
@@ -30,7 +35,6 @@ public enum ContextCorrectionScope {
         "desk_handle", "project",
     ]
 
-    /// Only an item's title names specific work; the shared project label would admit the entire backlog whenever the product is mentioned.
     public static let engineeringTitleEntityKinds: Set<String> = [
         "desk_handle",
     ]
@@ -44,14 +48,12 @@ public enum ContextCorrectionScope {
         public init(message: String, recentTurns: [String], subjectEntities: Set<ContextEntity> = []) {
             let messageWords = ContextCorrectionScope.words(message)
             var haystacks = [messageWords]
-            // Carry scope through a short referential follow-up, not through a greeting or an unrelated topic simply because it follows work.
             if ContextCorrectionScope.isReferentialFollowup(tokens: messageWords) {
                 for turn in recentTurns.suffix(2) {
                     haystacks.append(ContextCorrectionScope.words(turn))
                 }
             }
             self.haystacks = haystacks
-            // Extracted turn subjects work across languages; ambient attention grants no scope.
             let subjectText = subjectEntities.flatMap { [$0.label, $0.id] }.joined(separator: "\n")
             self.subjectWords = ContextCorrectionScope.words(subjectText)
             self.isPersonal = ContextCorrectionScope.isPersonalTask(tokens: messageWords)
@@ -67,7 +69,6 @@ public enum ContextCorrectionScope {
     }
 
     public static func applies(_ atom: ContextAtomDraft, in scope: TurnScope) -> Bool {
-        // Backlog always needs current-turn evidence; ambient attention and a shared project name do not identify a work item.
         let isEngineering = atom.entities.contains { engineeringEntityKinds.contains($0.kind) }
         if isEngineering {
             let titles = atom.entities
@@ -79,16 +80,18 @@ public enum ContextCorrectionScope {
         guard let scopingKind = scopingEntityKind(for: atom) else { return true }
         let topics = scopingTopics(atom, kind: scopingKind)
         guard !topics.isEmpty else { return true }
-        // Inner-life questions admit personal corrections without a literal topic match.
         if scopingKind == entityKind,
            scope.isPersonal,
            topics.contains(where: isPersonalTopic) {
             return true
         }
-        // A taste judgment can admit a studio pointer without naming the work; message length grants no admission.
         if scopingKind == studioEntityKind, scope.isTaste { return true }
         return mentions(topics, haystacks: scope.haystacks)
             || mentions(topics, haystacks: [scope.subjectWords])
+    }
+
+    static func names(_ atom: ContextAtomDraft, message: String, recentTurns: [String]) -> Bool {
+        mentions(scopingTopics(atom, kind: entityKind), haystacks: TurnScope(message: message, recentTurns: recentTurns).haystacks)
     }
 
     static func scopingTopics(_ atom: ContextAtomDraft, kind: String) -> [String] {
@@ -116,8 +119,6 @@ public enum ContextCorrectionScope {
     }
 
 
-    // English-only intent shortcuts supplement cross-script literal topics and structured subjects.
-
     static func isPersonalTopic(_ topic: String) -> Bool {
         let tokens = Set(words(topic))
         return !tokens.isDisjoint(with: [
@@ -138,7 +139,6 @@ public enum ContextCorrectionScope {
         }
         let addressed = !present.isDisjoint(with: ["you", "your", "yours", "yourself"])
         guard addressed else { return false }
-        // Bare "think" and "like" also occur in operational questions and cannot establish personal intent.
         return !present.isDisjoint(with: [
             "feeling", "feelings", "feel", "felt", "thinking", "thought",
             "thoughts", "experienced", "experience", "experiences",
@@ -160,7 +160,6 @@ public enum ContextCorrectionScope {
         where joined.contains(" " + phrase + " ") {
             return true
         }
-        // Bare singulars admit plural objects; fixed-set membership keeps a mistaken singular from inventing a match.
         var present = Set(tokens)
         for token in tokens where token.count > 3 && token.hasSuffix("s") {
             present.insert(String(token.dropLast()))
@@ -182,17 +181,19 @@ public enum ContextCorrectionScope {
         return aesthetic
     }
 
-    /// Incidental pronouns in greetings or weather questions must not carry work forward.
     public static func isReferentialFollowup(_ message: String) -> Bool {
         isReferentialFollowup(tokens: words(message))
     }
 
     private static func isReferentialFollowup(tokens: [String]) -> Bool {
-        guard !tokens.isEmpty, tokens.count <= 16 else { return false }
-        if !Set(tokens).isDisjoint(with: ["that", "those", "them", "continue", "resume", "same"]) { return true }
-        let normalized = " " + tokens.joined(separator: " ") + " "
-        return ["do it", "fix it", "use it", "try it", "finish it", "change it", "go ahead", "keep going"]
-            .contains { normalized.contains(" " + $0 + " ") }
+        guard !tokens.isEmpty else { return false }
+        let short = tokens.count <= 16
+        return [tokens.prefix(16), tokens.suffix(16)].contains { clause in
+            if !Set(clause).isDisjoint(with: short ? ["that", "those", "them", "continue", "resume", "same"] : ["continue", "resume"]) { return true }
+            let normalized = " " + clause.joined(separator: " ") + " "
+            return ["do it", "fix it", "use it", "try it", "finish it", "change it", "go ahead", "keep going"]
+                .contains { normalized.contains(" " + $0 + " ") }
+        }
     }
 
     private static func words(_ text: String) -> [String] {

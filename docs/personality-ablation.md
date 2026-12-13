@@ -10,22 +10,30 @@ and `setting.set` for a requested change.
 
 | Contribution | Evidence and control |
 |---|---|
-| Persona and the USER picture | `SwiftNativeTurnEngine` records `persona.docChars`. The request trace's `context.snapshot` gives prefix and dynamic sizes. The [turn request contract](ANATOMY_OF_A_TURN.md#4-the-provider-request-is-assembled) owns their placement. |
+| Persona and the USER picture | `TurnEngine` records `persona.docChars`. The request trace's `context.snapshot` gives prefix and dynamic sizes. The [turn request contract](ANATOMY_OF_A_TURN.md#4-the-provider-request-is-assembled) owns their placement. |
 | Feeling, Sound, continuity and cares | `CognitiveSubstrate` reports fitted cue candidates in `mind.why` and the turn traces the fitted `feelingFrame` in `context.snapshot`. `settings.inner_life_capsule` gates the capsule. See the [presentation contract](SUBCONSCIOUS.md#what-reaches-the-model). |
 | Body contribution | `OrganismKernel` supplies the body dimensions. `settings.organism_kernel` controls their use. See the [organism contract](ORGANISM.md). |
 | Memory | `ContextSelector` supplies ranked evidence for the `memory` lane. `settings.memory_in_every_reply` gates automatic memory presentation. `mind.reject` can suppress a named memory in matching contexts. See [recall](MEMORY_SYSTEM_MAP.md#recall-into-a-turn). |
 | Interpretation | `AdaptiveMemoryPromoter` records the `interpretation` outcome. See the [owed exchange and judgment contract](COGNITION_WIRING.md#shared-after-turn-interpretation). |
-| Dream and REM | `SwiftNativeDreamREMCycle` keeps the night evidence and `REMProposalStore` keeps review evidence. The controls are `personality.dreams` and `personality.rem_cycle`. |
+| Dream and REM | `DreamREMCycle` keeps the night evidence and `REMProposalStore` keeps review evidence. The controls are `personality.dreams` and `personality.rem_cycle`. |
 | The agent's hour and unasked happenings | `NativeCognitionRuntime` records attention details and thought outcomes. `settings.wander_hour` controls new hour opportunities, and `settings.inner_life_background` controls background cognition. See [Subconscious](SUBCONSCIOUS.md#attention). |
 
-`SwiftNativeTurnEngine` reports up to eight delivered `winners` in the
-`memory` lane. Read `relevance` as the relative match when measured and
-`reachability` as the weight `ContextFeedbackReducer` computes from recorded use
-buckets when it prepares the feedback snapshot. `rested` lists
-recently served candidates below the higher relevance threshold. `population`
-is the selector's diagnostic comparison count.
+`TurnEngine` reports every admitted memory and correction as `winners` in
+the `memory` lane and up to eight excluded ones as `candidates` (`more_withheld`
+counts withheld ones past that bound), each with its `fate`: `protected` (a
+scoped standing agreement), `ranked`, `association`, `withheld` (with its
+`reason`: verification, `over_limit`, `over_budget` or the eligibility
+failure), `retold` (says what a chosen memory says), `lost_rank`, `rested`, `not_distinctive` or `below_floor`
+(`cosineFloor`). Read `relevance` as the relative match when measured,
+`reachability` as the weight `ContextFeedbackReducer` computes from recorded
+use buckets, and `rank` as the relevance (raised to the standout floor) times
+reachability that the selection used. `population` is the selector's
+diagnostic comparison count. A row whose record cannot be read here keeps its
+fate with the record withheld.
 
 There is no per-lane switch for the after-turn interpretation or thoughts.
 The `settings.inner_life` master controls care work and unasked noticing.
+Observatory's **Include workspace** and `mind.workspace` save the same choice in cognition
+storage. The choice survives restart and returns to included when thinking state is cleared.
 Since, Sound and the feeling frame have no individual rejection control.
 `settings.inner_life_capsule` controls their shared presentation.

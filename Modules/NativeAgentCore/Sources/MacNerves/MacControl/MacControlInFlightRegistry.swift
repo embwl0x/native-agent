@@ -9,10 +9,7 @@ final class MacControlInFlightRegistry: Sendable {
         var completed: [Key] = []
     }
     private let state = Mutex(State())
-    struct Key: Hashable, Sendable {
-        let store: URL
-        let operationId: String
-    }
+    typealias Key = MacControlOperationStore.ExecutionKey
 
     func insert(_ execution: MacControlInFlightExecution, key: Key) {
         state.withLock { $0.executions[key] = execution }
@@ -28,7 +25,8 @@ final class MacControlInFlightRegistry: Sendable {
         }
     }
 
-    func execution(key: Key) -> MacControlInFlightExecution? {
-        state.withLock { $0.executions[key] }
+    func execution(key: Key?) -> MacControlInFlightExecution? {
+        guard let key else { return nil }
+        return state.withLock { $0.executions[key] }
     }
 }

@@ -13,14 +13,20 @@ A judgment with an open question excludes seeds. A match moves or revives the ca
 new phrasing. Otherwise the judgment creates a care. The moment and judgment ordinal give the
 birth its stable replay identity even when it moved an existing care.
 
-`CognitiveCare` follows `mergedInto` to the survivor. A donor without that link needs its exact
-merge note and a unique matching same-night survivor entry. Missing, cyclic or ambiguous
-survivor evidence leaves a matched birth owed.
+`CognitiveCare` follows `mergedInto` to the survivor. On restore, a legacy donor's exact merge
+note must have a unique survivor entry from the same dream. The donor's fade timestamp or a
+later life-depth approval corroborates the merge. A care with no recognized donor marker stays
+its own target. An unresolved merge or a link with a missing target or cycle leaves a matched birth owed.
 
-A lived judgment can change a stance or open question. Provenance controls whether the source may
-change, revive or create a care. The care's pressure comes from retained movement and its gap. A
-life care contributes pressure through an open gap. [Subconscious](SUBCONSCIOUS.md#lived-moments)
-owns how the judgment becomes durable.
+A lived judgment can change a stance or open question. A reflection's takeaway is something the agent
+has come to understand: it stays on the care it names as a dated understanding in that care's story,
+seeds included, and the care's line shows the latest one. Only a question the reflection is still
+holding asks for a gap, which a seed refuses. Recorded stance transitions delimit stance
+pressure and stay in the story. Restore preserves an older departure paired with its same-time,
+same-source stance change. Provenance controls whether the source may change, revive or
+create a care. The care's pressure comes from retained movement and its gap. A life care
+contributes pressure through an open gap. [Subconscious](SUBCONSCIOUS.md#lived-moments) owns how
+the judgment becomes durable.
 
 `CognitiveSubstrate` presents at most six merge clusters of six live cares. Every pair in a
 cluster must share its `with` set and stand out by at least two standard deviations in both
@@ -48,5 +54,7 @@ identity. Care provenance still uses the attested source's Trust. A damaged peer
 alias-dependent lines and care writes for speakers whose identity depends on the list. User
 and helper keys are independent of that list.
 For the capsule, `CognitiveSubstrate` selects a trait only when every supporting care is reachable.
+Among those it brings the one nearest the moment, provided its words are nearer the moment than the
+reachable cares are on average, and the first when none is; `mind.self.tendency` records the standing and the choice.
 It looks up the relationship line separately by normalized speaker identity when that identity
 is available. The Personality face and `mind.inner_state` read the same resident self.

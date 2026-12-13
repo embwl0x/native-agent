@@ -11,7 +11,6 @@ public struct ContextTurnRequest: Sendable, Equatable {
     public let personaIDHint: String?
     public let sessionID: String?
     public let recentTurns: [String]
-    /// Retained transcript exchanges, oldest first; each holds its user words. Empty exchanges still count toward rest, independently of delivery.
     public let recentExchanges: [[String]]
     public let activeTask: String?
     public let unresolvedQuestion: String?
@@ -22,16 +21,12 @@ public struct ContextTurnRequest: Sendable, Equatable {
     public let allowedPrivacy: Set<ContextPrivacy>
     public let permissionLabels: Set<String>
     public let characterBudget: Int
-    /// Retry only `mandatoryBudgetExceeded`, within this ceiling; default to the ordinary budget for strict callers.
     public let maximumCharacterBudget: Int
-    /// Reserve ranked-context room so accumulated mandatory corrections cannot crowd out relevant memory and tasks.
     public let postMandatoryCharacterReserve: Int
     public let userMemoryCore: [String]
     public let memoryRecallEnabled: Bool
-    /// Publish expansion pointers for every body the caller truncates; zero means whole-body rendering without truncation pointers.
     public let packetAtomExpandThresholdChars: Int
     public let memoryAtomRowLimit: Int?
-    /// The turn's own frozen instant, for presentation only. Selection keeps the need's time bucket, so this never enters a fingerprint.
     public let turnTime: Date
 
     public init(

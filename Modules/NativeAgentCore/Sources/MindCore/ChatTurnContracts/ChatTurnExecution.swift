@@ -4,13 +4,12 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `ChatTurnExecution.swift` | `ChatTurnExecution` class; `keepCapabilityNote` |
+// Blueprint: | `ChatTurnExecution.swift` | `ChatTurnExecution` class |
 
 package final class ChatTurnExecution: Sendable {
     private struct State {
         var waiting = false
         var filedPromise = false
-        var capabilityNote: String?
         var attachedPixels: [String: (fingerprint: String, frameID: String, image: String, imageID: String)] = [:]
         var replyImages: [(id: String, block: LLMContentBlock)] = []
         var records: [ToolDispatchRecord] = []
@@ -23,7 +22,6 @@ package final class ChatTurnExecution: Sendable {
         var streamSuffix: String?
     }
     private let state = Mutex(State())
-    /// The caller marks mechanical bot rows explicitly; the surface cannot distinguish person-authored input.
     private let invocationRow: CognitiveMechanicalRowKind?
     package init(mechanicalRow: CognitiveMechanicalRowKind? = nil) {
         self.invocationRow = mechanicalRow
@@ -31,12 +29,9 @@ package final class ChatTurnExecution: Sendable {
     package var transcriptRowKind: CognitiveMechanicalRowKind? { invocationRow }
     package var hasFiledPromise: Bool { state.withLock { $0.filedPromise } }
     package func noteFiledPromise() { state.withLock { $0.filedPromise = true } }
-    package func keepCapabilityNote(_ note: String) { state.withLock { $0.capabilityNote = note } }
     package func statusDetail(_ detail: String?) -> String? {
-        state.withLock { state in
-            let text = [detail, state.capabilityNote].compactMap { $0 }.joined(separator: "\n")
-            return text.isEmpty ? nil : text
-        }
+        let text = detail ?? ""
+        return text.isEmpty ? nil : text
     }
     package func attachedPixelFrame(window: String, fingerprint: String) -> (frameID: String, imageID: String)? {
         state.withLock { state in
@@ -54,7 +49,6 @@ package final class ChatTurnExecution: Sendable {
             }
         }
     }
-    /// A released or replaced context image cannot identify its window.
     package func keepPixels(_ images: Set<String>) {
         state.withLock { state in
             state.attachedPixels = state.attachedPixels.filter { images.contains($0.value.image) }
@@ -70,7 +64,6 @@ package final class ChatTurnExecution: Sendable {
     package var toolRecords: [ToolDispatchRecord] { state.withLock { $0.records } }
     package func keepTools(_ values: [ToolDispatchRecord]) { state.withLock { $0.records += values } }
     package var pendingApproval: JSONValue? { state.withLock { $0.pending } }
-    /// Carry the exact approval ID so waiting bot work can reconcile against the canonical decision.
     package var pendingApprovalID: String? { state.withLock { $0.pendingID } }
     package func keepApproval(id: String, _ value: JSONValue) {
         state.withLock { state in
@@ -80,9 +73,6 @@ package final class ChatTurnExecution: Sendable {
     package var waitingForApproval: Bool { state.withLock { $0.waiting } }
     package func waitForApproval() { state.withLock { $0.waiting = true } }
 
-    // A need stops every surface's tool loop to avoid repeatedly hitting the missing dependency.
-    // Carry its durable ID so resolution can resume the same interaction once after relaunch.
-    /// Text-only routes must say the card's own copy instead of sending silence.
     package var waitingInteraction: InlineInteraction? { state.withLock { $0.pendingNeed } }
     package var waitingForInteraction: Bool { state.withLock { $0.pendingInteraction != nil } }
     package var waitingTranscriptRow: String? { state.withLock { $0.waitingRow } }
@@ -97,8 +87,6 @@ package final class ChatTurnExecution: Sendable {
             return state.waitingRow != nil && state.waitingRowSynthesized
         }
     }
-    /// First need wins: the turn suspends on the one the user is being shown,
-    /// and a later round cannot overwrite which interaction is being awaited.
     package func waitForInteraction(_ need: InlineInteraction) {
         state.withLock { state in
             guard state.pendingInteraction == nil else { return }
@@ -107,13 +95,11 @@ package final class ChatTurnExecution: Sendable {
         }
     }
 
-    /// Card-rendering routes keep model prose without repeating the card; text-only routes append its copy to avoid a silent reply.
     package static func waitingReply(visible: String, turn: Turn) -> String {
         let prose = visible.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let execution = turn.execution,
               let need = execution.waitingInteraction
         else { return prose }
-        // Every surface persists the card-lane row; expanded transport prose stays out of the transcript.
         let row = prose.isEmpty ? need.cardLaneProse : prose
         execution.keepWaitingRow(row, synthesized: prose.isEmpty)
         guard turn.replyIsTextOnly else { return row }
@@ -140,7 +126,6 @@ package final class ChatTurnExecution: Sendable {
         waitingTranscriptRow ?? reply
     }
 
-    /// The writer marks synthesized card rows as mechanical; text matching never determines provenance.
     package var transcriptReplyIsCardLane: Bool {
         waitingTranscriptRowIsSynthesized
     }

@@ -6,20 +6,15 @@ import PersistenceCore
 
 
 public enum OrganismHorizonSourceKind: String, Codable, Sendable, Equatable, CaseIterable {
-    /// Stated plans include named Desk deferrals and unnamed dated memory atoms.
     case statedPlan
     case stagedApproval
-    /// Only an unanswered completion may supply this expectation.
     case openQuestion
     case peerReply
 }
 
-/// Only an explicit horizon wire key distinguishes horizon rows from ordinary semantic expectations.
 public struct OrganismHorizonExpectation: Codable, Sendable, Equatable {
     public let sourceKind: OrganismHorizonSourceKind
-    /// Bounded subject — WHO or WHAT the agent is waiting on. Empty only for unnamed memory plans.
     public let label: String
-    /// The agent's guess at how it will feel: > 0 looking forward, < 0 dreading, 0 flat. A GUESS, not a measurement — it scales an undertone, never a mood.
     public let valence: Double
     public let peerJobID: String?
     public let concern: String?
@@ -48,7 +43,6 @@ public struct OrganismTowardRead: Sendable, Equatable {
     public let valenceSign: Int
     public let dueAt: Date?
     public let peerStartedAt: Date?
-    /// An unanswered passed horizon is waiting, never a presumed result.
     public let isOverdue: Bool
 
     public var displayLabel: String { peerStartedAt != nil ? label : label.replacingOccurrences(of: "-", with: " ") }
@@ -68,8 +62,6 @@ public enum OrganismHorizonRegister {
         case violated
     }
 
-    /// Metadata key on the mint signal. Its value is an ARRAY of encoded source tokens (see `encodeSource`) describing the current source inventory. Inventory
-    /// absence never proves an outcome.
     public static let metadataKey = "horizonExpectations"
     public static let peerJobsKey = "horizonPeerJobs"
     package static let acknowledgedKey = "horizonAcknowledged"
@@ -83,14 +75,10 @@ public enum OrganismHorizonRegister {
     public static let sourceOrgan = "horizon"
     public static let maximumOpen = 8
     public static let maximumHorizon: TimeInterval = 7 * 24 * 60 * 60
-    /// Reserved id namespace, so a horizon row can never collide with the correlation-keyed `pending:`/`terminal:` ids or the `semantic:` ones.
     public static let idPrefix = "horizon"
-    /// Use a resolution label distinct from prediction-kind strings so felt provenance remains explicit; care admission still applies.
     public static let resolutionPathLabel = "horizonExpectation"
-    /// Field separator for source tokens. A peer's display name is the last field.
     private static let separator: Character = "|"
 
-    /// Share canonical time-word recognition with the capsule so a bare time cannot lead as a named subject.
     public static let bareTimeWords: Set<String> = [
         "today", "tonight", "tomorrow", "yesterday", "now", "later", "soon",
         "this morning", "this afternoon", "this evening", "the morning", "the day",
@@ -106,7 +94,6 @@ public enum OrganismHorizonRegister {
 
     public static let statedPlanLabelCharacterCap = 32
 
-    /// Share unnamed-plan formatting with memory writes; derive words from due time so stored time labels cannot go stale.
     public static func statedPlanLabel(
         for dueAt: Date, at now: Date, timeZone: TimeZone = .current
     ) -> String {
@@ -128,14 +115,12 @@ public enum OrganismHorizonRegister {
         default: word = isoDay
         }
         let time = calendar.dateComponents([.hour, .minute, .second], from: dueAt)
-        // Keep day-only wording for end-of-day plans.
         if time.hour != 23 || time.minute != 59 || time.second != 59 {
             word += String(format: " %02d:%02d", time.hour ?? 0, time.minute ?? 0)
         }
         return String(word.prefix(statedPlanLabelCharacterCap))
     }
 
-    /// Named plans keep their source's words; unnamed plans derive time words even when no source scan was due.
     public static func displayLabel(for row: OrganismPrediction, at now: Date) -> String? {
         guard let horizon = row.horizon else { return nil }
         return horizon.sourceKind == .statedPlan && horizon.label.isEmpty
@@ -143,7 +128,6 @@ public enum OrganismHorizonRegister {
             : horizon.label
     }
 
-    /// Named source identity survives due-time edits; unnamed atom identity uses whole-second due time.
     public static func rowID(
         sourceKind: OrganismHorizonSourceKind,
         label: String,
@@ -163,7 +147,6 @@ public enum OrganismHorizonRegister {
         return [idPrefix, sourceKind.rawValue, identity].joined(separator: ":")
     }
 
-    /// Encode kind, due second, valence and bounded label within the metadata string cap.
     public static func encodeSource(
         sourceKind: OrganismHorizonSourceKind,
         label: String,
@@ -185,9 +168,19 @@ public enum OrganismHorizonRegister {
         return fields.joined(separator: String(separator))
     }
 
-    static func decodeSource(
-        _ raw: String
-    ) -> (sourceKind: OrganismHorizonSourceKind, label: String, valence: Double, dueAt: Date, concern: String?)? {
+    fileprivate struct DatedSource {
+        let sourceKind: OrganismHorizonSourceKind
+        let label: String
+        let valence: Double
+        let dueAt: Date
+        let concern: String?
+
+        var expectation: OrganismHorizonExpectation {
+            OrganismHorizonExpectation(sourceKind: sourceKind, label: label, valence: valence, concern: concern)
+        }
+    }
+
+    fileprivate static func decodeSource(_ raw: String) -> DatedSource? {
         let parts = raw.split(separator: separator, omittingEmptySubsequences: false)
         guard (parts.count == 4 || parts.count == 5),
               let sourceKind = OrganismHorizonSourceKind(rawValue: String(parts[0])),
@@ -202,7 +195,9 @@ public enum OrganismHorizonRegister {
         } else {
             concern = nil
         }
-        return (sourceKind, label, valence.clampedSigned(), Date(timeIntervalSince1970: epoch), concern)
+        return DatedSource(
+            sourceKind: sourceKind, label: label, valence: valence.clampedSigned(),
+            dueAt: Date(timeIntervalSince1970: epoch), concern: concern)
     }
 
     public static func encodePeerWait(contactID: String, jobID: String, label: String, startedAt: Date, valence: Double) -> String {
@@ -238,7 +233,6 @@ public enum OrganismHorizonRegister {
             }
     }
 
-    /// Read terminal horizons before the next mint prunes them so every pending announcement can drain.
     public static func settled(in ledger: OrganismPredictionLedger) -> [OrganismPrediction] {
         ledger.predictions.values
             .filter { $0.horizon != nil && $0.status != .pending }
@@ -248,7 +242,6 @@ public enum OrganismHorizonRegister {
             }
     }
 
-    /// The oldest peer wait leads; otherwise read nearest due time with stable id ties.
     public static func toward(
         in ledger: OrganismPredictionLedger,
         at now: Date
@@ -258,7 +251,6 @@ public enum OrganismHorizonRegister {
             if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
             return $0.id < $1.id
         }
-        // Bare time words do not name a horizon; the next named horizon leads.
         guard let row = peer ?? rows.first(where: { row in
             guard let label = displayLabel(for: row, at: now) else { return false }
             return !Self.bareTimeWords.contains(label.replacingOccurrences(of: "-", with: " "))
@@ -277,7 +269,6 @@ public enum OrganismHorizonRegister {
 }
 
 extension OrganismPredictiveBody {
-    /// Horizon refresh changes and sweeps only horizon rows; the somatic path would falsely count calendar reads as physiology or operational misses.
     public static func applyingHorizonRefresh(
         signal: SomaticSignal,
         to ledger: OrganismPredictionLedger,
@@ -285,7 +276,7 @@ extension OrganismPredictiveBody {
         at now: Date
     ) -> (ledger: OrganismPredictionLedger, chemicalState: ChemicalState) {
         var nextLedger = ledger
-        applyHorizonSources(signal: signal, ledger: &nextLedger)
+        applyHorizonSources(signal: signal, at: now, ledger: &nextLedger)
         applyPeerJobs(signal: signal, ledger: &nextLedger)
         for id in nextLedger.predictions.keys.sorted() {
             guard var row = nextLedger.predictions[id],
@@ -301,96 +292,90 @@ extension OrganismPredictiveBody {
         return (nextLedger, chemicalState)
     }
 
-    /// Prune announced terminals, then refresh or mint present sources. Missing sources retain uncertainty until their real due instant. Neither a complete
-    /// inventory nor an empty one establishes an outcome. At most eight open dated rows remain; overflow evicts the farthest without a verdict.
     private static func applyHorizonSources(
         signal: SomaticSignal,
+        at now: Date,
         ledger: inout OrganismPredictionLedger
     ) {
         guard case .array(let rawSources)? = signal.metadata[OrganismHorizonRegister.metadataKey] else {
             return
         }
-        let now = signal.occurredAt
+        let observedAt = signal.occurredAt
 
         let acknowledged = Set(signal.metadata[OrganismHorizonRegister.acknowledgedKey]?.arrayValue?.compactMap(\.stringValue) ?? [])
         for row in OrganismHorizonRegister.settled(in: ledger) where acknowledged.contains(OrganismHorizonRegister.settlementVersion(row)) {
             ledger.predictions.removeValue(forKey: row.id)
         }
 
-        // Overdue sources may refresh an existing horizon but cannot mint anticipation the body never held; future sources may mint within the week.
-        var mintable: [(id: String, horizon: OrganismHorizonExpectation, dueAt: Date)] = []
-        var overdue: [(id: String, horizon: OrganismHorizonExpectation, dueAt: Date)] = []
-        var seen: Set<String> = []
-        for raw in rawSources {
+        let sources = rawSources.compactMap { raw -> (token: String, source: OrganismHorizonRegister.DatedSource)? in
             guard case .string(let token) = raw,
-                  let source = OrganismHorizonRegister.decodeSource(token) else { continue }
-            guard source.dueAt.timeIntervalSince(now) <= OrganismHorizonRegister.maximumHorizon
-            else { continue }
+                  let source = OrganismHorizonRegister.decodeSource(token),
+                  source.dueAt.timeIntervalSince(observedAt) <= OrganismHorizonRegister.maximumHorizon else { return nil }
+            return (token: token, source: source)
+        }.sorted { lhs, rhs in
+            let lhsFuture = lhs.source.dueAt > now
+            let rhsFuture = rhs.source.dueAt > now
+            if lhsFuture != rhsFuture { return lhsFuture }
+            if lhs.source.dueAt != rhs.source.dueAt { return lhs.source.dueAt < rhs.source.dueAt }
+            return lhs.token < rhs.token
+        }
+        var seen: Set<String> = []
+        var futureSources: [String: OrganismHorizonRegister.DatedSource] = [:]
+        for (_, source) in sources {
             let id = OrganismHorizonRegister.rowID(
                 sourceKind: source.sourceKind,
                 label: source.label,
                 dueAt: source.dueAt,
                 concern: source.concern
             )
-            guard !seen.contains(id) else { continue }
-            seen.insert(id)
-            let entry = (
-                id: id,
-                horizon: OrganismHorizonExpectation(
-                    sourceKind: source.sourceKind,
-                    label: source.label,
-                    valence: source.valence,
-                    concern: source.concern
-                ),
-                dueAt: source.dueAt
-            )
-            if source.dueAt > now { mintable.append(entry) } else { overdue.append(entry) }
-        }
-        mintable.sort { lhs, rhs in
-            if lhs.dueAt != rhs.dueAt { return lhs.dueAt < rhs.dueAt }
-            return lhs.id < rhs.id
-        }
-        // The cap belongs to the things the agent can still look toward. An overdue entry costs no slot — it is presence, not expectation.
-        mintable = Array(mintable.prefix(OrganismHorizonRegister.maximumOpen))
-        for source in overdue {
-            guard var existing = ledger.predictions[source.id],
-                  existing.status == .pending,
-                  now >= existing.lastUpdatedAt else { continue }
-            existing.dueAt = source.dueAt
-            existing.horizon = source.horizon
-            existing.lastUpdatedAt = now
-            ledger.predictions[source.id] = existing
+            guard seen.insert(id).inserted else { continue }
+            let held = ledger.predictions[id]
+            if let held, held.status != .pending || observedAt < held.lastUpdatedAt { continue }
+            if source.dueAt > now {
+                futureSources[id] = source
+            } else if var held {
+                held.dueAt = source.dueAt
+                held.horizon = source.expectation
+                held.lastUpdatedAt = observedAt
+                ledger.predictions[id] = held
+            }
         }
 
-        for source in mintable {
-            if var existing = ledger.predictions[source.id] {
-                guard existing.status == .pending, now >= existing.lastUpdatedAt else { continue }
+        var futureDeadlines = futureSources.mapValues(\.dueAt)
+        for (id, row) in ledger.predictions
+            where row.status == .pending && row.horizon != nil && row.horizon?.peerJobID == nil && row.dueAt > now {
+            if futureDeadlines[id] == nil { futureDeadlines[id] = row.dueAt }
+        }
+        let future = futureDeadlines.sorted { lhs, rhs in
+            if lhs.value != rhs.value { return lhs.value < rhs.value }
+            return lhs.key < rhs.key
+        }
+        for (id, _) in future.dropFirst(OrganismHorizonRegister.maximumOpen) {
+            ledger.predictions.removeValue(forKey: id)
+        }
+        for (id, _) in future.prefix(OrganismHorizonRegister.maximumOpen) {
+            guard let source = futureSources[id] else { continue }
+            let horizon = source.expectation
+            if var existing = ledger.predictions[id] {
                 existing.dueAt = source.dueAt
-                existing.horizon = source.horizon
-                existing.confidence = horizonConfidence(for: source.horizon)
-                existing.uncertainty = horizonUncertainty(for: source.horizon)
-                existing.lastUpdatedAt = now
-                ledger.predictions[source.id] = existing
+                existing.horizon = horizon
+                existing.confidence = horizonConfidence(for: horizon)
+                existing.uncertainty = horizonUncertainty(for: horizon)
+                existing.lastUpdatedAt = observedAt
+                ledger.predictions[id] = existing
                 continue
             }
-            ledger.predictions[source.id] = OrganismPrediction(
-                id: source.id,
+            ledger.predictions[id] = OrganismPrediction(
+                id: id,
                 kind: .semanticExpectation,
-                sourceOrgan: "\(OrganismHorizonRegister.sourceOrgan).\(source.horizon.label)",
-                createdAt: now,
+                sourceOrgan: "\(OrganismHorizonRegister.sourceOrgan).\(horizon.label)",
+                createdAt: observedAt,
                 dueAt: source.dueAt,
-                confidence: horizonConfidence(for: source.horizon),
-                uncertainty: horizonUncertainty(for: source.horizon),
-                lastUpdatedAt: now,
-                horizon: source.horizon
+                confidence: horizonConfidence(for: horizon),
+                uncertainty: horizonUncertainty(for: horizon),
+                lastUpdatedAt: observedAt,
+                horizon: horizon
             )
-        }
-
-        let openRows = OrganismHorizonRegister.open(in: ledger).filter { $0.horizon?.peerJobID == nil }
-        if openRows.count > OrganismHorizonRegister.maximumOpen {
-            for stale in openRows.suffix(openRows.count - OrganismHorizonRegister.maximumOpen) {
-                ledger.predictions.removeValue(forKey: stale.id)
-            }
         }
     }
 
@@ -442,7 +427,6 @@ extension OrganismPredictiveBody {
         }
     }
 
-    /// Lean even odds by guessed valence so a hoped-for failure can disappoint without treating an expected bad result as disappointment.
     private static func horizonConfidence(for horizon: OrganismHorizonExpectation) -> Double {
         OrganismBodyConfidence.clamp(0.5 + 0.45 * horizon.valence)
     }

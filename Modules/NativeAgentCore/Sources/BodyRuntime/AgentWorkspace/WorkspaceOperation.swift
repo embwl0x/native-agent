@@ -34,13 +34,20 @@ package protocol AgentWorkspaceToolPort: Sendable {
 }
 
 package struct PreparedWorkspaceGlance: Sendable {
-    package let text: String
+    private let render: @Sendable (Set<String>) -> String
     package let delivered: (@Sendable (String) -> Void)?
+    package var text: String { render([]) }
 
     package init(_ text: String, delivered: (@Sendable (String) -> Void)? = nil) {
-        self.text = text
+        self.init(rendering: { _ in text }, delivered: delivered)
+    }
+
+    package init(rendering: @escaping @Sendable (Set<String>) -> String, delivered: (@Sendable (String) -> Void)? = nil) {
+        self.render = rendering
         self.delivered = delivered
     }
+
+    package func rendered(without named: Set<String>) -> String { render(named) }
 }
 
 package struct WorkspaceOperation: Sendable {

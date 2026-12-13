@@ -4,7 +4,6 @@ import DeskCore
 // Blueprint: | `REMGrowthWriter.swift` | Write approved Growth passages under the owner lock |
 
 
-// Preserve approved text and authored headings; do not derive new headings from lesson prose.
 public enum REMGrowthWriter {
 
     public struct InvalidLesson: Error, LocalizedError {
@@ -14,7 +13,6 @@ public enum REMGrowthWriter {
         }
     }
 
-    /// Match only standalone line/document boundaries so a longer paragraph cannot count as an approved entry.
     public static func containsEntryParagraph(_ body: String, _ text: String) -> Bool {
         !entryParagraphRanges(body, text).isEmpty
     }
@@ -30,14 +28,11 @@ public enum REMGrowthWriter {
         while let range = body.range(of: text, range: searchFrom..<body.endIndex) {
             if (range.lowerBound == body.startIndex || body[body.index(before: range.lowerBound)] == "\n"),
                (range.upperBound == body.endIndex || body[range.upperBound] == "\n") { ranges.append(range) }
-            // Overlapping matches may contain another standalone paragraph.
             searchFrom = body.index(after: range.lowerBound)
         }
         return ranges
     }
 
-    /// Hold the shared GROWTH lock across checked read and append; exact existing paragraphs make retries idempotent.
-    /// Missing or unreadable GROWTH fails before writing so approval cannot flip without saved text.
     @discardableResult
     public static func appendApprovedLesson(
         personaRoot: URL,
@@ -45,15 +40,14 @@ public enum REMGrowthWriter {
     ) async throws -> Bool {
         let text = proposalText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw InvalidLesson(reason: "empty lesson") }
-        // Recheck passage bounds at the write boundary because pending approvals may predate them.
         if let reason = REMProposalStore.growthPassageRefusal(text) {
             throw InvalidLesson(reason: reason)
         }
         let growth = personaRoot.appendingPathComponent("GROWTH.md")
-        return try await SwiftNativePersistenceCore.withFileLock(growth) {
+        return try await DurableFiles.withFileLock(growth) {
             let body: String
             do {
-                body = try SwiftNativePersonaEngine.readPersonaDocument(at: growth)
+                body = try PersonaEngine.readPersonaDocument(at: growth)
             } catch {
                 throw PersonaEngineError.rootUnreadable(
                     reason: "cannot read \(growth.path): \(error.localizedDescription). Repair or restore this document before continuing."
@@ -62,7 +56,7 @@ public enum REMGrowthWriter {
             if containsEntryParagraph(body, text) { return false }
             let entry = "\n\(text)\n"
             let rebuilt = body.hasSuffix("\n") ? body + entry : body + "\n" + entry
-            try SwiftNativePersistenceCore.writeDataAtomicDurable(Data(rebuilt.utf8), to: growth)
+            try DurableFiles.writeDataAtomicDurable(Data(rebuilt.utf8), to: growth)
             return true
         }
     }

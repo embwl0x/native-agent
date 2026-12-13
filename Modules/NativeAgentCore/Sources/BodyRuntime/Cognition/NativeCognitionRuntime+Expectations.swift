@@ -9,11 +9,9 @@ import SenseCore
 
 
 
-/// Keep reentrancy and coalesced dirtiness here; the refresh signal must not invalidate its own sources.
 extension NativeCognitionRuntime {
 
 
-    /// Approval age supplies an attention horizon because the inbox has no expiry; it imposes no deadline on the user.
     static let horizonApprovalWindow: TimeInterval = 24 * 60 * 60
     static func horizonValenceGuess(for kind: OrganismHorizonSourceKind) -> Double {
         switch kind {
@@ -25,7 +23,6 @@ extension NativeCognitionRuntime {
     }
 
 
-    /// Detach source reads from the residual deadline so disk work cannot delay signal ingestion.
     func considerHorizonExpectations(runNow: Bool = false, reply: MindClockReply? = nil) {
         guard !isAdmissionClosed, sourceWakes.horizonReady, horizonRefreshTask == nil else {
             reply?(.init("held", "Horizon sources are not ready, a refresh is running, or the runtime is stopping.")); return
@@ -56,8 +53,6 @@ extension NativeCognitionRuntime {
     }
 
 
-    /// Announce settled ledger rows before refresh prunes them so a crash cannot lose their felt moment.
-    /// Deterministic IDs make a repeated announcement inert under the substrate's duplicate guard.
     @discardableResult
     func refreshHorizonExpectations() async -> MindClockResult {
         await bootstrap()
@@ -70,7 +65,6 @@ extension NativeCognitionRuntime {
         let open = OrganismHorizonRegister.open(in: before)
         let composed = await composeHorizonSources(at: at, held: before)
         let expected = composed.tokens.count + composed.peerWaitCount
-        // With no open, settled or expected rows, send no signal so a quiet machine stays idle.
         let facing = !settled.isEmpty || !open.isEmpty || expected > 0
         let incomplete = OrganismHorizonSourceKind.allCases.map(\.rawValue).filter { !composed.completeKinds.contains($0) }
         var result = MindClockResult(incomplete.isEmpty ? (facing ? "refreshed" : "nothing") : (facing ? "partial" : "unavailable"),
@@ -105,12 +99,10 @@ extension NativeCognitionRuntime {
         await ingestOrganismSignal(
             kind: .horizonRefresh,
             sourceOrgan: OrganismHorizonRegister.sourceOrgan,
-            // Keep activation at its floor because horizon refresh must remain chemically inert.
             intensity: 0,
             metadata: metadata,
             persistSynchronously: false
         )
-        // Refresh prunes announced rows and expires horizons without verdicts; retain one coalesced follow-up to feel waiting.
         if let after = await organismKernel.exportPersistentState()?.predictionLedger,
            OrganismHorizonRegister.settled(in: after).contains(where: { !unrecorded.contains($0) }) {
             sourceWakes.horizonDirty = true
@@ -123,8 +115,6 @@ extension NativeCognitionRuntime {
     }
 
 
-    /// Distinguish waiting from the other resolution states because expiry without a reply is not a verdict.
-    /// Use the register's resolution-path label for stakes admission and retain only opaque subject identity.
     private func announceHorizonResolution(_ row: OrganismPrediction, at date: Date) async {
         guard let horizon = row.horizon,
               let label = OrganismHorizonRegister.displayLabel(for: row, at: date) else { return }
@@ -167,7 +157,6 @@ extension NativeCognitionRuntime {
             ])
         }
         let event = CognitiveEvent(
-            // Derive IDs from the moment and resolution so repeated reads cannot create repeated felt events.
             id: "horizon:\(row.id):\(moment)",
             kind: .organismResolutionFelt,
             subject: CognitiveSubjectReference(
@@ -215,29 +204,17 @@ extension NativeCognitionRuntime {
             await openQuestions,
         ]
         let peer = peerReplySources(held: held)
-        var rows = readings.flatMap { reading in
-            reading.rows.map { (token: $0.token, dueAt: $0.dueAt, kind: reading.kind) }
-        }
-        rows.sort { lhs, rhs in
-            if lhs.dueAt != rhs.dueAt { return lhs.dueAt < rhs.dueAt }
-            return lhs.token < rhs.token
-        }
-        let truncatedKinds = Set(rows.dropFirst(OrganismHorizonRegister.maximumOpen).map(\.kind.rawValue))
-        var completeKinds = readings.filter { $0.complete && !truncatedKinds.contains($0.kind.rawValue) }.map(\.kind.rawValue)
+        var completeKinds = readings.filter(\.complete).map(\.kind.rawValue)
         if peer.jobs != nil { completeKinds.append(OrganismHorizonSourceKind.peerReply.rawValue) }
         return (
-            // Cap nearest-first before metadata bounds so truncation cannot choose sources by composition order instead of due time.
-            rows.prefix(OrganismHorizonRegister.maximumOpen).map(\.token),
+            readings.flatMap { $0.rows.map(\.token) },
             completeKinds.sorted(),
             peer.jobs,
             peer.waitCount
         )
     }
 
-    /// Preserve source time: already-late evidence cannot manufacture anticipation that never existed.
-    /// Refresh existing overdue horizons but open no new ones; reject only times outside the register's week.
     private func horizonDue(natural: Date, at now: Date) -> Date? {
-        // Keep exact seven-day eligibility boundaries because a source can enter or leave the window without a write.
         let width = OrganismHorizonRegister.maximumHorizon
         for boundary in [natural.addingTimeInterval(-width), natural, Self.afterInclusiveBoundary(natural.addingTimeInterval(width))] where boundary > now {
             sourceWakes.horizonNextAt = min(sourceWakes.horizonNextAt ?? boundary, boundary)
@@ -271,7 +248,6 @@ extension NativeCognitionRuntime {
     private func statedPlanSources(at now: Date) async -> HorizonSourceReading {
         let desk = await deskDeferralSources(at: now)
         let atoms = await datedMemorySources(at: now)
-        // Deduplicate each feed by source identity before the shared cap: Desk names and unnamed atoms' whole-second due instants.
         return HorizonSourceReading(
             kind: .statedPlan,
             rows: desk.rows + atoms.rows,
@@ -279,10 +255,8 @@ extension NativeCognitionRuntime {
         )
     }
 
-    /// Collapse unnamed memory plans by whole-second instant; labels stay empty so prose cannot masquerade as canonical names.
     private func datedMemorySources(at now: Date) async -> (rows: [(token: String, dueAt: Date)], complete: Bool) {
-        guard let records = try? await SwiftNativeMemoryV2.resolvedOwner(dataRoot: dataRoot).listMemory(kind: nil) else {
-            // An unreadable store cannot prove that every plan came round.
+        guard let records = try? await MemoryStore.resolvedOwner(dataRoot: dataRoot).listMemory(kind: nil) else {
             return ([], false)
         }
         var seen: Set<String> = []
@@ -300,9 +274,7 @@ extension NativeCognitionRuntime {
     }
 
     private func deskDeferralSources(at now: Date) async -> (rows: [(token: String, dueAt: Date)], complete: Bool) {
-        // The Desk's own read decides: its op-log and base reads treat only "no such file" as never written (complete and empty);
-        // any other failure (permission, I/O, damage) throws, and an unreadable Desk is incomplete.
-        guard let state = try? await SwiftNativeDeskStore(dataRoot: dataRoot).liveState() else {
+        guard let state = try? await DeskStore(dataRoot: dataRoot).liveState() else {
             return ([], false)
         }
         var seen: Set<String> = []
@@ -324,9 +296,8 @@ extension NativeCognitionRuntime {
         return (out, true)
     }
 
-    /// Use the approval action as its label; title and reason are content and cannot cross here.
     private func stagedApprovalSources(at now: Date) async -> HorizonSourceReading {
-        let inbox = SwiftNativeApprovalInbox(root: dataRoot)
+        let inbox = ApprovalInbox(root: dataRoot)
         guard let pending = try? await inbox.list(filter: .pending) else {
             return .unavailable(.stagedApproval)
         }
@@ -347,9 +318,7 @@ extension NativeCognitionRuntime {
         return HorizonSourceReading(kind: .stagedApproval, rows: out, complete: true)
     }
 
-    /// Keep the unanswered completion's horizon fixed at slot opening so a reply remains distinguishable from aging out.
     private func openQuestionSources(at now: Date) async -> HorizonSourceReading {
-        // The substrate slot inventory is complete, but absence cannot distinguish reply from aging out.
         guard let open = await substrate.openCompletion(at: now),
               let token = token(
                   .openQuestion,

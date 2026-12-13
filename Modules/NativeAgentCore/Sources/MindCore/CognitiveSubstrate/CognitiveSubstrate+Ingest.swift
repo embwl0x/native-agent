@@ -5,7 +5,6 @@ import PersistenceCore
 // Blueprint: | `CognitiveSubstrate+Ingest.swift` | `CognitiveSubstrate`: `ingest`, `ingestResident`, `reconsolidateCompletion` |
 
 extension CognitiveSubstrate {
-    /// The full redacted reply length and tail let Sound inspect text beyond the bounded event summary without retaining another complete reply.
     public static let replyCharacterCountMetadataKey = "replyCharacterCount"
     public static let replyTailMetadataKey = "replyTail"
 
@@ -13,7 +12,6 @@ extension CognitiveSubstrate {
         _ = try? await ingest(event, epoch: mindEpoch, defersPersistenceToMicrocycle: false)
     }
 
-    /// Resident admission publishes semantic state before returning and coalesces persistence; direct library ingest still waits for durability.
     @discardableResult
     public func ingestResident(_ event: CognitiveEvent, expectedEpoch: UInt64? = nil) async -> (accepted: Bool, semanticMetadata: [String: JSONValue]) {
         do { return try await ingest(event, epoch: expectedEpoch ?? mindEpoch, defersPersistenceToMicrocycle: true) }
@@ -27,7 +25,10 @@ extension CognitiveSubstrate {
         onAdmission: () -> Void = {}
     ) async throws(CognitiveWriteDiscarded) -> (accepted: Bool, semanticMetadata: [String: JSONValue]) {
         try requireMindEpoch(epoch)
-        guard configuration.enabled, !field.hasSeenEvent(event) else { return (false, [:]) }
+        let isRhythmBreak = event.kind == .organismResolutionFelt && event.subject.type == "person_rhythm"
+        let disabledMetadata: [String: JSONValue] = isRhythmBreak ? ["appraisalDisabled": .bool(true)] : [:]
+        guard configuration.enabled else { return (false, disabledMetadata) }
+        guard !field.hasSeenEvent(event) else { return (false, [:]) }
         let helper: Bool
         do { helper = try SessionConversation.checkedIsHelper(event.sessionId, dataRoot: conversationDataRoot, includingArchived: true) }
         catch {
@@ -47,22 +48,29 @@ extension CognitiveSubstrate {
                 ? "\(event.summary) \(event.subject.id) \(event.subject.label ?? "")"
                 : event.summary
             do {
-                if event.turnKind.contributesToLivedState { touchedCares = try await appraisalCares(in: aboutness) }
-                else { touchedCares = [] }
+                if event.turnKind.contributesToLivedState {
+                    touchedCares = try await appraisalCares(in: aboutness, requiresEmbedding: isRhythmBreak)
+                } else { touchedCares = [] }
             } catch {
                 try requireMindEpoch(epoch)
                 oweCareEmbedding(error)
                 return (false, ["appraisalUnavailable": .string(error.localizedDescription)])
             }
         }
-        // Inline commits exclude maintenance; deferred resident ingest marks dirty so suspended maintenance cannot overwrite newer state.
-        if !(defersPersistenceToMicrocycle && configuration.backgroundMicrocyclesEnabled) {
-            await waitForMaintenanceTransition()
+        let recordIDs = Set(Self.memoryRecordIDs(metadata: event.metadata, subject: event.subject))
+        do {
+            let memory = recordIDs.isEmpty ? nil : try await MemoryStore.resolvedStorage(dataRoot: conversationDataRoot)
+            if !(defersPersistenceToMicrocycle && configuration.backgroundMicrocyclesEnabled) {
+                await waitForMaintenanceTransition()
+            }
+            if let memory, try !memory.forgottenMemoryIDs(matching: recordIDs).isEmpty { return (false, [:]) }
+        } catch {
+            nativeLog("Cognitive memory references unavailable; field admission withheld: %@", error.localizedDescription)
+            return (false, [:])
         }
         try requireMindEpoch(epoch)
-        guard configuration.enabled else { return (false, [:]) }
+        guard configuration.enabled else { return (false, disabledMetadata) }
         guard feltResolutionIsAtStake(event, cares: touchedCares) else { return (false, [:]) }
-        // Deduplicate before any mutation so replay cannot change affect, cadence, presence, attention or persistence.
         guard !field.hasSeenEvent(event) else { return (false, [:]) }
         let now = dependencies.now()
         if event.kind == .assistantTurnCompleted || event.kind == .providerFailure,
@@ -77,7 +85,6 @@ extension CognitiveSubstrate {
                 return true
             }
         }
-        // One await-free scan bundle keeps affect, meaning and landing on the same loaded words and cares.
         let buildsAffectBundle = configuration.enabled
             && event.turnKind.contributesToLivedState
         let defersInterpretation = buildsAffectBundle && Self.isUserAuthored(event.kind)
@@ -112,21 +119,16 @@ extension CognitiveSubstrate {
         }
         noteTurnForContext(event)
         let contributesToLivedState = event.turnKind.contributesToLivedState
-        // Accepted live completions advance cadence even when no cue was emitted. Commits preserve these counters across a suspended frozen render.
         if contributesToLivedState, event.kind == .assistantTurnCompleted {
             capsulePresentationState.soundRutTurnsSinceSurfaced = min(capsulePresentationState.soundRutTurnsSinceSurfaced + 1, Self.soundRutTurnCounterCap)
             capsulePresentationState.remindedOfTurnsSinceSurfaced = min(
                 capsulePresentationState.remindedOfTurnsSinceSurfaced + 1, Self.soundRutTurnCounterCap)
-            // Persist the accepted-turn tick with ingest so relaunch cannot restore cadence one turn behind.
             capsulePresentationDirty = true
         }
         if contributesToLivedState, event.kind == .userMessageReceived {
             lastUserPresenceAt = now
-            // Anchor the ambient warmth floor to genuinely warm moments only, so a pure-work session followed by absence never manufactures affect-warmth (it
-            // stays content-driven).
             if turnWarmthBoost > 0 { lastWarmPresenceAt = now }
         }
-        // Affect application and emotional-tag stamping share one await-free segment before persistence.
         let updatedAffect = contributesToLivedState && !defersInterpretation
             ? applyAffectFromEvent(
                 event,
@@ -135,7 +137,6 @@ extension CognitiveSubstrate {
             )
             : affect
         if contributesToLivedState, configuration.enabled, let ingestOutcome {
-            // Appraise meaning in the same await-free segment so the emotion tag reflects what happened, not merely that an event arrived.
             let semantic = semanticAppraisal(
                 for: event,
                 post: updatedAffect,
@@ -155,7 +156,6 @@ extension CognitiveSubstrate {
                 isNewNode: ingestOutcome.isNewNode
             )
         }
-        // Completion matching, node reconsolidation and resident-slot updates share this await-free admission transition.
         var semanticMetadata: [String: JSONValue] = [:]
         if contributesToLivedState && configuration.enabled && !defersInterpretation {
             semanticMetadata = Self.foldReaction(event: event, completion: pendingCompletion,
@@ -188,8 +188,6 @@ extension CognitiveSubstrate {
                 }
             }
         }
-        // Publish before persistence awaits. The owner transition is already internally consistent, and a slow SQLite write must not delay the resident
-        // attention available to the next turn.
         publishAttentionProjection(at: now)
         if evicted > 0, configuration.persistenceEnabled {
             pendingVerificationEvictions.append((count: evicted, sessionId: event.sessionId))
@@ -207,14 +205,12 @@ extension CognitiveSubstrate {
     }
 
 
-    /// A matched reaction changes only its completion node, never the resident slot.
     func reconsolidateCompletion(
         _ completion: PendingCompletion,
         outcome: ContinuityField.IngestOutcome?,
         now: Date,
         reaction: Double
     ) {
-        // A user turn sharing its completion's field key has already stamped that node; blending its own reaction would count the feeling twice.
         guard outcome?.key != completion.nodeKey else { return }
         if let landedNode = field.node(forKey: completion.nodeKey) {
             stampLandingScore(Self.landingScore(fromReactionValence: reaction),

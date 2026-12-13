@@ -185,7 +185,6 @@ public struct DeskState: Sendable, Equatable {
         ])
     }
 
-    /// Reject a malformed base whole: a silently dropped item would vanish from every future replay.
     public static func fromJSON(_ value: JSONValue) -> DeskState? {
         guard case .object(let obj) = value,
               case .int(2)? = obj["version"],
@@ -228,7 +227,6 @@ public struct DeskState: Sendable, Equatable {
                     let liveCount = item.workAttempts.filter { $0.lane == .pursuit && $0.day == day && $0.disposition != .unstarted }.count
                     let slots = state.workSessions(on: day, handle: item.handle)
                     let ledgerDay = DeskClock.parseISO(generatedTs).map(DeskClock.dayStamp)
-                    // Pruned historical charges do not waive the slot evidence required for retained receipts.
                     guard slots == count + liveCount
                         || (ledgerDay.map { day < $0 } == true && slots == liveCount) else { return nil }
                 }
@@ -239,14 +237,16 @@ public struct DeskState: Sendable, Equatable {
 }
 
 extension DeskState {
+    package static func exactNumber(_ raw: String) -> String {
+        raw.lowercased().hasPrefix("desk.") ? String(raw.dropFirst(5)) : raw
+    }
+
     public static func reference(_ raw: String) -> String {
-        var r = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if r.lowercased().hasPrefix("desk.") { r = String(r.dropFirst(5)) }
+        var r = exactNumber(raw.trimmingCharacters(in: .whitespacesAndNewlines))
         if r.hasPrefix("#") { r = String(r.dropFirst()) }
         return r
     }
 
-    /// The live items a name reads as: none or one. A title two items share is refused, naming `field` as the argument to correct.
     public func matching(_ raw: String, field: String = "handle") throws -> [DeskItem] {
         let reference = Self.reference(raw)
         let exact = items.filter { $0.alias == reference || $0.handle == reference }

@@ -36,7 +36,6 @@ public struct FeatureSurfaceRecord: Codable, Sendable, Equatable {
 }
 
 extension FeatureSurfaceRecord {
-    /// Shared feature JSON; an unused record emits an explicit null lastUsedAt.
     public func contextLookupJSON() -> JSONValue {
         .object([
             "id": .string(id),

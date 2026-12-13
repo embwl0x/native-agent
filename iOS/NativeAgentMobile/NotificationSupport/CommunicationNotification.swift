@@ -41,7 +41,6 @@ enum NativeAgentRemoteNotificationPayload {
     }
 }
 
-/// Only display identity crosses the shared app group; pairing credentials remain in Keychain.
 enum CommunicationNotification {
     private static var defaults: UserDefaults? {
         guard let group = Bundle.main.object(forInfoDictionaryKey: "NativeAgentNotificationGroup") as? String else { return nil }
@@ -54,13 +53,13 @@ enum CommunicationNotification {
 
     static func forget() { defaults?.removeObject(forKey: "sender") }
 
-    static func decorate(_ content: UNNotificationContent) async throws -> UNNotificationContent {
+    static func decorate(_ content: UNNotificationContent, pairing: String?) async throws -> UNNotificationContent {
         guard let identity = defaults?.dictionary(forKey: "sender") as? [String: String],
-              let name = identity["name"], let pairing = identity["pairing"] else {
+              let name = identity["name"], let cachedPairing = identity["pairing"] else {
             throw NSError(domain: "CommunicationNotification", code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "No paired sender identity has synced to this phone."])
         }
-        // Use only the persona avatar from shared resources; the application icon is not the agent's identity.
+        guard let pairing, pairing == cachedPairing else { return content }
         let avatar = UIImage(named: "AgentAvatar")?.pngData().map { INImage(imageData: $0) }
         let sender = INPerson(personHandle: INPersonHandle(value: "agent-\(pairing)", type: .unknown),
             nameComponents: nil, displayName: name, image: avatar, contactIdentifier: nil,

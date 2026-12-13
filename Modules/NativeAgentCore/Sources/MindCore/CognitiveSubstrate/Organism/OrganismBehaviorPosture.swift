@@ -37,7 +37,6 @@ public enum OrganismToolStrategy: String, Codable, Sendable, Equatable, CaseIter
     }
 }
 
-/// Diagnostics stay normal; body pressure does not budget the agent's work.
 public enum OrganismLoopBudget: String, Codable, Sendable, Equatable, CaseIterable {
     case normal
 
@@ -85,26 +84,30 @@ public struct OrganismBehaviorPosture: Codable, Sendable, Equatable {
 
     public static func from(snapshot: OrganismSnapshot) -> OrganismBehaviorPosture? {
         guard snapshot.enabled else { return nil }
+        let requiresReceipt = snapshot.bodySchema.notificationDeliveryBelief?.requiresReceipt(at: snapshot.generatedAt) ?? true
         return OrganismBehaviorPosture(
             generatedAt: snapshot.generatedAt,
             enabled: true,
             posture: postureName(
                 chemicalState: snapshot.chemicalState,
                 bodySchema: snapshot.bodySchema,
-                predictionSummary: snapshot.predictionSummary
+                predictionSummary: snapshot.predictionSummary,
+                requiresReceipt: requiresReceipt
             ),
             claimDiscipline: claimDiscipline(
                 bodySchema: snapshot.bodySchema,
-                predictionSummary: snapshot.predictionSummary
+                predictionSummary: snapshot.predictionSummary,
+                requiresReceipt: requiresReceipt
             ),
             toolStrategy: toolStrategy(
                 bodySchema: snapshot.bodySchema,
                 predictionSummary: snapshot.predictionSummary
             ),
-            notificationRequiresReceipt: notificationRequiresReceipt(bodySchema: snapshot.bodySchema),
+            notificationRequiresReceipt: requiresReceipt,
             directives: directives(
                 bodySchema: snapshot.bodySchema,
-                predictionSummary: snapshot.predictionSummary
+                predictionSummary: snapshot.predictionSummary,
+                requiresReceipt: requiresReceipt
             )
         )
     }
@@ -121,7 +124,8 @@ public struct OrganismBehaviorPosture: Codable, Sendable, Equatable {
     private static func postureName(
         chemicalState: ChemicalState,
         bodySchema: BodySchema,
-        predictionSummary: OrganismPredictionSummary
+        predictionSummary: OrganismPredictionSummary,
+        requiresReceipt: Bool
     ) -> String {
         if bodySchema.approvalRequiresPause {
             return "approval-bound"
@@ -130,7 +134,7 @@ public struct OrganismBehaviorPosture: Codable, Sendable, Equatable {
             || chemicalState.vigilance >= 0.24 {
             return "careful"
         }
-        if bodySchema.notificationRequiresReceipt {
+        if requiresReceipt {
             return "delivery-aware"
         }
         if bodySchema.memoryRequiresCurrentContext {
@@ -147,12 +151,13 @@ public struct OrganismBehaviorPosture: Codable, Sendable, Equatable {
 
     private static func claimDiscipline(
         bodySchema: BodySchema,
-        predictionSummary: OrganismPredictionSummary
+        predictionSummary: OrganismPredictionSummary,
+        requiresReceipt: Bool
     ) -> OrganismClaimDiscipline {
         if bodySchema.approvalRequiresPause {
             return .avoidIrreversible
         }
-        if bodySchema.notificationRequiresReceipt {
+        if requiresReceipt {
             return .receiptRequired
         }
         if bodySchema.memoryRequiresCurrentContext {
@@ -181,13 +186,10 @@ public struct OrganismBehaviorPosture: Codable, Sendable, Equatable {
         return .normal
     }
 
-    private static func notificationRequiresReceipt(bodySchema: BodySchema) -> Bool {
-        bodySchema.notificationRequiresReceipt
-    }
-
     private static func directives(
         bodySchema: BodySchema,
-        predictionSummary: OrganismPredictionSummary
+        predictionSummary: OrganismPredictionSummary,
+        requiresReceipt: Bool
     ) -> [String] {
         var out: [String] = [defaultDirective]
         for pain in bodySchema.handPain {
@@ -200,7 +202,7 @@ public struct OrganismBehaviorPosture: Codable, Sendable, Equatable {
         if bodySchema.approvalRequiresPause {
             out.append("Avoid irreversible moves until an approval path is open.")
         }
-        if bodySchema.notificationRequiresReceipt {
+        if requiresReceipt {
             out.append("Do not assume a phone notification was seen without a delivery receipt.")
         }
         return out
@@ -225,13 +227,9 @@ public struct OrganismBehaviorPosture: Codable, Sendable, Equatable {
 }
 
 
-/// Only confident, current typed beliefs license optimism; this gate can only move posture toward caution.
 public enum BodyBeliefOptimism {
-    /// Domain metrics use the same thresholds that derive provider health. Past this the read disagrees with itself or rests on too little support.
     public static let maximumOptimisticUncertainty = 0.55
-    /// Below this the newest evidence has decayed past meaning — the projector's `.stale` cutoff.
     public static let minimumOptimisticFreshness = 0.05
-    /// Configuration alone (estimate 0.6) never proves exercised capability.
     public static let minimumOptimisticEstimate = 0.65
 
     public static func licenses(
@@ -255,7 +253,6 @@ public enum BodyBeliefOptimism {
 }
 
 public extension BodySchema {
-    /// Typed evidence governs posture; only absent typed reads admit the bounded Boolean projection.
     var providerPathRequiresCaution: Bool {
         guard providersAvailable else { return true }
         guard let belief = providerPathBelief else { return !providersHealthy }
@@ -296,16 +293,6 @@ public extension BodySchema {
         guard let reading = approvalPathReading else { return !approvalChannelsOpen }
         guard reading.category == .open else { return true }
         return !BodyBeliefOptimism.licenses(reading.metrics)
-    }
-
-    var notificationRequiresReceipt: Bool {
-        guard let belief = notificationDeliveryBelief else { return notificationPathHealthy != true }
-        switch belief.category {
-        case .unconfigured, .configured, .deviceReceived, .displayed, .userSeen:
-            return false
-        case .transportAccepted, .failed, .unknown:
-            return belief.sourceUnavailable != nil || belief.metrics.freshness > 0
-        }
     }
 
 }

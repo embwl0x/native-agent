@@ -2,11 +2,9 @@ import Foundation
 import Darwin
 // Blueprint: | `DreamRunReservation.swift` | `DreamRunReservation` struct; `acquire`, `release` |
 
-/// Use process and cross-process exclusion; crashes release flock.
 struct DreamRunReservation {
     private let fd: Int32
 
-    /// Contention is nil; failed lock creation or noncontention flock errors throw.
     static func acquire(at path: URL) throws -> DreamRunReservation? {
         let fd = unsafe Darwin.open(path.path, O_CREAT | O_WRONLY, 0o600)
         if fd < 0 {

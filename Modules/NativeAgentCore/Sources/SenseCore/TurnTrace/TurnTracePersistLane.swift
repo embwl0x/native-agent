@@ -6,8 +6,6 @@ import PersistenceCore
 import os
 // Blueprint: | `TurnTracePersistLane.swift` | The one trace writer and reader of the record's details; terminal and dispatch notices; the agent's done verbs (`Deed`) |
 
-/// One trace writer: a turn's events are details about its heard experience (subject = turn id); a standalone receipt is a detail about none.
-/// `append` logs failures; checked and terminal writes propagate them.
 public struct TurnTracePersistLane: Sendable {
     public func resolvedDataRoot() -> URL {
         if let raw = ProcessInfo.processInfo.environment["NATIVE_AGENT_TURN_TRACE_ROOT"], !raw.isEmpty {
@@ -37,24 +35,36 @@ public struct TurnTracePersistLane: Sendable {
         await settle { await self.append(event) }
     }
 
-    /// Write one event. A `transitionId` makes the write happen at most once under that id.
-    @concurrent public func appendChecked(_ event: TurnTraceEvent, transitionId: String? = nil) async throws {
-        let written = try await store.note([try event.detail(once: transitionId.map { "transition:" + $0 })],
-                                           durable: TurnTraceEvent.isTerminalKind(event.kind))
-        if let seq = written.first ?? nil { feed(event); noteDeed(event); postCompletionIfNeeded(event, seq: seq) }
+    @discardableResult
+    @concurrent public func appendChecked(_ event: TurnTraceEvent, transitionId: String? = nil, durable: Bool = false) async throws -> Bool {
+        let written = try await writeDetails([try event.detail(once: transitionId.map { "transition:" + $0 })],
+                                             durable: durable || TurnTraceEvent.isTerminalKind(event.kind))
+        guard let seq = written.first ?? nil else { return false }
+        feed(event, seq: seq)
+        noteDeed(event)
+        postCompletionIfNeeded(event, seq: seq)
+        return true
     }
 
-    /// Write events in one transaction, in order: one disk sync for the whole flush.
     @concurrent public func appendBatch(_ events: [TurnTraceEvent]) async throws {
         guard !events.isEmpty else { return }
-        let written = try await store.note(events.map { try $0.detail() }, durable: events.contains { TurnTraceEvent.isTerminalKind($0.kind) })
-        for (event, seq) in zip(events, written) { if let seq { feed(event); noteDeed(event); postCompletionIfNeeded(event, seq: seq) } }
+        let written = try await writeDetails(events.map { try $0.detail() }, durable: events.contains { TurnTraceEvent.isTerminalKind($0.kind) })
+        for (event, seq) in zip(events, written) {
+            guard let seq else { continue }
+            feed(event, seq: seq)
+            noteDeed(event)
+            postCompletionIfNeeded(event, seq: seq)
+        }
+    }
+
+    private func writeDetails(_ details: [ExperienceStore.Detail], durable: Bool) async throws -> [Int64?] {
+        try await store.note(details, durable: durable)
     }
 
     public func newestSuccessfulDispatch() async throws -> (id: String, at: Date)? {
         let key = resolvedDataRoot().standardizedFileURL.path
-        if let known = Self.receipts.withLock({ $0[key] }) { return known.value }
-        var newest: (id: String, at: Date)?
+        if let known = Self.receipts.withLock({ $0[key] }) { return known.value?.receipt }
+        var newest: SuccessfulDispatch?
         var before: Int64?
         while newest == nil {
             let page = try await store.details(.init(sources: [Self.source], kinds: [Self.dispatchKind], before: before, limit: 128,
@@ -63,28 +73,22 @@ public struct TurnTracePersistLane: Sendable {
                 guard let event = TurnTraceEvent(detail: detail) else {
                     throw PersistenceCoreError.ioFailure("Dispatch receipt \(detail.seq) is unreadable; the newest successful one cannot be known.")
                 }
-                if let found = Self.success(event) { newest = found; break }
+                if let found = Self.success(event, seq: detail.seq) { newest = found; break }
             }
             guard page.count == 128, let last = page.last?.seq else { break }
             before = last
         }
-        // A receipt written while this read ran is already in memory; the newer of the two stands.
         let read = newest
         return Self.receipts.withLock { state in
             let fed = state[key]?.value
-            let kept = [read, fed].compactMap { $0 }.max { $0.at < $1.at }
+            let kept = [read, fed].compactMap { $0 }.max { $0.seq < $1.seq }
             state[key] = Known(value: kept)
-            return kept
+            return kept?.receipt
         }
     }
 
-    /// A deed, said once for the record and for memory: a written `tool.dispatch` row is something the agent's own mind did when it ended `ok` and
-    /// `succeeded`, not as a preview, top-level (no `parentId`), not the body's own (no `automaticOrigin`), and inside a turn holding an admitted
-    /// model (`receipt.model`, the route admitted at the turn's boundary that made the call). What the app runs by itself holds none: a runner
-    /// (`DeskNotifyRunner`'s ability), a part's wake or a carried habit (`withCurrentChatModel` clears it), the user's tap, a page's own read.
     private enum Deed {
         static let action = "$.payload.receipt.action"
-        /// Scalars only: their serialized text is the JSON SQLite compares with.
         static let holding: [String: JSONValue] = ["$.payload.phase": .string("end"), "$.payload.status": .string("ok"),
                                                    "$.payload.receipt.resultClass": .string("succeeded"), "$.payload.receipt.preview": .bool(false)]
         static let lacking = ["$.payload.parentId", "$.payload.automaticOrigin"]
@@ -98,8 +102,6 @@ public struct TurnTracePersistLane: Sendable {
             return query
         }
 
-        /// The same conditions read off one row in memory as SQLite reads them off the record: `holding` is JSON equality, `lacking` absence,
-        /// `bearing` text.
         static func doneVerb(in row: JSONValue) -> String? {
             func at(_ path: String) -> JSONValue? {
                 path.split(separator: ".").dropFirst().reduce(Optional(row)) { value, key in value?.objectValue?[String(key)] }
@@ -110,34 +112,19 @@ public struct TurnTracePersistLane: Sendable {
         }
     }
 
-    /// The distinct verbs the agent's own mind has done (`Deed`), as far back as the record holds their details. The record is asked once per root, at the
-    /// first ask, and answers without decoding a row; every deed written since is noted as it is written, so a later ask is answered from memory
-    /// and never queries again. A record that could not be read is reported to that first ask only; deeds written since still count. A record
-    /// not yet written has done nothing.
     public func doneVerbs() throws -> Set<String> {
         let key = resolvedDataRoot().standardizedFileURL.path
         if let known = Self.done.withLock({ state in state[key].flatMap { $0.read ? $0.verbs : nil } }) { return known }
-        let recorded: [String], failure: (any Error)?
-        do {
-            recorded = try store.recordedDetailValues(try Deed.query(), at: Deed.action)
-            failure = nil
-        } catch {
-            recorded = []
-            failure = error
-        }
-        // A deed written while this read ran is already in memory; both stand.
-        let verbs = Self.done.withLock { state in
+        let recorded = try store.recordedDetailValues(try Deed.query(), at: Deed.action)
+        return Self.done.withLock { state in
             var known = state[key] ?? Done()
             known.verbs.formUnion(recorded)
             known.read = true
             state[key] = known
             return known.verbs
         }
-        if let failure { throw failure }
-        return verbs
     }
 
-    /// `inAScript` is the view a script's step gets of a receipt; where it differs from the receipt's own shape, the shape carries it too.
     @concurrent public func gaveBack(action: String, inAScript: @Sendable (JSONValue) -> JSONValue) async throws -> [JSONValue] {
         guard try doneVerbs().contains(action) else { return [] }
         var query = try Deed.query(doing: action)
@@ -208,32 +195,57 @@ public struct TurnTracePersistLane: Sendable {
     private struct Done: Sendable { var read = false; var verbs: Set<String> = [] }
     private static let done = Mutex<[String: Done]>([:])
 
-    private struct Known: Sendable { let value: (id: String, at: Date)? }
+    private struct SuccessfulDispatch: Sendable {
+        let seq: Int64
+        let receipt: (id: String, at: Date)
+    }
+    private struct Known: Sendable { let value: SuccessfulDispatch? }
     private static let receipts = Mutex<[String: Known]>([:])
     private static let dispatchKind = "dispatch"
 
-    private static func success(_ event: TurnTraceEvent) -> (id: String, at: Date)? {
+    private static func success(_ event: TurnTraceEvent, seq: Int64) -> SuccessfulDispatch? {
         guard event.kind == dispatchKind, event.diagnostic["status"] == .string("ok"), case .string(let id)? = event.diagnostic["id"],
               case .string(let raw)? = event.diagnostic["createdAt"], let at = TurnTraceEvent.parseISO8601(raw) else { return nil }
-        return (id, at)
+        return SuccessfulDispatch(seq: seq, receipt: (id, at))
     }
 
-    private func feed(_ event: TurnTraceEvent) {
-        guard let found = Self.success(event) else { return }
+    private func feed(_ event: TurnTraceEvent, seq: Int64) {
+        guard let found = Self.success(event, seq: seq) else { return }
         let key = resolvedDataRoot().standardizedFileURL.path
         Self.receipts.withLock { state in
-            if let at = state[key]?.value?.at, at > found.at { return }
+            if let current = state[key]?.value, current.seq >= found.seq { return }
             state[key] = Known(value: found)
         }
     }
 
-    /// Write one event unless its turn's events already say it is not needed (`already` sees them in order); the read and the write are one
-    /// transaction, flushed through the drive's cache because a checkpoint is removed on its strength. Returns whether it wrote.
+    package func terminalEvidence(forTurn turnID: String, acceptedAt: Date?) async throws
+        -> (hasTerminal: Bool, hasReplyTerminal: Bool, confirmsCheckpointProse: Bool, hasTrace: Bool, state: TurnTraceEvent.TerminalState?) {
+        let details = try await store.recordedDetails(.init(sources: [Self.source], subjects: [turnID])).items
+        let events = details.compactMap(TurnTraceEvent.init(detail:))
+        guard events.count == details.count, events.allSatisfy({ $0.turnId == turnID }) else { throw CocoaError(.fileReadCorruptFile) }
+        let terminals = try events.compactMap { try $0.checkedTerminalVerdict() }
+        if terminals.isEmpty, let acceptedAt, events.isEmpty || Date().timeIntervalSince(acceptedAt) >= ExperienceStore.detailHorizon {
+            throw PersistenceCoreError.ioFailure("Retained trace coverage for this checkpoint is unavailable; its terminal state cannot be confirmed.")
+        }
+        return (!terminals.isEmpty, terminals.contains(where: \.isReply),
+            terminals.contains(where: \.confirmsCheckpointProse), !events.isEmpty, terminals.first?.state)
+    }
+
     @discardableResult
-    @concurrent public func appendGuarded(_ event: TurnTraceEvent, unless already: @escaping @Sendable ([TurnTraceEvent]) throws -> Bool) async throws -> Bool {
+    @concurrent public func appendGuarded(_ event: TurnTraceEvent,
+        unless already: @escaping @Sendable ([TurnTraceEvent]) throws -> Bool = { _ in false }) async throws -> Bool {
+        let terminal = TurnTraceEvent.isTerminalKind(event.kind)
+        if terminal, try event.checkedTerminalVerdict() == nil { throw CocoaError(.fileWriteUnknown) }
         let detail = try event.detail()
         let wrote = try await store.note(detail, durable: true) { existing in
-            try already(existing.compactMap(TurnTraceEvent.init(detail:)))
+            let events = existing.compactMap(TurnTraceEvent.init(detail:))
+            if terminal {
+                guard events.count == existing.count, events.allSatisfy({ $0.turnId == event.turnId }) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                if !(try events.compactMap { try $0.checkedTerminalVerdict() }).isEmpty { return true }
+            }
+            return try already(events)
         }
         if wrote, let seq = try await store.details(.init(sources: [Self.source], subjects: [detail.subject], kinds: [detail.kind], limit: 1,
                                                           newestFirst: true)).first?.seq {
@@ -242,8 +254,6 @@ public struct TurnTracePersistLane: Sendable {
         return wrote
     }
 
-    /// Read this lane's events through the record; another owner's detail is never read here. Rows that no longer decode as a trace event are
-    /// counted, never dropped silently.
     public func events(_ query: ExperienceStore.DetailQuery) async throws -> TraceRead {
         var query = query
         query.sources = [Self.source]
@@ -252,13 +262,18 @@ public struct TurnTracePersistLane: Sendable {
         return TraceRead(events: events, unreadable: details.count - events.count, lastSeq: details.map(\.seq).max())
     }
 
-    /// Terminal observers hear only a written live terminal; dispatch observers hear only a written closing row. Reconciliation announces neither.
     private func postCompletionIfNeeded(_ event: TurnTraceEvent, seq: Int64) {
-        guard TurnTraceEvent.isTerminalKind(event.kind) || event.kind == "tool.dispatch.closed" else { return }
+        let terminal = TurnTraceEvent.isTerminalKind(event.kind)
+        let contextChanged = terminal || event.kind == "turn.accepted" || event.kind == "context.snapshot"
+        guard contextChanged || event.kind == "tool.dispatch.closed" else { return }
         if case .object(let payload) = event.payload,
            case .string("terminal_reconciliation")? = payload["observedBy"] {
             return
         }
+        if contextChanged, let sessionID = event.sessionId {
+            NotificationCenter.default.post(ContextEvidencePersisted(dataRoot: resolvedDataRoot().standardizedFileURL, sessionID: sessionID))
+        }
+        guard terminal || event.kind == "tool.dispatch.closed" else { return }
         let fields = event.payload.objectValue
         let row = PersistedRow(turnID: event.turnId, kind: event.kind, seq: seq, sessionID: event.sessionId,
                                surface: event.surface, part: fields?["part"]?.stringValue, agent: fields?["steered_by"]?.stringValue)
@@ -289,11 +304,16 @@ public struct TurnTracePersistLane: Sendable {
         public let row: PersistedRow
     }
 
+    package struct ContextEvidencePersisted: NotificationCenter.AsyncMessage {
+        package typealias Subject = NSObject
+        package let dataRoot: URL
+        package let sessionID: String
+    }
+
     package static func dayString(from date: Date) -> String {
         NativeTimestampFormat.calendarDay(date)
     }
 
-    /// Day arithmetic on the Mac's clock, including across DST changes.
     package static var dayCalendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .autoupdatingCurrent
@@ -320,7 +340,7 @@ extension TurnTraceEvent {
     }
 
     init?(detail: ExperienceStore.Detail) {
-        guard let row = try? JSONValue.parse(detail.row) else { return nil }
+        guard let row = try? JSONValue.parse(detail.row), row.objectValue?["kind"] == .string(detail.kind) else { return nil }
         self.init(persistedJSONRow: row, physicalByteCount: detail.row.count + 1, at: detail.at)
     }
 }

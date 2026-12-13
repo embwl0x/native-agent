@@ -1,0 +1,95 @@
+import Foundation
+// Blueprint: | `ApprovalRequest.swift` | Mac-owned consent, execution evidence and exact chat provenance |
+
+public struct ApprovalRequest: Identifiable, Codable, Hashable, Sendable {
+    public enum Outcome: Sendable, Equatable, Codable {
+        case pending, approved, denied, expired, unresolved
+
+        public init(status: String, decision: String?) {
+            switch decision {
+            case "approved": self = .approved
+            case "denied": self = .denied
+            case "canceled": self = .expired
+            default:
+                switch status {
+                case "pending": self = decision == nil ? .pending : .unresolved
+                default: self = .unresolved
+                }
+            }
+        }
+    }
+
+    public var id: String
+    public var title: String
+    public var action: String
+    public var risk: String
+    public var reason: String?
+    public var status: String
+    public var createdAt: String?
+    public var resolvedAt: String?
+    public var decision: String?
+    public var payloadPreview: String?
+    public var localOnly: Bool?
+    public var remoteResolvable: Bool?
+    public var chatOriginSessionId: String?
+    public var chatOriginTurnId: String? = nil
+    public var lastRequestedAt: String?
+    public var executionOutcome: String?
+    public var executionSummary: String?
+
+    public var executionFailed: Bool {
+        executionOutcome == "failed" || executionOutcome == "refused" || executionOutcome == "timeout"
+    }
+    public var outcome: Outcome { Outcome(status: status, decision: decision) }
+    public var isExpired: Bool {
+        outcome == .expired
+    }
+
+    public var decisionSummary: String {
+        let word: String
+        switch outcome {
+        case .pending: word = "Pending"
+        case .approved: word = "Approved"
+        case .denied: word = "Declined"
+        case .expired: word = "Expired before a decision"
+        case .unresolved: word = "Decision unavailable"
+        }
+        return executionFailed ? word + " · execution failed" : word
+    }
+
+    public init(
+        id: String,
+        title: String,
+        action: String,
+        risk: String,
+        reason: String? = nil,
+        status: String,
+        createdAt: String? = nil,
+        resolvedAt: String? = nil,
+        decision: String? = nil,
+        payloadPreview: String? = nil,
+        localOnly: Bool? = nil,
+        remoteResolvable: Bool? = nil,
+        chatOriginSessionId: String? = nil,
+        lastRequestedAt: String? = nil,
+        executionOutcome: String? = nil,
+        executionSummary: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.action = action
+        self.risk = risk
+        self.reason = reason
+        self.status = status
+        self.createdAt = createdAt
+        self.resolvedAt = resolvedAt
+        self.decision = decision
+        self.payloadPreview = payloadPreview
+        self.localOnly = localOnly
+        self.remoteResolvable = remoteResolvable
+        self.chatOriginSessionId = chatOriginSessionId
+        self.lastRequestedAt = lastRequestedAt
+        self.executionOutcome = executionOutcome
+        self.executionSummary = executionSummary
+    }
+}

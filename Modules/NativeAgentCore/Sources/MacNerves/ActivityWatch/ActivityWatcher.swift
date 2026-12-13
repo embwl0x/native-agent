@@ -8,11 +8,9 @@ import NativeAgentShared
 
 public final class ActivityWatcher: @unchecked Sendable {
 
-    /// Five minutes avoids treating ordinary pauses as app changes without overstating long inactive sessions.
     public static let defaultIdleThreshold: TimeInterval = 300
     static let tickInterval: TimeInterval = 60
 
-    /// Frontmost loginwindow means lock even if AX supplies plausible titles.
     public static let loginWindowBundleID = "com.apple.loginwindow"
 
     public enum LifecycleState: String, Sendable, Equatable {
@@ -38,7 +36,6 @@ public final class ActivityWatcher: @unchecked Sendable {
     var _lifecycleState: LifecycleState = .stopped
     var _captureEnabled: Bool
     var _policyAvailable = true
-    /// Compare incoming changes with the last propagated policy so queued updates cannot restore stale consent.
     var _lastKnownPolicy: ActivityPolicy
     var _installed = false
     var _generation: UInt64 = 0
@@ -52,7 +49,6 @@ public final class ActivityWatcher: @unchecked Sendable {
     var screensAsleep = false
     var sessionInactive = false
     var screenLockedByNotification = false
-    /// Use a monotonic anchor so wall-clock steps cannot inflate observation time.
     private var spanStartWall: Double = 0
     private var spanStartMono: Double = 0
 
@@ -85,7 +81,6 @@ public final class ActivityWatcher: @unchecked Sendable {
         withLock { _captureEnabled && _policyAvailable }
     }
 
-    /// Derive the indicator from installed, running observers; enabled consent alone does not prove capture.
     public var isCapturing: Bool {
         withLock { _installed && !_stopping && !_stopRequested && _lifecycleState == .running }
     }
@@ -94,7 +89,6 @@ public final class ActivityWatcher: @unchecked Sendable {
         withLock { _lifecycleState }
     }
 
-    /// Suspend startup off the main actor; an unready partial installation remains owned through settlement.
     @discardableResult
     public func startBounded(timeout: TimeInterval = 5) async -> Bool {
         let enabled = withLock { () -> Bool in
@@ -138,7 +132,6 @@ public final class ActivityWatcher: @unchecked Sendable {
         return running
     }
 
-    /// Keep installation private so every entry passes the capture-consent gate.
     @discardableResult
     private func beginStartInstalled() -> (UInt64, DispatchGroup)? {
         let started = withLock { startInstalled() }
@@ -162,7 +155,6 @@ public final class ActivityWatcher: @unchecked Sendable {
         ready.enter()
         drained.enter()
         self.drained = drained
-        // Unbounded buffering preserves every span control command, including opens and closes.
         let (stream, continuation) = AsyncStream<StoreRequest>.makeStream(
             bufferingPolicy: .unbounded
         )
@@ -218,7 +210,6 @@ public final class ActivityWatcher: @unchecked Sendable {
         public let settlement: Task<Void, Never>?
     }
 
-    /// Bound handoff and settlement waits at five seconds each; pending settlement retains capture ownership.
     public func requestStop() async -> StopRequest {
         let (generation, pump) = withLock {
             _stopRequested = _installed
@@ -301,7 +292,6 @@ public final class ActivityWatcher: @unchecked Sendable {
         withLock { _stopping || _stopRequested }
     }
 
-    /// Degraded observation retains timer/workspace sources for repair rather than pretending teardown completed.
     func observationUnavailable(_ detail: String) {
         feed(.observationUnavailable)
         detachObserver()
@@ -344,7 +334,6 @@ public final class ActivityWatcher: @unchecked Sendable {
 
         let policy = withLock { _lastKnownPolicy }
         emit(engine.updatePolicy(policy, at: safeNow()))
-        // Settle abandoned rows at their own last observation before capturing new activity.
         emit(engine.startupReconcile())
         seedFromFrontmostApplication()
     }
@@ -373,8 +362,6 @@ public final class ActivityWatcher: @unchecked Sendable {
     }
 
 
-    /// Monotonic elapsed time excludes sleep and wall-clock steps; the engine
-    /// separately clamps out-of-order events.
     func safeNow() -> Double {
         guard let span = engine.openSpan else { return clock.wallNow() }
         let elapsed = max(0, clock.monotonicNow() - spanStartMono)

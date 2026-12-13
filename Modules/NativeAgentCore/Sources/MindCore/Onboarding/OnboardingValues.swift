@@ -17,10 +17,7 @@ public struct AbilityOverviewEntry: Sendable, Equatable {
     }
 }
 public struct OnboardingStartResult: Sendable, Equatable {
-    public enum Disposition: Sendable, Equatable {
-        case resume, repairProfile, profileUnreadable, reset, alreadyOnboarded, blockedNeedsReset, fresh
-    }
-    public func disposition(buildFailed: Bool) -> Disposition {
+    public func disposition(buildFailed: Bool) -> OnboardingDisposition {
         if pendingRecovery { return .resume }
         if profileRepairRequired { return .repairProfile }
         if profileUnreadable != nil { return .profileUnreadable }
@@ -32,12 +29,8 @@ public struct OnboardingStartResult: Sendable, Equatable {
     public let currentPersonaName: String?
     public let abilityOverview: [AbilityOverviewEntry]
     public let pendingRecovery: Bool
-    /// True when transaction-owned persona bytes exist without a canonical identity anchor or resumable manifest. The only honest next step is an explicit,
-    /// backup-preserving reset; treating this as complete would hide a broken first run, while treating it as fresh would dead-end submit.
     public let resetRequired: Bool
-    /// Repair requires the completion sentinel and an absent profile. A lone SOUL.md requires reset; malformed profile bytes stay intact for Doctor.
     public let profileRepairRequired: Bool
-    /// An unreadable completed profile retains its path, cause and remedy; repair and reset must preserve its bytes.
     public let profileUnreadable: String?
     public init(
         hasExisting: Bool,
@@ -106,9 +99,11 @@ public struct OnboardingResetResult: Sendable, Equatable {
 }
 public enum OnboardingError: Error, Sendable, Equatable, LocalizedError {
     case ioFailure(String)
+    case conflict(String)
     public var errorDescription: String? {
         switch self {
         case .ioFailure(let s): return "io failure: \(s)"
+        case .conflict(let s): return s
         }
     }
 }

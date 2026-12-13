@@ -43,7 +43,6 @@ public enum ResearchClientError: LocalizedError, Sendable, Equatable {
         return .transport(String(describing: error))
     }
 
-    /// Keep the source's actual failure visible instead of NSError's synthesized enum number.
     public var errorDescription: String? {
         switch self {
         case .notConfigured:

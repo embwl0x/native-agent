@@ -7,7 +7,6 @@ extension NativeOAuthFlow {
     @MainActor
     public static func saveInlineConnector(
         connector: String, service: @MainActor () -> String, values: [String: String], dataRoot: URL,
-        slackRequireMention: @MainActor () throws -> Bool,
         restartSlack: @MainActor () async -> Void,
         validateTelegramToken: @MainActor (String) -> String?,
         configureTelegram: @MainActor (String, [String], [String], Bool) async throws -> Void,
@@ -21,78 +20,68 @@ extension NativeOAuthFlow {
         func ids(_ raw: String) -> [String] {
             raw.split { $0 == "," || $0 == ";" || $0.isWhitespace }.map(String.init)
         }
-        /// Verify with getMe before saving so an unknown token cannot enter the connection registry.
+        func failureReason(_ raw: String) -> String {
+            inlineSetupFailureReason(raw, service: service(), typed: Array(values.values))
+        }
         func saveTelegram(token: String, chatID: String) async -> InlineSetupOutcome {
             if let problem = validateTelegramToken(token) {
-                return InlineSetupOutcome(error: problem)
+                return .saveFailed(problem)
             }
             let username: String
             do {
                 username = try await TelegramPollLoop.defaultFetchBotUsername(token)
             } catch {
-                return InlineSetupOutcome(error: "Telegram didn't accept that bot token: \(error.localizedDescription)")
+                return .saveFailed("Telegram didn't accept that bot token: \(error.localizedDescription)")
             }
-            // The saved allowlist is kept; the card only ever adds to it.
             let existing: TelegramConfig?
             do { existing = try TelegramConfig.loadSavedConfiguration(dataRoot: dataRoot, resolveCredential: false) }
-            catch { return InlineSetupOutcome(error: error.localizedDescription) }
+            catch { return .saveFailed(error.localizedDescription) }
             var chats = (existing?.allowedChatIds ?? []).map(String.init)
             if !chatID.isEmpty, !chats.contains(chatID) { chats.append(chatID) }
             let users = (existing?.allowedUserIds ?? []).map(String.init)
             do {
                 try await configureTelegram(token, chats, users, existing?.requireMention ?? true)
             } catch {
-                return InlineSetupOutcome(error: error.localizedDescription)
+                return .saveFailed(error.localizedDescription)
             }
             await refreshTelegram()
             guard let target = chatID.isEmpty ? (chats.first ?? users.first) : chatID else {
-                return InlineSetupOutcome(note: "@\(username) verified; add an allowed chat ID before it can take messages")
+                return .telegramSaved(username: username, testReply: .notAttempted)
             }
             do {
                 try await sendTelegramTestReply(target)
-                return InlineSetupOutcome(note: "@\(username) verified, test reply sent")
+                return .telegramSaved(username: username, testReply: .sent)
             } catch {
-                return InlineSetupOutcome(error: "@\(username) is saved, but the test reply failed: \(error.localizedDescription)")
+                _ = failureReason("Telegram test reply could not be confirmed: \(error.localizedDescription)")
+                return .telegramSaved(username: username, testReply: .unconfirmed)
             }
         }
 
         let token = value("token")
-        var outcome: InlineSetupOutcome
+        let outcome: InlineSetupOutcome
         switch connector {
         case "slack":
-            let requireMention: Bool
-            do { requireMention = try slackRequireMention() } catch {
-                outcome = InlineSetupOutcome(error: "Slack's saved policy could not be read (\(error.localizedDescription)). Nothing was changed.")
-                break
-            }
             let appToken = value("app_token")
             let result = await NativeOAuthFlow.saveSlackToken(
                 token,
                 appToken: appToken.isEmpty ? nil : appToken,
                 allowedChannelIds: Set(ids(value("allowed_channels"))),
                 allowedUserIds: Set(ids(value("allowed_users"))),
-                requireMention: requireMention,
                 dataRoot: dataRoot
             )
             if result.ok {
                 await restartSlack()
-                outcome = InlineSetupOutcome(note: "token checked with Slack")
+                outcome = .slackSaved
             } else {
-                outcome = InlineSetupOutcome(error: result.error ?? "Slack rejected the token.")
+                outcome = .saveFailed(result.error ?? "Slack rejected the token.")
             }
         case "telegram":
             outcome = await saveTelegram(token: token, chatID: value("allowed_chat_id"))
         default:
-            outcome = InlineSetupOutcome(error: "This card can't set up \(connector). Use Open full setup.")
+            outcome = .saveFailed("This card can't set up \(connector). Use Open full setup.")
         }
         await refresh()
-        if let raw = outcome.error {
-            outcome.error = inlineSetupFailureReason(
-                raw,
-                service: service(),
-                typed: Array(values.values)
-            )
-        }
+        if case .saveFailed(let raw) = outcome { return .saveFailed(failureReason(raw)) }
         return outcome
     }
 }

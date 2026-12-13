@@ -1,3 +1,4 @@
 <!-- prompt -->
-[NOTE TO ASSISTANT: %@ image(s) reached this turn — attached by the user, or produced by a tool you just ran — but the active provider/model cannot see images. Tell the user honestly that you could not view the attached image(s) or the image(s) a tool produced — do NOT guess or pretend to describe them.]
+this turn included %@ image(s) from an attachment or a tool. the active provider route sent text to the model and left the images out.
+tell the user what you could not view. guessing would give them a description without image evidence.
 <!-- end -->

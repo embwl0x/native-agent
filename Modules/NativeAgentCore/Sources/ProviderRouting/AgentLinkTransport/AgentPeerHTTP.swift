@@ -62,7 +62,6 @@ public enum AgentPeerHTTP {
                                   bearerToken: bearerToken, timeout: timeout, liveFeed: nil)
     }
 
-    /// Automatic discovery has no credentials, DNS lookup, redirects or system proxy.
     package static func getLoopbackCard(_ url: URL) async throws -> Response {
         try validateLoopbackCandidate(url)
         let configuration = URLSessionConfiguration.ephemeral
@@ -130,7 +129,6 @@ public enum AgentPeerHTTP {
         !token.isEmpty && token.utf8.count <= 16_384 && token.unicodeScalars.allSatisfy { $0.value >= 0x21 && $0.value <= 0x7e }
     }
 
-    /// Hold trailing credential prefixes until redaction is possible; matching stays linear at the token-size bound.
     package static func redactLiveText(_ text: String, token: String?) -> String {
         guard let token, !token.isEmpty else { return text }
         let redacted = text.replacingOccurrences(of: token, with: "[redacted]")
@@ -151,7 +149,6 @@ public enum AgentPeerHTTP {
         return String(decoding: redacted.utf8.dropLast(matched), as: UTF8.self)
     }
 
-    // The URLSession delegate queue serializes its response buffer and event parser.
     private final class Exchange: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         private struct Request {
             var continuation: CheckedContinuation<Response, Error>?
@@ -166,7 +163,6 @@ public enum AgentPeerHTTP {
         private let streaming: Bool
         private var eventStream = false
         private var parser = SSEEventParser()
-        /// Complete frames leave the buffer; framing and artifact replacement must not inflate retained bytes.
         private let liveFeed: AsyncStream<AgentA2AStream.LiveUpdate>.Continuation?
         private var accumulator: AgentA2AStream.Accumulator?
 
@@ -258,7 +254,6 @@ public enum AgentPeerHTTP {
         }
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             if streaming, eventStream, let status {
-                // Only complete blank-line-delimited events are evidence; neither truncation nor EOF proves completion.
                 finish(.success(Response(statusCode: status, json: nil,
                     receipt: accumulator?.receipt, interrupted: error != nil)))
                 return

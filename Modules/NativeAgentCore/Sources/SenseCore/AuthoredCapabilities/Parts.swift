@@ -8,15 +8,22 @@ public struct Parts: Sendable {
     public let root: URL
     public init(root: URL = PersistenceCore.defaultDataRoot()) { self.root = root }
 
-    /// Display rows may include all kinds but never write back; execution defaults to executable records.
     public func rows(kind: AbilityStore.Kind? = .part) throws -> [[String: JSONValue]] {
-        try storedRows(kind: kind).map { try Self.readRow(.object($0)) }
+        try rows(kind: kind, snapshot: nil)
     }
 
-    /// Writers use storedRows so projected names and unavailable marks never persist.
+    package func rows(kind: AbilityStore.Kind?, snapshot: AbilityStore.CatalogSnapshot?) throws -> [[String: JSONValue]] {
+        try storedRows(kind: kind, snapshot: snapshot).map { try Self.readRow(.object($0)) }
+    }
+
     public func storedRows(kind: AbilityStore.Kind? = .part) throws -> [[String: JSONValue]] {
+        try storedRows(kind: kind, snapshot: nil)
+    }
+
+    private func storedRows(kind: AbilityStore.Kind?, snapshot: AbilityStore.CatalogSnapshot?) throws -> [[String: JSONValue]] {
         let abilities = AbilityStore(dataRoot: root)
-        guard case .array(let rows) = try abilities.registry(kind: kind) else {
+        let registry = if let snapshot { try abilities.registry(snapshot, kind: kind) } else { try abilities.registry(kind: kind) }
+        guard case .array(let rows) = registry else {
             throw ToolFailureError("The ability registry did not return rows.", effects: .none, owner: abilities.root.path,
                 nextCall: ToolFailureError.call("app", ["action": .string("files.list"), "args": .object(["path": .string(abilities.root.path)])]),
                 code: "ability_registry_shape", instruction: """
@@ -26,7 +33,6 @@ public struct Parts: Sendable {
         return try rows.map { try JSONRow($0).fields }
     }
 
-    /// Absent names display the id; present non-string names are row-local damage so sibling records remain readable.
     private static func readRow(_ value: JSONValue) throws -> [String: JSONValue] {
         let checked = try JSONRow(value)
         let id = try checked.string("id")

@@ -13,7 +13,7 @@ public enum TrustPolicyToolWriter {
         guard case .object(let patchObject) = patch else {
             throw TrustCenterError.invalidRequest
         }
-        return try TrustPolicy(policyObject: try await SwiftNativeTrustCenter(dataRoot: root)
+        return try TrustPolicy(policyObject: try await TrustCenter(dataRoot: root)
             .applyPolicyPatchChecked(patchObject, guardedByLockedPolicy: guardedByLockedPolicy))
     }
 

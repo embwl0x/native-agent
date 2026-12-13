@@ -51,7 +51,6 @@ public struct MaintenanceBackgroundWork: Sendable {
             nativeLog("Disk hygiene accounting incomplete; prior notice preserved: %@", report.readFailures.joined(separator: "; "))
             return false
         }
-        // Bounded accounting remains useful but cannot clear a notice.
         let partial = report.truncated || report.depthTruncated
         guard report.tripped else {
             if partial { return true }
@@ -151,7 +150,7 @@ public struct MaintenanceBackgroundWork: Sendable {
                    ForPerson.reading(current) == .archived || ForPerson.reading(current) == .dismissed { return }
                 let path = dataRoot.appendingPathComponent("disk/cleanup/" + id + ".json")
                 try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try await SwiftNativePersistenceCore.withFileLock(path) {
+                try await DurableFiles.withFileLock(path) {
                     if let current = try await forPerson.matter(id),
                        current.face?.row?.tone == .done || current.outcome?.domain == "disk_hygiene" {
                         throw diskFailure(409, "Disk cleanup settled this offer; fresh accounting is required.")
@@ -199,7 +198,6 @@ public struct MaintenanceBackgroundWork: Sendable {
         try JSONDecoder().decode(DiskCleanupOffer.self, from: Data(contentsOf: diskOfferPath(matter)))
     }
 
-    /// Clean Up runs exactly the disk owner's saved offer; it never scans or expands its scope.
     public func cleanUpDiskHygiene(dataRoot: URL = PersistenceCore.defaultDataRoot(), matterID: String? = nil) async throws -> String {
         let forPerson = ForPerson.at(dataRoot)
         let selected: Experience?
@@ -209,7 +207,7 @@ public struct MaintenanceBackgroundWork: Sendable {
             throw diskFailure(409, "No saved cleanup offer. Refresh the disk finding before cleaning up.")
         }
         let path = try diskOfferPath(selected)
-        return try await SwiftNativePersistenceCore.withFileLock(path) {
+        return try await DurableFiles.withFileLock(path) {
             guard let current = try await forPerson.matter(selected.id),
                   ForPerson.reading(current) == .unread || ForPerson.reading(current) == .read,
                   current.face?.row?.tone == .attention else {
@@ -240,18 +238,17 @@ public struct MaintenanceBackgroundWork: Sendable {
                 if let reason = $0.skippedReason { return "• Skipped \($0.relativePath): \(reason)" }
                 return "• Moved \($0.relativePath) to Trash: \(DataRootDiskHygiene.humanSize($0.sizeBytes))"
             }.joined(separator: "\n") + "\nTrash is recoverable and still occupies disk space until you empty it."
-            let result: Result<Void, Error> = await settle {
-                do {
+            do {
+                try await settle {
                     try await forPerson.tell(Matter(id: current.id, form: .done, from: "disk_hygiene",
                         title: "Disk cleanup", summary: summary, words: receipt,
                         artifacts: [.init(source: Matter.files, id: path.path)]), doors: [])
                     try await forPerson.answered(current.id, evidence: .init(source: Matter.files, id: path.path))
                     try await forPerson.putAway(current.id, .resolved)
-                    return .success(())
-                } catch { return .failure(error) }
+                }
+            } catch {
+                throw diskFailure(500, receipt + "\nCleanup completed, but its receipt could not be saved: " + error.localizedDescription)
             }
-            do { try result.get() }
-            catch { throw diskFailure(500, receipt + "\nCleanup completed, but its receipt could not be saved: " + error.localizedDescription) }
             if reclaimed == 0, skipped > 0 { throw diskFailure(409, receipt) }
             return summary
         }

@@ -1,0 +1,42 @@
+import SwiftUI
+import UIKit
+import NativeAgentShared
+// Blueprint: | `AlivePalette.swift` | Phone haze colours, contrast tokens and page metrics |
+
+
+extension HazeColor {
+    func control(dark: Bool, labelled: Bool) -> Color {
+        guard !dark else { return Color(hex: labelled ? shades[1] : shades[0]) }
+        let deep = UIColor(Color(hex: shades[1]))
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        deep.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return Color(uiColor: UIColor(red: r * 0.7, green: g * 0.7, blue: b * 0.7, alpha: 1))
+    }
+}
+
+
+enum AliveMetrics {
+    static let cardRadius: CGFloat = 22
+    static let rowInsetH: CGFloat = 18
+    static let rowInsetV: CGFloat = 14
+    static let pageInset: CGFloat = 16
+    static let rootTop: CGFloat = 8
+    static let titleRow: CGFloat = 44
+    static let lineRow: CGFloat = 22
+}
+
+enum AlivePalette {
+    static let room = Color.adaptive(dark: 0x12161F, light: 0xF2EDE4)
+    static let text = Color(uiColor: .label)
+    static let secondary = Color(uiColor: .secondaryLabel)
+    static let fill = tint(dark: UIColor.white.withAlphaComponent(0.06),
+                           light: UIColor(red: 1, green: 0.985, blue: 0.955, alpha: 0.36))
+    static let highlight = tint(dark: UIColor.white.withAlphaComponent(0.14), light: UIColor.white.withAlphaComponent(0.85))
+    static let rim = tint(dark: UIColor.white.withAlphaComponent(0.05),
+                          light: UIColor(red: 0.36, green: 0.26, blue: 0.16, alpha: 0.12))
+    static let divider = Color(uiColor: .separator)
+
+    private static func tint(dark: UIColor, light: UIColor) -> Color {
+        Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? dark : light })
+    }
+}

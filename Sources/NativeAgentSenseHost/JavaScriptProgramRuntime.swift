@@ -25,7 +25,6 @@ import PersistenceCore
         return false
     }
 
-    /// A sense entry has no window: it is alive while it runs and Stop ends it (SENSES.md). Other program kinds keep ONE_DOOR's renewable window.
     final class ProgressWindow {
         let io: PlugIO
         var id = 0
@@ -259,7 +258,6 @@ import PersistenceCore
             throw failure("unsupported", "Sense does not define \(entryType)(request).")
         }
         if entryType == "changed" {
-            // Use the SDK's change/Uint8Array conversion so read() consumes the supplied material without an app round trip.
             let converted = context.evaluateScript("sense.source.read()")
             try checkException()
             guard let converted else { throw failure("bad_input", "Missing changed material.") }
@@ -358,7 +356,6 @@ import PersistenceCore
                 """)
         }
         if kind != .sense, thrown == nil {
-            // Attach thenable handlers in the entry API call so JSC's return-time microtask drain settles the value before Swift reads it.
             callProgram = created.evaluateScript("""
                 (function (resolve) {
                   return function (entry, args) {
@@ -490,7 +487,8 @@ import PersistenceCore
         }
         let value = settled.objectForKeyedSubscript("value")
         if let value, !value.isUndefined {
-            let json = context.objectForKeyedSubscript("JSON")?.invokeMethod("stringify", withArguments: [value])
+            let wellFormed = context.evaluateScript("(function (key, value) { return typeof value === 'string' ? value.toWellFormed() : value })")
+            let json = context.objectForKeyedSubscript("JSON")?.invokeMethod("stringify", withArguments: [value, wellFormed].compactMap { $0 })
             try checkExecution()
             if thrown != nil || json?.isString != true {
                 let detail = thrown != nil ? "The returned value could not be read: \((thrown?.toString() ?? "").prefix(300))"
@@ -499,7 +497,6 @@ import PersistenceCore
                 return done
             }
             if let json, json.isString, let text = json.toString() {
-                // This is transport, not a model view. The app's result owner retains the whole value before bounding it.
                 done["returned"] = try JSONValue.parse(Data(text.utf8)).foundationObject
             }
         }
@@ -682,7 +679,6 @@ import PersistenceCore
     }
 
     func exchange(_ body: [String: Any], replyType: String, payload: Data? = nil) throws(SenseFailure) -> [String: Any] {
-        // Exclude blocked app work from stall time without counting state traffic or repeated reads as progress.
         progress.suspendForReply()
         defer { progress.resumeAfterReply() }
         let reply: [String: Any]

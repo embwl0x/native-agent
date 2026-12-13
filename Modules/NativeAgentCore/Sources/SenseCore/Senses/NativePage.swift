@@ -5,7 +5,6 @@ import PersistenceCore
 public struct NativeThing: Codable, Sendable, Hashable {
     public var name: String
     public var kind: String
-    /// Addresses must remain stable so things can be revisited.
     public var address: String
     public var detail: String?
     public var verbs: [String]

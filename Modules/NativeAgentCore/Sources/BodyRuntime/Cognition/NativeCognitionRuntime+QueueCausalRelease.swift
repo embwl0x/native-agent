@@ -9,15 +9,15 @@ import PersistenceCore
 
 extension NativeCognitionRuntime {
     enum CausalEdge: Sendable {
-        case time(handle: String, since: String, occurrence: Date)
+        case time
         case happening(Experience)
         case desk(changed: Set<String>)
     }
 
-    func releaseCausalMoments(_ edge: CausalEdge) async {
+    func releaseCausalMoments(_ edge: CausalEdge, only declarations: Set<String>? = nil) async {
         guard !isAdmissionClosed, !Task.isCancelled else { return }
-        let revision = SwiftNativeDeskStore.currentRevision
-        let store = SwiftNativeDeskStore(dataRoot: dataRoot)
+        let revision = DeskStore.currentRevision
+        let store = DeskStore(dataRoot: dataRoot)
         do {
             let items: [DeskItem]
             if pursuitReadRevision == revision {
@@ -26,7 +26,11 @@ extension NativeCognitionRuntime {
                 items = try await store.liveState().items
             }
             let at = now()
-            let candidates = items.compactMap(MyQueue.causalEntry).filter { !MyQueue.isOver($0, at: at) }
+            let candidates = items.compactMap(MyQueue.causalEntry).filter { entry in
+                guard !MyQueue.isOver(entry, at: at) else { return false }
+                guard let declarations else { return true }
+                return entry.step.causalWait.map { declarations.contains(MyQueue.causalPrefix(entry.item.handle, $0)) } == true
+            }
             guard !candidates.isEmpty else { return }
             let targets: [String: DeskItem]
             let archive: [String: ArchiveRecord]
@@ -50,17 +54,19 @@ extension NativeCognitionRuntime {
                 var source: String?
                 var sources = entry.step.peers + entry.step.elevated
                 switch (wait.trigger, edge) {
-                case let (.at(date), .time(handle, since, occurrence))
-                    where handle == entry.item.handle && since == wait.since && date == occurrence && at >= date:
-                    cause = since
-                    result = since
+                case (.at, .time):
+                    guard let fired = try await MyQueue.firedTimeCause(entry, dataRoot: dataRoot) else { continue }
+                    guard !isAdmissionClosed, !Task.isCancelled, revision == DeskStore.currentRevision else { return }
+                    cause = fired
+                    result = fired
                 case let (.happening(kind, subject), .happening(experience)):
                     guard var happening = experience.happening, happening.kind == kind, happening.subject == subject,
-                          DeskClock.parseISO(experience.at).map({ $0 > filed }) == true else { continue }
+                          !AgentConversationStore.carriesNoReply(happening), DeskClock.parseISO(experience.at).map({ $0 > filed }) == true else { continue }
                     cause = experience.id
                     source = experience.id
                     sources += (happening.peers ?? []) + (happening.elevated ?? []) + (experience.steeredBy ?? [])
                     happening.once = ""
+                    happening.settled = nil
                     result = try JSONValue.fromEncodable(happening).serializedSHA256()
                 case let (.desk(handle), .desk(changed)):
                     guard changed.contains(handle) else { continue }
@@ -92,16 +98,16 @@ extension NativeCognitionRuntime {
         } catch is CancellationError {
             return
         } catch {
-            owe("causal", MyQueueReady.owner, "A declared cause could not be checked: " + error.localizedDescription)
+            owe("causal", MyQueueReady.owner, "A declared cause could not be checked: " + error.localizedDescription, underlying: error)
         }
     }
 
     func releaseNewsIntentions(touchedBy line: String, watch: String) async {
-        let store = SwiftNativeDeskStore(dataRoot: dataRoot)
+        let store = DeskStore(dataRoot: dataRoot)
         let entries: [MyQueue.Entry]
         do {
             entries = MyQueue.entries(try await store.liveState()).filter {
-                if case .news? = MyQueue.when($0) { return $0.step.status != "stopped" && !MyQueue.isOver($0, at: now()) }
+                if case .news? = MyQueue.when($0) { return $0.step.canRun && !MyQueue.isOver($0, at: now()) }
                 return false
             }
         } catch {

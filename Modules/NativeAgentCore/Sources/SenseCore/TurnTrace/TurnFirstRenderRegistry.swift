@@ -2,8 +2,6 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `TurnFirstRenderRegistry.swift` | Bounded single-claim first-render correlation and publication |
 
-/// Correlates the Mac UI's first visible assistant bubble with the turn trace without putting UI concerns into the provider loop. Entries are bounded and
-/// single-claim: an old bubble or a later delta cannot emit a duplicate render.
 public actor TurnFirstRenderRegistry {
     public static let shared = TurnFirstRenderRegistry()
 
@@ -35,7 +33,6 @@ public actor TurnFirstRenderRegistry {
         }
     }
 
-    /// The mounted surface reports visibility; correlation and publication remain with the registry that owns the turn's single render claim.
     public func observeFirstRender(
         role: String,
         content: String,
@@ -46,7 +43,6 @@ public actor TurnFirstRenderRegistry {
     ) {
         guard role == "assistant",
               content.contains(where: { !$0.isWhitespace }) else { return }
-        // A present-but-blank message session must not claim the active tab.
         let sessionID = (messageSessionID ?? activeSessionID)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sessionID.isEmpty, let turnID = messageTurnID, !turnID.isEmpty,

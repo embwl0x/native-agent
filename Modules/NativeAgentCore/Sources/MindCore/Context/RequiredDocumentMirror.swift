@@ -59,8 +59,6 @@ public struct RequiredDocument: Sendable, Equatable {
     public let canonicalOrder: Int
     public let sourceHash: String
     public let text: String
-    /// Carry source provenance and permitted surfaces with document bytes so stable-prefix permission cannot drift with locator naming. Nil is unproven and
-    /// unavailable to that prefix; packet admission still applies its own surface rules.
     public let sourceID: ContextSourceID?
     public let permittedSurfaces: Set<ContextSurface>?
 
@@ -68,7 +66,6 @@ public struct RequiredDocument: Sendable, Equatable {
         sourceID != nil && permittedSurfaces != nil
     }
 
-    /// Unproven provenance denies prefix admission: withholding leaves the packet route available, while admission would bypass permission.
     public func permitsStablePrefix(on surface: ContextSurface) -> Bool {
         guard let permittedSurfaces, sourceID != nil else { return false }
         return permittedSurfaces.contains(surface)

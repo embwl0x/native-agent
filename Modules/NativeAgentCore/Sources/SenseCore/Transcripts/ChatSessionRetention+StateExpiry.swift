@@ -8,9 +8,7 @@ import Darwin
 // Blueprint: | `ChatSessionRetention+StateExpiry.swift` | Bounded orphan state expiry preserves history |
 
 extension ChatSessionRetention {
-    /// Expire orphaned `chat/session_state/<id>/` derived state, never transcripts.
     public static let sessionStateRetentionSeconds: TimeInterval = 30 * 24 * 60 * 60
-    /// Bound each prune pass to this many orphan state dirs while holding the sessions lock.
     public static let sessionStatePruneMaxPerPass = 200
 
     static func pruneArchive(dataRoot: URL, now: Date, rows: [[String: JSONValue]]) {
@@ -22,8 +20,6 @@ extension ChatSessionRetention {
         pruneSessionState(dataRoot: dataRoot, now: now, rows: rows)
     }
 
-    /// Remove only orphaned `chat/session_state/<id>/` dirs whose newest directory/child mtime predates retention. Best-effort and bounded; canonical history
-    /// never expires.
     private static func pruneSessionState(dataRoot: URL, now: Date, rows: [[String: JSONValue]]) {
         let fm = FileManager.default
         let chatDir = DataRootPaths.chatDirectory(in: dataRoot)
@@ -48,14 +44,19 @@ extension ChatSessionRetention {
         for entry in entries {
             if removed >= sessionStatePruneMaxPerPass { break }
             guard (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
-                  !liveDirNames.contains(entry.lastPathComponent),
-                  newestModification(in: entry) < cutoff,
-                  (try? fm.removeItem(at: entry)) != nil else { continue }
-            removed += 1
+                  !liveDirNames.contains(entry.lastPathComponent) else { continue }
+            do {
+                if try TurnCheckpoint.pruneStateIfNoCheckpoints(dataRoot: dataRoot, sessionId: entry.lastPathComponent, prune: {
+                    guard newestModification(in: entry) < cutoff else { return false }
+                    try fm.removeItem(at: entry)
+                    return true
+                }) { removed += 1 }
+            } catch {
+                nativeLog("[retention] kept session state %@: %@", entry.lastPathComponent, error.localizedDescription)
+            }
         }
     }
 
-    /// Newest directory/child mtime; undatable entries stay protected as `distantFuture`.
     private static func newestModification(in directory: URL) -> Date {
         func mtime(_ url: URL) -> Date {
             (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
@@ -79,7 +80,6 @@ extension ChatSessionRetention {
     private static let pruneMarks = Mutex([String: PruneMark]())
     private static let pruneMarksMax = 16
 
-    /// Record only admitted passes, preserving skipped deadlines and the pre-scan stamp so mid-pass archivals remain visible to the next pass.
     private static func pruneIsDue(archiveDir: URL, now: Date) -> Bool {
         let key = archiveDir.resolvingSymlinksInPath().path
         guard let messages = SnapshotTailOpLog.fileStamp(archiveDir.appendingPathComponent("messages", isDirectory: true)),

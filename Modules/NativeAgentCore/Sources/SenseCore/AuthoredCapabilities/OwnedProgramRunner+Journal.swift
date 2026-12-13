@@ -9,7 +9,6 @@ extension OwnedProgramRunner {
         let lines: [Substring]
         let preview: Bool
         var strict: Bool
-        /// Progress and ledger size bound a part, never its number of calls.
         let part: Bool
         let programEntry: OwnedProgram.Entry
         let partVersion: String
@@ -21,25 +20,24 @@ extension OwnedProgramRunner {
         let actionsInFlight: ActionTasks
         var notebookRoot: URL
         let partID: String
-        // Only the requesting task may mutate this journal.
         var ledger: [JSONValue] = []
         var ledgerBytes = 0
         var log: [String] = []
         var logBytes = 0
         var actions = 0
         var reads = 0
-        /// Positive evidence from the notebook owner's committed-write boundary, including writes outside the call ledger.
         var notebookChanged = false
         var notebookChangeKnown = true
         var notebookEffect: ToolFailureError.Effects = .none
+        private var uncertainWriteEffects: ToolFailureError.Effects?
         var notebookListChange: JSONValue?
         private var lastNotebookWrites: [String: (at: Int, value: JSONValue?)] = [:]
         var stopped: [String: JSONValue]?
         var refusals: [Int: [String: JSONValue]] = [:]
         var refusedAfterStop = 0
-        /// In-flight unjournaled calls must not create ledger rows.
         var unjournaled = false
         var returned: JSONValue = .null
+        var lastAnswer: (n: Int, value: JSONValue)?
         var error: [String: JSONValue]?
         var timedOut = false
         var steps: [(label: String, guidance: String)] = []
@@ -49,20 +47,17 @@ extension OwnedProgramRunner {
         var expectFailOther: String?
         var stepTotal: Int?
         var decideData: JSONValue = .null
-        /// Keep each call's answer and ledger row so resume can replay without executing it again.
         var journal: [JSONValue] = []
         var replayed = 0
         var readContent: JSONValue = .null
         var readProjections: JSONValue = .array([])
         let replayContent = ReadContent()
-        /// Writes must use the newest version the run itself read or wrote, never an external fresh read.
         var newest: [String: String] = [:]
         var seen: Set<String> = []
         var stale: [String: JSONValue]?
-        /// Replay superseded reads only while the later write's version still verifies the scope originally read.
         let ownWrites: [(at: Int, page: String, item: String?, version: String?)]
         var isCancelled: Bool { Task.isCancelled }
-        var liveNotebook: Bool { !preview && !(host is OwnedProgramFixtures) }
+        var liveRun: Bool { !preview && !(host is OwnedProgramFixtures) }
         init(source: String, preview: Bool, program: OwnedProgram, replay: Replay?,
              host: any OwnedProgramHostProfile, execution: OwnedProgramExecution, actionsInFlight: ActionTasks, notebookRoot: URL, partID: String) {
             self.lines = source.split(separator: "\n", omittingEmptySubsequences: false)
@@ -77,7 +72,6 @@ extension OwnedProgramRunner {
             var resolutionFailure: Error?
             var ownWrites: [(at: Int, page: String, item: String?, version: String?)] = []
             do { ownWrites = try (replay?.journal ?? []).enumerated().compactMap { at, entry in
-                // A caught failure still counts as a write if it landed or may have landed.
                 guard let target = try OwnedProgramRunner.target(entry, host: host), target.write, case .object(let fields) = entry,
                       case .object(let row)? = fields["row"] else { return nil }
                 let wrote = if let effects = row["effects"]?.stringValue { ["occurred", "partial", "unknown"].contains(effects) }
@@ -143,7 +137,6 @@ extension OwnedProgramRunner {
                             app.\(name).\(actionIDs.first { $0.hasPrefix(name + ".") }.map { String($0.dropFirst(name.count + 1)) } ?? "…")()).
                             """)
                     } else if name == "host" {
-                        // The host binding belongs to saved abilities; ad hoc scripts have only the app door.
                         report["reason"] = .string("script_name")
                         report["instruction"] = .string("""
                             `host` exists only inside a saved ability (ability.save): an ad-hoc app script has app.* and nothing else. Use \
@@ -158,6 +151,14 @@ extension OwnedProgramRunner {
                    case .object(let row) = ledger[Int(n) - 1] {
                     report["call"] = row["call"] ?? .null
                     for key in ["try_instead", "remedy", "argument_path"] { report[key] = row[key] }
+                }
+                if report["reason"] == nil, report["n"] == nil, message.hasPrefix("TypeError") || message.contains("JSON Parse error") {
+                    let root = message.range(of: #"(?<=evaluating ')[A-Za-z_$][A-Za-z0-9_$]*"#, options: .regularExpression)
+                        .map { String(message[$0]) }
+                    let read: (what: String, value: JSONValue)? = root == "input"
+                        ? execution.input.map { (what: "the invocation's input", value: $0) }
+                        : lastAnswer.map { (what: "call \($0.n)'s result", value: $0.value) }
+                    if let read { report["holding"] = .object(["read": .string(read.what), "shape": CallLedger.shape(read.value)]) }
                 }
                 if part {
                     report["ability"] = .string(partID)
@@ -215,13 +216,11 @@ extension OwnedProgramRunner {
         func sourceLine(_ line: Int) -> JSONValue {
             guard line >= 1, line <= lines.count else { return .null }
             let text = lines[line - 1].trimmingCharacters(in: .whitespaces)
-            // Never echo a line naming an action that takes a key.
             if host.secretLine(text) {
                 return .string("[redacted: this line names an action that takes a key or token]")
             }
             return .string(String(text.prefix(160)))
         }
-        /// Journal calls on the script's thread so resumed calls answer from Replay without executing effects again.
         func call(kind: String, id: String, args: Data, line: Int) async -> String {
             guard case .array(let given)? = try? JSONValue.parse(args) else {
                 stopped = ["line": .int(Int64(line)), "reason": .string("invalid_args"),
@@ -298,7 +297,6 @@ extension OwnedProgramRunner {
             let reread = try recheckReads && Self.status(row) != "answered"
                 && (kind == "read" || kind == "find" || (["action", "primitive"].contains(kind) && read))
                 && (kind != "action" || host.action(id)?.advisory != true)
-            /// Changed authoritative read content must stop replay before more work runs.
             func changed(_ name: String, was: JSONValue, now: JSONValue) -> String {
                 let detail = "\(name) reads differently than when this run stopped, so nothing more ran: what it "
                     + "went on from has changed. Read the recorded effects before deciding what remains."
@@ -308,7 +306,6 @@ extension OwnedProgramRunner {
                                "stopped": .bool(true)], line: line, n: n)
             }
             if replayed == replay.count {
-                // At the stop point, return the supplied answer without repeating even a read.
                 out = encode(["ok": .bool(true), "value": answer], line: line, n: n)
                 if case .object(var fields) = row {
                     for key in ["reason", "detail", "result", "result_bytes", "result_digest"] { fields.removeValue(forKey: key) }
@@ -334,7 +331,6 @@ extension OwnedProgramRunner {
                 }
             } else if reread, let mine = try writtenLater(.object(entry), at: replayed - 1) {
                 let readVersion = OwnedProgramRunner.readValue(out).objectValue?["version"]?.stringValue
-                // An item's version cannot verify the siblings included in a whole-page read.
                 let now: String? = if let readVersion, let left = mine.version,
                     OwnedProgramRunner.versionScope(readVersion) == OwnedProgramRunner.versionScope(left) {
                     await currentVersion(left)
@@ -343,9 +339,7 @@ extension OwnedProgramRunner {
                     return changed("read " + mine.page, was: mine.version.map(JSONValue.string) ?? .null, now: now.map(JSONValue.string) ?? .null)
                 }
             } else if reread {
-                // Authoritative reads must still match; advisory answers replay as saved.
                 let now = await dispatch(kind: kind, id: id, given: given, line: line)
-                // Pre-dispatch refusals have no read content, so compare the refusal itself.
                 guard stopped == nil, let content = entry["read_content"], readContent == content,
                       content != .null || replayContent.normalize(OwnedProgramRunner.readValue(now))
                           == replayContent.normalize(OwnedProgramRunner.readValue(out)) else {
@@ -354,13 +348,13 @@ extension OwnedProgramRunner {
                 }
                 replayContent.include(entry["read_projections"] ?? .null)
                 replayContent.include(readProjections)
-                // Return fresh bindings after successful comparison so later resumed actions use current handles.
                 retain(.object(["call": signature, "out": .string(now), "row": ledger.last ?? .null,
                                         "read_content": readContent, "read_projections": readProjections]))
                 return now
             }
             if case .object(let fields) = row {
                 append(row)
+                if (try? JSONValue.parse(Data(out.utf8)))?.objectValue?["ok"] == .bool(true) { _ = held(OwnedProgramRunner.readValue(out), n: n) }
                 if kind == "action" || kind == "primitive" { actions += 1 } else { reads += 1 }
                 if expectFail != nil {
                     expectFailSeen = true
@@ -403,7 +397,6 @@ extension OwnedProgramRunner {
             return ownWrites.last { $0.at > index && $0.page == read.page
                 && (read.item == nil || $0.item == nil || $0.item == read.item) }
         }
-        /// Nil means the read supplies no comparable scope; an absent page or item returns an empty version to mark it changed.
         func currentVersion(_ version: String) async -> String? {
             let scope = OwnedProgramRunner.versionScope(version)
             let parts = scope.split(separator: "/", maxSplits: 1).map { JSONValue.string(String($0)) }
@@ -420,6 +413,10 @@ extension OwnedProgramRunner {
         static func status(_ row: JSONValue) -> String {
             if case .object(let fields) = row { fields["status"]?.scalarText ?? "" } else { "" }
         }
+        func held(_ value: JSONValue, n: Int) -> JSONValue {
+            lastAnswer = (n, value)
+            return value
+        }
         func encode(_ fields: [String: JSONValue], line: Int, n: Int) -> String {
             var fields = fields
             if fields["ok"] == .bool(false) {
@@ -433,11 +430,14 @@ extension OwnedProgramRunner {
             return (try? JSONValue.object(fields).serialize(pretty: false)) ?? #"{"ok":false,"reason":"internal","detail":"unreadable","try_instead":null}"#
         }
         func append(_ row: JSONValue) {
+            if strict, part, liveRun, let fields = row.objectValue, fields["read_only"] == .bool(false) {
+                if fields["effects"] == .string("unknown") { uncertainWriteEffects = .unknown }
+                if fields["effects"] == .string("partial"), uncertainWriteEffects == nil { uncertainWriteEffects = .partial }
+            }
             guard !unjournaled else { return }
             if part { account(row) }
             ledger.append(row)
         }
-        /// Full replies, arguments and projections must count against the same budget as the ledger.
         func retain(_ entry: JSONValue) {
             if part { account(entry) }
             journal.append(entry)
@@ -453,20 +453,17 @@ extension OwnedProgramRunner {
                            receipt before continuing.
                            """)]
         }
-        /// A nested call's row keeps its identity and outcome; its answer stays in the private journal entry, never in the row.
         func record(_ receipt: JSONValue, envelope: JSONValue, into row: inout [String: JSONValue]) {
             guard case .object(let fields) = receipt else { return }
             for key in ["try_instead", "remedy", "argument_path", "irreversible", "effect", "execution", "captured", "card_id",
                         "argument_form", "understood", "next_call"] { row[key] = fields[key] }
-            // A receipt's declared read policy overrides static action classification.
             if let read = fields["read_only"] { row["read_only"] = read }
             if let changed = fields["changed"] { row["changed"] = changed }
-            if case .object(let envelope) = envelope, let effects = OwnedProgramRunner.effects(envelope) { row["effects"] = effects }
+            if case .object(let envelope) = envelope, let effects = OwnedProgramRunner.effects(envelope) { row["effects"] = .string(effects.rawValue) }
             else if case .array(let children)? = fields["receipts"] {
                 let said = children.compactMap { if case .object(let child) = $0 { OwnedProgramRunner.effects(child) } else { nil } }
-                row["effects"] = [JSONValue.string("unknown"), .string("partial"), .string("occurred")].first(where: said.contains) ?? said.first
+                if let effects = ToolFailureError.Effects.merge(said) { row["effects"] = .string(effects.rawValue) }
             }
-            // Keep strict-call effects and real ids even when the result body exceeds the limit.
             if strict {
                 let ids = OwnedProgramRunner.returnedIDs(receipt)
                 if !ids.isEmpty { row["ids"] = .object(ids) }
@@ -503,15 +500,16 @@ extension OwnedProgramRunner {
                 .map { CallLedger.shown(CallLedger.published($0), naming: said) }
             var landed: [JSONValue] = [], changed: [JSONValue] = [], handed: [JSONValue] = []
             var unknown: [String] = [], unsure: [String] = []
-            var card = false, partial = false
+            var card = false
+            var effects = ToolFailureError.Effects.none
             for row in ledger {
                 guard case .object(let fields) = row else { continue }
                 card = card || fields["would_card"] == .bool(true)
-                partial = partial || fields["effects"] == .string("partial")
+                let reported = OwnedProgramRunner.reportedEffect(fields["effects"])
+                if let reported { effects = effects.merging(reported) }
                 guard let call = fields["call"]?.scalarText else { continue }
                 let ok = fields["status"] == .string("ok")
-                let took = ["occurred", "partial"].contains(JSONValue.trimmedScalarTextOrEmpty(fields["effects"]))
-                // Hand-back IDs do not require numbered source-line evidence.
+                let took = reported == .some(.occurred) || reported == .some(.partial)
                 if strict, ok || took, !call.hasPrefix("read "), !call.hasPrefix("find ") {
                     var item: [String: JSONValue] = ["n": fields["n"] ?? .null, "call": .string(call)]
                     if case .object(let ids)? = fields["ids"] { item.merge(ids) { own, _ in own } }
@@ -520,23 +518,22 @@ extension OwnedProgramRunner {
                 guard case .int(let n)? = fields["n"], case .int(let line)? = fields["line"] else { continue }
                 let label = "#\(n) line \(line) \(call)"
                 if ok { landed.append(.string(label)) }
-                // Receipted effects take precedence over static read policy and call status.
                 if fields["effects"] != nil ? took : ok && fields["read_only"] == .bool(false) {
                     changed.append(.string(label))
                 }
                 if fields["status"] == .string("outcome_unknown"), fields["effects"] == nil { unknown.append(label) }
-                if fields["effects"] == .string("unknown") { unsure.append(label) }
+                if reported == .some(.unknown) { unsure.append(label) }
             }
-            // A previewed write hands the program nothing back. A program that then fails for want of it has reached the end of what a
-            // preview can show; that is not a fault of the program or a verdict on the live run.
             let withheld = preview && stopped == nil && !timedOut && error?["origin"] == .string("javascript")
                 && ledger.contains { $0.objectValue?["status"] == .string("preview") }
             let status = stopped != nil ? "stopped" : timedOut ? "timed_out" : error != nil && !withheld ? "error" : "ok"
-            let notebookTook = liveNotebook && notebookChanged
-            let notebookUnknown = liveNotebook && !notebookChangeKnown
+            let notebookTook = liveRun && notebookChanged
+            let notebookUnknown = liveRun && !notebookChangeKnown
+            let writeUncertainty: ToolFailureError.Effects? = notebookUnknown ? .unknown : uncertainWriteEffects
+            let wantsContinuation = returned.objectValue?["again"].map { $0 != .null } == true
+            let unconfirmedContinuation = status == "ok" && strict && part && liveRun && wantsContinuation && writeUncertainty != nil
             var out: [String: JSONValue] = [
                 "status": .string(status),
-                // A nested call's not_run verdict cannot erase work already performed by its containing program.
                 "execution": .string(preview ? "preview" : status == "ok" ? "executed" : "attempted"),
                 "returned": returned,
                 "calls": .array(ledger),
@@ -566,15 +563,23 @@ extension OwnedProgramRunner {
                 out["error"] = .object(error)
                 if part, error["origin"] == .string("javascript") { out["detail"] = error["message"] }
             }
-            out["effects"] = .string(notebookUnknown || !unknown.isEmpty || !unsure.isEmpty ? "unknown" : partial ? "partial"
-                : notebookTook || !changed.isEmpty ? "occurred" : "none")
+            if notebookTook || !changed.isEmpty { effects = effects.merging(.occurred) }
+            if let writeUncertainty { effects = effects.merging(writeUncertainty) }
+            if !unknown.isEmpty { effects = effects.merging(.unknown) }
+            out["effects"] = .string(effects.rawValue)
             if !changed.isEmpty { out["changed"] = .array(changed) }
-            // A stopped strict run's journal is what its checkpoint or rehearsal replays; it stays private and the receipt names it.
             if strict, status == "stopped" { out["journal_ref"] = .string(OwnedProgramRunner.journals.keep(journal)) }
             if strict {
                 out["steps"] = .array(steps.indices.map { i in
                     .object(["label": .string(steps[i].label), "status": .string(i == steps.count - 1 ? status : "ok")])
                 })
+            }
+            if unconfirmedContinuation {
+                out["handed_back"] = .string("The write's effects are unconfirmed. Check what changed before starting another invocation.")
+                out["remedy"] = Repair.reconcile(
+                    instruction: "Check what the write changed before starting another invocation. Preserve completed changes and do only what remains.",
+                    nextCall: .object(["tool": .string("app"), "input": .object([
+                        "action": .string("ability.read"), "args": .object(["id": .string(partID)])])]))
             }
             if status != "ok" {
                 let stopReason = stopped.flatMap { $0["reason"]?.scalarText } ?? ""
@@ -586,7 +591,6 @@ extension OwnedProgramRunner {
                     + "Run the action outside preview when you want to request their approval."
                 let asked = strict && stopReason == "decide"
                 let ask = "It stopped to ask you hand_back.question: decide, then do only what is left."
-                // Identify calls by sequence and arguments because every call in a one-line script shares its source line.
                 let at = stopped ?? error
                 let n = at?["n"]?.scalarText
                 let which = n.map { "Call \($0)" + (at?["call"]?.scalarText.map { " (\($0))" } ?? "") }
@@ -631,6 +635,12 @@ extension OwnedProgramRunner {
                     remedy["instruction"] = .string(evidence + instruction)
                     out["remedy"] = .object(remedy)
                 }
+                if case .object(let holding)? = error?["holding"], let what = holding["read"]?.stringValue,
+                   var remedy = out["remedy"]?.objectValue, let instruction = remedy["instruction"]?.stringValue {
+                    remedy["instruction"] = .string(instruction + " The failing line read \(what); holding.shape is its shape, where an empty "
+                        + "list or an object read as a list shows. Check the line against it.")
+                    out["remedy"] = .object(remedy)
+                }
                 if strict {
                     var back: [String: JSONValue] = ["reason": .string(code.isEmpty ? status : code), "landed": .array(handed)]
                     if let step = steps.last {
@@ -651,11 +661,8 @@ extension OwnedProgramRunner {
         }
     }
 
-    /// The one owner that settles a stopped strict run (its checkpoint, or a rehearsal's next pass) takes the run's replay journal by the receipt's
-    /// `journal_ref`, once. Nothing else, no trace, transcript or experience included, ever holds the raw journal.
     public static func journal(_ reference: JSONValue?) -> [JSONValue]? { journals.take(reference?.stringValue) }
     static let journals = Journals()
-    /// Private replay journals waiting for their settling owner, in process only. At most `held` wait; the oldest unclaimed one leaves first.
     final class Journals: Sendable {
         static let held = 16
         private let waiting = Mutex<[(id: String, journal: [JSONValue])]>([])

@@ -28,6 +28,8 @@ history is stored only in the socket's `.connection-facts.json`; its observed
 Neither is a verdict about whether Chrome has ever connected.
 
 The handshake uses the throwing socket-peer and running-browser signing checks.
+The relay and listener share the greeting and acknowledgment codec in
+`NativeAgentChromeRelayCore`.
 A refusal preserves the failing API/check and its OSStatus or POSIX errno in
 `chrome.status.last_handshake_reason`, rather than diagnosing a signature
 mismatch from an unreadable identity. A reparented relay still needs its
@@ -64,11 +66,11 @@ Text editing and keypresses borrow the tab's debugger session with focus emulati
 The last borrower releases the session when its rendering hold has expired or no hold was set.
 A renewed hold keeps the attachment. `cleanupError` preserves a detach failure beside the effect, picture or operation error.
 
-The installer's `--extension-id` option adds an exact origin to that shared
-manifest; the pinned development id is always included. A different extension
-identity also requires coordinated app and
-relay identity changes; a manifest edit alone does not change their pinned
-identity. Never replace exact origins with a wildcard.
+The installer asks the selected relay for its supported origin and writes that
+one origin. The optional `--extension-id` must match it. Duplicate options,
+unsupported IDs, and relay builds that cannot report their origin stop
+installation before the manifest changes. The origin check leaves the live
+relay socket and its refusal diagnostics untouched.
 
 Both relay directions and the app currently cap each JSON payload at
 1,048,576 UTF-8 bytes. A picture must fit that bound as a complete response,

@@ -2,15 +2,12 @@ import Foundation
 import PersistenceCore
 // Blueprint: | `MailReadLocator.swift` | `MailReadLocator` |
 
-/// Exact inbox locator for reads. An RFC ID is required for mutations.
 public struct MailReadLocator {
     public let id: Int64
     public let messageID: String
     public let account: String?
-    /// Mail's account id: the host of the message's mailbox URL in Mail's index.
     public let accountID: String?
     public let position: Int?
-    /// Carry the same row identity from listing into later reads and actions.
     public static let fields: Set<String> = ["message_id", "expected_message_id", "expected_account", "expected_account_id", "position", "scope"]
 
     public static func parse(_ input: [String: JSONValue], allowMissingMessageID: Bool = false) -> Self? {

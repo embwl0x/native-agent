@@ -3,11 +3,9 @@ import PersistenceCore
 // Blueprint: | `ToolDispatchRecord.swift` | `ToolDispatchRecord`; Pre-execution call identity |
 
 public struct ToolDispatchRecord: Sendable {
-    /// Hash provider-issued identity before persistence; nil remains an explicit sequence-only observation for direct dispatches.
     public let id: String?
     public let name: String
     public let input: [String: JSONValue]
-    /// Resolved before execution; later registry changes cannot rewrite the call.
     public let ranCall: (tool: String, input: [String: JSONValue])
     public let result: JSONValue
 

@@ -37,11 +37,9 @@ package enum PersonaTemplates {
             user: userName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
                 ? sub(userTemplate) : "# User\n",
             growth: sub(growthTemplate),
-            agents: SwiftNativePersonaEngine.operatingManualGenesis(name: name)
+            agents: PersonaEngine.operatingManualGenesis(name: name)
         )
     }
-
-    // Seed only the name header so the user's first conversation shapes identity without imposed stance or instructions.
 
     package static let soulTemplate: String = """
 # {{NAME}} Soul

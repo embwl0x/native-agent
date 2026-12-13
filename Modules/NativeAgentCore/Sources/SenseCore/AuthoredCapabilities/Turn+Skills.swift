@@ -18,7 +18,6 @@ extension Turn {
         get { self[PartIDPart.self] }
         set { self[PartIDPart.self] = newValue }
     }
-    /// The ability whose own code may answer as that ability.
     public var abilityID: String? {
         get { self[AbilityIDPart.self] }
         set { self[AbilityIDPart.self] = newValue }

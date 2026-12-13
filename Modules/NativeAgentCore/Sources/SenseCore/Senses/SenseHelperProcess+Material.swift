@@ -7,9 +7,9 @@ import NativeAgentCore
 // Blueprint: | `SenseHelperProcess+Material.swift` | Bounded file and package material conversion for the existing sense helper |
 
 extension SenseHelperProcess {
-    nonisolated static func materialWire(_ material: SenseMaterial, dataRoot: URL, source: any SenseSourceProvider) async throws -> (JSONValue, Data?) {
-        // Local source capture has no execution cap and never holds this actor.
-        let (value, file) = try await Task.detached(priority: .utility) { try materialValue(material, dataRoot: dataRoot) }.value
+    nonisolated static func materialWire(_ material: SenseMaterial, dataRoot: URL, source: any SenseSourceProvider,
+                                        watch: Bool = false) async throws -> (JSONValue, Data?) {
+        let (value, file) = try await Task.detached(priority: .utility) { try materialValue(material, dataRoot: dataRoot, watch: watch) }.value
         if let file {
             await (source as? any SenseFileReadReporting)?.didReadFile(path: file.path, bytes: file.bytes, version: file.version, data: file.data)
         }
@@ -18,26 +18,31 @@ extension SenseHelperProcess {
 
     private nonisolated static func materialValue(
         _ material: SenseMaterial,
-        dataRoot: URL
+        dataRoot: URL,
+        watch: Bool
     ) throws -> (JSONValue, (path: String, bytes: Int, version: String, data: Data)?) {
         switch material {
         case .accessibility(let tree): return (.object(["kind": .string("accessibility"), "tree": tree]), nil)
         case .file(let path, let bytes, let captured):
             try SenseSandboxProfile.requirePublicPath(path, dataRoot: dataRoot,
                 personaRoot: PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot))
-            let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            let requested = URL(fileURLWithPath: path)
+            let url = watch ? requested : requested.resolvingSymlinksInPath()
             let data: Data
             let sourceBytes: Int
             if let captured {
                 data = captured; sourceBytes = bytes
             } else {
-                let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
-                if attrs[.type] as? FileAttributeType == .typeDirectory,
+                guard let attrs = try VerifiedPath.entryMetadata(url) else {
+                    throw SenseFailure(code: "source_unavailable", message: "Sense file material is unavailable.")
+                }
+                let type = attrs.st_mode & S_IFMT
+                if type == S_IFDIR,
                    SenseMaterial.packageExtensions.contains(url.pathExtension.lowercased()) {
                     let package = try packageArchive(url, dataRoot: dataRoot)
                     data = package.data; sourceBytes = package.bytes
                 } else {
-                    guard attrs[.type] as? FileAttributeType == .typeRegular else {
+                    guard type == S_IFREG else {
                         throw SenseFailure(code: "source_unavailable", message: "Sense file material must be a regular file or document package.")
                     }
                     data = try boundedFile(url, dataRoot: dataRoot)
@@ -54,8 +59,11 @@ extension SenseHelperProcess {
     }
 
     private nonisolated static func boundedFile(_ url: URL, dataRoot: URL) throws -> Data {
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard fd >= 0 else { throw SenseFailure(code: "source_unavailable", message: "Sense file material is unavailable.") }
+        let fd: Int32
+        do { fd = try VerifiedPath.open(url, flags: O_RDONLY | O_NONBLOCK) }
+        catch let failure as VerifiedPath.Failure {
+            throw SenseFailure(code: "source_unavailable", message: "Sense file material could not open: \(failure.message).")
+        }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         var attrs = stat()
@@ -81,7 +89,6 @@ extension SenseHelperProcess {
         return data
     }
 
-    /// ZIP preserves package member identity without helper filesystem access or scratch copies of the user's material.
     private nonisolated static func packageArchive(_ root: URL, dataRoot: URL) throws -> (data: Data, bytes: Int) {
         let files = try ExistingCornersSourceProvider.packageManifest(root).filter(\.isFile).map(\.url)
         func word<T: FixedWidthInteger>(_ number: T, into data: inout Data) {

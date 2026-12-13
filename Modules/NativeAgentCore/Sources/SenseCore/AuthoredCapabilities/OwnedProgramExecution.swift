@@ -3,8 +3,6 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `OwnedProgramExecution.swift` | Execution result, progress and receipt evidence for an authored program |
 
-/// One invocation's input, pinned contracts and call accumulators. The turn is
-/// held here and handed to the host; none of these values comes from a task.
 public struct OwnedProgramExecution: Sendable {
     public var toolInvocation: ChatToolInvocation?
     public var turn: Turn?

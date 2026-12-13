@@ -2,7 +2,6 @@ import Synchronization
 import NativeAgentCore
 // Blueprint: | `AbilityRounds.swift` | Turn-local tracking of in-flight and completed ability rounds |
 
-/// Executions report their accounting identity here, independent of the door verb that reached them.
 public final class AbilityRounds: Sendable {
     public struct Version: Hashable, Sendable {
         public let id: String
@@ -29,7 +28,6 @@ public final class AbilityRounds: Sendable {
             state.rounds = next; state.pending = []
         }
     }
-    /// Settlement claims these observations once, whether the turn replied or stopped.
     public func take() throws -> [Version: Int] {
         try endRound()
         return state.withLock { state in

@@ -4,7 +4,6 @@ import NativeAgentShared
 import UserNotifications
 // Blueprint: | `MobileNotificationRouting.swift` | Phone notification category and destination routing |
 
-/// Push hints carry no approval authority: decisions re-read the synced row and use signed Mac actions.
 enum MobileNotificationRouting {
     static let approvalCategory = "nativeagent.mobile.approval"
     static let messageCategory = "nativeagent.mobile.message"
@@ -25,7 +24,6 @@ enum MobileNotificationRouting {
             throw NSError(domain: "NativeAgentNotification", code: 3,
                           userInfo: [NSLocalizedDescriptionKey: "Notification content could not be copied for routing."])
         }
-        // A knock without its own screen opens the conversation named by `originSessionId`.
         let screen = nonEmpty(copy.userInfo["screen"] as? String)
         if nonEmpty(copy.userInfo["sessionId"] as? String) == nil,
            nonEmpty(copy.userInfo["approvalId"] as? String) == nil,
@@ -43,10 +41,9 @@ enum MobileNotificationRouting {
         return copy
     }
 
-    /// CloudKit alerts omit action IDs; read the exact notified record's envelope, never choose a request by title or time.
-    static func resolvingCloudKitRouting(_ content: UNNotificationContent) async throws -> UNNotificationContent {
+    static func resolvingCloudKitRouting(_ content: UNNotificationContent) async throws -> (content: UNNotificationContent, pairing: String?) {
         guard let query = CKNotification(fromRemoteNotificationDictionary: content.userInfo) as? CKQueryNotification,
-              let recordID = query.recordID else { return try categorized(content) }
+              let recordID = query.recordID else { return (try categorized(content), nil) }
         guard let containerID = Bundle.main.object(forInfoDictionaryKey: "NativeAgentICloudContainerID") as? String,
               DeviceCloudKitPreflight.hasCloudKitEntitlement(),
               DeviceCloudKitPreflight.entitlementGrantsContainer(containerID) else {
@@ -68,15 +65,14 @@ enum MobileNotificationRouting {
         for key in ["itemId", "approvalId", "sessionId", "originSessionId", "screen", "source", "eventId", "correlationId", "taskId"] {
             if let value = nonEmpty(metadata["userInfo.\(key)"]) { copy.userInfo[key] = value }
         }
-        // CloudKit's alert names only title and body; the envelope carries the subtitle the call gave.
         if let subtitle = nonEmpty(metadata["subtitle"]) { copy.subtitle = subtitle }
-        // The extension has no pairing key. Carry the envelope for the app to authenticate before Reply.
+        let pairing = metadata[BridgeMessage.notificationPairingKey]
         if replySession(metadata) != nil, let title = nonEmpty(metadata["title"]) {
             copy.title = title
             copy.body = envelope.text
-            return try categorized(copy, replyEnvelope: payload)
+            return (try categorized(copy, replyEnvelope: payload), pairing)
         }
-        return try categorized(copy)
+        return (try categorized(copy), pairing)
     }
 
     static func decodeReplyEnvelope(_ payload: String) throws -> BridgeMessage {

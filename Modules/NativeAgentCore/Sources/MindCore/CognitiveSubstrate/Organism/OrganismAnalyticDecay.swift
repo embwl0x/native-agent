@@ -1,8 +1,6 @@
 import Foundation
 // Blueprint: | `OrganismAnalyticDecay.swift` | Analytic body decay dynamics |
 
-/// Closed-form time law used by organism tissue that should change with wall time without waking on a polling cadence. The stored value remains an anchor;
-/// reads derive the present value.
 public struct OrganismAnalyticDecay: Sendable, Equatable {
     public var valueAtAnchor: Double
     public var equilibrium: Double

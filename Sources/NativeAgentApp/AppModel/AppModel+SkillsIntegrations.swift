@@ -1,0 +1,167 @@
+import BodyRuntime
+import Foundation
+import NativeAgentCore
+import SwiftUI
+import NativeAgentShared
+import PersistenceCore
+import DeskCore
+import ProviderRouting
+import MacNerves
+import MindCore
+// Blueprint: | `AppModel+SkillsIntegrations.swift` | `AppModel`: connector updates, Telegram status/test/clear through the Telegram owner, Doctor runs |
+
+enum ConnectorUpdateOutcome: Equatable {
+    case verified(ConnectorRecord)
+    case failed(String)
+}
+
+@MainActor
+extension AppModel {
+    @MainActor
+    func updateConnector(_ connector: ConnectorRecord, enabled: Bool) async -> ConnectorUpdateOutcome {
+        do {
+            guard let confirmed = try await engine.connectors.update(id: connector.id, enabled: enabled) else {
+                let detail = "The registry did not confirm the requested \(enabled ? "enable" : "disable") change."
+                statusText = "Connector update failed: \(detail)"
+                return .failed(detail)
+            }
+            statusText = "Connector \(confirmed.enabled ? "enabled" : "disabled") and verified"
+            return .verified(confirmed)
+        } catch {
+            let detail = UserFacingError.cause(error, action: "turn that connector \(enabled ? "on" : "off")")
+            setFailureStatus("Couldn't turn that connector \(enabled ? "on" : "off"). " + detail, cause: error)
+            return .failed(detail)
+        }
+    }
+
+    @MainActor
+    func autodetectSearXNG() async -> SearXNGAutodetectOutcome {
+        do {
+            return try await ResearchClient(dataRoot: engine.dataRoot).autodetectSearXNG().outcome
+        } catch {
+            return .failed(UserFacingError.cause(error, action: "find a SearXNG server"))
+        }
+    }
+
+
+    @MainActor
+    func clearTelegramToken() async -> AppMutationResult {
+        statusText = "Clearing Telegram bot token..."
+        do {
+            try await engine.telegram.disconnectTelegram()
+            return await telegramResultAfterReadback("Telegram bot token cleared", succeeded: true)
+        } catch {
+            setFailureStatus("Removing the Telegram token failed. " + UserFacingError.cause(error, action: "remove the Telegram token"), cause: error)
+            return .failure(statusText, cause: error.localizedDescription)
+        }
+    }
+
+    @MainActor
+    @discardableResult
+    func refreshTelegram() async -> Bool {
+        do {
+            let status = try await engine.telegram.refresh(manager: backgroundLoopsManager)
+            let issue = status.credentialIssue ?? status.routingIssue
+            statusText = issue ?? "Telegram status refreshed"
+            return issue == nil
+        } catch {
+            setFailureStatus(error, action: "refresh Telegram")
+            return false
+        }
+    }
+
+    @MainActor
+    func testTelegram() async -> AppMutationResult {
+        statusText = "Sending Telegram test reply..."
+
+        do {
+            let status = try await engine.telegram.refresh(manager: backgroundLoopsManager)
+            let chatId = (status.allowedChatIds + status.allowedUserIds).first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            let result = try await engine.telegram.sendTelegramTestReply(chatId: chatId, manager: backgroundLoopsManager)
+            return await telegramResultAfterReadback(TelegramTestReplyPresentation.summary(for: result), succeeded: result.ok)
+        } catch {
+            setFailureStatus("Telegram test failed. " + UserFacingError.cause(error, action: "test Telegram"), cause: error)
+            return .failure(statusText, cause: error.localizedDescription)
+        }
+    }
+
+    private func telegramResultAfterReadback(_ message: String, succeeded: Bool) async -> AppMutationResult {
+        let detail: String
+        do {
+            try await engine.telegram.refresh(manager: backgroundLoopsManager)
+            detail = message
+        } catch {
+            detail = message + "\n" + UserFacingError.message(error, action: "read Telegram status")
+        }
+        statusText = detail
+        return .init(succeeded: succeeded, userMessage: detail)
+    }
+
+    @MainActor
+    func clearTelegramLogs() async {
+        guard !isClearingTelegramLogs else { return }
+        isClearingTelegramLogs = true
+        telegramClearLogsOutcome = nil
+        statusText = "Clearing Telegram diagnostics…"
+        defer { isClearingTelegramLogs = false }
+        do {
+            let receipt = try await engine.telegram.clearTelegramDiagnostics()
+            telegramClearLogsOutcome = .completed(receipt)
+            statusText = TelegramClearLogsPresentation.summary(for: receipt)
+        } catch {
+            let detail = UserFacingError.cause(error, action: "clear the Telegram logs")
+            telegramClearLogsOutcome = .failed(detail: detail)
+            setFailureStatus("Couldn't clear the Telegram logs. " + detail, cause: error)
+        }
+    }
+
+
+    @MainActor
+    @discardableResult
+    func runDoctor(repair: Bool, repairScope: DoctorRepairScope = .automatic, checkID: String? = nil, turn: Turn? = nil) async -> DoctorFacade.RunOutcome {
+        let doctor = engine.doctor
+        guard doctor.admitRun() else {
+            return .unavailable("Health checks are already running.")
+        }
+        statusText = repair ? "Running repair…" : "Running health checks…"
+        do {
+            let port = AppDoctorPort(dataRoot: engine.dataRoot, backgroundLoopsManager: backgroundLoopsManager)
+            let report = try await DoctorRuntime(dataRoot: engine.dataRoot, port: port, turn: turn)
+                .runDoctor(repair: repair, repairScope: repairScope, checkID: checkID)
+            doctor.finishRun(report)
+            statusText = repair
+                ? DoctorFacade.repairCompletionMessage(report: report)
+                : "Health checks finished"
+            await refreshAll()
+            let failing = report.checks.filter {
+                ["fail", "error"].contains($0.status.lowercased())
+            }
+            return .completed(status: report.status, failingChecks: failing)
+        } catch {
+            doctor.finishRun(nil, failure: UserFacingError.message(error, action: "run the health checks"))
+            setFailureStatus(error, action: "run the health checks")
+            return .unavailable(statusText)
+        }
+    }
+
+    @MainActor
+    func refreshLiveDoctorCoverage() async {
+        guard let current = engine.doctor.report else { return }
+        _ = try? await engine.doctor.reportRead.read({
+        let liveChecks = await AppDoctorPort(dataRoot: engine.dataRoot, backgroundLoopsManager: backgroundLoopsManager)
+            .runtime.liveDoctorCoverageChecks()
+        let statusChecks = try await DoctorFacade.statusChecks(
+            dataRoot: engine.dataRoot,
+            approvals: engine.approvals,
+            repairDesk: false,
+            stuckReason: DeskPageContent.stuckReason,
+            safeDetail: DoctorRuntime<AppDoctorPort>.safeDetail
+        ).checks
+        var refreshed = DoctorRuntime<AppDoctorPort>.mergeReport(current, liveChecks: liveChecks + statusChecks)
+        refreshed.checks = await DoctorReadout.repairProjection(refreshed.checks, dataRoot: engine.dataRoot)
+        refreshed.status = DoctorReadout.doctorRollup(refreshed.checks.map(\.status))
+        return refreshed
+        }, publish: { engine.doctor.report = $0 })
+    }
+
+}

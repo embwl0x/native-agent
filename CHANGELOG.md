@@ -4,6 +4,25 @@ Reverse-chronological. Each phase: 1–2 lines.
 
 ---
 
+## 0.6.28 — the HUD of panes, a finger that points, the turn as one line (2026-12-13)
+
+- HUD: each pane is its own dark glass window, dragged, resized and remembered; the chat resizes from every edge, runs slash commands, switches
+  conversations and flags a waiting dot; emoji picker, file pickers, drops and first click work; Reduce Transparency and VoiceOver
+- Panes: live faces with sliders, charts, drawings, stats, gauges, tables, timelines and step lists that redraw on a control or a reading;
+  stale feeds show age and failure; Send, Keep, Close; tap-to-ask buttons; a closed pane is remembered
+- Chat: one "what I am doing" line replaces the steps card, with the model, time, steps and Stop; a message shows at Enter; typed words go into a
+  running reply; reading place kept through resizes and reopens; Waiting and Stopped partway; images and files open in Look; a message the agent sends can carry a picture
+- Hands: the agent points with a ring and a label; Control-Option-Command-W asks "What is this?"; Mac control hands apps back, keeps menus open and
+  restores the window; read-only shell checks run unprompted; folder search
+- Memory: agreements come to mind when their situation recurs, a reworded rule takes one slot, Forget is complete, a restated memory is trusted,
+  one dream per night
+- Open work: idle steps and "I'll do it" return; the agent sets quiet hours and learns your night; helpers keep notes
+- Agents and phone: trusted agents never card and a task approval lasts through restart; iPhone alerts arrive on time; a first Connect waits for
+  the Mac; fewer empty Thoughts and notices
+- Providers: steadier ChatGPT sign-in cache reuse; only sendable Think levels; Kimi Code check signs in as chat does
+- Safety: backups no longer wait on agent activity; restore checks first; a restart resumes model, approvals and jobs; damaged small stores heal;
+  the file fence adds ~/.aws and ~/.codex/auth.json; shell reads skip Mail, Messages, Safari and Keychains
+
 ## 0.6.27 — the digest asks no one (2026-12-05)
 
 - Connected agents: an untrusted contact's turn no longer cards the agent's own after-turn digest; an approval whose run did not succeed

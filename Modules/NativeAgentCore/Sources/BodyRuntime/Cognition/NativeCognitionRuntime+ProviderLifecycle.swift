@@ -42,7 +42,6 @@ extension NativeCognitionRuntime: LLMCallLifecycleObserving {
         if let sessionId = event.sessionId { metadata["sessionId"] = .string(sessionId) }
         if let turnId = event.turnId { metadata["turnId"] = .string(turnId) }
 
-        // Await only in-memory body mutation; persistence coalesces separately because lifecycle evidence is not semantic context.
         await ingestOrganismSignal(
             kind: kind,
             sourceOrgan: "provider.\(event.providerId)",

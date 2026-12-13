@@ -35,7 +35,6 @@ public struct ContextSelectionIndexEntry: Equatable, Sendable {
         self.normalizedSearchableText = normalizedSearchableText
     }
 }
-/// Live selection measures with the monotonic clock. Other provenance never enters a production latency window.
 public enum ContextSelectionLatencyProvenance: String, Codable, Equatable, Sendable {
     case monotonicClock = "monotonic_clock"
     case unavailable
@@ -57,12 +56,15 @@ public struct ContextSelectionReceipt: Equatable, Sendable {
     public let degradedSources: [ContextDegradedSourceNotice]
     public let cacheState: ContextSelectionCacheState
     public let measuredSelectionMicroseconds: Int?
-    /// Nil is unavailable latency provenance, never zero.
     public let selectionLatencyProvenance: ContextSelectionLatencyProvenance?
-    /// Comparable memories × query readings, diagnostic population only; never changes the floor.
     public let memoryPopulation: Int
+    public let memoryRelevanceFloor: Double?
+    public let memoryRestFloor: Double?
     public let memoryFloorDroppedCount: Int
     public internal(set) var memoryRecall: [ContextMemoryRecallScore]
+    public let withheldAgreements: [ContextAtomID: String]
+    public let belowCosineFloorAtomIDs: [ContextAtomID]
+    public let retoldMemory: [ContextAtomID: ContextAtomID]
 }
 extension ContextSelectionReceipt: Codable {
     private enum CodingKeys: String, CodingKey {
@@ -72,6 +74,7 @@ extension ContextSelectionReceipt: Codable {
         case budget, degradedSources, cacheState
         case measuredSelectionMicroseconds, selectionLatencyProvenance
         case memoryFloorDroppedCount, memoryRecall, memoryPopulation
+        case memoryRelevanceFloor, memoryRestFloor, withheldAgreements, belowCosineFloorAtomIDs, retoldMemory
     }
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -97,6 +100,8 @@ extension ContextSelectionReceipt: Codable {
                 forKey: .selectionLatencyProvenance
             ),
             memoryPopulation: try values.decode(Int.self, forKey: .memoryPopulation),
+            memoryRelevanceFloor: try values.decodeIfPresent(Double.self, forKey: .memoryRelevanceFloor),
+            memoryRestFloor: try values.decodeIfPresent(Double.self, forKey: .memoryRestFloor),
             memoryFloorDroppedCount: try values.decode(
                 Int.self,
                 forKey: .memoryFloorDroppedCount
@@ -104,7 +109,10 @@ extension ContextSelectionReceipt: Codable {
             memoryRecall: try values.decode(
                 [ContextMemoryRecallScore].self,
                 forKey: .memoryRecall
-            )
+            ),
+            withheldAgreements: try values.decodeIfPresent([ContextAtomID: String].self, forKey: .withheldAgreements) ?? [:],
+            belowCosineFloorAtomIDs: try values.decodeIfPresent([ContextAtomID].self, forKey: .belowCosineFloorAtomIDs) ?? [],
+            retoldMemory: try values.decodeIfPresent([ContextAtomID: ContextAtomID].self, forKey: .retoldMemory) ?? [:]
         )
     }
     public func encode(to encoder: any Encoder) throws {
@@ -129,6 +137,11 @@ extension ContextSelectionReceipt: Codable {
         try values.encode(memoryFloorDroppedCount, forKey: .memoryFloorDroppedCount)
         try values.encode(memoryRecall, forKey: .memoryRecall)
         try values.encode(memoryPopulation, forKey: .memoryPopulation)
+        try values.encodeIfPresent(memoryRelevanceFloor, forKey: .memoryRelevanceFloor)
+        try values.encodeIfPresent(memoryRestFloor, forKey: .memoryRestFloor)
+        try values.encode(withheldAgreements, forKey: .withheldAgreements)
+        try values.encode(belowCosineFloorAtomIDs, forKey: .belowCosineFloorAtomIDs)
+        try values.encode(retoldMemory, forKey: .retoldMemory)
     }
 }
 public struct ContextMemoryRecallScore: Codable, Equatable, Sendable {
@@ -136,12 +149,14 @@ public struct ContextMemoryRecallScore: Codable, Equatable, Sendable {
     public let relevance: Double?
     public let reachability: Double
     public let rested: Bool
+    public let rank: Double?
     public internal(set) var associationSeed: ContextAtomID?
 
-    public init(atomID: ContextAtomID, relevance: Double?, reachability: Double, rested: Bool) {
+    public init(atomID: ContextAtomID, relevance: Double?, reachability: Double, rested: Bool, rank: Double? = nil) {
         self.atomID = atomID
         self.relevance = relevance
         self.reachability = reachability
         self.rested = rested
+        self.rank = rank
     }
 }

@@ -27,10 +27,8 @@ extension NativeCognitionRuntime {
     private static let reflectionCancelled = LoopTickOutcome.skipped(reason: "reflection cancelled")
     private static let reflectionCancelledBeforeDispatch = LoopTickOutcome.skipped(reason: "reflection cancelled before dispatch")
 
-    /// Budget and in-flight refusals keep dream reflection owed; disabled reflection settles with its off reason.
     public enum DreamReflection: Sendable { case judged(CognitiveReflectionReceipt), skipped(String) }
 
-    /// Persist the provider receipt before returning; exact reason identity lets recovery integrate without another production call.
     public func produceDreamReflection(id: UUID, material: [String: CognitiveReflectionCause], epoch: UInt64) async throws -> DreamReflection {
         await bootstrap()
         try Task.checkCancellation()
@@ -48,7 +46,6 @@ extension NativeCognitionRuntime {
         }
         let configuration = await substrate.configurationSnapshot()
         guard configuration.enabled, configuration.reflectiveCallsEnabled else {
-            OrganJudge.beatOff("pursuit_proposer", because: "reflection is off")
             return .skipped("reflection disabled")
         }
         guard configuration.persistenceEnabled else {
@@ -63,8 +60,8 @@ extension NativeCognitionRuntime {
         let replay = await runEventDrivenReplay(reason: reason, material: nil)
         switch replay {
         case .completed: break
-        case .skipped(let detail, _) where detail == "no new replay evidence": break
-        case .skipped(let detail, _), .failed(let detail):
+        case .skipped(_, _, .notNeeded): break
+        case .skipped(let detail, _, _), .failed(let detail):
             throw PersistenceCoreError.ioFailure("dream reflection awaits replay: \(detail)")
         }
         let outcome = await runReflectionIfDue(
@@ -81,11 +78,9 @@ extension NativeCognitionRuntime {
         if outcome == Self.reflectionCancelled || outcome == Self.reflectionCancelledBeforeDispatch { throw CancellationError() }
         switch outcome {
         case .failed(let error): throw PersistenceCoreError.ioFailure("dream reflection failed: \(error)")
-        case .skipped(let reason, _) where reason.hasPrefix(LoopTickOutcome.offPrefix):
-            return .skipped(String(reason.dropFirst(LoopTickOutcome.offPrefix.count)))
-        case .skipped(let reason, _) where reason.hasPrefix(LoopTickOutcome.busyPrefix):
-            throw DreamBusy(String(reason.dropFirst(LoopTickOutcome.busyPrefix.count)))
-        case .skipped(let reason, _): throw PersistenceCoreError.ioFailure("dream reflection remains owed: \(reason)")
+        case .skipped(let reason, _, .off): return .skipped(reason)
+        case .skipped(let reason, _, .busy): throw DreamBusy(reason)
+        case .skipped(let reason, _, let kind): throw PersistenceCoreError.ioFailure("dream reflection remains owed: \(kind.words(reason))")
         case .completed: throw PersistenceCoreError.ioFailure("dream reflection returned no judgment receipt")
         }
     }
@@ -96,19 +91,10 @@ extension NativeCognitionRuntime {
         guard !isAdmissionClosed, await substrate.configurationSnapshot().persistenceEnabled else {
             throw PersistenceCoreError.ioFailure("dream reflection integration awaits saved inner life")
         }
-        let result: Result<Void, Error> = await settle { [self] in
-            do { try await substrate.persistReflectionResultChecked(receipt); return .success(()) }
-            catch { return .failure(error) }
-        }
-        try result.get()
-        if !Task.isCancelled, !isAdmissionClosed {
-            await proposePursuitFromReflectionIfEligible(reason: receipt.request.reason)
-        }
+        try await settle { [self] in try await substrate.persistReflectionResultChecked(receipt) }
         return await substrate.reflectionReceiptSnapshot().first { $0.id == receipt.id }?.integrationSkipped
     }
 
-    /// Reflect only after committed dream/REM replay, retaining source material while joining the existing single flight.
-    /// Keep admission inside runReflectionIfDue and provider work restricted to the live app body.
     func scheduleEventDrivenReflection(reason: String, material: ReplayReflectionMaterial) async {
         while let task = reflectionEventTask {
             await task.value
@@ -153,7 +139,6 @@ extension NativeCognitionRuntime {
         let acquired = await lease.tryAcquire(holder: "reflection", window: window)
         if !acquired, Task.isCancelled { return Self.beatReflection(Self.reflectionCancelled) }
         if !acquired, !retainForDream {
-            // A claimed slot is busy and names its holder and the next slot; a lease that cannot be read is a failure, never a hold.
             let held: (holder: String, acquiredAt: String)?
             do { held = try await lease.claim(window: window) }
             catch is CancellationError { return Self.beatReflection(Self.reflectionCancelled) }
@@ -182,7 +167,6 @@ extension NativeCognitionRuntime {
             case CognitiveSubstrate.reflectionRefusalDisabled: return Self.beatReflection(.off("reflection disabled"))
             case CognitiveSubstrate.reflectionRefusalCeilingReached, CognitiveSubstrate.reflectionRefusalInFlight:
                 return Self.beatReflection(.busy(admission.detail))
-            // Anything else (an unreadable policy or evidence) is a failure: waiting for another slot cannot repair it.
             default: return Self.beatReflection(.failed(error: admission.detail))
             }
         }
@@ -193,69 +177,15 @@ extension NativeCognitionRuntime {
         if case .failed(let error) = reflectionOutcome { failedReflection = (window, error) }
         publishRuntimeChange(reason: "reflection:finished")
         Self.beatReflection(reflectionOutcome)
-        if case .completed = reflectionOutcome, !retainForDream, !Task.isCancelled, !isAdmissionClosed {
-            await proposePursuitFromReflectionIfEligible(reason: reason)
-        }
         return reflectionOutcome
     }
 
     static let reflectionOrgan = "cognition_reflection"
 
-    /// Dream and replay reflection beat once at their shared admission boundary.
     @discardableResult
     private static func beatReflection(_ outcome: LoopTickOutcome) -> LoopTickOutcome {
         OrganJudge.beat(reflectionOrgan, tick: outcome, cadence: nil)
         return outcome
-    }
-
-    private func proposePursuitFromReflectionIfEligible(reason: String) async {
-        let organ = "pursuit_proposer"
-        guard !Task.isCancelled, !isAdmissionClosed else { return }
-        guard await UnattendedWork.allowed(dataRoot: dataRoot) else {
-            OrganJudge.beatOff(organ, because: "unattended work is not allowed")
-            return
-        }
-        let cares = await substrate.caresPressing(for: CognitiveCare.ownerKey, at: Date()).map(\.care)
-        let store = SwiftNativeDeskStore(dataRoot: dataRoot)
-        let state: DeskState
-        do { state = try await store.liveState() }
-        catch {
-            OrganJudge.beat(organ, .failed, note: "the Desk could not be read: " + error.localizedDescription)
-            return
-        }
-        let open = state.items.filter { $0.isPursuit && !$0.status.isTerminal }
-        let citations = state.items.filter { $0.isPursuit && $0.origin == .agent }.flatMap {
-            $0.pursuit?.evidence.citations ?? []
-        }
-        let cited = Set(citations.compactMap { citation -> String? in
-            if case .care(let id) = citation { return id }
-            return nil
-        })
-        guard let proposal = AutonomousPursuitProposer.propose(
-            cares: cares, openAgentPursuitCount: open.count, citedCareIds: cited) else {
-            OrganJudge.beat(organ, .nothing, note: "no care called for a new pursuit (\(open.count) open)")
-            return
-        }
-        do {
-            guard !Task.isCancelled, !isAdmissionClosed else { return }
-            let item = try await store.openPursuit(
-                project: proposal.project, title: proposal.title, pursuit: proposal.pursuit, summary: proposal.summary,
-                notify: NotifyPolicy(level: .direct, on: ["explicit"],
-                    notifyReason: "\(PersonaCompiler.agentDisplayName(dataRoot: dataRoot)) opened a self-pursuit: \(proposal.title)"))
-            await substrate.recordReceipt(kind: "workshop.pursuit_proposed", payload: .object([
-                "handle": .string(item.handle), "careId": .string(proposal.citedCareId),
-                "title": .string(proposal.title), "why": .string(proposal.pursuit.why),
-                "rationale": .string(proposal.rationale), "reason": .string(reason),
-                "origin": .string(DeskOrigin.agent.rawValue),
-            ]))
-            OrganJudge.beat(organ, .worked, note: "opened a pursuit: " + proposal.title, yield: 1)
-        } catch {
-            OrganJudge.beat(organ, .failed, note: "the pursuit was not opened: " + error.localizedDescription)
-            await substrate.recordReceipt(kind: "workshop.pursuit_proposal_refused", payload: .object([
-                "careId": .string(proposal.citedCareId), "error": .string(String(describing: error)),
-                "reason": .string(reason),
-            ]))
-        }
     }
 
     @discardableResult
@@ -322,7 +252,7 @@ extension NativeCognitionRuntime {
         var plannedRequest = request
         let route: TurnRouteAdmission
         do {
-            let snapshot = try await SwiftNativeProviderRouting(dataRoot: dataRoot)
+            let snapshot = try await ProviderRouter(dataRoot: dataRoot)
                 .checkedRoutingSnapshot()
             guard ProviderRoutingSurfaceLookup.value(snapshot.preferences, request.surface)?
                 .model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
@@ -362,12 +292,9 @@ extension NativeCognitionRuntime {
                 await substrate.releaseReflectionReservation(request: request)
                 return Self.reflectionCancelledBeforeDispatch
             }
-            guard let provider = route.providerId, !provider.isEmpty else {
-                throw ProviderRoutingError.configurationFailed("The reflection provider is unavailable.")
-            }
+            let admission = try route.modelAdmission
             let turn = Turn(dataRoot: dataRoot).with(\.envelope, TurnEnvelope.native("reflection", surface: request.surface))
-                .with(\.admission, ModelAdmission(provider: provider, model: route.modelId,
-                    reasoningEffort: route.reasoningEffort, serviceTier: route.serviceTier))
+                .with(\.admission, admission)
             var call = LLMCall(turn: turn, surface: request.surface, purpose: "reflection")
             call.session = nil
             let raw = try await llm.complete(
@@ -467,7 +394,7 @@ extension NativeCognitionRuntime {
         let packet: PersonalityPacket
         do {
             let userMemoryCore = try MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: dataRoot)
-                ? try await SwiftNativeMemoryV2.userCoreForBackground(dataRoot: dataRoot)
+                ? try await MemoryStore.userCoreForBackground(dataRoot: dataRoot)
                 : []
             packet = try await PersonaCompiler(engine: persona).compile(
                 surface: surface, userMemoryCore: userMemoryCore
@@ -495,76 +422,64 @@ extension NativeCognitionRuntime {
         return [compiled, boundary].joined(separator: "\n\n")
     }
 
-    private func cognitionPersonaEngine() -> SwiftNativePersonaEngine {
+    private func cognitionPersonaEngine() -> PersonaEngine {
         usesLiveAppBody
-            ? SwiftNativePersonaEngine(dataRoot: dataRoot)
-            : SwiftNativePersonaEngine.isolated(dataRoot: dataRoot)
+            ? PersonaEngine(dataRoot: dataRoot)
+            : PersonaEngine.isolated(dataRoot: dataRoot)
     }
 
     public func reflectionRouteStatus() async -> NativeReflectionRouteStatus {
         do {
-            let router = SwiftNativeProviderRouting(dataRoot: dataRoot)
-            let snapshot = try await router.checkedRoutingSnapshot()
+            let router = ProviderRouter(dataRoot: dataRoot)
+            let inventory = try await router.checkedProviderSnapshot()
+            let snapshot = inventory.routing
             let surface = "cognition_reflection"
-            guard let preference = snapshot.preferences[surface] else {
+            let routeRefusal = snapshot.unusablePickNotice(for: surface)
+            guard let preference = ProviderRoutingSurfaceLookup.value(snapshot.preferences, surface),
+                  !preference.model.isEmpty || routeRefusal != nil else {
                 return NativeReflectionRouteStatus(
                     model: "",
                     providerReady: false,
-                    modelKnown: nil,
+                    modelAdmitted: false,
                     detail: "No reflection route is configured."
                 )
             }
-            let providerID = snapshot.activeProviders[surface] ?? ""
-            let providers = try await router.listProviders()
-            guard let provider = providers.first(where: { $0.id == providerID }) else {
+            guard let providerID = ProviderRoutingSurfaceLookup.value(snapshot.activeProviders, surface),
+                  let provider = inventory.providers.first(where: { $0.id == providerID }) else {
                 return NativeReflectionRouteStatus(
                     model: preference.model,
                     providerReady: false,
-                    modelKnown: nil,
+                    modelAdmitted: false,
                     detail: "The selected reflection provider is unavailable."
                 )
             }
-            let providerReady = provider.configured == true
-            let modelKnown: Bool? = {
-                if providerID == "openrouter" {
-                    switch OpenRouterModelCatalog.cachedAvailability(
-                        of: preference.model,
-                        dataRoot: dataRoot
-                    ) {
-                    case .available: return true
-                    case .unavailable: return false
-                    case .unknown: return nil
-                    }
-                }
-                guard case .array(let rows)? = provider.modelCatalog else { return nil }
-                let ids = Set(rows.compactMap { row -> String? in
-                    guard case .object(let object) = row,
-                          case .string(let id)? = object["id"] else { return nil }
-                    return id
-                })
-                return ids.isEmpty ? nil : ids.contains(preference.model)
-            }()
-            let detail: String
-            if !providerReady {
-                detail = provider.lastError ?? "Connect \(provider.displayName ?? providerID) before reflection can run."
-            } else if modelKnown == false {
-                detail = "\(provider.displayName ?? providerID) no longer offers \(preference.model). Choose a replacement."
-            } else if modelKnown == nil {
-                detail = "Provider credentials are ready; model availability has not been freshly verified."
-            } else {
-                detail = "Reflection route is ready."
+            guard provider.configured == true else {
+                return NativeReflectionRouteStatus(
+                    model: preference.model,
+                    providerReady: false,
+                    modelAdmitted: false,
+                    detail: provider.lastError ?? "Connect \(provider.displayName ?? providerID) before reflection can run."
+                )
             }
-            return NativeReflectionRouteStatus(
-                model: preference.model,
-                providerReady: providerReady,
-                modelKnown: modelKnown,
-                detail: detail
-            )
+            do {
+                let route = try snapshot.routeAdmission(for: surface, inheritChat: false)
+                var call = LLMCall(turn: nil, surface: surface, purpose: "reflection")
+                call.admission = try route.modelAdmission
+                let llm = NativeAgentEngine.makeSharedLLMClient(dataRoot: dataRoot, cognitionRuntime: self)
+                _ = try await llm.servingProviderID(model: nil, call: call)
+                return NativeReflectionRouteStatus(
+                    model: route.modelId, providerReady: true, modelAdmitted: true, detail: "Reflection route is ready."
+                )
+            } catch {
+                return NativeReflectionRouteStatus(
+                    model: preference.model, providerReady: true, modelAdmitted: false, detail: routeRefusal ?? error.localizedDescription
+                )
+            }
         } catch {
             return NativeReflectionRouteStatus(
                 model: "",
                 providerReady: false,
-                modelKnown: nil,
+                modelAdmitted: false,
                 detail: "Reflection routing is unavailable: \(error.localizedDescription)"
             )
         }

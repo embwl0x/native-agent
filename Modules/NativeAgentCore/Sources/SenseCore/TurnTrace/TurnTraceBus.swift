@@ -4,9 +4,8 @@ import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
 import os
-// Blueprint: | `TurnTraceBus.swift` | Bounded live/disk queues; durable terminals and scoped flush |
+// Blueprint: | `TurnTraceBus.swift` | Bounded live/disk queues; durable terminals and scoped flush; dispatch ordinals sealed at closure |
 
-/// Nonblocking live multicast with bounded subscriber buffers; overflow drops the oldest buffered event.
 public actor TurnTraceBus {
     public static let shared = TurnTraceBus()
     package static let silent = TurnTraceBus()
@@ -24,7 +23,6 @@ public actor TurnTraceBus {
 
     private var sinks: [UUID: AsyncStream<TurnTraceEvent>.Continuation] = [:]
 
-    /// Per-bus persistence isolates disk waits from process-wide live delivery.
     private nonisolated let persistLane: TurnTracePersistLane
     private nonisolated let persistQueue = _FIFO<TrackedEvent>(capacity: 4096)
     private nonisolated let flushes = TurnFlushes()
@@ -34,7 +32,6 @@ public actor TurnTraceBus {
     }
 
 
-    /// Termination unregisters bounded subscriptions so abandoned consumers cannot retain buffers.
     public func subscribe(
         capacity: Int = TurnTraceBus.defaultBufferCapacity
     ) -> Subscription {
@@ -45,7 +42,6 @@ public actor TurnTraceBus {
         )
         sinks[id] = continuation
         continuation.onTermination = { [weak self] _ in
-            // Detach cleanup because stream termination callbacks cannot await.
             Task { [weak self] in await self?.removeSink(id) }
         }
         return Subscription(id: id, stream: stream)
@@ -60,7 +56,6 @@ public actor TurnTraceBus {
     }
 
 
-    /// Bounded ingress retains one drain task; overload drops events without allocating a task per event.
     private nonisolated static let emissionPump = _FIFO<PendingEmission>(capacity: 4096)
 
     private struct PendingEmission: Sendable {
@@ -73,8 +68,6 @@ public actor TurnTraceBus {
         let ticket: UUID
     }
 
-    /// A marker covers this turn's prior failures and outstanding accepted events. Later traffic cannot extend it; neither cancellation nor a deadline waits
-    /// for a blocked persistence worker to return.
     private final class TurnFlushes: Sendable {
         final class Marker: Sendable {
             let id = UUID()
@@ -174,14 +167,12 @@ public actor TurnTraceBus {
         private let state = Mutex(State())
         private let capacity: Int
         init(capacity: Int) { self.capacity = capacity }
-        /// Share queue admission and worker publication under one lock; retire the worker only after final delivery settles.
         @discardableResult
         func enqueue(_ pending: Element, deliver: @escaping @Sendable (Element) async -> Void) -> Bool {
             enqueue(pending, drain: { [self] in
                 while let next = self.next() { await deliver(next) }
             })
         }
-        /// Batch delivery: the worker takes everything queued (up to `limit`) at once, so one write carries a whole flush.
         @discardableResult
         func enqueue(_ pending: Element, limit: Int, deliverBatch: @escaping @Sendable ([Element]) async -> Void) -> Bool {
             enqueue(pending, drain: { [self] in
@@ -234,8 +225,6 @@ public actor TurnTraceBus {
             for waiter in waiters { waiter.resume() }
             return next
         }
-        /// Idle requires both an empty queue and completed final delivery because the worker dequeues before awaiting. Use only for short-lived process exit;
-        /// hot emission never waits here.
         func waitUntilIdle() async {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 let idle = state.withLock { state in
@@ -248,7 +237,6 @@ public actor TurnTraceBus {
         }
     }
 
-    /// Drain accepted ingress, then this bus's persistence queue, before process exit. Dropped events stay lost; never await this on a turn's hot path.
     public nonisolated func drainForProcessExit() async {
         await Self.emissionPump.waitUntilIdle()
         await persistQueue.waitUntilIdle()
@@ -270,10 +258,9 @@ public actor TurnTraceBus {
         try Task.checkCancellation()
     }
 
-    /// Nonblocking emission through bounded ingress and per-bus persistence queues. Events over either queue's capacity are dropped.
-    public nonisolated static func fire(_ event: TurnTraceEvent, on bus: TurnTraceBus = .shared) {
+    public nonisolated static func fire(_ event: TurnTraceEvent, on bus: TurnTraceBus = .shared, turn: Turn? = nil) {
         guard bus !== silent else { return }
-        let event = sequencingDispatch(event)
+        let event = sequencingDispatch(event, turn: turn)
         let tracked = TrackedEvent(event: event, ticket: bus.flushes.begin(event.turnId))
         if !emissionPump.enqueue(.init(tracked: tracked, bus: bus), deliver: { pending in
             await pending.bus.deliver(pending.tracked)
@@ -282,7 +269,6 @@ public actor TurnTraceBus {
         }
     }
 
-    /// Capture explicit request metadata before asynchronous emission; trace-only correlation may supply the act id.
     public nonisolated static func fireFromContext(
         kind: String,
         sessionId: String? = nil,
@@ -301,7 +287,7 @@ public actor TurnTraceBus {
             payload: payload,
             turn: turn
         )
-        fire(event, on: TurnTraceContext.bus ?? .shared)
+        fire(event, on: TurnTraceContext.bus ?? .shared, turn: turn)
     }
 
     public func deliver(_ event: TurnTraceEvent) {
@@ -325,50 +311,56 @@ public actor TurnTraceBus {
         }
     }
 
-    /// A terminal must reach disk before its restart checkpoint can be removed.
     public func deliverDurably(_ event: TurnTraceEvent) async throws {
         guard self !== Self.silent else { return }
-        let wrote = try await persistLane.appendGuarded(event, unless: { current in
-            guard event.kind == "turn.terminal", case .object(let payload) = event.payload,
-                  case .string(let status)? = payload["status"] else { return false }
-            // This terminal is known by its live owner: only an exact duplicate among its turn's own events stops it.
-            return TurnTraceReplayReader.containsTerminal(forTurn: event.turnId, in: current, status: status)
-        })
-        if wrote { deliverToSubscribers(event) }
+        if try await persistLane.appendGuarded(event) { deliverToSubscribers(event) }
     }
 
-    private struct DispatchCoverage: Sendable {
-        let life = UUID().uuidString
-        var next: Int64 = 0
-    }
-    private static let dispatchCoverage = Mutex<[String: DispatchCoverage]>([:])
-
-    /// Stamp before either lossy queue. Turn closure carries the final count, so even losing both ends of a dispatch leaves a detectable gap.
-    private nonisolated static func sequencingDispatch(_ event: TurnTraceEvent) -> TurnTraceEvent {
-        guard event.kind == "tool.dispatch" || event.kind == "tool.dispatch.closed", case .object(var payload) = event.payload else { return event }
-        let mark = dispatchCoverage.withLock { rows -> JSONValue in
-            var row = rows[event.turnId] ?? DispatchCoverage()
-            let mark: JSONValue = .object(["life": .string(row.life), "ordinal": .int(row.next)])
-            if event.kind == "tool.dispatch" {
-                let (next, overflow) = row.next.addingReportingOverflow(1)
-                if overflow { row = DispatchCoverage() } else { row.next = next }
-            }
-            if rows.count >= 256, rows[event.turnId] == nil, let key = rows.keys.sorted().first { rows[key] = nil }
-            rows[event.turnId] = row
-            return mark
+    public func deliverOnce(_ event: TurnTraceEvent, transitionId: String) async throws {
+        guard self !== Self.silent else { return }
+        if try await persistLane.appendChecked(event, transitionId: transitionId, durable: true) {
+            deliverToSubscribers(event)
         }
-        payload["dispatchCoverage"] = mark
-        var sequenced = TurnTraceEvent(turnId: event.turnId, ts: event.ts, kind: event.kind,
-            sessionId: event.sessionId, surface: event.surface, destinationId: event.destinationId,
-            threadId: event.threadId, payload: .object(payload), turn: nil)
-        sequenced.diagnostic = event.diagnostic
-        return sequenced
     }
 
-    /// Live delivery without persistence. Reconciliation uses this after its guarded append so the event is not written twice.
+    private final class DispatchCoverage: TurnPart, Sendable {
+        static let unset: DispatchCoverage? = nil
+        let turnID: String
+        let sequence = Mutex<(life: String, next: Int64?)>((life: UUID().uuidString, next: 0))
+
+        init(turnID: String) { self.turnID = turnID }
+    }
+
+    package nonisolated static func holdingDispatchCoverage(_ turn: Turn) -> Turn {
+        if turn[DispatchCoverage.self]?.turnID == turn.id { return turn }
+        var held = turn
+        held[DispatchCoverage.self] = DispatchCoverage(turnID: turn.id)
+        return held
+    }
+
+    package nonisolated static func releasingDispatchCoverage(_ turn: Turn) -> Turn {
+        var released = turn
+        released[DispatchCoverage.self] = nil
+        return released
+    }
+
+    private nonisolated static func sequencingDispatch(_ event: TurnTraceEvent, turn: Turn?) -> TurnTraceEvent {
+        guard event.kind == "tool.dispatch" || event.kind == "tool.dispatch.closed", event.payload.objectValue != nil,
+              let coverage = turn?[DispatchCoverage.self], coverage.turnID == event.turnId,
+              let mark = coverage.sequence.withLock({ row -> JSONValue? in
+                  guard let ordinal = row.next else { return nil }
+                  let mark: JSONValue = .object(["life": .string(row.life), "ordinal": .int(ordinal)])
+                  if event.kind == "tool.dispatch" {
+                      let (next, overflow) = ordinal.addingReportingOverflow(1)
+                      row = overflow ? (life: UUID().uuidString, next: 0) : (life: row.life, next: next)
+                  } else { row.next = nil }
+                  return mark
+              }) else { return event }
+        return event.addingBoundedPayloadField("dispatchCoverage", mark)
+    }
+
     func deliverToSubscribers(_ event: TurnTraceEvent) {
         for continuation in sinks.values {
-            // `.bufferingNewest(cap)` means yield NEVER blocks; on overflow it drops the OLDEST buffered value and reports `.dropped`.
             if case .terminated = continuation.yield(event) { continuation.finish() }
         }
     }

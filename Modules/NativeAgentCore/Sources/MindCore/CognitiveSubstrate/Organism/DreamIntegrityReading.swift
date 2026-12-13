@@ -9,7 +9,7 @@ public enum DreamIntegrityCategory: String, Codable, Sendable, Equatable {
     case unknown
 }
 
-public struct DreamIntegrityReading: Codable, Sendable, Equatable {
+public struct DreamIntegrityReading: Sendable, Equatable {
     public let category: DreamIntegrityCategory
     public let metrics: BodyBeliefMetrics
     public let storeAvailable: Bool
@@ -48,16 +48,6 @@ public struct DreamIntegrityReading: Codable, Sendable, Equatable {
             nextMeaningfulExpiry: last?.addingTimeInterval(staleAfter)
         )
         self.category = Self.derive(storeAvailable: storeAvailable, metrics: metrics)
-    }
-
-    private enum CodingKeys: String, CodingKey { case category, metrics, storeAvailable }
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let metrics = try container.decode(BodyBeliefMetrics.self, forKey: .metrics)
-        let available = try container.decode(Bool.self, forKey: .storeAvailable)
-        self.metrics = metrics
-        self.storeAvailable = available
-        self.category = Self.derive(storeAvailable: available, metrics: metrics)
     }
 
     private static func derive(

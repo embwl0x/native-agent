@@ -1,0 +1,110 @@
+import Foundation
+
+// Blueprint: | `ProviderCallEvidence.swift` | Payload-free provider lifecycle evidence |
+
+public enum LLMCallLifecyclePhase: String, Sendable, Equatable {
+    case started
+    case succeeded
+    case failed
+    case cancelled
+}
+
+public struct LLMCallLifecycleEvent: Sendable, Equatable, Identifiable {
+    public let id: String
+    public let phase: LLMCallLifecyclePhase
+    public let providerId: String
+    public let model: String
+    public let surface: String
+    public let sessionId: String?
+    public let turnId: String?
+    public let reasoningEffort: String?
+    public let streaming: Bool
+    public let occurredAt: Date
+    public let streamKind: String?
+    public let requestBytes: Int?
+
+    public init(
+        id: String,
+        phase: LLMCallLifecyclePhase,
+        providerId: String,
+        model: String,
+        surface: String,
+        sessionId: String?,
+        turnId: String?,
+        reasoningEffort: String? = nil,
+        streaming: Bool,
+        occurredAt: Date = Date(),
+        streamKind: String? = nil,
+        requestBytes: Int? = nil
+    ) {
+        self.requestBytes = requestBytes
+        self.id = String(id.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+        self.phase = phase
+        self.providerId = String(providerId.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        self.model = String(model.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
+        self.surface = String(surface.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        self.sessionId = sessionId.map { String($0.prefix(160)) }
+        self.turnId = turnId.map { String($0.prefix(120)) }
+        self.reasoningEffort = reasoningEffort.map {
+            String($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(32))
+        }.flatMap { $0.isEmpty ? nil : $0 }
+        self.streaming = streaming
+        self.occurredAt = occurredAt
+        self.streamKind = streamKind
+    }
+
+    public func terminal(_ phase: LLMCallLifecyclePhase, at date: Date = Date(),
+                         streamKind: String? = nil, requestBytes: Int? = nil) -> Self? {
+        guard phase != .started else { return nil }
+        return Self(
+            id: id,
+            phase: phase,
+            providerId: providerId,
+            model: model,
+            surface: surface,
+            sessionId: sessionId,
+            turnId: turnId,
+            reasoningEffort: reasoningEffort,
+            streaming: streaming,
+            occurredAt: date,
+            streamKind: streamKind,
+            requestBytes: requestBytes
+        )
+    }
+}
+
+public protocol LLMCallLifecycleObserving: Sendable {
+    func observeProviderCall(_ event: LLMCallLifecycleEvent) async
+}
+
+extension LLMMessage {
+    public static func inputCharacters(_ messages: [LLMMessage], system: String?, tools: [LLMToolSchema],
+                                       toolResultContent: (String, Bool) -> String = { content, _ in content }) -> Int {
+        (system?.count ?? 0) + tools.reduce(0) {
+            $0 + $1.name.count + $1.description.count + String(decoding: $1.parametersJSON, as: UTF8.self).count
+        } + messages.reduce(0) { total, message in
+            message.content.reduce(total) { total, block in
+                switch block {
+                case .text(let text): total + text.count
+                case .toolUse(let id, let name, let input): total + id.count + name.count + String(decoding: input, as: UTF8.self).count
+                case .toolResult(let id, let content, let isError): total + id.count + toolResultContent(content, isError).count
+                case .image: total
+                }
+            }
+        }
+    }
+    public static func inputBytes(_ messages: [LLMMessage], system: String?, tools: [LLMToolSchema] = [],
+                                  toolResultContent: (String, Bool) -> String = { content, _ in content }) -> Int {
+        (system?.utf8.count ?? 0) + tools.reduce(0) { $0 + $1.name.utf8.count + $1.description.utf8.count + $1.parametersJSON.count }
+            + messages.reduce(0) { total, message in
+                message.content.reduce(total) { total, block in
+                    switch block {
+                    case .text(let text): total + text.utf8.count
+                    case .toolUse(let id, let name, let input): total + id.utf8.count + name.utf8.count + input.count
+                    case .toolResult(let id, let content, let isError): total + id.utf8.count + toolResultContent(content, isError).utf8.count
+                    case .image(_, let base64, _, _): total + base64.utf8.count
+                    }
+                }
+            }
+    }
+}

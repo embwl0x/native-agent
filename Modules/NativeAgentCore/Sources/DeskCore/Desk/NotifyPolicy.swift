@@ -3,11 +3,22 @@ import PersistenceCore
 // Blueprint: | `NotifyPolicy.swift` | Decode and encode checked notification policy |
 
 public struct NotifyPolicy: Sendable, Equatable {
+    public static let explicitTrigger = "explicit"
+    public static let triggerNames = ["state_change", "blocked", "done", explicitTrigger]
+
     public var level: NotifyLevel
     public var on: [String]
     public var cooldown: String?
     public var lastNotifiedAt: String?
     public var notifyReason: String?
+
+    var isExplicitOnly: Bool {
+        !on.isEmpty && on.allSatisfy { $0 == Self.explicitTrigger }
+    }
+
+    static func unsupportedTrigger(in triggers: [String]) -> String? {
+        triggers.first { !triggerNames.contains($0) }
+    }
 
     public init(
         level: NotifyLevel = .quiet,
@@ -37,7 +48,7 @@ public struct NotifyPolicy: Sendable, Equatable {
               let raw = obj["level"]?.stringValue, let level = NotifyLevel(rawValue: raw),
               DeskJSON.optionalStringsAreValid(obj, keys: ["cooldown", "lastNotifiedAt", "notifyReason"]),
               let on = DeskJSON.strings(obj["on"]),
-              on.allSatisfy({ ["state_change", "blocked", "done", "explicit"].contains($0) }) else { return nil }
+              unsupportedTrigger(in: on) == nil else { return nil }
         if let cooldown = obj["cooldown"]?.stringValue, DeskPage.parseDuration(cooldown) == nil { return nil }
         if let last = obj["lastNotifiedAt"]?.stringValue, DeskClock.parseISO(last) == nil { return nil }
         return NotifyPolicy(

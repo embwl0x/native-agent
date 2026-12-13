@@ -40,7 +40,6 @@ public actor DreamArchiver {
                 try fm.createDirectory(at: archiveDir, withIntermediateDirectories: true)
             }
             let src = diary.appendingPathComponent(name)
-            // Unreadable claim sections remain active for repair regardless of age.
             let content = try String(contentsOf: src, encoding: .utf8)
             guard DreamClaim.read(in: content).allSatisfy({ $0.unavailable == nil }) else { continue }
             var dst = archiveDir.appendingPathComponent(name)
@@ -50,7 +49,6 @@ public actor DreamArchiver {
                     moved += 1
                     continue
                 }
-                // Retain restored and archived copies under the same original date without replacing writing.
                 dst = archiveDir.appendingPathComponent("\(stem)_\(UUID().uuidString).md")
             }
             try fm.moveItem(at: src, to: dst)
